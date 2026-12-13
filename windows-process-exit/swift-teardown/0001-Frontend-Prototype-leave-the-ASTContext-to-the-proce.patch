@@ -1,0 +1,138 @@
+From d9e0cf93f3b5a0d1224777295a024346941c5099 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 09:10:21 -0800
+Subject: [PATCH] [Frontend] Prototype: leave the ASTContext to the process's
+ exit
+
+A prototype, kept on a branch of its own; not meant for review as it is.
+
+performFrontend ends by destroying its CompilerInstance and with it the
+ASTContext: the Clang importer's compiler instance, every Swift module
+file, the requirement machines. A job with one primary file frees the
+ASTContext before LLVM runs (freeASTContextIfPossible). A batch-mode job
+and an emit-module job keep it to the end and take it apart just before
+the process exits and the operating system takes the memory back as a
+whole. Clang does not do this: its driver passes -disable-free and
+cc1_main buries the compiler instance.
+
+CompilerInstance::leakASTContext gives the ASTContext and the SIL type
+converter to llvm::BuryPointer, and performFrontend calls it as its last
+act. What the destructors do besides freeing memory is kept: the plugin
+loader is destroyed first, so each plugin process is told to stop and is
+waited for; a compiler with assertions verifies the source buffers, as
+the Clang importer's destructor would have; and with
+-analyze-request-evaluator or -analyze-requirement-machine, whose
+statistics are printed from destructors, nothing is given up.
+
+Measured on 2026-12-06. On macOS a small job executes 12 to 31 million
+fewer instructions (1.7 to 2.7%), and its objects, modules and dependency
+files are byte for byte the same. On Windows (x64), for each build of a
+small module (two frontend jobs and a module-wrap job), the frontend
+processes use 28 ms less CPU (2.5%): ~CompilerInstance goes from 63 ms to
+1 ms, but NtTerminateProcess goes from 28 ms to 66 ms, because the kernel
+now unmaps and decommits at exit what the destructors had released
+before. The driver uses 41 ms more there: it polls without blocking
+while a frontend process exits (swift-corelibs-foundation's
+Process.waitUntilExit, as TSCBasic calls it), so until that is fixed the
+step as a whole costs 1% more on Windows.
+
+Not done: a test, the Windows and Linux test suites, a comparison of a
+whole project's objects.
+
+Testing on macOS: check-swift with assertions, 15,698 tests, the same two
+failures as without the change (benchmark/benchmark-scripts.test-sh,
+ClangImporter/modern_c_array_objc.swift); test/Macros, 217 passed.
+---
+ include/swift/Frontend/Frontend.h | 13 +++++++++++++
+ lib/Frontend/Frontend.cpp         | 29 +++++++++++++++++++++++++++++
+ lib/FrontendTool/FrontendTool.cpp |  4 ++++
+ 3 files changed, 46 insertions(+)
+
+diff --git a/include/swift/Frontend/Frontend.h b/include/swift/Frontend/Frontend.h
+index 0318a030fec..7f0ecb8bdaf 100644
+--- a/include/swift/Frontend/Frontend.h
++++ b/include/swift/Frontend/Frontend.h
+@@ -902,6 +902,19 @@ private:
+ public:
+   void freeASTContext();
+ 
++  /// Gives up the ASTContext without destroying it, for a frontend process
++  /// which has done its work and is about to exit. Destroying it takes the
++  /// AST apart piece by piece and unmaps every module file that was loaded,
++  /// only to return memory which the operating system takes back as a whole
++  /// a moment later.
++  ///
++  /// What the destructors below the ASTContext do besides freeing memory is
++  /// done here: the plugin processes are told to stop and are waited for. If
++  /// the options ask for statistics which are printed as the ASTContext is
++  /// destroyed, nothing is given up, and the ASTContext is destroyed with
++  /// this instance as usual.
++  void leakASTContext();
++
+   /// If an implicit standard library import is expected, loads the standard
+   /// library, returning \c false if we should continue, i.e. no error.
+   bool loadStdlibIfNeeded();
+diff --git a/lib/Frontend/Frontend.cpp b/lib/Frontend/Frontend.cpp
+index 1c1435ce1c8..09a3459ac5f 100644
+--- a/lib/Frontend/Frontend.cpp
++++ b/lib/Frontend/Frontend.cpp
+@@ -52,6 +52,7 @@
+ #include "llvm/CAS/ActionCache.h"
+ #include "llvm/CAS/BuiltinUnifiedCASDatabases.h"
+ #include "llvm/CAS/CASFileSystem.h"
++#include "llvm/Support/BuryPointer.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/Error.h"
+ #include "llvm/Support/MemoryBuffer.h"
+@@ -1981,6 +1982,34 @@ void CompilerInstance::freeASTContext() {
+   PrimaryBufferIDs.clear();
+ }
+ 
++void CompilerInstance::leakASTContext() {
++  if (!Context)
++    return;
++
++  // -analyze-request-evaluator and -analyze-requirement-machine print their
++  // statistics from the destructors of the ASTContext and of its
++  // RewriteContext.
++  const LangOptions &LangOpts = Context->LangOpts;
++  if (LangOpts.AnalyzeRequestEvaluator || LangOpts.AnalyzeRequirementMachine)
++    return;
++
++  // Destroying the plugin loader tells each plugin process to stop, closes
++  // the pipes to it and waits for it to exit.
++  Context->setPluginLoader(nullptr);
++
++#ifndef NDEBUG
++  // The Clang importer's destructor would have checked the source buffers.
++  SourceMgr.verifyAllBuffers();
++#endif
++
++  // The SIL type converter refers to the ASTContext and goes with it.
++  llvm::BuryPointer(std::move(TheSILTypes));
++  llvm::BuryPointer(std::move(Context));
++  MainModule = nullptr;
++  DefaultSerializedLoader = nullptr;
++  MemoryBufferLoader = nullptr;
++}
++
+ /// Perform "stable" optimizations that are invariant across compiler versions.
+ static bool performMandatorySILPasses(CompilerInvocation &Invocation,
+                                       SILModule *SM) {
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index 963772a8b6f..1ca6dfed2cd 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -3211,6 +3211,10 @@ int swift::performFrontend(ArrayRef<const char *> Args,
+   if (auto *StatsReporter = Instance->getStatsReporter())
+     StatsReporter->noteCurrentProcessExitStatus(r);
+ 
++  // The frontend has done its work and its process exits when this function
++  // returns: leave the AST to the operating system rather than destroy it.
++  Instance->leakASTContext();
++
+   return r;
+ }
+ 
+
+base-commit: e98a34ab25a1c56b06d2b71e980441eb00d576f2
