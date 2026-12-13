@@ -1,0 +1,281 @@
+From 075b8b0794a6258fbc7ddaa6a1ce9e53b395602b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 24 Nov 2026 12:26:50 -0800
+Subject: [PATCH 4/8] [X86][MachineOutliner] Use instruction sizes in the cost
+ model
+
+The outliner counted every instruction as one byte, and the call to the
+outlined function as one byte as well. A call takes five bytes though,
+which is more than many instructions, so short sequences got outlined
+even if that made the code larger, and sequences of long instructions
+didn't get outlined often enough.
+
+Add up what getInstSizeInBytes returns instead. An instruction whose
+size it doesn't know still counts as one byte. That can only make us
+underestimate what outlining saves, so we may miss out on outlining
+something, but we don't outline something which makes the code larger.
+
+Count five bytes for the call or jump to the outlined function, and one
+byte for the return which gets added to it, or two if returns are
+hardened against straight line speculation. On Windows, a call needs a
+nop after it if it would otherwise be followed directly by the epilogue
+or by a change of the EH state; take that into account too.
+---
+ llvm/lib/Target/X86/X86InstrInfo.cpp          |  66 +++++++--
+ .../test/CodeGen/X86/machine-outliner-cost.ll | 134 ++++++++++++++++++
+ 2 files changed, 187 insertions(+), 13 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/machine-outliner-cost.ll
+
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.cpp b/llvm/lib/Target/X86/X86InstrInfo.cpp
+index 2f694a45beee..e6efae208318 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.cpp
++++ b/llvm/lib/Target/X86/X86InstrInfo.cpp
+@@ -10610,8 +10610,10 @@ X86InstrInfo::getInstSizeVerifyMode(const MachineInstr &MI) const {
+ ///                                     I3
+ ///                                     ret
+ ///
+-/// * Call construction overhead: 1 (call instruction)
+-/// * Frame construction overhead: 1 (return instruction)
++/// * Call construction overhead: 5 (call instruction), or 6 if the call has to
++///   be followed by a nop on Windows
++/// * Frame construction overhead: 1 (return instruction), or 2 if the return
++///   has to be followed by an int3
+ ///
+ /// \p MachineOutlinerTailCall implies that the function is being tail called.
+ /// A jump is emitted instead of a call, and the return is already present in
+@@ -10622,11 +10624,44 @@ X86InstrInfo::getInstSizeVerifyMode(const MachineInstr &MI) const {
+ /// ret                                I2
+ ///                                    ret
+ ///
+-/// * Call construction overhead: 1 (jump instruction)
++/// * Call construction overhead: 5 (jump instruction)
+ /// * Frame construction overhead: 0 (don't need to return)
+ ///
+ enum MachineOutlinerClass { MachineOutlinerDefault, MachineOutlinerTailCall };
+ 
++/// The size of a call or a jump to an outlined function. The assembler may
++/// relax the jump to a shorter one, but we can't count on that.
++static const unsigned OutlinedCallSizeInBytes = 5;
++
++/// Returns true if a call which replaces \p C may have to be followed by a
++/// nop. X86AsmPrinter::maybeEmitNopAfterCallForWindowsEH emits one if the call
++/// would otherwise be the last instruction before an EH state change or before
++/// the epilogue. This is conservative: it may return true where no nop is
++/// needed.
++static bool mayNeedNopAfterOutlinedCall(outliner::Candidate &C) {
++  const MachineFunction &MF = *C.getMF();
++  const MCAsmInfo &MAI = MF.getTarget().getMCAsmInfo();
++  if (MAI.getExceptionHandlingType() != ExceptionHandling::WinEH ||
++      MAI.getWinEHEncodingType() != WinEH::EncodingType::Itanium)
++    return false;
++
++  // Look for the next real instruction, in layout order.
++  MachineFunction::const_iterator MBB = C.getMBB()->getIterator();
++  MachineBasicBlock::const_iterator MI(&C.back());
++  ++MI;
++  for (;; MI = MBB->begin()) {
++    for (; MI != MBB->end(); ++MI) {
++      if (MI->isEHLabel() || MI->getOpcode() == X86::SEH_BeginEpilogue)
++        return true;
++      if (!MI->isPseudo() && !MI->isMetaInstruction())
++        return false;
++    }
++    // The call would be the last instruction of the function.
++    if (++MBB == MF.end())
++      return true;
++  }
++}
++
+ /// Returns true if \p MI is a pseudo instruction which describes Windows unwind
+ /// info.
+ static bool isSEHInstruction(const MachineInstr &MI) {
+@@ -10659,12 +10694,13 @@ X86InstrInfo::getOutliningCandidateInfo(
+     unsigned MinRepeats) const {
+   unsigned SequenceSize = 0;
+   for (auto &MI : RepeatedSequenceLocs[0]) {
+-    // FIXME: x86 doesn't implement getInstSizeInBytes, so
+-    // we can't tell the cost.  Just assume each instruction
+-    // is one byte.
+-    if (MI.isDebugInstr() || MI.isKill())
+-      continue;
+-    SequenceSize += 1;
++    // FIXME: getInstSizeInBytes doesn't know the size of every instruction
++    // yet. Assume that the others are as small as an instruction can be. That
++    // can only make us underestimate what outlining saves, so we may miss out
++    // on outlining something, but we won't outline something which makes the
++    // code larger.
++    unsigned Size = getInstSizeInBytes(MI);
++    SequenceSize += Size != ~0U ? Size : 1;
+   }
+ 
+   // We check to see if CFI Instructions are present, and if they are
+@@ -10688,10 +10724,9 @@ X86InstrInfo::getOutliningCandidateInfo(
+       return std::nullopt;
+   }
+ 
+-  // FIXME: Use real size in bytes for call and ret instructions.
+   if (RepeatedSequenceLocs[0].back().isTerminator()) {
+     for (outliner::Candidate &C : RepeatedSequenceLocs)
+-      C.setCallInfo(MachineOutlinerTailCall, 1);
++      C.setCallInfo(MachineOutlinerTailCall, OutlinedCallSizeInBytes);
+ 
+     return std::make_unique<outliner::OutlinedFunction>(
+         RepeatedSequenceLocs, SequenceSize,
+@@ -10704,10 +10739,15 @@ X86InstrInfo::getOutliningCandidateInfo(
+     return std::nullopt;
+ 
+   for (outliner::Candidate &C : RepeatedSequenceLocs)
+-    C.setCallInfo(MachineOutlinerDefault, 1);
++    C.setCallInfo(MachineOutlinerDefault,
++                  OutlinedCallSizeInBytes + mayNeedNopAfterOutlinedCall(C));
++
++  // The return which we add to the outlined function is one byte. If returns
++  // are hardened against straight line speculation, an int3 follows it.
++  unsigned FrameSize = Subtarget.hardenSlsRet() ? 2 : 1;
+ 
+   return std::make_unique<outliner::OutlinedFunction>(
+-      RepeatedSequenceLocs, SequenceSize, 1, MachineOutlinerDefault);
++      RepeatedSequenceLocs, SequenceSize, FrameSize, MachineOutlinerDefault);
+ }
+ 
+ bool X86InstrInfo::isFunctionSafeToOutlineFrom(
+diff --git a/llvm/test/CodeGen/X86/machine-outliner-cost.ll b/llvm/test/CodeGen/X86/machine-outliner-cost.ll
+new file mode 100644
+index 000000000000..7198099f20a7
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-outliner-cost.ll
+@@ -0,0 +1,134 @@
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -enable-machine-outliner -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-windows-msvc -enable-machine-outliner -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,WIN
++
++; Check that the outliner weighs the size of the outlined instructions in bytes
++; against the size of the calls which replace them.
++
++declare void @ext(i32)
++
++; The repeated sequence is two instructions, but only six bytes. A call takes
++; five bytes, so outlining it from four places would make the code larger:
++; 4 * 6 bytes turn into 4 * 5 bytes for the calls, plus 6 + 1 bytes for the
++; outlined function.
++;
++; CHECK-LABEL: short1:
++; CHECK-NOT:   OUTLINED_FUNCTION
++; CHECK:       xorl $85,
++; CHECK-NEXT:  imull
++; CHECK-NOT:   OUTLINED_FUNCTION
++; CHECK:       retq
++define i32 @short1(i32 %x, i32 %y) #0 {
++  %a = xor i32 %x, 85
++  %b = mul i32 %a, %y
++  %c = add i32 %b, 1000
++  ret i32 %c
++}
++
++define i32 @short2(i32 %x, i32 %y) #0 {
++  %a = xor i32 %x, 85
++  %b = mul i32 %a, %y
++  %c = add i32 %b, 2000
++  ret i32 %c
++}
++
++define i32 @short3(i32 %x, i32 %y) #0 {
++  %a = xor i32 %x, 85
++  %b = mul i32 %a, %y
++  %c = add i32 %b, 3000
++  ret i32 %c
++}
++
++define i32 @short4(i32 %x, i32 %y) #0 {
++  %a = xor i32 %x, 85
++  %b = mul i32 %a, %y
++  %c = add i32 %b, 4000
++  ret i32 %c
++}
++
++; This repeated sequence is two instructions as well, but they are ten bytes
++; each. Outlining it pays off even though it only occurs twice: 2 * 20 bytes
++; turn into 2 * 5 bytes for the calls, plus 20 + 1 bytes for the outlined
++; function.
++;
++; CHECK-LABEL: long1:
++; CHECK:       callq OUTLINED_FUNCTION_0
++; CHECK-NEXT:  movl $1000,
++; CHECK-NEXT:  retq
++define void @long1(ptr %p, ptr %q) #0 {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 305419896, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 591751049, ptr %p2, align 4
++  store volatile i32 1000, ptr %q, align 4
++  ret void
++}
++
++define void @long2(ptr %p, ptr %q) #0 {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 305419896, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 591751049, ptr %p2, align 4
++  store volatile i32 2000, ptr %q, align 4
++  ret void
++}
++
++; On Windows, a call which is directly followed by the epilogue needs a nop
++; after it. That makes the call six bytes, so outlining these twelve bytes from
++; two places doesn't pay off anymore: 2 * 12 bytes would turn into 2 * 6 bytes
++; for the calls, plus 12 + 1 bytes for the outlined function.
++;
++; WIN-LABEL: before_epilogue1:
++; WIN:       callq ext
++; WIN-NEXT:  movl $286331153, (%rdi)
++; WIN-NEXT:  movl $572662306, (%rsi)
++; WIN-NEXT:  .seh_startepilogue
++define void @before_epilogue1(ptr %p, ptr %q) #1 {
++  call void @ext(i32 1)
++  store volatile i32 286331153, ptr %p, align 4
++  store volatile i32 572662306, ptr %q, align 4
++  ret void
++}
++
++define void @before_epilogue2(ptr %p, ptr %q) #1 {
++  call void @ext(i32 2)
++  store volatile i32 286331153, ptr %p, align 4
++  store volatile i32 572662306, ptr %q, align 4
++  ret void
++}
++
++; If something else follows the call, it doesn't need a nop, and outlining the
++; twelve bytes saves one byte.
++;
++; WIN-LABEL: before_code1:
++; WIN:       callq ext
++; WIN-NEXT:  callq OUTLINED_FUNCTION_1
++; WIN-NEXT:  movl $1000, (%rdi)
++; WIN-NEXT:  .seh_startepilogue
++define void @before_code1(ptr %p, ptr %q) #1 {
++  call void @ext(i32 1)
++  store volatile i32 858993459, ptr %p, align 4
++  store volatile i32 1145324612, ptr %q, align 4
++  store volatile i32 1000, ptr %p, align 4
++  ret void
++}
++
++define void @before_code2(ptr %p, ptr %q) #1 {
++  call void @ext(i32 2)
++  store volatile i32 858993459, ptr %p, align 4
++  store volatile i32 1145324612, ptr %q, align 4
++  store volatile i32 2000, ptr %p, align 4
++  ret void
++}
++
++; CHECK-LABEL: OUTLINED_FUNCTION_0:
++; CHECK:       movl $305419896, 4096(
++; CHECK-NEXT:  movl $591751049, 8192(
++; CHECK-NEXT:  retq
++
++; WIN-LABEL: OUTLINED_FUNCTION_1:
++; WIN:       movl $858993459, (%rdi)
++; WIN-NEXT:  movl $1145324612, (%rsi)
++; WIN-NEXT:  retq
++
++attributes #0 = { minsize optsize nounwind noredzone }
++attributes #1 = { minsize optsize nounwind noredzone uwtable }

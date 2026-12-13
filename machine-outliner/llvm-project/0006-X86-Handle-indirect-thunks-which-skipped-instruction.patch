@@ -1,0 +1,114 @@
+From fd67c2bcad72eba3d5eaf67579fe507cbbd9ed30 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 24 Nov 2026 12:26:51 -0800
+Subject: [PATCH 6/8] [X86] Handle indirect thunks which skipped instruction
+ selection
+
+A retpoline or LVI thunk is created as a MachineFunction without a basic
+block. If X86IndirectThunks is in the same function pass manager as
+instruction selection, the thunk gets a block there before
+populateThunk is called. A module pass in the codegen pipeline, like the
+MachineOutliner, splits the function pass manager though. A thunk which
+is created behind it only goes through the passes which follow it, and
+populateThunk asserted that there's exactly one block.
+
+Create the block in that case, like AArch64SLSHardening does. Such a
+thunk didn't go through PHI elimination either, so note that it doesn't
+have PHIs. Otherwise the machine verifier complains about the live-in of
+the block which isn't the entry block.
+---
+ llvm/lib/Target/X86/X86IndirectThunks.cpp     | 28 +++++++++++++----
+ .../X86/machine-outliner-indirect-thunks.ll   | 31 +++++++++++++++++++
+ 2 files changed, 53 insertions(+), 6 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/machine-outliner-indirect-thunks.ll
+
+diff --git a/llvm/lib/Target/X86/X86IndirectThunks.cpp b/llvm/lib/Target/X86/X86IndirectThunks.cpp
+index adac7b3572e7..d1e48f12eb88 100644
+--- a/llvm/lib/Target/X86/X86IndirectThunks.cpp
++++ b/llvm/lib/Target/X86/X86IndirectThunks.cpp
+@@ -52,6 +52,26 @@ static const char EDIRetpolineName[] = "__llvm_retpoline_edi";
+ static const char LVIThunkNamePrefix[] = "__llvm_lvi_thunk_";
+ static const char R11LVIThunkName[] = "__llvm_lvi_thunk_r11";
+ 
++/// Returns the entry block of the thunk \p MF, without any instructions.
++///
++/// Depending on whether this pass is in the same FunctionPassManager as the
++/// IR->MIR conversion, the thunk either has a single basic block already, or
++/// no basic block at all. A module pass like the MachineOutliner splits the
++/// FunctionPassManager, and the thunk then only goes through the passes which
++/// come after it.
++static MachineBasicBlock *getEmptyThunkEntry(MachineFunction &MF) {
++  if (MF.empty()) {
++    MF.push_back(MF.CreateMachineBasicBlock(&MF.getFunction().getEntryBlock()));
++    // The thunk didn't go through PHI elimination, which would have noted
++    // that there are no PHIs.
++    MF.getProperties().setNoPHIs();
++  }
++  assert(MF.size() == 1);
++  MachineBasicBlock *Entry = &MF.front();
++  Entry->clear();
++  return Entry;
++}
++
+ namespace {
+ struct RetpolineThunkInserter : ThunkInserter<RetpolineThunkInserter> {
+   const char *getThunkPrefix() { return RetpolineNamePrefix; }
+@@ -79,9 +99,7 @@ struct LVIThunkInserter : ThunkInserter<LVIThunkInserter> {
+     return true;
+   }
+   void populateThunk(MachineFunction &MF) {
+-    assert (MF.size() == 1);
+-    MachineBasicBlock *Entry = &MF.front();
+-    Entry->clear();
++    getEmptyThunkEntry(MF);
+ 
+     // This code mitigates LVI by replacing each indirect call/jump with a
+     // direct call/jump to a thunk that looks like:
+@@ -183,9 +201,7 @@ void RetpolineThunkInserter::populateThunk(MachineFunction &MF) {
+   }
+ 
+   const TargetInstrInfo *TII = MF.getSubtarget<X86Subtarget>().getInstrInfo();
+-  assert (MF.size() == 1);
+-  MachineBasicBlock *Entry = &MF.front();
+-  Entry->clear();
++  MachineBasicBlock *Entry = getEmptyThunkEntry(MF);
+ 
+   MachineBasicBlock *CaptureSpec =
+       MF.CreateMachineBasicBlock(Entry->getBasicBlock());
+diff --git a/llvm/test/CodeGen/X86/machine-outliner-indirect-thunks.ll b/llvm/test/CodeGen/X86/machine-outliner-indirect-thunks.ll
+new file mode 100644
+index 000000000000..1584df4b2aca
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-outliner-indirect-thunks.ll
+@@ -0,0 +1,31 @@
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -mattr=+retpoline-indirect-calls -enable-machine-outliner -verify-machineinstrs < %s | FileCheck %s --check-prefix=RETPOLINE
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -mattr=+lvi-cfi -enable-machine-outliner -verify-machineinstrs < %s | FileCheck %s --check-prefix=LVI
++
++; The machine outliner is a module pass, so everything after it runs in a
++; function pass manager of its own. An indirect thunk is created by a pass in
++; that second function pass manager, so it never goes through instruction
++; selection and has no basic block yet when it gets populated. Check that this
++; works.
++
++define void @f(ptr %fp) {
++  call void %fp()
++  ret void
++}
++
++; RETPOLINE-LABEL: f:
++; RETPOLINE:         callq __llvm_retpoline_r11
++;
++; RETPOLINE-LABEL: __llvm_retpoline_r11:
++; RETPOLINE:         callq
++; RETPOLINE:         pause
++; RETPOLINE-NEXT:    lfence
++; RETPOLINE-NEXT:    jmp
++; RETPOLINE:         movq %r11, (%rsp)
++; RETPOLINE-NEXT:    retq
++
++; LVI-LABEL: f:
++; LVI:         callq __llvm_lvi_thunk_r11
++;
++; LVI-LABEL: __llvm_lvi_thunk_r11:
++; LVI:         lfence
++; LVI-NEXT:    jmpq *%r11

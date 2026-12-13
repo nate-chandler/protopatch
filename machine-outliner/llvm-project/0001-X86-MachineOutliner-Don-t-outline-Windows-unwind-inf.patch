@@ -1,0 +1,248 @@
+From df1d0b8a4d6489c2f718147aeaee72abb4025e5d Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 24 Nov 2026 10:30:49 -0800
+Subject: [PATCH 1/8] [X86][MachineOutliner] Don't outline Windows unwind info
+
+The SEH_* pseudo instructions describe the prologue and the epilogues of
+a function to the Windows unwinder. The outliner treated them like any
+other instruction, so it could move them into an outlined function:
+
+  OUTLINED_FUNCTION_0:
+          .seh_stackalloc 40
+          .seh_endprologue
+          leal    (%rcx,%rcx,2), %ecx
+          addl    $7, %ecx
+          retq
+
+The assembler rejects this, because the directives end up outside of a
+.seh_proc and the original function is left with an incomplete prologue.
+
+Never outline SEH_* pseudo instructions. Don't outline the frame setup
+and frame destroy instructions of a function which has Windows unwind
+info either: the unwind opcodes describe them one by one.
+
+Also stop outlining traps on Windows. If a function ends in a trap and
+the trap gets outlined, the call to the outlined function becomes the
+last instruction of the function. Its return address then lies outside
+of the function, so the unwinder would look up the unwind info of
+whatever follows it.
+---
+ llvm/lib/Target/X86/X86InstrInfo.cpp          |  43 ++++++
+ .../CodeGen/X86/machine-outliner-windows.ll   | 145 ++++++++++++++++++
+ 2 files changed, 188 insertions(+)
+ create mode 100644 llvm/test/CodeGen/X86/machine-outliner-windows.ll
+
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.cpp b/llvm/lib/Target/X86/X86InstrInfo.cpp
+index 64c60c8b36f7..a7e95f79cd16 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.cpp
++++ b/llvm/lib/Target/X86/X86InstrInfo.cpp
+@@ -10591,6 +10591,31 @@ X86InstrInfo::getSerializableDirectMachineOperandTargetFlags() const {
+ ///
+ enum MachineOutlinerClass { MachineOutlinerDefault, MachineOutlinerTailCall };
+ 
++/// Returns true if \p MI is a pseudo instruction which describes Windows unwind
++/// info.
++static bool isSEHInstruction(const MachineInstr &MI) {
++  switch (MI.getOpcode()) {
++  default:
++    return false;
++  case X86::SEH_PushReg:
++  case X86::SEH_Push2Regs:
++  case X86::SEH_SaveReg:
++  case X86::SEH_SaveXMM:
++  case X86::SEH_StackAlloc:
++  case X86::SEH_StackAlign:
++  case X86::SEH_SetFrame:
++  case X86::SEH_PushFrame:
++  case X86::SEH_EndPrologue:
++  case X86::SEH_UnwindVersion:
++  case X86::SEH_BeginEpilogue:
++  case X86::SEH_EndEpilogue:
++  case X86::SEH_UnwindV2Start:
++  case X86::SEH_SplitChainedAtEndOfBlock:
++  case X86::SEH_SplitChained:
++    return true;
++  }
++}
++
+ std::optional<std::unique_ptr<outliner::OutlinedFunction>>
+ X86InstrInfo::getOutliningCandidateInfo(
+     const MachineModuleInfo &MMI,
+@@ -10677,6 +10702,24 @@ X86InstrInfo::getOutliningTypeImpl(const MachineModuleInfo &MMI,
+                                    unsigned Flags) const {
+   MachineInstr &MI = *MIT;
+ 
++  // Windows unwind info describes the prologue and the epilogues of a function
++  // instruction by instruction. The unwind opcodes have to stay next to the
++  // instructions they describe, and both have to stay in the function whose
++  // unwind info they belong to.
++  const MachineFunction &MF = *MI.getMF();
++  if (isSEHInstruction(MI))
++    return outliner::InstrType::Illegal;
++  if (MF.hasWinCFI() && (MI.getFlag(MachineInstr::FrameSetup) ||
++                         MI.getFlag(MachineInstr::FrameDestroy)))
++    return outliner::InstrType::Illegal;
++
++  // If we outlined a trap at the end of a function, the call to the outlined
++  // function would become the last instruction of the function. Its return
++  // address would then lie outside of the function, and the Windows unwinder
++  // would look up the unwind info of whatever comes next.
++  if (MF.getTarget().getMCAsmInfo().usesWindowsCFI() && MI.getDesc().isTrap())
++    return outliner::InstrType::Illegal;
++
+   // Is this a terminator for a basic block?
+   if (MI.isTerminator())
+     // TargetInstrInfo::getOutliningType has already filtered out anything
+diff --git a/llvm/test/CodeGen/X86/machine-outliner-windows.ll b/llvm/test/CodeGen/X86/machine-outliner-windows.ll
+new file mode 100644
+index 000000000000..b9feab5c461d
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-outliner-windows.ll
+@@ -0,0 +1,145 @@
++; RUN: llc -mtriple=x86_64-windows-msvc -enable-machine-outliner -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-windows-msvc -enable-machine-outliner -filetype=obj -o /dev/null < %s
++
++; Check that the machine outliner keeps Windows unwind info intact. The second
++; RUN line makes sure that the unwind info is still accepted by the assembler.
++
++declare dso_local void @ext(i32)
++declare void @llvm.trap()
++
++; The prologue and the epilogue stay where they are, together with their unwind
++; opcodes.
++;
++; CHECK-LABEL: f1:
++; CHECK:       .seh_proc f1
++; CHECK-NEXT:  # %bb.0:
++; CHECK-NEXT:    pushq %rsi
++; CHECK-NEXT:    .seh_pushreg %rsi
++; CHECK-NEXT:    pushq %rdi
++; CHECK-NEXT:    .seh_pushreg %rdi
++; CHECK-NEXT:    subq $40, %rsp
++; CHECK-NEXT:    .seh_stackalloc 40
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    movq %rdx, %rsi
++; CHECK-NEXT:    movq %rcx, %rdi
++; CHECK-NEXT:    movl $1, %ecx
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    callq OUTLINED_FUNCTION_0
++; CHECK-NEXT:    nop
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    addq $40, %rsp
++; CHECK-NEXT:    popq %rdi
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:    .seh_endproc
++define dso_local void @f1(ptr %p, ptr %q) #0 {
++  call void @ext(i32 1)
++  store volatile i32 1, ptr %p, align 4
++  store volatile i32 3, ptr %q, align 4
++  store volatile i32 5, ptr %p, align 4
++  store volatile i32 7, ptr %q, align 4
++  store volatile i32 9, ptr %p, align 4
++  store volatile i32 11, ptr %q, align 4
++  ret void
++}
++
++define dso_local void @f2(ptr %p, ptr %q) #0 {
++  call void @ext(i32 2)
++  store volatile i32 1, ptr %p, align 4
++  store volatile i32 3, ptr %q, align 4
++  store volatile i32 5, ptr %p, align 4
++  store volatile i32 7, ptr %q, align 4
++  store volatile i32 9, ptr %p, align 4
++  store volatile i32 11, ptr %q, align 4
++  ret void
++}
++
++define dso_local void @f3(ptr %p, ptr %q) #0 {
++  call void @ext(i32 3)
++  store volatile i32 1, ptr %p, align 4
++  store volatile i32 3, ptr %q, align 4
++  store volatile i32 5, ptr %p, align 4
++  store volatile i32 7, ptr %q, align 4
++  store volatile i32 9, ptr %p, align 4
++  store volatile i32 11, ptr %q, align 4
++  ret void
++}
++
++; The trap stays behind, so that the call to the outlined function doesn't
++; become the last instruction of the function.
++;
++; CHECK-LABEL: t1:
++; CHECK:       # %trap
++; CHECK-NEXT:    callq OUTLINED_FUNCTION_1
++; CHECK-NEXT:    ud2
++define dso_local void @t1(ptr %p, ptr %q, i32 %x) #0 {
++  %c = icmp eq i32 %x, 1
++  br i1 %c, label %trap, label %ok
++
++ok:
++  ret void
++
++trap:
++  store volatile i32 2, ptr %p, align 4
++  store volatile i32 4, ptr %q, align 4
++  store volatile i32 6, ptr %p, align 4
++  store volatile i32 8, ptr %q, align 4
++  call void @llvm.trap()
++  unreachable
++}
++
++define dso_local void @t2(ptr %p, ptr %q, i32 %x) #0 {
++  %c = icmp eq i32 %x, 2
++  br i1 %c, label %trap, label %ok
++
++ok:
++  ret void
++
++trap:
++  store volatile i32 2, ptr %p, align 4
++  store volatile i32 4, ptr %q, align 4
++  store volatile i32 6, ptr %p, align 4
++  store volatile i32 8, ptr %q, align 4
++  call void @llvm.trap()
++  unreachable
++}
++
++define dso_local void @t3(ptr %p, ptr %q, i32 %x) #0 {
++  %c = icmp eq i32 %x, 3
++  br i1 %c, label %trap, label %ok
++
++ok:
++  ret void
++
++trap:
++  store volatile i32 2, ptr %p, align 4
++  store volatile i32 4, ptr %q, align 4
++  store volatile i32 6, ptr %p, align 4
++  store volatile i32 8, ptr %q, align 4
++  call void @llvm.trap()
++  unreachable
++}
++
++; The outlined functions don't touch the stack and don't call anything, so they
++; don't need any unwind info.
++;
++; CHECK-LABEL: OUTLINED_FUNCTION_0:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movl $1, (%rdi)
++; CHECK-NEXT:    movl $3, (%rsi)
++; CHECK-NEXT:    movl $5, (%rdi)
++; CHECK-NEXT:    movl $7, (%rsi)
++; CHECK-NEXT:    movl $9, (%rdi)
++; CHECK-NEXT:    movl $11, (%rsi)
++; CHECK-NEXT:    retq
++;
++; CHECK-LABEL: OUTLINED_FUNCTION_1:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movl $2, (%rcx)
++; CHECK-NEXT:    movl $4, (%rdx)
++; CHECK-NEXT:    movl $6, (%rcx)
++; CHECK-NEXT:    movl $8, (%rdx)
++; CHECK-NEXT:    retq
++
++attributes #0 = { minsize optsize nounwind uwtable }
+
+base-commit: ed2f1986ee43e912b29c0c11f934a0a905e7d459

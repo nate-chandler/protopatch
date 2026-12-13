@@ -1,0 +1,885 @@
+From 5de8b861acdd43122f89c179e2f7690abef5105e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 24 Nov 2026 12:26:53 -0800
+Subject: [PATCH 7/8] [X86][MachineOutliner] Outline from minsize functions by
+ default
+
+AArch64, ARM and RISC-V run the machine outliner by default, on the
+functions which are optimized for minimum size. x86 was the only target
+with a machine outliner where it always had to be requested. Do the same
+on x86-64.
+
+Leaving the other functions alone matters on x86 in particular. They are
+aligned, so what outlining saves in one of them tends to end up as
+padding in front of the next one.
+
+Like the other targets, don't outline from functions which have an
+explicit section; the program could expect that all the code is in the
+named section.
+
+The outliner is a module pass. It's part of the pipeline from -O1 on
+now, and it splits the function pass manager, like it does on the other
+targets. That's why opt-pipeline.ll expects a third function pass
+manager, and why the temporary labels are numbered differently in
+statepoint-invoke.ll and speculative-load-hardening-indirect.ll.
+
+The outliner has only been used in 64-bit mode so far, so 32-bit x86
+still doesn't outline by default.
+---
+ llvm/lib/Target/X86/X86InstrInfo.cpp          |  15 ++
+ llvm/lib/Target/X86/X86InstrInfo.h            |   2 +
+ llvm/lib/Target/X86/X86TargetMachine.cpp      |   3 +
+ llvm/test/CodeGen/X86/conditional-tailcall.ll |  20 +--
+ llvm/test/CodeGen/X86/llc-pipeline-npm.ll     |   6 +
+ .../CodeGen/X86/machine-outliner-minsize.ll   | 112 ++++++++++++++
+ llvm/test/CodeGen/X86/memcpy.ll               |  46 +-----
+ llvm/test/CodeGen/X86/opt-pipeline.ll         |  15 +-
+ llvm/test/CodeGen/X86/slow-pmulld.ll          | 142 ++++++++++++------
+ .../speculative-load-hardening-indirect.ll    |  64 ++++----
+ llvm/test/CodeGen/X86/statepoint-invoke.ll    |  46 +++---
+ 11 files changed, 311 insertions(+), 160 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/machine-outliner-minsize.ll
+
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.cpp b/llvm/lib/Target/X86/X86InstrInfo.cpp
+index 5bd3706e4e79..abd734b64b1f 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.cpp
++++ b/llvm/lib/Target/X86/X86InstrInfo.cpp
+@@ -10768,10 +10768,25 @@ bool X86InstrInfo::isFunctionSafeToOutlineFrom(
+   if (!OutlineFromLinkOnceODRs && F.hasLinkOnceODRLinkage())
+     return false;
+ 
++  // Don't outline from functions with section markings; the program could
++  // expect that all the code is in the named section.
++  if (F.hasSection())
++    return false;
++
+   // This function is viable for outlining, so return true.
+   return true;
+ }
+ 
++bool X86InstrInfo::shouldOutlineFromFunctionByDefault(
++    MachineFunction &MF) const {
++  // Like the other targets, only trade speed for size where we were asked to
++  // minimize size. Functions which aren't optimized for size are aligned as
++  // well, and the padding after them tends to eat up what outlining saves.
++  //
++  // FIXME: The outliner has only been used in 64-bit mode so far.
++  return Subtarget.is64Bit() && MF.getFunction().hasMinSize();
++}
++
+ outliner::InstrType
+ X86InstrInfo::getOutliningTypeImpl(const MachineModuleInfo &MMI,
+                                    MachineBasicBlock::iterator &MIT,
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.h b/llvm/lib/Target/X86/X86InstrInfo.h
+index d2de59752469..afd5612cbde5 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.h
++++ b/llvm/lib/Target/X86/X86InstrInfo.h
+@@ -661,6 +661,8 @@ public:
+   bool isFunctionSafeToOutlineFrom(MachineFunction &MF,
+                                    bool OutlineFromLinkOnceODRs) const override;
+ 
++  bool shouldOutlineFromFunctionByDefault(MachineFunction &MF) const override;
++
+   outliner::InstrType getOutliningTypeImpl(const MachineModuleInfo &MMI,
+                                            MachineBasicBlock::iterator &MIT,
+                                            unsigned Flags) const override;
+diff --git a/llvm/lib/Target/X86/X86TargetMachine.cpp b/llvm/lib/Target/X86/X86TargetMachine.cpp
+index 932669b5cbac..e67f510db870 100644
+--- a/llvm/lib/Target/X86/X86TargetMachine.cpp
++++ b/llvm/lib/Target/X86/X86TargetMachine.cpp
+@@ -206,6 +206,9 @@ X86TargetMachine::X86TargetMachine(const Target &T, const Triple &TT,
+ 
+   setMachineOutliner(true);
+ 
++  // x86 supports default outlining behaviour.
++  setSupportsDefaultOutlining(true);
++
+   // x86 supports the debug entry values.
+   setSupportsDebugEntryValues(true);
+ 
+diff --git a/llvm/test/CodeGen/X86/conditional-tailcall.ll b/llvm/test/CodeGen/X86/conditional-tailcall.ll
+index 34f11af756ad..c7d7370045c3 100644
+--- a/llvm/test/CodeGen/X86/conditional-tailcall.ll
++++ b/llvm/test/CodeGen/X86/conditional-tailcall.ll
+@@ -414,9 +414,8 @@ define zeroext i1 @pr31257(ptr nocapture readonly dereferenceable(8) %s) minsize
+ ; CHECK64-NEXT:    # fixup A - offset: 1, value: .LBB3_9, kind: FK_PCRel_1
+ ; CHECK64-NEXT:  .LBB3_8: # %sw.bb14
+ ; CHECK64-NEXT:    # in Loop: Header=BB3_1 Depth=1
+-; CHECK64-NEXT:    movzbl (%rdi), %r8d # encoding: [0x44,0x0f,0xb6,0x07]
+-; CHECK64-NEXT:    addl $-48, %r8d # encoding: [0x41,0x83,0xc0,0xd0]
+-; CHECK64-NEXT:    cmpl $10, %r8d # encoding: [0x41,0x83,0xf8,0x0a]
++; CHECK64-NEXT:    callq OUTLINED_FUNCTION_0 # encoding: [0xe8,A,A,A,A]
++; CHECK64-NEXT:    # fixup A - offset: 1, value: OUTLINED_FUNCTION_0, kind: reloc_branch_4byte_pcrel
+ ; CHECK64-NEXT:  .LBB3_9: # %if.else
+ ; CHECK64-NEXT:    # in Loop: Header=BB3_1 Depth=1
+ ; CHECK64-NEXT:    movl %ecx, %r8d # encoding: [0x41,0x89,0xc8]
+@@ -426,9 +425,8 @@ define zeroext i1 @pr31257(ptr nocapture readonly dereferenceable(8) %s) minsize
+ ; CHECK64-NEXT:    # fixup A - offset: 1, value: .LBB3_13, kind: FK_PCRel_1
+ ; CHECK64-NEXT:  .LBB3_10: # %sw.bb22
+ ; CHECK64-NEXT:    # in Loop: Header=BB3_1 Depth=1
+-; CHECK64-NEXT:    movzbl (%rdi), %r8d # encoding: [0x44,0x0f,0xb6,0x07]
+-; CHECK64-NEXT:    addl $-48, %r8d # encoding: [0x41,0x83,0xc0,0xd0]
+-; CHECK64-NEXT:    cmpl $10, %r8d # encoding: [0x41,0x83,0xf8,0x0a]
++; CHECK64-NEXT:    callq OUTLINED_FUNCTION_0 # encoding: [0xe8,A,A,A,A]
++; CHECK64-NEXT:    # fixup A - offset: 1, value: OUTLINED_FUNCTION_0, kind: reloc_branch_4byte_pcrel
+ ; CHECK64-NEXT:    movl %ecx, %r8d # encoding: [0x41,0x89,0xc8]
+ ; CHECK64-NEXT:    jae _Z20isValidIntegerSuffixN9__gnu_cxx17__normal_iteratorIPKcSsEES3_ # TAILCALL
+ ; CHECK64-NEXT:    # encoding: [0x73,A]
+@@ -493,9 +491,8 @@ define zeroext i1 @pr31257(ptr nocapture readonly dereferenceable(8) %s) minsize
+ ; WIN64-NEXT:    movzbl (%rcx), %r9d # encoding: [0x44,0x0f,0xb6,0x09]
+ ; WIN64-NEXT:  .LBB3_8: # %if.else
+ ; WIN64-NEXT:    # in Loop: Header=BB3_1 Depth=1
+-; WIN64-NEXT:    addl $-48, %r9d # encoding: [0x41,0x83,0xc1,0xd0]
+-; WIN64-NEXT:    movl $2, %r8d # encoding: [0x41,0xb8,0x02,0x00,0x00,0x00]
+-; WIN64-NEXT:    cmpl $10, %r9d # encoding: [0x41,0x83,0xf9,0x0a]
++; WIN64-NEXT:    callq OUTLINED_FUNCTION_0 # encoding: [0xe8,A,A,A,A]
++; WIN64-NEXT:    # fixup A - offset: 1, value: OUTLINED_FUNCTION_0, kind: reloc_branch_4byte_pcrel
+ ; WIN64-NEXT:    jb .LBB3_10 # encoding: [0x72,A]
+ ; WIN64-NEXT:    # fixup A - offset: 1, value: .LBB3_10, kind: FK_PCRel_1
+ ; WIN64-NEXT:    jmp .LBB3_12 # encoding: [0xeb,A]
+@@ -503,9 +500,8 @@ define zeroext i1 @pr31257(ptr nocapture readonly dereferenceable(8) %s) minsize
+ ; WIN64-NEXT:  .LBB3_9: # %sw.bb22
+ ; WIN64-NEXT:    # in Loop: Header=BB3_1 Depth=1
+ ; WIN64-NEXT:    movzbl (%rcx), %r9d # encoding: [0x44,0x0f,0xb6,0x09]
+-; WIN64-NEXT:    addl $-48, %r9d # encoding: [0x41,0x83,0xc1,0xd0]
+-; WIN64-NEXT:    movl $2, %r8d # encoding: [0x41,0xb8,0x02,0x00,0x00,0x00]
+-; WIN64-NEXT:    cmpl $10, %r9d # encoding: [0x41,0x83,0xf9,0x0a]
++; WIN64-NEXT:    callq OUTLINED_FUNCTION_0 # encoding: [0xe8,A,A,A,A]
++; WIN64-NEXT:    # fixup A - offset: 1, value: OUTLINED_FUNCTION_0, kind: reloc_branch_4byte_pcrel
+ ; WIN64-NEXT:    jae _Z20isValidIntegerSuffixN9__gnu_cxx17__normal_iteratorIPKcSsEES3_ # TAILCALL
+ ; WIN64-NEXT:    # encoding: [0x73,A]
+ ; WIN64-NEXT:    # fixup A - offset: 1, value: _Z20isValidIntegerSuffixN9__gnu_cxx17__normal_iteratorIPKcSsEES3_, kind: FK_PCRel_1
+diff --git a/llvm/test/CodeGen/X86/llc-pipeline-npm.ll b/llvm/test/CodeGen/X86/llc-pipeline-npm.ll
+index ec96575e266e..707abac9e003 100644
+--- a/llvm/test/CodeGen/X86/llc-pipeline-npm.ll
++++ b/llvm/test/CodeGen/X86/llc-pipeline-npm.ll
+@@ -197,6 +197,9 @@
+ ; O2-NEXT:     StackMapLivenessPass
+ ; O2-NEXT:     live-debug-values<emit-debug-entry-values>
+ ; O2-NEXT:     machine-sanmd
++; O2-NEXT: MachineOutlinerPass
++; O2-NEXT: function
++; O2-NEXT:   machine-function
+ ; O2-NEXT:     stack-frame-layout
+ ; O2-NEXT:     x86-seses
+ ; O2-NEXT:     x86-return-thunks
+@@ -398,6 +401,9 @@
+ ; O3-WINDOWS-NEXT:     StackMapLivenessPass
+ ; O3-WINDOWS-NEXT:     live-debug-values<emit-debug-entry-values>
+ ; O3-WINDOWS-NEXT:     machine-sanmd
++; O3-WINDOWS-NEXT: MachineOutlinerPass
++; O3-WINDOWS-NEXT: function
++; O3-WINDOWS-NEXT:   machine-function
+ ; O3-WINDOWS-NEXT:     stack-frame-layout
+ ; O3-WINDOWS-NEXT:     x86-seses
+ ; O3-WINDOWS-NEXT:     x86-return-thunks
+diff --git a/llvm/test/CodeGen/X86/machine-outliner-minsize.ll b/llvm/test/CodeGen/X86/machine-outliner-minsize.ll
+new file mode 100644
+index 000000000000..af93d013ff33
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-outliner-minsize.ll
+@@ -0,0 +1,112 @@
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -enable-machine-outliner=never -verify-machineinstrs < %s | FileCheck %s --check-prefix=NONE
++; RUN: llc -mtriple=i686-unknown-linux-gnu -verify-machineinstrs < %s | FileCheck %s --check-prefix=NONE
++
++; Like on the other targets which have a machine outliner, x86-64 outlines by
++; default from the functions which are optimized for minimum size, and only
++; from those.
++
++; -enable-machine-outliner=never turns the outliner off, and it isn't on by
++; default in 32-bit mode.
++; NONE-NOT: OUTLINED_FUNCTION
++
++; CHECK-LABEL: minsize1:
++; CHECK:       callq OUTLINED_FUNCTION_0
++; CHECK-NEXT:  movl $1000, (%rsi)
++; CHECK-NEXT:  retq
++define void @minsize1(ptr %p, ptr %q) #0 {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 305419896, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 591751049, ptr %p2, align 4
++  store volatile i32 1000, ptr %q, align 4
++  ret void
++}
++
++; CHECK-LABEL: minsize2:
++; CHECK:       callq OUTLINED_FUNCTION_0
++; CHECK-NEXT:  movl $2000, (%rsi)
++; CHECK-NEXT:  retq
++define void @minsize2(ptr %p, ptr %q) #0 {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 305419896, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 591751049, ptr %p2, align 4
++  store volatile i32 2000, ptr %q, align 4
++  ret void
++}
++
++; These functions repeat a sequence as well, but they aren't optimized for
++; minimum size.
++;
++; CHECK-LABEL: speed1:
++; CHECK-NOT:   OUTLINED_FUNCTION
++; CHECK:       movl $286331153, 4096(%rdi)
++; CHECK-NEXT:  movl $572662306, 8192(%rdi)
++; CHECK-NEXT:  movl $1000, (%rsi)
++; CHECK-NEXT:  retq
++define void @speed1(ptr %p, ptr %q) #1 {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 286331153, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 572662306, ptr %p2, align 4
++  store volatile i32 1000, ptr %q, align 4
++  ret void
++}
++
++; CHECK-LABEL: speed2:
++; CHECK-NOT:   OUTLINED_FUNCTION
++; CHECK:       movl $286331153, 4096(%rdi)
++; CHECK-NEXT:  movl $572662306, 8192(%rdi)
++; CHECK-NEXT:  movl $2000, (%rsi)
++; CHECK-NEXT:  retq
++define void @speed2(ptr %p, ptr %q) #1 {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 286331153, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 572662306, ptr %p2, align 4
++  store volatile i32 2000, ptr %q, align 4
++  ret void
++}
++
++; These functions are optimized for minimum size, but they have to stay in
++; their section, so nothing may be moved out of them.
++;
++; CHECK-LABEL: section1:
++; CHECK-NOT:   OUTLINED_FUNCTION
++; CHECK:       movl $858993459, 4096(%rdi)
++; CHECK-NEXT:  movl $1145324612, 8192(%rdi)
++; CHECK-NEXT:  movl $1000, (%rsi)
++; CHECK-NEXT:  retq
++define void @section1(ptr %p, ptr %q) #0 section ".text.special" {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 858993459, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 1145324612, ptr %p2, align 4
++  store volatile i32 1000, ptr %q, align 4
++  ret void
++}
++
++; CHECK-LABEL: section2:
++; CHECK-NOT:   OUTLINED_FUNCTION
++; CHECK:       movl $858993459, 4096(%rdi)
++; CHECK-NEXT:  movl $1145324612, 8192(%rdi)
++; CHECK-NEXT:  movl $2000, (%rsi)
++; CHECK-NEXT:  retq
++define void @section2(ptr %p, ptr %q) #0 section ".text.special" {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 858993459, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 1145324612, ptr %p2, align 4
++  store volatile i32 2000, ptr %q, align 4
++  ret void
++}
++
++; CHECK-LABEL: OUTLINED_FUNCTION_0:
++; CHECK:       movl $305419896, 4096(%rdi)
++; CHECK-NEXT:  movl $591751049, 8192(%rdi)
++; CHECK-NEXT:  retq
++; CHECK-NOT:   OUTLINED_FUNCTION_1
++
++attributes #0 = { minsize optsize nounwind noredzone }
++attributes #1 = { nounwind noredzone }
+diff --git a/llvm/test/CodeGen/X86/memcpy.ll b/llvm/test/CodeGen/X86/memcpy.ll
+index ff026b142ecf..70ce4e01a247 100644
+--- a/llvm/test/CodeGen/X86/memcpy.ll
++++ b/llvm/test/CodeGen/X86/memcpy.ll
+@@ -215,34 +215,19 @@ define void @test3_minsize(ptr nocapture %A, ptr nocapture %B) nounwind minsize
+ ;
+ ; LINUX-SKL-LABEL: test3_minsize:
+ ; LINUX-SKL:       # %bb.0:
+-; LINUX-SKL-NEXT:    vmovups (%rsi), %ymm0
+-; LINUX-SKL-NEXT:    vmovups 32(%rsi), %ymm1
+-; LINUX-SKL-NEXT:    vmovups %ymm1, 32(%rdi)
+-; LINUX-SKL-NEXT:    vmovups %ymm0, (%rdi)
+-; LINUX-SKL-NEXT:    vzeroupper
+-; LINUX-SKL-NEXT:    retq
++; LINUX-SKL-NEXT:    jmp OUTLINED_FUNCTION_0 # TAILCALL
+ ;
+ ; LINUX-SKX-LABEL: test3_minsize:
+ ; LINUX-SKX:       # %bb.0:
+-; LINUX-SKX-NEXT:    vmovups (%rsi), %ymm0
+-; LINUX-SKX-NEXT:    vmovups 32(%rsi), %ymm1
+-; LINUX-SKX-NEXT:    vmovups %ymm1, 32(%rdi)
+-; LINUX-SKX-NEXT:    vmovups %ymm0, (%rdi)
+-; LINUX-SKX-NEXT:    vzeroupper
+-; LINUX-SKX-NEXT:    retq
++; LINUX-SKX-NEXT:    jmp OUTLINED_FUNCTION_0 # TAILCALL
+ ;
+ ; LINUX-KNL-LABEL: test3_minsize:
+ ; LINUX-KNL:       # %bb.0:
+-; LINUX-KNL-NEXT:    vmovups (%rsi), %zmm0
+-; LINUX-KNL-NEXT:    vmovups %zmm0, (%rdi)
+-; LINUX-KNL-NEXT:    retq
++; LINUX-KNL-NEXT:    jmp OUTLINED_FUNCTION_0 # TAILCALL
+ ;
+ ; LINUX-AVX512BW-LABEL: test3_minsize:
+ ; LINUX-AVX512BW:       # %bb.0:
+-; LINUX-AVX512BW-NEXT:    vmovups (%rsi), %zmm0
+-; LINUX-AVX512BW-NEXT:    vmovups %zmm0, (%rdi)
+-; LINUX-AVX512BW-NEXT:    vzeroupper
+-; LINUX-AVX512BW-NEXT:    retq
++; LINUX-AVX512BW-NEXT:    jmp OUTLINED_FUNCTION_0 # TAILCALL
+   tail call void @llvm.memcpy.p0.p0.i64(ptr %A, ptr %B, i64 64, i1 false)
+   ret void
+ }
+@@ -264,34 +249,19 @@ define void @test3_minsize_optsize(ptr nocapture %A, ptr nocapture %B) nounwind
+ ;
+ ; LINUX-SKL-LABEL: test3_minsize_optsize:
+ ; LINUX-SKL:       # %bb.0:
+-; LINUX-SKL-NEXT:    vmovups (%rsi), %ymm0
+-; LINUX-SKL-NEXT:    vmovups 32(%rsi), %ymm1
+-; LINUX-SKL-NEXT:    vmovups %ymm1, 32(%rdi)
+-; LINUX-SKL-NEXT:    vmovups %ymm0, (%rdi)
+-; LINUX-SKL-NEXT:    vzeroupper
+-; LINUX-SKL-NEXT:    retq
++; LINUX-SKL-NEXT:    jmp OUTLINED_FUNCTION_0 # TAILCALL
+ ;
+ ; LINUX-SKX-LABEL: test3_minsize_optsize:
+ ; LINUX-SKX:       # %bb.0:
+-; LINUX-SKX-NEXT:    vmovups (%rsi), %ymm0
+-; LINUX-SKX-NEXT:    vmovups 32(%rsi), %ymm1
+-; LINUX-SKX-NEXT:    vmovups %ymm1, 32(%rdi)
+-; LINUX-SKX-NEXT:    vmovups %ymm0, (%rdi)
+-; LINUX-SKX-NEXT:    vzeroupper
+-; LINUX-SKX-NEXT:    retq
++; LINUX-SKX-NEXT:    jmp OUTLINED_FUNCTION_0 # TAILCALL
+ ;
+ ; LINUX-KNL-LABEL: test3_minsize_optsize:
+ ; LINUX-KNL:       # %bb.0:
+-; LINUX-KNL-NEXT:    vmovups (%rsi), %zmm0
+-; LINUX-KNL-NEXT:    vmovups %zmm0, (%rdi)
+-; LINUX-KNL-NEXT:    retq
++; LINUX-KNL-NEXT:    jmp OUTLINED_FUNCTION_0 # TAILCALL
+ ;
+ ; LINUX-AVX512BW-LABEL: test3_minsize_optsize:
+ ; LINUX-AVX512BW:       # %bb.0:
+-; LINUX-AVX512BW-NEXT:    vmovups (%rsi), %zmm0
+-; LINUX-AVX512BW-NEXT:    vmovups %zmm0, (%rdi)
+-; LINUX-AVX512BW-NEXT:    vzeroupper
+-; LINUX-AVX512BW-NEXT:    retq
++; LINUX-AVX512BW-NEXT:    jmp OUTLINED_FUNCTION_0 # TAILCALL
+   tail call void @llvm.memcpy.p0.p0.i64(ptr %A, ptr %B, i64 64, i1 false)
+   ret void
+ }
+diff --git a/llvm/test/CodeGen/X86/opt-pipeline.ll b/llvm/test/CodeGen/X86/opt-pipeline.ll
+index 24390f2d852d..38a5341120d0 100644
+--- a/llvm/test/CodeGen/X86/opt-pipeline.ll
++++ b/llvm/test/CodeGen/X86/opt-pipeline.ll
+@@ -213,6 +213,8 @@
+ ; CHECK-NEXT:       StackMap Liveness Analysis
+ ; CHECK-NEXT:       Live DEBUG_VALUE analysis
+ ; CHECK-NEXT:       Machine Sanitizer Binary Metadata
++; CHECK-NEXT:     Machine Outliner
++; CHECK-NEXT:     FunctionPass Manager
+ ; CHECK-NEXT:       Lazy Machine Block Frequency Analysis
+ ; CHECK-NEXT:       Machine Optimization Remark Emitter
+ ; CHECK-NEXT:       Stack Frame Layout Analysis
+@@ -228,13 +230,16 @@
+ ; CHECK-NEXT:       X86 Assembly Printer
+ ; CHECK-NEXT:       Free MachineFunction
+ 
+-; We should only have two function pass managers: one for ObjCARCContract
+-; (which must run before the PreISelIntrinsicLowering module pass), and one
+-; for everything else. In the past, module passes have accidentally been added
+-; into the middle of the codegen pipeline, implicitly creating new function
+-; pass managers.
++; We should only have three function pass managers: one for ObjCARCContract
++; (which must run before the PreISelIntrinsicLowering module pass), one for
++; everything up to the MachineOutliner module pass, and one for everything
++; after it. In the past, module passes have accidentally been added into the
++; middle of the codegen pipeline, implicitly creating new function pass
++; managers.
+ ; FPM: FunctionPass Manager
+ ; FPM: FunctionPass Manager
++; FPM: Machine Outliner
++; FPM-NEXT: FunctionPass Manager
+ ; FPM-NOT: FunctionPass Manager
+ 
+ define void @f() {
+diff --git a/llvm/test/CodeGen/X86/slow-pmulld.ll b/llvm/test/CodeGen/X86/slow-pmulld.ll
+index b145899aa7bd..2aa670c7ef92 100644
+--- a/llvm/test/CodeGen/X86/slow-pmulld.ll
++++ b/llvm/test/CodeGen/X86/slow-pmulld.ll
+@@ -629,25 +629,41 @@ define <8 x i32> @test_mul_v8i32_v8i8_minsize(<8 x i8> %A) minsize {
+ ; SLM-NEXT:    pmaddwd %xmm2, %xmm1
+ ; SLM-NEXT:    ret{{[l|q]}}
+ ;
+-; SLOW-LABEL: test_mul_v8i32_v8i8_minsize:
+-; SLOW:       # %bb.0:
+-; SLOW-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[1,1,1,1]
+-; SLOW-NEXT:    pmovzxbd {{.*#+}} xmm1 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
+-; SLOW-NEXT:    pmovzxbd {{.*#+}} xmm0 = xmm0[0],zero,zero,zero,xmm0[1],zero,zero,zero,xmm0[2],zero,zero,zero,xmm0[3],zero,zero,zero
+-; SLOW-NEXT:    pmovsxwd {{.*#+}} xmm2 = [18778,18778,18778,18778]
+-; SLOW-NEXT:    pmaddwd %xmm2, %xmm0
+-; SLOW-NEXT:    pmaddwd %xmm2, %xmm1
+-; SLOW-NEXT:    ret{{[l|q]}}
++; SLOW-32-LABEL: test_mul_v8i32_v8i8_minsize:
++; SLOW-32:       # %bb.0:
++; SLOW-32-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[1,1,1,1]
++; SLOW-32-NEXT:    pmovzxbd {{.*#+}} xmm1 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SLOW-32-NEXT:    pmovzxbd {{.*#+}} xmm0 = xmm0[0],zero,zero,zero,xmm0[1],zero,zero,zero,xmm0[2],zero,zero,zero,xmm0[3],zero,zero,zero
++; SLOW-32-NEXT:    pmovsxwd {{.*#+}} xmm2 = [18778,18778,18778,18778]
++; SLOW-32-NEXT:    pmaddwd %xmm2, %xmm0
++; SLOW-32-NEXT:    pmaddwd %xmm2, %xmm1
++; SLOW-32-NEXT:    retl
++;
++; SLOW-64-LABEL: test_mul_v8i32_v8i8_minsize:
++; SLOW-64:       # %bb.0:
++; SLOW-64-NEXT:    callq OUTLINED_FUNCTION_0
++; SLOW-64-NEXT:    pmovsxwd {{.*#+}} xmm2 = [18778,18778,18778,18778]
++; SLOW-64-NEXT:    pmaddwd %xmm2, %xmm0
++; SLOW-64-NEXT:    pmaddwd %xmm2, %xmm1
++; SLOW-64-NEXT:    retq
++;
++; SSE4-32-LABEL: test_mul_v8i32_v8i8_minsize:
++; SSE4-32:       # %bb.0:
++; SSE4-32-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[1,1,1,1]
++; SSE4-32-NEXT:    pmovzxbd {{.*#+}} xmm1 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SSE4-32-NEXT:    pmovzxbd {{.*#+}} xmm0 = xmm0[0],zero,zero,zero,xmm0[1],zero,zero,zero,xmm0[2],zero,zero,zero,xmm0[3],zero,zero,zero
++; SSE4-32-NEXT:    pmovsxwd {{.*#+}} xmm2 = [18778,18778,18778,18778]
++; SSE4-32-NEXT:    pmaddwd %xmm2, %xmm0
++; SSE4-32-NEXT:    pmaddwd %xmm2, %xmm1
++; SSE4-32-NEXT:    retl
+ ;
+-; SSE4-LABEL: test_mul_v8i32_v8i8_minsize:
+-; SSE4:       # %bb.0:
+-; SSE4-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[1,1,1,1]
+-; SSE4-NEXT:    pmovzxbd {{.*#+}} xmm1 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
+-; SSE4-NEXT:    pmovzxbd {{.*#+}} xmm0 = xmm0[0],zero,zero,zero,xmm0[1],zero,zero,zero,xmm0[2],zero,zero,zero,xmm0[3],zero,zero,zero
+-; SSE4-NEXT:    pmovsxwd {{.*#+}} xmm2 = [18778,18778,18778,18778]
+-; SSE4-NEXT:    pmaddwd %xmm2, %xmm0
+-; SSE4-NEXT:    pmaddwd %xmm2, %xmm1
+-; SSE4-NEXT:    ret{{[l|q]}}
++; SSE4-64-LABEL: test_mul_v8i32_v8i8_minsize:
++; SSE4-64:       # %bb.0:
++; SSE4-64-NEXT:    callq OUTLINED_FUNCTION_0
++; SSE4-64-NEXT:    pmovsxwd {{.*#+}} xmm2 = [18778,18778,18778,18778]
++; SSE4-64-NEXT:    pmaddwd %xmm2, %xmm0
++; SSE4-64-NEXT:    pmaddwd %xmm2, %xmm1
++; SSE4-64-NEXT:    retq
+ ;
+ ; AVX2-SLOW32-LABEL: test_mul_v8i32_v8i8_minsize:
+ ; AVX2-SLOW32:       # %bb.0:
+@@ -732,37 +748,65 @@ define <16 x i32> @test_mul_v16i32_v16i8_minsize(<16 x i8> %A) minsize {
+ ; SLM-NEXT:    pmaddwd %xmm5, %xmm3
+ ; SLM-NEXT:    ret{{[l|q]}}
+ ;
+-; SLOW-LABEL: test_mul_v16i32_v16i8_minsize:
+-; SLOW:       # %bb.0:
+-; SLOW-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[3,3,3,3]
+-; SLOW-NEXT:    pmovzxbd {{.*#+}} xmm3 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
+-; SLOW-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[2,3,2,3]
+-; SLOW-NEXT:    pmovzxbd {{.*#+}} xmm2 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
+-; SLOW-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[1,1,1,1]
+-; SLOW-NEXT:    pmovzxbd {{.*#+}} xmm1 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
+-; SLOW-NEXT:    pmovzxbd {{.*#+}} xmm0 = xmm0[0],zero,zero,zero,xmm0[1],zero,zero,zero,xmm0[2],zero,zero,zero,xmm0[3],zero,zero,zero
+-; SLOW-NEXT:    pmovsxwd {{.*#+}} xmm4 = [18778,18778,18778,18778]
+-; SLOW-NEXT:    pmaddwd %xmm4, %xmm0
+-; SLOW-NEXT:    pmaddwd %xmm4, %xmm1
+-; SLOW-NEXT:    pmaddwd %xmm4, %xmm2
+-; SLOW-NEXT:    pmaddwd %xmm4, %xmm3
+-; SLOW-NEXT:    ret{{[l|q]}}
++; SLOW-32-LABEL: test_mul_v16i32_v16i8_minsize:
++; SLOW-32:       # %bb.0:
++; SLOW-32-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[3,3,3,3]
++; SLOW-32-NEXT:    pmovzxbd {{.*#+}} xmm3 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SLOW-32-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[2,3,2,3]
++; SLOW-32-NEXT:    pmovzxbd {{.*#+}} xmm2 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SLOW-32-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[1,1,1,1]
++; SLOW-32-NEXT:    pmovzxbd {{.*#+}} xmm1 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SLOW-32-NEXT:    pmovzxbd {{.*#+}} xmm0 = xmm0[0],zero,zero,zero,xmm0[1],zero,zero,zero,xmm0[2],zero,zero,zero,xmm0[3],zero,zero,zero
++; SLOW-32-NEXT:    pmovsxwd {{.*#+}} xmm4 = [18778,18778,18778,18778]
++; SLOW-32-NEXT:    pmaddwd %xmm4, %xmm0
++; SLOW-32-NEXT:    pmaddwd %xmm4, %xmm1
++; SLOW-32-NEXT:    pmaddwd %xmm4, %xmm2
++; SLOW-32-NEXT:    pmaddwd %xmm4, %xmm3
++; SLOW-32-NEXT:    retl
++;
++; SLOW-64-LABEL: test_mul_v16i32_v16i8_minsize:
++; SLOW-64:       # %bb.0:
++; SLOW-64-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[3,3,3,3]
++; SLOW-64-NEXT:    pmovzxbd {{.*#+}} xmm3 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SLOW-64-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[2,3,2,3]
++; SLOW-64-NEXT:    pmovzxbd {{.*#+}} xmm2 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SLOW-64-NEXT:    callq OUTLINED_FUNCTION_0
++; SLOW-64-NEXT:    pmovsxwd {{.*#+}} xmm4 = [18778,18778,18778,18778]
++; SLOW-64-NEXT:    pmaddwd %xmm4, %xmm0
++; SLOW-64-NEXT:    pmaddwd %xmm4, %xmm1
++; SLOW-64-NEXT:    pmaddwd %xmm4, %xmm2
++; SLOW-64-NEXT:    pmaddwd %xmm4, %xmm3
++; SLOW-64-NEXT:    retq
++;
++; SSE4-32-LABEL: test_mul_v16i32_v16i8_minsize:
++; SSE4-32:       # %bb.0:
++; SSE4-32-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[3,3,3,3]
++; SSE4-32-NEXT:    pmovzxbd {{.*#+}} xmm3 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SSE4-32-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[2,3,2,3]
++; SSE4-32-NEXT:    pmovzxbd {{.*#+}} xmm2 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SSE4-32-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[1,1,1,1]
++; SSE4-32-NEXT:    pmovzxbd {{.*#+}} xmm1 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SSE4-32-NEXT:    pmovzxbd {{.*#+}} xmm0 = xmm0[0],zero,zero,zero,xmm0[1],zero,zero,zero,xmm0[2],zero,zero,zero,xmm0[3],zero,zero,zero
++; SSE4-32-NEXT:    pmovsxwd {{.*#+}} xmm4 = [18778,18778,18778,18778]
++; SSE4-32-NEXT:    pmaddwd %xmm4, %xmm0
++; SSE4-32-NEXT:    pmaddwd %xmm4, %xmm1
++; SSE4-32-NEXT:    pmaddwd %xmm4, %xmm2
++; SSE4-32-NEXT:    pmaddwd %xmm4, %xmm3
++; SSE4-32-NEXT:    retl
+ ;
+-; SSE4-LABEL: test_mul_v16i32_v16i8_minsize:
+-; SSE4:       # %bb.0:
+-; SSE4-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[3,3,3,3]
+-; SSE4-NEXT:    pmovzxbd {{.*#+}} xmm3 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
+-; SSE4-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[2,3,2,3]
+-; SSE4-NEXT:    pmovzxbd {{.*#+}} xmm2 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
+-; SSE4-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[1,1,1,1]
+-; SSE4-NEXT:    pmovzxbd {{.*#+}} xmm1 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
+-; SSE4-NEXT:    pmovzxbd {{.*#+}} xmm0 = xmm0[0],zero,zero,zero,xmm0[1],zero,zero,zero,xmm0[2],zero,zero,zero,xmm0[3],zero,zero,zero
+-; SSE4-NEXT:    pmovsxwd {{.*#+}} xmm4 = [18778,18778,18778,18778]
+-; SSE4-NEXT:    pmaddwd %xmm4, %xmm0
+-; SSE4-NEXT:    pmaddwd %xmm4, %xmm1
+-; SSE4-NEXT:    pmaddwd %xmm4, %xmm2
+-; SSE4-NEXT:    pmaddwd %xmm4, %xmm3
+-; SSE4-NEXT:    ret{{[l|q]}}
++; SSE4-64-LABEL: test_mul_v16i32_v16i8_minsize:
++; SSE4-64:       # %bb.0:
++; SSE4-64-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[3,3,3,3]
++; SSE4-64-NEXT:    pmovzxbd {{.*#+}} xmm3 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SSE4-64-NEXT:    pshufd {{.*#+}} xmm1 = xmm0[2,3,2,3]
++; SSE4-64-NEXT:    pmovzxbd {{.*#+}} xmm2 = xmm1[0],zero,zero,zero,xmm1[1],zero,zero,zero,xmm1[2],zero,zero,zero,xmm1[3],zero,zero,zero
++; SSE4-64-NEXT:    callq OUTLINED_FUNCTION_0
++; SSE4-64-NEXT:    pmovsxwd {{.*#+}} xmm4 = [18778,18778,18778,18778]
++; SSE4-64-NEXT:    pmaddwd %xmm4, %xmm0
++; SSE4-64-NEXT:    pmaddwd %xmm4, %xmm1
++; SSE4-64-NEXT:    pmaddwd %xmm4, %xmm2
++; SSE4-64-NEXT:    pmaddwd %xmm4, %xmm3
++; SSE4-64-NEXT:    retq
+ ;
+ ; AVX2-SLOW-LABEL: test_mul_v16i32_v16i8_minsize:
+ ; AVX2-SLOW:       # %bb.0:
+@@ -1000,5 +1044,3 @@ define <16 x i32> @test_mul_v16i32_v16i16_minsize(<16 x i16> %A) minsize {
+ ;; NOTE: These prefixes are unused and the list is autogenerated. Do not add tests below this line:
+ ; SLM-32: {{.*}}
+ ; SLM-64: {{.*}}
+-; SLOW-32: {{.*}}
+-; SLOW-64: {{.*}}
+diff --git a/llvm/test/CodeGen/X86/speculative-load-hardening-indirect.ll b/llvm/test/CodeGen/X86/speculative-load-hardening-indirect.ll
+index 2092fc9cd6e0..ddb4a6267258 100644
+--- a/llvm/test/CodeGen/X86/speculative-load-hardening-indirect.ll
++++ b/llvm/test/CodeGen/X86/speculative-load-hardening-indirect.ll
+@@ -455,34 +455,34 @@ define dso_local i32 @test_indirectbr_global(i32 %idx) nounwind {
+ ; X64-RETPOLINE-NEXT:    movq global_blockaddrs(,%rdx,8), %rdx
+ ; X64-RETPOLINE-NEXT:    orq %rcx, %rdx
+ ; X64-RETPOLINE-NEXT:    cmpq $2, %rdx
+-; X64-RETPOLINE-NEXT:    je .LBB6_4
++; X64-RETPOLINE-NEXT:    je .LBB5_4
+ ; X64-RETPOLINE-NEXT:  # %bb.1: # %entry
+ ; X64-RETPOLINE-NEXT:    cmoveq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    cmpq $3, %rdx
+-; X64-RETPOLINE-NEXT:    je .LBB6_5
++; X64-RETPOLINE-NEXT:    je .LBB5_5
+ ; X64-RETPOLINE-NEXT:  # %bb.2: # %entry
+ ; X64-RETPOLINE-NEXT:    cmoveq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    cmpq $4, %rdx
+-; X64-RETPOLINE-NEXT:    jne .LBB6_3
++; X64-RETPOLINE-NEXT:    jne .LBB5_3
+ ; X64-RETPOLINE-NEXT:  # %bb.6: # %bb3
+ ; X64-RETPOLINE-NEXT:    cmovneq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    shlq $47, %rcx
+ ; X64-RETPOLINE-NEXT:    movl $42, %eax
+ ; X64-RETPOLINE-NEXT:    orq %rcx, %rsp
+ ; X64-RETPOLINE-NEXT:    retq
+-; X64-RETPOLINE-NEXT:  .LBB6_5: # %bb2
++; X64-RETPOLINE-NEXT:  .LBB5_5: # %bb2
+ ; X64-RETPOLINE-NEXT:    cmovneq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    shlq $47, %rcx
+ ; X64-RETPOLINE-NEXT:    movl $13, %eax
+ ; X64-RETPOLINE-NEXT:    orq %rcx, %rsp
+ ; X64-RETPOLINE-NEXT:    retq
+-; X64-RETPOLINE-NEXT:  .LBB6_4: # %bb1
++; X64-RETPOLINE-NEXT:  .LBB5_4: # %bb1
+ ; X64-RETPOLINE-NEXT:    cmovneq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    shlq $47, %rcx
+ ; X64-RETPOLINE-NEXT:    movl $7, %eax
+ ; X64-RETPOLINE-NEXT:    orq %rcx, %rsp
+ ; X64-RETPOLINE-NEXT:    retq
+-; X64-RETPOLINE-NEXT:  .LBB6_3: # %bb0
++; X64-RETPOLINE-NEXT:  .LBB5_3: # %bb0
+ ; X64-RETPOLINE-NEXT:    cmoveq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    shlq $47, %rcx
+ ; X64-RETPOLINE-NEXT:    movl $2, %eax
+@@ -629,48 +629,48 @@ define dso_local i32 @test_switch_jumptable(i32 %idx) nounwind {
+ ; X64-RETPOLINE-NEXT:    movq $-1, %rax
+ ; X64-RETPOLINE-NEXT:    sarq $63, %rcx
+ ; X64-RETPOLINE-NEXT:    cmpl $1, %edi
+-; X64-RETPOLINE-NEXT:    jg .LBB7_4
++; X64-RETPOLINE-NEXT:    jg .LBB6_4
+ ; X64-RETPOLINE-NEXT:  # %bb.1: # %entry
+ ; X64-RETPOLINE-NEXT:    cmovgq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    testl %edi, %edi
+-; X64-RETPOLINE-NEXT:    je .LBB7_7
++; X64-RETPOLINE-NEXT:    je .LBB6_7
+ ; X64-RETPOLINE-NEXT:  # %bb.2: # %entry
+ ; X64-RETPOLINE-NEXT:    cmoveq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    cmpl $1, %edi
+-; X64-RETPOLINE-NEXT:    jne .LBB7_6
++; X64-RETPOLINE-NEXT:    jne .LBB6_6
+ ; X64-RETPOLINE-NEXT:  # %bb.3: # %bb2
+ ; X64-RETPOLINE-NEXT:    cmovneq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    shlq $47, %rcx
+ ; X64-RETPOLINE-NEXT:    movl $13, %eax
+ ; X64-RETPOLINE-NEXT:    orq %rcx, %rsp
+ ; X64-RETPOLINE-NEXT:    retq
+-; X64-RETPOLINE-NEXT:  .LBB7_4: # %entry
++; X64-RETPOLINE-NEXT:  .LBB6_4: # %entry
+ ; X64-RETPOLINE-NEXT:    cmovleq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    cmpl $2, %edi
+-; X64-RETPOLINE-NEXT:    je .LBB7_8
++; X64-RETPOLINE-NEXT:    je .LBB6_8
+ ; X64-RETPOLINE-NEXT:  # %bb.5: # %entry
+ ; X64-RETPOLINE-NEXT:    cmoveq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    cmpl $3, %edi
+-; X64-RETPOLINE-NEXT:    jne .LBB7_6
++; X64-RETPOLINE-NEXT:    jne .LBB6_6
+ ; X64-RETPOLINE-NEXT:  # %bb.9: # %bb5
+ ; X64-RETPOLINE-NEXT:    cmovneq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    shlq $47, %rcx
+ ; X64-RETPOLINE-NEXT:    movl $11, %eax
+ ; X64-RETPOLINE-NEXT:    orq %rcx, %rsp
+ ; X64-RETPOLINE-NEXT:    retq
+-; X64-RETPOLINE-NEXT:  .LBB7_6:
++; X64-RETPOLINE-NEXT:  .LBB6_6:
+ ; X64-RETPOLINE-NEXT:    cmoveq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    shlq $47, %rcx
+ ; X64-RETPOLINE-NEXT:    movl $2, %eax
+ ; X64-RETPOLINE-NEXT:    orq %rcx, %rsp
+ ; X64-RETPOLINE-NEXT:    retq
+-; X64-RETPOLINE-NEXT:  .LBB7_7: # %bb1
++; X64-RETPOLINE-NEXT:  .LBB6_7: # %bb1
+ ; X64-RETPOLINE-NEXT:    cmovneq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    shlq $47, %rcx
+ ; X64-RETPOLINE-NEXT:    movl $7, %eax
+ ; X64-RETPOLINE-NEXT:    orq %rcx, %rsp
+ ; X64-RETPOLINE-NEXT:    retq
+-; X64-RETPOLINE-NEXT:  .LBB7_8: # %bb3
++; X64-RETPOLINE-NEXT:  .LBB6_8: # %bb3
+ ; X64-RETPOLINE-NEXT:    cmovneq %rax, %rcx
+ ; X64-RETPOLINE-NEXT:    shlq $47, %rcx
+ ; X64-RETPOLINE-NEXT:    movl $42, %eax
+@@ -816,50 +816,50 @@ define dso_local i32 @test_switch_jumptable_fallthrough(i32 %idx, ptr %a.ptr, pt
+ ; X64-RETPOLINE-NEXT:    sarq $63, %r9
+ ; X64-RETPOLINE-NEXT:    xorl %eax, %eax
+ ; X64-RETPOLINE-NEXT:    cmpl $1, %edi
+-; X64-RETPOLINE-NEXT:    jg .LBB8_5
++; X64-RETPOLINE-NEXT:    jg .LBB7_5
+ ; X64-RETPOLINE-NEXT:  # %bb.1: # %entry
+ ; X64-RETPOLINE-NEXT:    cmovgq %r10, %r9
+ ; X64-RETPOLINE-NEXT:    testl %edi, %edi
+-; X64-RETPOLINE-NEXT:    je .LBB8_2
++; X64-RETPOLINE-NEXT:    je .LBB7_2
+ ; X64-RETPOLINE-NEXT:  # %bb.3: # %entry
+ ; X64-RETPOLINE-NEXT:    cmoveq %r10, %r9
+ ; X64-RETPOLINE-NEXT:    cmpl $1, %edi
+-; X64-RETPOLINE-NEXT:    jne .LBB8_8
++; X64-RETPOLINE-NEXT:    jne .LBB7_8
+ ; X64-RETPOLINE-NEXT:  # %bb.4:
+ ; X64-RETPOLINE-NEXT:    cmovneq %r10, %r9
+-; X64-RETPOLINE-NEXT:    jmp .LBB8_10
+-; X64-RETPOLINE-NEXT:  .LBB8_5: # %entry
++; X64-RETPOLINE-NEXT:    jmp .LBB7_10
++; X64-RETPOLINE-NEXT:  .LBB7_5: # %entry
+ ; X64-RETPOLINE-NEXT:    cmovleq %r10, %r9
+ ; X64-RETPOLINE-NEXT:    cmpl $2, %edi
+-; X64-RETPOLINE-NEXT:    je .LBB8_6
++; X64-RETPOLINE-NEXT:    je .LBB7_6
+ ; X64-RETPOLINE-NEXT:  # %bb.7: # %entry
+ ; X64-RETPOLINE-NEXT:    cmoveq %r10, %r9
+ ; X64-RETPOLINE-NEXT:    cmpl $3, %edi
+-; X64-RETPOLINE-NEXT:    jne .LBB8_8
++; X64-RETPOLINE-NEXT:    jne .LBB7_8
+ ; X64-RETPOLINE-NEXT:  # %bb.13:
+ ; X64-RETPOLINE-NEXT:    cmovneq %r10, %r9
+-; X64-RETPOLINE-NEXT:    jmp .LBB8_12
+-; X64-RETPOLINE-NEXT:  .LBB8_8:
++; X64-RETPOLINE-NEXT:    jmp .LBB7_12
++; X64-RETPOLINE-NEXT:  .LBB7_8:
+ ; X64-RETPOLINE-NEXT:    cmoveq %r10, %r9
+ ; X64-RETPOLINE-NEXT:    movl (%rsi), %edi
+ ; X64-RETPOLINE-NEXT:    orl %r9d, %edi
+-; X64-RETPOLINE-NEXT:    jmp .LBB8_9
+-; X64-RETPOLINE-NEXT:  .LBB8_2:
++; X64-RETPOLINE-NEXT:    jmp .LBB7_9
++; X64-RETPOLINE-NEXT:  .LBB7_2:
+ ; X64-RETPOLINE-NEXT:    cmovneq %r10, %r9
+-; X64-RETPOLINE-NEXT:  .LBB8_9: # %bb1
++; X64-RETPOLINE-NEXT:  .LBB7_9: # %bb1
+ ; X64-RETPOLINE-NEXT:    addl (%rdx), %edi
+ ; X64-RETPOLINE-NEXT:    orl %r9d, %edi
+ ; X64-RETPOLINE-NEXT:    movl %edi, %eax
+-; X64-RETPOLINE-NEXT:  .LBB8_10: # %bb2
++; X64-RETPOLINE-NEXT:  .LBB7_10: # %bb2
+ ; X64-RETPOLINE-NEXT:    addl (%rcx), %eax
+ ; X64-RETPOLINE-NEXT:    orl %r9d, %eax
+-; X64-RETPOLINE-NEXT:    jmp .LBB8_11
+-; X64-RETPOLINE-NEXT:  .LBB8_6:
++; X64-RETPOLINE-NEXT:    jmp .LBB7_11
++; X64-RETPOLINE-NEXT:  .LBB7_6:
+ ; X64-RETPOLINE-NEXT:    cmovneq %r10, %r9
+-; X64-RETPOLINE-NEXT:  .LBB8_11: # %bb3
++; X64-RETPOLINE-NEXT:  .LBB7_11: # %bb3
+ ; X64-RETPOLINE-NEXT:    addl (%r8), %eax
+ ; X64-RETPOLINE-NEXT:    orl %r9d, %eax
+-; X64-RETPOLINE-NEXT:  .LBB8_12: # %bb4
++; X64-RETPOLINE-NEXT:  .LBB7_12: # %bb4
+ ; X64-RETPOLINE-NEXT:    shlq $47, %r9
+ ; X64-RETPOLINE-NEXT:    orq %r9, %rsp
+ ; X64-RETPOLINE-NEXT:    retq
+diff --git a/llvm/test/CodeGen/X86/statepoint-invoke.ll b/llvm/test/CodeGen/X86/statepoint-invoke.ll
+index add4041a28c7..2fd06c6dd8eb 100644
+--- a/llvm/test/CodeGen/X86/statepoint-invoke.ll
++++ b/llvm/test/CodeGen/X86/statepoint-invoke.ll
+@@ -15,10 +15,10 @@ define ptr addrspace(1) @test_basic(ptr addrspace(1) %obj,
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 32
+ ; CHECK-NEXT:    movq %rdi, {{[0-9]+}}(%rsp)
+ ; CHECK-NEXT:    movq %rsi, {{[0-9]+}}(%rsp)
+-; CHECK-NEXT:  .Ltmp0:
++; CHECK-NEXT:  .Ltmp0: # EH_LABEL
+ ; CHECK-NEXT:    callq some_call@PLT
+-; CHECK-NEXT:  .Ltmp3:
+-; CHECK-NEXT:  .Ltmp1:
++; CHECK-NEXT:  .Ltmp18:
++; CHECK-NEXT:  .Ltmp1: # EH_LABEL
+ ; CHECK-NEXT:  # %bb.1: # %invoke_safepoint_normal_dest
+ ; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rax
+ ; CHECK-NEXT:    addq $24, %rsp
+@@ -26,7 +26,7 @@ define ptr addrspace(1) @test_basic(ptr addrspace(1) %obj,
+ ; CHECK-NEXT:    retq
+ ; CHECK-NEXT:  .LBB0_2: # %exceptional_return
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 32
+-; CHECK-NEXT:  .Ltmp2:
++; CHECK-NEXT:  .Ltmp2: # EH_LABEL
+ ; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rax
+ ; CHECK-NEXT:    addq $24, %rsp
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 8
+@@ -64,17 +64,17 @@ define ptr addrspace(1) @test_result(ptr addrspace(1) %obj,
+ ; CHECK-NEXT:    pushq %rax
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 16
+ ; CHECK-NEXT:    movq %rdi, (%rsp)
+-; CHECK-NEXT:  .Ltmp4:
++; CHECK-NEXT:  .Ltmp3: # EH_LABEL
+ ; CHECK-NEXT:    callq some_other_call@PLT
+-; CHECK-NEXT:  .Ltmp7:
+-; CHECK-NEXT:  .Ltmp5:
++; CHECK-NEXT:  .Ltmp19:
++; CHECK-NEXT:  .Ltmp4: # EH_LABEL
+ ; CHECK-NEXT:  # %bb.1: # %normal_return
+ ; CHECK-NEXT:    popq %rcx
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    retq
+ ; CHECK-NEXT:  .LBB1_2: # %exceptional_return
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 16
+-; CHECK-NEXT:  .Ltmp6:
++; CHECK-NEXT:  .Ltmp5: # EH_LABEL
+ ; CHECK-NEXT:    movq (%rsp), %rax
+ ; CHECK-NEXT:    popq %rcx
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 8
+@@ -115,11 +115,11 @@ define ptr addrspace(1) @test_same_val(i1 %cond, ptr addrspace(1) %val1, ptr add
+ ; CHECK-NEXT:  # %bb.1: # %left
+ ; CHECK-NEXT:    movq %rsi, (%rsp)
+ ; CHECK-NEXT:    movq %rdx, {{[0-9]+}}(%rsp)
+-; CHECK-NEXT:  .Ltmp11:
++; CHECK-NEXT:  .Ltmp9: # EH_LABEL
+ ; CHECK-NEXT:    movq %rsi, %rdi
+ ; CHECK-NEXT:    callq some_call@PLT
+-; CHECK-NEXT:  .Ltmp14:
+-; CHECK-NEXT:  .Ltmp12:
++; CHECK-NEXT:  .Ltmp20:
++; CHECK-NEXT:  .Ltmp10: # EH_LABEL
+ ; CHECK-NEXT:  # %bb.2: # %left.relocs
+ ; CHECK-NEXT:    movq (%rsp), %rax
+ ; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rcx
+@@ -127,11 +127,11 @@ define ptr addrspace(1) @test_same_val(i1 %cond, ptr addrspace(1) %val1, ptr add
+ ; CHECK-NEXT:  .LBB2_3: # %right
+ ; CHECK-NEXT:    movq %rdx, (%rsp)
+ ; CHECK-NEXT:    movq %rcx, {{[0-9]+}}(%rsp)
+-; CHECK-NEXT:  .Ltmp8:
++; CHECK-NEXT:  .Ltmp6: # EH_LABEL
+ ; CHECK-NEXT:    movq %rsi, %rdi
+ ; CHECK-NEXT:    callq some_call@PLT
+-; CHECK-NEXT:  .Ltmp15:
+-; CHECK-NEXT:  .Ltmp9:
++; CHECK-NEXT:  .Ltmp21:
++; CHECK-NEXT:  .Ltmp7: # EH_LABEL
+ ; CHECK-NEXT:  # %bb.4: # %right.relocs
+ ; CHECK-NEXT:    movq (%rsp), %rcx
+ ; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rax
+@@ -146,11 +146,11 @@ define ptr addrspace(1) @test_same_val(i1 %cond, ptr addrspace(1) %val1, ptr add
+ ; CHECK-NEXT:    retq
+ ; CHECK-NEXT:  .LBB2_9: # %exceptional_return.right
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 32
+-; CHECK-NEXT:  .Ltmp10:
++; CHECK-NEXT:  .Ltmp8: # EH_LABEL
+ ; CHECK-NEXT:    movq (%rsp), %rax
+ ; CHECK-NEXT:    jmp .LBB2_6
+ ; CHECK-NEXT:  .LBB2_7: # %exceptional_return.left
+-; CHECK-NEXT:  .Ltmp13:
++; CHECK-NEXT:  .Ltmp11: # EH_LABEL
+ ; CHECK-NEXT:    movq (%rsp), %rax
+ ; CHECK-NEXT:    jmp .LBB2_6
+   gc "statepoint-example" personality ptr @"personality_function" {
+@@ -199,10 +199,10 @@ define ptr addrspace(1) @test_null_undef(ptr addrspace(1) %val1)
+ ; CHECK:       # %bb.0: # %entry
+ ; CHECK-NEXT:    pushq %rax
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 16
+-; CHECK-NEXT:  .Ltmp16:
++; CHECK-NEXT:  .Ltmp12: # EH_LABEL
+ ; CHECK-NEXT:    callq some_call@PLT
+-; CHECK-NEXT:  .Ltmp19:
+-; CHECK-NEXT:  .Ltmp17:
++; CHECK-NEXT:  .Ltmp22:
++; CHECK-NEXT:  .Ltmp13: # EH_LABEL
+ ; CHECK-NEXT:  .LBB3_1: # %normal_return
+ ; CHECK-NEXT:    xorl %eax, %eax
+ ; CHECK-NEXT:    popq %rcx
+@@ -210,7 +210,7 @@ define ptr addrspace(1) @test_null_undef(ptr addrspace(1) %val1)
+ ; CHECK-NEXT:    retq
+ ; CHECK-NEXT:  .LBB3_2: # %exceptional_return
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 16
+-; CHECK-NEXT:  .Ltmp18:
++; CHECK-NEXT:  .Ltmp14: # EH_LABEL
+ ; CHECK-NEXT:    jmp .LBB3_1
+        gc "statepoint-example" personality ptr @"personality_function" {
+ entry:
+@@ -235,10 +235,10 @@ define ptr addrspace(1) @test_alloca_and_const(ptr addrspace(1) %val1)
+ ; CHECK:       # %bb.0: # %entry
+ ; CHECK-NEXT:    pushq %rax
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 16
+-; CHECK-NEXT:  .Ltmp20:
++; CHECK-NEXT:  .Ltmp15: # EH_LABEL
+ ; CHECK-NEXT:    callq some_call@PLT
+ ; CHECK-NEXT:  .Ltmp23:
+-; CHECK-NEXT:  .Ltmp21:
++; CHECK-NEXT:  .Ltmp16: # EH_LABEL
+ ; CHECK-NEXT:  # %bb.1: # %normal_return
+ ; CHECK-NEXT:    leaq {{[0-9]+}}(%rsp), %rax
+ ; CHECK-NEXT:    popq %rcx
+@@ -246,7 +246,7 @@ define ptr addrspace(1) @test_alloca_and_const(ptr addrspace(1) %val1)
+ ; CHECK-NEXT:    retq
+ ; CHECK-NEXT:  .LBB4_2: # %exceptional_return
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 16
+-; CHECK-NEXT:  .Ltmp22:
++; CHECK-NEXT:  .Ltmp17: # EH_LABEL
+ ; CHECK-NEXT:    movl $15, %eax
+ ; CHECK-NEXT:    popq %rcx
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 8

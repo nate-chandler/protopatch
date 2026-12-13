@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/llvm-project.git
+base: ed2f1986ee43e912b29c0c11f934a0a905e7d459
+branch: machine-outliner
+head: dd360c65dff75dadad9cabcae109f26790914a81
+commits: 8
+exported: 2026-12-13T20:52:30Z

@@ -1,0 +1,140 @@
+From 889d40b0f41076ba805032786660354a4d2dfe41 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 24 Nov 2026 12:26:51 -0800
+Subject: [PATCH 5/8] [X86][MachineOutliner] Don't outline ENDBR and pseudo
+ instructions
+
+With indirect branch tracking, a function which can be called indirectly
+starts with an ENDBR instruction. The outliner would move it into the
+outlined function:
+
+  f:
+          jmp     OUTLINED_FUNCTION_0
+  OUTLINED_FUNCTION_0:
+          endbr64
+          movl    $305419896, 4096(%rdi)
+          ...
+
+f can't be called indirectly anymore then. AArch64 doesn't outline BTI
+instructions for the same reason.
+
+Don't outline the pseudo instructions which are left when the outliner
+runs either. X86AsmPrinter expands them, and what they turn into is tied
+to where they are: stackmaps and patchable function entries record their
+address, a KCFI check belongs to the call which follows it. The generic
+code only keeps a patchable function entry in place if it is the first
+instruction of its block, which it isn't behind an ENDBR, and outlining
+it made AsmPrinter crash.
+---
+ llvm/lib/Target/X86/X86InstrInfo.cpp          | 12 ++++
+ llvm/test/CodeGen/X86/machine-outliner-ibt.ll | 72 +++++++++++++++++++
+ 2 files changed, 84 insertions(+)
+ create mode 100644 llvm/test/CodeGen/X86/machine-outliner-ibt.ll
+
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.cpp b/llvm/lib/Target/X86/X86InstrInfo.cpp
+index e6efae208318..5bd3706e4e79 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.cpp
++++ b/llvm/lib/Target/X86/X86InstrInfo.cpp
+@@ -10796,12 +10796,24 @@ X86InstrInfo::getOutliningTypeImpl(const MachineModuleInfo &MMI,
+   if (MF.getTarget().getMCAsmInfo().usesWindowsCFI() && MI.getDesc().isTrap())
+     return outliner::InstrType::Illegal;
+ 
++  // Don't outline ENDBR instructions, because that would prevent the outlining
++  // site from being indirectly callable.
++  if (MI.getOpcode() == X86::ENDBR32 || MI.getOpcode() == X86::ENDBR64)
++    return outliner::InstrType::Illegal;
++
+   // Is this a terminator for a basic block?
+   if (MI.isTerminator())
+     // TargetInstrInfo::getOutliningType has already filtered out anything
+     // that would break this, so we can allow it here.
+     return outliner::InstrType::Legal;
+ 
++  // What's left of the pseudo instructions is expanded by X86AsmPrinter, and
++  // what they turn into is tied to where they are: stackmaps and patchable
++  // function entries record their address, a KCFI check belongs to the call
++  // which follows it.
++  if (X86II::isPseudo(MI.getDesc().TSFlags) && !MI.isMetaInstruction())
++    return outliner::InstrType::Illegal;
++
+   // Don't outline anything that modifies or reads from the stack pointer.
+   //
+   // FIXME: There are instructions which are being manually built without
+diff --git a/llvm/test/CodeGen/X86/machine-outliner-ibt.ll b/llvm/test/CodeGen/X86/machine-outliner-ibt.ll
+new file mode 100644
+index 000000000000..64155e61ec33
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-outliner-ibt.ll
+@@ -0,0 +1,72 @@
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -enable-machine-outliner -verify-machineinstrs < %s | FileCheck %s
++
++; With indirect branch tracking, a function which can be called indirectly
++; starts with an ENDBR instruction. Check that the outliner leaves it where it
++; is, and that it leaves a patchable function entry alone as well: both only
++; work at the start of the function they belong to.
++
++; CHECK-LABEL: f1:
++; CHECK:       endbr64
++; CHECK-NEXT:  jmp OUTLINED_FUNCTION_1
++define void @f1(ptr %p) #0 {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 305419896, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 591751049, ptr %p2, align 4
++  ret void
++}
++
++; CHECK-LABEL: f2:
++; CHECK:       endbr64
++; CHECK-NEXT:  jmp OUTLINED_FUNCTION_1
++define void @f2(ptr %p) #0 {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 305419896, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 591751049, ptr %p2, align 4
++  ret void
++}
++
++; CHECK-LABEL: g1:
++; CHECK:       endbr64
++; CHECK-NEXT:  .Lpatch{{[0-9]+}}:
++; CHECK-NEXT:  nop
++; CHECK-NEXT:  jmp OUTLINED_FUNCTION_0
++define void @g1(ptr %p) #1 {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 286331153, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 572662306, ptr %p2, align 4
++  ret void
++}
++
++; CHECK-LABEL: g2:
++; CHECK:       endbr64
++; CHECK-NEXT:  .Lpatch{{[0-9]+}}:
++; CHECK-NEXT:  nop
++; CHECK-NEXT:  jmp OUTLINED_FUNCTION_0
++define void @g2(ptr %p) #1 {
++  %p1 = getelementptr inbounds i8, ptr %p, i64 4096
++  store volatile i32 286331153, ptr %p1, align 4
++  %p2 = getelementptr inbounds i8, ptr %p, i64 8192
++  store volatile i32 572662306, ptr %p2, align 4
++  ret void
++}
++
++; CHECK-LABEL: OUTLINED_FUNCTION_0:
++; CHECK-NOT:   endbr64
++; CHECK:       movl $286331153, 4096(%rdi)
++; CHECK-NEXT:  movl $572662306, 8192(%rdi)
++; CHECK-NEXT:  retq
++
++; CHECK-LABEL: OUTLINED_FUNCTION_1:
++; CHECK-NOT:   endbr64
++; CHECK:       movl $305419896, 4096(%rdi)
++; CHECK-NEXT:  movl $591751049, 8192(%rdi)
++; CHECK-NEXT:  retq
++
++attributes #0 = { minsize optsize nounwind noredzone }
++attributes #1 = { minsize optsize nounwind noredzone "patchable-function-entry"="1" }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 8, !"cf-protection-branch", i32 1}

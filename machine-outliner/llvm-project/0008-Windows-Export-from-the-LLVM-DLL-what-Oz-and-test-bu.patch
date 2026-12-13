@@ -1,0 +1,211 @@
+From dd360c65dff75dadad9cabcae109f26790914a81 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 12:52:05 -0800
+Subject: [PATCH 8/8] [Windows] Export from the LLVM DLL what -Oz and test
+ builds need
+
+Missing exports found while building and testing the toolchain with LLVM
+as a DLL:
+
+- ADT/SmallVector.h: capacity(), set_size() and set_allocation_range().
+  Needed to link an -Oz build with assertions, where these asserting
+  inline members are not inlined.
+- CodeGen/MachinePassManager.h and .cpp: PassManager<MachineFunction>.
+  Needed for check-swift (llc.exe).
+- Analysis/CGSCCPassManager.h and .cpp, MCCAS/MCCASObjectV1.h and
+  lib/CAS/OnDiskCommon.h: needed only by test programs.
+
+Separate small changes from the outliner; kept together here as the build
+fixes the measured toolchains were built with.
+---
+ llvm/include/llvm/ADT/SmallVector.h           | 13 ++++++++++---
+ llvm/include/llvm/Analysis/CGSCCPassManager.h |  5 +++--
+ .../include/llvm/CodeGen/MachinePassManager.h |  2 +-
+ llvm/include/llvm/MCCAS/MCCASObjectV1.h       | 19 ++++++++++---------
+ llvm/lib/Analysis/CGSCCPassManager.cpp        |  5 +++--
+ llvm/lib/CAS/OnDiskCommon.h                   |  8 ++++----
+ llvm/lib/CodeGen/MachinePassManager.cpp       |  2 +-
+ 7 files changed, 32 insertions(+), 22 deletions(-)
+
+diff --git a/llvm/include/llvm/ADT/SmallVector.h b/llvm/include/llvm/ADT/SmallVector.h
+index 134c74bfd48d..303551baee61 100644
+--- a/llvm/include/llvm/ADT/SmallVector.h
++++ b/llvm/include/llvm/ADT/SmallVector.h
+@@ -81,16 +81,23 @@ protected:
+ 
+ public:
+   size_t size() const { return Size; }
+-  size_t capacity() const { return Capacity; }
++  // Exported for the benefit of set_size(): on Windows an imported inline
++  // function is only inlined when everything it calls is imported as well.
++  LLVM_ABI size_t capacity() const { return Capacity; }
+ 
+   [[nodiscard]] bool empty() const { return !Size; }
+ 
+ protected:
++  // The explicit instantiation declarations below keep users from emitting
++  // their own copies of the inline members, so the ones which are not always
++  // inlined (they assert, which is too much to inline when optimizing for
++  // minimum size) have to be exported from the LLVM shared library.
++
+   /// Set the array size to \p N, which the current array must have enough
+   /// capacity for.
+   ///
+   /// This does not construct or destroy any elements in the vector.
+-  void set_size(size_t N) {
++  LLVM_ABI void set_size(size_t N) {
+     assert(N <= capacity()); // implies no overflow in assignment
+     Size = static_cast<Size_T>(N);
+   }
+@@ -99,7 +106,7 @@ protected:
+   ///
+   /// This does not construct or destroy any elements in the vector.
+   //  This does not clean up any existing allocation.
+-  void set_allocation_range(void *Begin, size_t N) {
++  LLVM_ABI void set_allocation_range(void *Begin, size_t N) {
+     assert(N <= SizeTypeMax());
+     BeginX = Begin;
+     Capacity = static_cast<Size_T>(N);
+diff --git a/llvm/include/llvm/Analysis/CGSCCPassManager.h b/llvm/include/llvm/Analysis/CGSCCPassManager.h
+index e85c1ef9a90d..2a9ec2b1e9f7 100644
+--- a/llvm/include/llvm/Analysis/CGSCCPassManager.h
++++ b/llvm/include/llvm/Analysis/CGSCCPassManager.h
+@@ -132,8 +132,9 @@ PassManager<LazyCallGraph::SCC, CGSCCAnalysisManager, LazyCallGraph &,
+             CGSCCUpdateResult &>::run(LazyCallGraph::SCC &InitialC,
+                                       CGSCCAnalysisManager &AM,
+                                       LazyCallGraph &G, CGSCCUpdateResult &UR);
+-extern template class PassManager<LazyCallGraph::SCC, CGSCCAnalysisManager,
+-                                  LazyCallGraph &, CGSCCUpdateResult &>;
++extern template class LLVM_TEMPLATE_ABI PassManager<
++    LazyCallGraph::SCC, CGSCCAnalysisManager, LazyCallGraph &,
++    CGSCCUpdateResult &>;
+ 
+ /// The CGSCC pass manager.
+ ///
+diff --git a/llvm/include/llvm/CodeGen/MachinePassManager.h b/llvm/include/llvm/CodeGen/MachinePassManager.h
+index 936e80e88192..65244391e168 100644
+--- a/llvm/include/llvm/CodeGen/MachinePassManager.h
++++ b/llvm/include/llvm/CodeGen/MachinePassManager.h
+@@ -223,7 +223,7 @@ createFunctionToMachineFunctionPassAdaptor(MachineFunctionPassT &&Pass) {
+ template <>
+ LLVM_ABI PreservedAnalyses PassManager<MachineFunction>::run(
+     MachineFunction &, AnalysisManager<MachineFunction> &);
+-extern template class PassManager<MachineFunction>;
++extern template class LLVM_TEMPLATE_ABI PassManager<MachineFunction>;
+ 
+ /// Convenience typedef for a pass manager over functions.
+ using MachineFunctionPassManager = PassManager<MachineFunction>;
+diff --git a/llvm/include/llvm/MCCAS/MCCASObjectV1.h b/llvm/include/llvm/MCCAS/MCCASObjectV1.h
+index 600744c4d057..a9423f6e6dd7 100644
+--- a/llvm/include/llvm/MCCAS/MCCASObjectV1.h
++++ b/llvm/include/llvm/MCCAS/MCCASObjectV1.h
+@@ -335,8 +335,9 @@ protected:
+                                                                                \
+   public:                                                                      \
+     static constexpr StringLiteral KindString = #IdentifierName;               \
+-    static Expected<RefName> create(MCCASBuilder &MB, StringRef Data);         \
+-    static Expected<RefName> get(Expected<MCObjectProxy> Ref);                 \
++    LLVM_ABI static Expected<RefName> create(MCCASBuilder &MB,                 \
++                                             StringRef Data);                  \
++    LLVM_ABI static Expected<RefName> get(Expected<MCObjectProxy> Ref);        \
+     static Expected<RefName> get(const MCSchema &Schema, cas::ObjectRef ID) {  \
+       return get(Schema.get(ID));                                              \
+     }                                                                          \
+@@ -362,8 +363,8 @@ protected:
+                                                                                \
+   public:                                                                      \
+     static constexpr StringLiteral KindString = #IdentifierName;               \
+-    static Expected<RefName> create(MCCASBuilder &MB,                          \
+-                                    ArrayRef<cas::ObjectRef> IDs);             \
++    LLVM_ABI static Expected<RefName> create(MCCASBuilder &MB,                 \
++                                             ArrayRef<cas::ObjectRef> IDs);    \
+     static Expected<RefName> get(Expected<MCObjectProxy> Ref) {                \
+       auto Specific = SpecificRefT::getSpecific(std::move(Ref));               \
+       if (!Specific)                                                           \
+@@ -379,8 +380,8 @@ protected:
+         return std::nullopt;                                                   \
+       return RefName(*Specific);                                               \
+     }                                                                          \
+-    Expected<uint64_t> materialize(MCCASReader &Reader,                        \
+-                                   raw_ostream *Stream = nullptr) const;       \
++    LLVM_ABI Expected<uint64_t>                                                \
++    materialize(MCCASReader &Reader, raw_ostream *Stream = nullptr) const;     \
+                                                                                \
+   private:                                                                     \
+     explicit RefName(SpecificRefT Ref) : SpecificRefT(Ref) {}                  \
+@@ -393,7 +394,7 @@ protected:
+                                                                                \
+   public:                                                                      \
+     static constexpr StringLiteral KindString = #MCEnumIdentifier;             \
+-    static Expected<MCFragmentName##Ref>                                       \
++    LLVM_ABI static Expected<MCFragmentName##Ref>                              \
+     create(MCCASBuilder &MB, const MCFragment &Fragment,                       \
+            unsigned FragmentSize, ArrayRef<char> FragmentContents);            \
+     static Expected<MCFragmentName##Ref> get(Expected<MCObjectProxy> Ref) {    \
+@@ -412,8 +413,8 @@ protected:
+         return std::nullopt;                                                   \
+       return MCFragmentName##Ref(*Specific);                                   \
+     }                                                                          \
+-    Expected<uint64_t> materialize(MCCASReader &Reader,                        \
+-                                   raw_ostream *Stream) const;                 \
++    LLVM_ABI Expected<uint64_t> materialize(MCCASReader &Reader,               \
++                                            raw_ostream *Stream) const;        \
+                                                                                \
+   private:                                                                     \
+     explicit MCFragmentName##Ref(SpecificRefT Ref) : SpecificRefT(Ref) {}      \
+diff --git a/llvm/lib/Analysis/CGSCCPassManager.cpp b/llvm/lib/Analysis/CGSCCPassManager.cpp
+index 81c9604fe809..2e1281353172 100644
+--- a/llvm/lib/Analysis/CGSCCPassManager.cpp
++++ b/llvm/lib/Analysis/CGSCCPassManager.cpp
+@@ -51,8 +51,9 @@ AnalysisKey ShouldNotRunFunctionPassesAnalysis::Key;
+ template class LLVM_EXPORT_TEMPLATE AllAnalysesOn<LazyCallGraph::SCC>;
+ template class LLVM_EXPORT_TEMPLATE
+     AnalysisManager<LazyCallGraph::SCC, LazyCallGraph &>;
+-template class PassManager<LazyCallGraph::SCC, CGSCCAnalysisManager,
+-                           LazyCallGraph &, CGSCCUpdateResult &>;
++template class LLVM_EXPORT_TEMPLATE PassManager<
++    LazyCallGraph::SCC, CGSCCAnalysisManager, LazyCallGraph &,
++    CGSCCUpdateResult &>;
+ template class LLVM_EXPORT_TEMPLATE
+     InnerAnalysisManagerProxy<CGSCCAnalysisManager, Module>;
+ template class LLVM_EXPORT_TEMPLATE OuterAnalysisManagerProxy<
+diff --git a/llvm/lib/CAS/OnDiskCommon.h b/llvm/lib/CAS/OnDiskCommon.h
+index aa08a72931c9..f567b76e3882 100644
+--- a/llvm/lib/CAS/OnDiskCommon.h
++++ b/llvm/lib/CAS/OnDiskCommon.h
+@@ -76,18 +76,18 @@ LLVM_ABI_FOR_TEST Expected<uint64_t> getBootTime();
+ class UniqueTempFile {
+ public:
+   UniqueTempFile() = default;
+-  ~UniqueTempFile();
++  LLVM_ABI_FOR_TEST ~UniqueTempFile();
+ 
+   /// Create a new unique file path under \p ParentPath and copy the contents
+   /// of \p CopyFromPath into it. It will use file cloning when applicable.
+   ///
+   /// \returns the new unique file path.
+-  Expected<StringRef> createAndCopyFrom(StringRef ParentPath,
+-                                        StringRef CopyFromPath);
++  LLVM_ABI_FOR_TEST Expected<StringRef>
++  createAndCopyFrom(StringRef ParentPath, StringRef CopyFromPath);
+ 
+   /// Rename the new unique file to \p RenameToPath. This is useful to indicate
+   /// that the unique file doesn't need to be cleared at destruction time.
+-  Error renameTo(StringRef RenameToPath);
++  LLVM_ABI_FOR_TEST Error renameTo(StringRef RenameToPath);
+ 
+ private:
+   SmallString<256> TmpPath;
+diff --git a/llvm/lib/CodeGen/MachinePassManager.cpp b/llvm/lib/CodeGen/MachinePassManager.cpp
+index 6e445f678790..24ce1bb4e0c9 100644
+--- a/llvm/lib/CodeGen/MachinePassManager.cpp
++++ b/llvm/lib/CodeGen/MachinePassManager.cpp
+@@ -25,7 +25,7 @@ AnalysisKey FunctionAnalysisManagerMachineFunctionProxy::Key;
+ 
+ namespace llvm {
+ template class LLVM_EXPORT_TEMPLATE AnalysisManager<MachineFunction>;
+-template class PassManager<MachineFunction>;
++template class LLVM_EXPORT_TEMPLATE PassManager<MachineFunction>;
+ template class LLVM_EXPORT_TEMPLATE
+     InnerAnalysisManagerProxy<MachineFunctionAnalysisManager, Module>;
+ template class LLVM_EXPORT_TEMPLATE

@@ -1,0 +1,823 @@
+From cc9efa13617d4344ac561e9f8e423a501abb7c11 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 24 Nov 2026 10:31:02 -0800
+Subject: [PATCH 2/8] [AArch64][MachineOutliner] Enable outlining on Windows
+
+The outliner was disabled on Windows in 5d2c3a0b8cef because it broke
+the unwind info. Fix the ways in which it did, and enable it again.
+
+Windows unwind info describes the prologue and the epilogues of a
+function instruction by instruction, with SEH_* pseudo instructions. The
+outliner treated those like any other instruction, so it could move them
+into an outlined function. Never outline them, nor the frame setup and
+frame destroy instructions of a function which has Windows unwind info.
+
+An outlined function which contains calls has to save LR on the stack.
+That save was only described with DWARF CFI. Emit a prologue and an
+epilogue with Windows unwind opcodes for it as well, and do the same if
+the outlined function signs LR. An outlined function which does neither
+doesn't need unwind info: without it, the unwinder takes the return
+address from LR. The outlined function needs to describe its frame if
+the unwinder can walk through any of the functions it was outlined from.
+Its nounwind and uwtable attributes are derived from those functions,
+but they can also need unwind info because of a personality, so request
+an unwind table in that case.
+
+If LR is live across a candidate, it gets saved around the call to the
+outlined function, in a register or on the stack. Windows unwind info
+can't describe that, because the save is in the middle of the function.
+Don't outline such candidates on Windows; only call outlined functions
+from places where LR is dead, i.e. where the prologue has saved it.
+---
+ llvm/lib/Target/AArch64/AArch64InstrInfo.cpp  | 118 ++++++++++-
+ .../AArch64/machine-outliner-calls.mir        |  18 +-
+ .../machine-outliner-windows-callsites.mir    | 162 ++++++++++++++
+ .../machine-outliner-windows-retaddr-sign.mir |  90 ++++++++
+ .../machine-outliner-windows-unwind-table.ll  |  79 +++++++
+ .../AArch64/machine-outliner-windows.ll       | 198 ++++++++++++++++++
+ 6 files changed, 656 insertions(+), 9 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/machine-outliner-windows-callsites.mir
+ create mode 100644 llvm/test/CodeGen/AArch64/machine-outliner-windows-retaddr-sign.mir
+ create mode 100644 llvm/test/CodeGen/AArch64/machine-outliner-windows-unwind-table.ll
+ create mode 100644 llvm/test/CodeGen/AArch64/machine-outliner-windows.ll
+
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+index 4e824bdff8dc..ce15062c3f0c 100644
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+@@ -10590,6 +10590,17 @@ AArch64InstrInfo::getOutliningCandidateInfo(
+     unsigned NumBytesNoStackCalls = 0;
+     std::vector<outliner::Candidate> CandidatesWithoutStackFixups;
+ 
++    // Windows unwind info only describes a function's prologue and epilogues.
++    // There is no way to tell the unwinder that LR was saved somewhere else
++    // around a call in the middle of a function, so on Windows we can only
++    // call an outlined function from places where LR is dead, i.e. where the
++    // unwinder already finds the return address in the frame.
++    bool UsesWinCFI = RepeatedSequenceLocs[0]
++                          .getMF()
++                          ->getTarget()
++                          .getMCAsmInfo()
++                          .usesWindowsCFI();
++
+     // Check if we have to save LR.
+     for (outliner::Candidate &C : RepeatedSequenceLocs) {
+       bool LRAvailable =
+@@ -10612,6 +10623,12 @@ AArch64InstrInfo::getOutliningCandidateInfo(
+         CandidatesWithoutStackFixups.push_back(C);
+       }
+ 
++      // We'd have to save LR around the call, which Windows unwind info can't
++      // describe. Pretend we don't outline this by saving all of its bytes.
++      else if (UsesWinCFI) {
++        NumBytesNoStackCalls += SequenceSize;
++      }
++
+       // Is an unused register available? If so, we won't modify the stack, so
+       // we can outline with the same frame type as those that don't save LR.
+       else if (findRegisterToSaveLRTo(C)) {
+@@ -10637,8 +10654,9 @@ AArch64InstrInfo::getOutliningCandidateInfo(
+ 
+     // If there are no places where we have to save LR, then note that we
+     // don't have to update the stack. Otherwise, give every candidate the
+-    // default call type, as long as it's safe to do so.
+-    if (!AllStackInstrsSafe ||
++    // default call type, as long as it's safe to do so. The default call type
++    // saves LR around the call, so it's never safe with Windows unwind info.
++    if (!AllStackInstrsSafe || UsesWinCFI ||
+         NumBytesNoStackCalls <= RepeatedSequenceLocs.size() * 12) {
+       RepeatedSequenceLocs = CandidatesWithoutStackFixups;
+       FrameID = MachineOutlinerNoLRSave;
+@@ -10796,10 +10814,6 @@ bool AArch64InstrInfo::isFunctionSafeToOutlineFrom(
+   if (AFI->hasStreamingModeChanges())
+     return false;
+ 
+-  // FIXME: Teach the outliner to generate/handle Windows unwind info.
+-  if (MF.getTarget().getMCAsmInfo().usesWindowsCFI())
+-    return false;
+-
+   // It's safe to outline from MF.
+   return true;
+ }
+@@ -10956,6 +10970,17 @@ AArch64InstrInfo::getOutliningTypeImpl(const MachineModuleInfo &MMI,
+     return outliner::InstrType::Illegal;
+   }
+ 
++  // Windows unwind info describes the prologue and the epilogues of a function
++  // instruction by instruction. The unwind opcodes have to stay next to the
++  // instructions they describe, and both have to stay in the function whose
++  // unwind info they belong to.
++  const MachineFunction &MF = *MI.getMF();
++  if (isSEHInstruction(MI))
++    return outliner::InstrType::Illegal;
++  if (MF.hasWinCFI() && (MI.getFlag(MachineInstr::FrameSetup) ||
++                         MI.getFlag(MachineInstr::FrameDestroy)))
++    return outliner::InstrType::Illegal;
++
+   // We can only outline these if we will tail call the outlined function, or
+   // fix up the CFI offsets. Currently, CFI instructions are outlined only if
+   // in a tail call.
+@@ -11107,6 +11132,29 @@ static void signOutlinedFunction(MachineFunction &MF, MachineBasicBlock &MBB,
+   TII->createPauthEpilogueInstr(MBB, DebugLoc());
+ }
+ 
++/// Returns true if the outlined function \p MF has to describe its frame to the
++/// Windows unwinder.
++static bool outlinedFunctionNeedsWinCFI(MachineFunction &MF,
++                                        const outliner::OutlinedFunction &OF) {
++  if (!MF.getTarget().getMCAsmInfo().usesWindowsCFI())
++    return false;
++
++  Function &F = MF.getFunction();
++  if (F.needsUnwindTableEntry())
++    return true;
++
++  // The outliner derives nounwind and uwtable from the candidates, but a
++  // function can also need an unwind table entry because of its personality.
++  // If the unwinder can walk through any of the callers, make sure that it can
++  // walk through the outlined function as well.
++  if (llvm::none_of(OF.Candidates, [](const outliner::Candidate &C) {
++        return C.getMF()->getFunction().needsUnwindTableEntry();
++      }))
++    return false;
++  F.setUWTableKind(UWTableKind::Default);
++  return true;
++}
++
+ void AArch64InstrInfo::buildOutlinedFrame(
+     MachineBasicBlock &MBB, MachineFunction &MF,
+     const outliner::OutlinedFunction &OF) const {
+@@ -11138,6 +11186,10 @@ void AArch64InstrInfo::buildOutlinedFrame(
+ 
+   bool IsLeafFunction = true;
+ 
++  // The instructions which save and restore LR, if we need them.
++  MachineInstr *LRSave = nullptr;
++  MachineInstr *LRRestore = nullptr;
++
+   // Is there a call in the outlined range?
+   auto IsNonTailCall = [](const MachineInstr &MI) {
+     return MI.isCall() && !MI.isReturn();
+@@ -11173,6 +11225,7 @@ void AArch64InstrInfo::buildOutlinedFrame(
+                                 .addReg(AArch64::SP)
+                                 .addImm(-16);
+     It = MBB.insert(It, STRXpre);
++    LRSave = STRXpre;
+ 
+     if (MF.getInfo<AArch64FunctionInfo>()->needsDwarfUnwindInfo(MF)) {
+       CFIInstBuilder CFIBuilder(MBB, It, MachineInstr::FrameSetup);
+@@ -11192,16 +11245,65 @@ void AArch64InstrInfo::buildOutlinedFrame(
+                                  .addReg(AArch64::SP)
+                                  .addImm(16);
+     Et = MBB.insert(Et, LDRXpost);
++    LRRestore = LDRXpost;
+   }
+ 
+   auto RASignCondition = FI->getSignReturnAddressCondition();
+   bool ShouldSignReturnAddr = AArch64FunctionInfo::shouldSignReturnAddress(
+       RASignCondition, !IsLeafFunction);
+ 
++  // An outlined function which neither saves nor signs LR doesn't need any
++  // Windows unwind info: without it, the unwinder takes the return address
++  // from LR. Otherwise, we have to describe the prologue and the epilogue.
++  bool EmitWinCFI =
++      (LRSave || ShouldSignReturnAddr) && outlinedFunctionNeedsWinCFI(MF, OF);
++
++  // Signs the return address if needed and, on Windows, emits the unwind
++  // opcodes for the frame. Expects the terminator to be in place.
++  auto SignAndEmitWinCFI = [&]() {
++    if (EmitWinCFI) {
++      MachineBasicBlock::iterator PrologEnd = MBB.begin();
++      if (LRSave) {
++        LRSave->setFlag(MachineInstr::FrameSetup);
++        PrologEnd = std::next(LRSave->getIterator());
++        BuildMI(MBB, PrologEnd, DebugLoc(), get(AArch64::SEH_SaveReg_X))
++            .addImm(RI.getSEHRegNum(AArch64::LR))
++            .addImm(-16)
++            .setMIFlag(MachineInstr::FrameSetup);
++      }
++      BuildMI(MBB, PrologEnd, DebugLoc(), get(AArch64::SEH_PrologEnd))
++          .setMIFlag(MachineInstr::FrameSetup);
++
++      MachineBasicBlock::iterator EpilogStart = MBB.getFirstTerminator();
++      if (LRRestore) {
++        LRRestore->setFlag(MachineInstr::FrameDestroy);
++        EpilogStart = LRRestore->getIterator();
++        BuildMI(MBB, std::next(EpilogStart), DebugLoc(),
++                get(AArch64::SEH_SaveReg_X))
++            .addImm(RI.getSEHRegNum(AArch64::LR))
++            .addImm(-16)
++            .setMIFlag(MachineInstr::FrameDestroy);
++      }
++      BuildMI(MBB, EpilogStart, DebugLoc(), get(AArch64::SEH_EpilogStart))
++          .setMIFlag(MachineInstr::FrameDestroy);
++    }
++
++    // The return address is signed before LR is saved, and authenticated after
++    // it is restored.
++    signOutlinedFunction(MF, MBB, this, ShouldSignReturnAddr);
++
++    if (EmitWinCFI) {
++      BuildMI(MBB, MBB.getFirstTerminator(), DebugLoc(),
++              get(AArch64::SEH_EpilogEnd))
++          .setMIFlag(MachineInstr::FrameDestroy);
++      MF.setHasWinCFI(true);
++    }
++  };
++
+   // If this is a tail call outlined function, then there's already a return.
+   if (OF.FrameConstructionID == MachineOutlinerTailCall ||
+       OF.FrameConstructionID == MachineOutlinerThunk) {
+-    signOutlinedFunction(MF, MBB, this, ShouldSignReturnAddr);
++    SignAndEmitWinCFI();
+     return;
+   }
+ 
+@@ -11215,7 +11317,7 @@ void AArch64InstrInfo::buildOutlinedFrame(
+                           .addReg(AArch64::LR);
+   MBB.insert(MBB.end(), ret);
+ 
+-  signOutlinedFunction(MF, MBB, this, ShouldSignReturnAddr);
++  SignAndEmitWinCFI();
+ 
+   FI->setOutliningStyle("Function");
+ 
+diff --git a/llvm/test/CodeGen/AArch64/machine-outliner-calls.mir b/llvm/test/CodeGen/AArch64/machine-outliner-calls.mir
+index eb858d532c51..d2dd15948cc0 100644
+--- a/llvm/test/CodeGen/AArch64/machine-outliner-calls.mir
++++ b/llvm/test/CodeGen/AArch64/machine-outliner-calls.mir
+@@ -67,4 +67,20 @@ body:             |
+ # CHECK-NEXT: $w17 = ORRWri $wzr, 1
+ # CHECK-NEXT: early-clobber $sp, $lr = LDRXpost $sp, 16
+ # CHECK-NEXT: RET $lr
+-# WINDOWS-NOT: OUTLINED
++
++# On Windows, the outlined function has to describe its LR save and restore
++# with unwind opcodes.
++# WINDOWS: name:            OUTLINED_FUNCTION_0
++# WINDOWS: hasWinCFI:       true
++# WINDOWS: bb.0:
++# WINDOWS: early-clobber $sp = frame-setup STRXpre $lr, $sp, -16
++# WINDOWS-NEXT: frame-setup SEH_SaveReg_X 30, -16
++# WINDOWS-NEXT: frame-setup SEH_PrologEnd
++# WINDOWS-NEXT: BL @baz, implicit-def dead $lr, implicit $sp
++# WINDOWS-NEXT: $w17 = ORRWri $wzr, 1
++# WINDOWS-NEXT: $w17 = ORRWri $wzr, 1
++# WINDOWS-NEXT: frame-destroy SEH_EpilogStart
++# WINDOWS-NEXT: early-clobber $sp, $lr = frame-destroy LDRXpost $sp, 16
++# WINDOWS-NEXT: frame-destroy SEH_SaveReg_X 30, -16
++# WINDOWS-NEXT: frame-destroy SEH_EpilogEnd
++# WINDOWS-NEXT: RET $lr
+diff --git a/llvm/test/CodeGen/AArch64/machine-outliner-windows-callsites.mir b/llvm/test/CodeGen/AArch64/machine-outliner-windows-callsites.mir
+new file mode 100644
+index 000000000000..b741c48ab541
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/machine-outliner-windows-callsites.mir
+@@ -0,0 +1,162 @@
++# RUN: llc -mtriple=aarch64-windows-msvc -run-pass=prolog-epilog -run-pass=machine-outliner -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=WINDOWS
++# RUN: llc -mtriple=aarch64-linux-gnu -run-pass=prolog-epilog -run-pass=machine-outliner -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=LINUX
++
++# Windows unwind info can only describe the prologue and the epilogues of a
++# function. Check that we only call outlined functions from places where the
++# Windows unwinder can still find the return address of the caller.
++
++--- |
++  define void @callee() #0 { ret void }
++
++  define void @lr_live_1() #0 { ret void }
++  define void @lr_live_2() #0 { ret void }
++  define void @lr_live_3() #0 { ret void }
++
++  define void @lr_saved_1() #0 { ret void }
++  define void @lr_saved_2() #0 { ret void }
++  define void @lr_saved_3() #0 { ret void }
++
++  attributes #0 = { noredzone }
++...
++---
++name:            callee
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $lr
++    RET undef $lr
++...
++---
++# LR is live across the candidate, so it would have to be saved around the call
++# to the outlined function. There is no way to describe that to the Windows
++# unwinder.
++#
++# WINDOWS-LABEL: name: lr_live_1
++# WINDOWS-NOT:   OUTLINED_FUNCTION
++# WINDOWS-LABEL: name: lr_live_2
++# WINDOWS-NOT:   OUTLINED_FUNCTION
++# WINDOWS-LABEL: name: lr_live_3
++# WINDOWS-NOT:   OUTLINED_FUNCTION
++# WINDOWS-LABEL: name: lr_saved_1
++#
++# LINUX-LABEL: name: lr_live_1
++# LINUX:       $[[REG:x[0-9]+]] = ORRXrs $xzr, $lr, 0
++# LINUX-NEXT:  BL @OUTLINED_FUNCTION_[[#]]
++# LINUX-NEXT:  $lr = ORRXrs $xzr, $[[REG]], 0
++name:            lr_live_1
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $lr
++    $w9 = ORRWri $wzr, 1
++    $w10 = ORRWri $wzr, 2
++    $w11 = ORRWri $wzr, 3
++    $w12 = ORRWri $wzr, 4
++    $w13 = ORRWri $wzr, 5
++    $w14 = ORRWri $wzr, 6
++    $w15 = ORRWri $wzr, 7
++    $w8 = ORRWri $wzr, 8
++    $w0 = ORRWri $wzr, 1
++    RET undef $lr
++...
++---
++name:            lr_live_2
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $lr
++    $w9 = ORRWri $wzr, 1
++    $w10 = ORRWri $wzr, 2
++    $w11 = ORRWri $wzr, 3
++    $w12 = ORRWri $wzr, 4
++    $w13 = ORRWri $wzr, 5
++    $w14 = ORRWri $wzr, 6
++    $w15 = ORRWri $wzr, 7
++    $w8 = ORRWri $wzr, 8
++    $w0 = ORRWri $wzr, 2
++    RET undef $lr
++...
++---
++name:            lr_live_3
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $lr
++    $w9 = ORRWri $wzr, 1
++    $w10 = ORRWri $wzr, 2
++    $w11 = ORRWri $wzr, 3
++    $w12 = ORRWri $wzr, 4
++    $w13 = ORRWri $wzr, 5
++    $w14 = ORRWri $wzr, 6
++    $w15 = ORRWri $wzr, 7
++    $w8 = ORRWri $wzr, 8
++    $w0 = ORRWri $wzr, 3
++    RET undef $lr
++...
++---
++# These functions save LR in their prologue, which the unwind info describes.
++# We can call an outlined function without saving LR again.
++#
++# WINDOWS:       frame-setup SEH_PrologEnd
++# WINDOWS-NEXT:  BL @callee
++# WINDOWS-NEXT:  BL @OUTLINED_FUNCTION_[[#]]
++# WINDOWS-NEXT:  $w0 = ORRWri $wzr, 1
++# WINDOWS-NEXT:  frame-destroy SEH_EpilogStart
++# WINDOWS-LABEL: name: lr_saved_2
++# WINDOWS:       frame-setup SEH_PrologEnd
++# WINDOWS-NEXT:  BL @callee
++# WINDOWS-NEXT:  BL @OUTLINED_FUNCTION_[[#]]
++# WINDOWS-NEXT:  $w0 = ORRWri $wzr, 2
++# WINDOWS-NEXT:  frame-destroy SEH_EpilogStart
++# WINDOWS-LABEL: name: lr_saved_3
++# WINDOWS:       frame-setup SEH_PrologEnd
++# WINDOWS-NEXT:  BL @callee
++# WINDOWS-NEXT:  BL @OUTLINED_FUNCTION_[[#]]
++# WINDOWS-NEXT:  $w0 = ORRWri $wzr, 3
++# WINDOWS-NEXT:  frame-destroy SEH_EpilogStart
++#
++# LINUX-LABEL: name: lr_saved_1
++# LINUX:       BL @callee
++# LINUX-NEXT:  BL @OUTLINED_FUNCTION_[[#]]
++# LINUX-NEXT:  $w0 = ORRWri $wzr, 1
++name:            lr_saved_1
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $lr
++    BL @callee, implicit-def dead $lr, implicit $sp
++    $w9 = ORRWri $wzr, 9
++    $w10 = ORRWri $wzr, 10
++    $w11 = ORRWri $wzr, 11
++    $w12 = ORRWri $wzr, 12
++    $w0 = ORRWri $wzr, 1
++    RET undef $lr
++...
++---
++name:            lr_saved_2
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $lr
++    BL @callee, implicit-def dead $lr, implicit $sp
++    $w9 = ORRWri $wzr, 9
++    $w10 = ORRWri $wzr, 10
++    $w11 = ORRWri $wzr, 11
++    $w12 = ORRWri $wzr, 12
++    $w0 = ORRWri $wzr, 2
++    RET undef $lr
++...
++---
++name:            lr_saved_3
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $lr
++    BL @callee, implicit-def dead $lr, implicit $sp
++    $w9 = ORRWri $wzr, 9
++    $w10 = ORRWri $wzr, 10
++    $w11 = ORRWri $wzr, 11
++    $w12 = ORRWri $wzr, 12
++    $w0 = ORRWri $wzr, 3
++    RET undef $lr
++...
+diff --git a/llvm/test/CodeGen/AArch64/machine-outliner-windows-retaddr-sign.mir b/llvm/test/CodeGen/AArch64/machine-outliner-windows-retaddr-sign.mir
+new file mode 100644
+index 000000000000..703ffe9a3adf
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/machine-outliner-windows-retaddr-sign.mir
+@@ -0,0 +1,90 @@
++# RUN: llc -mtriple=aarch64-windows-msvc -start-before=prolog-epilog -enable-machine-outliner -verify-machineinstrs %s -o - | FileCheck %s
++# RUN: llc -mtriple=aarch64-windows-msvc -start-before=prolog-epilog -enable-machine-outliner -filetype=obj %s -o /dev/null
++
++# Check that an outlined function which both signs and saves LR describes its
++# prologue and epilogue to the Windows unwinder in the right order: LR is
++# signed before it is saved, and authenticated after it is restored.
++
++--- |
++  define void @baz() #0 {
++    ret void
++  }
++
++  define void @bar() #0 {
++    ret void
++  }
++
++  attributes #0 = { "sign-return-address"="non-leaf" "sign-return-address-key"="b_key" }
++...
++---
++name:            baz
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $lr
++    RET undef $lr
++...
++---
++name:            bar
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $lr
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w9 = ORRWri $wzr, 1
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w10 = ORRWri $wzr, 2
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w11 = ORRWri $wzr, 3
++    $w0 = ORRWri $wzr, 1
++
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w9 = ORRWri $wzr, 1
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w10 = ORRWri $wzr, 2
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w11 = ORRWri $wzr, 3
++    $w0 = ORRWri $wzr, 2
++
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w9 = ORRWri $wzr, 1
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w10 = ORRWri $wzr, 2
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w11 = ORRWri $wzr, 3
++    $w0 = ORRWri $wzr, 3
++
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w9 = ORRWri $wzr, 1
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w10 = ORRWri $wzr, 2
++    BL @baz, implicit-def dead $lr, implicit $sp
++    $w11 = ORRWri $wzr, 3
++    $w0 = ORRWri $wzr, 4
++
++    RET undef $lr
++...
++
++# CHECK-LABEL: OUTLINED_FUNCTION_0:
++# CHECK-NEXT:  .seh_proc OUTLINED_FUNCTION_0
++# CHECK-NEXT:  // %bb.0:
++# CHECK-NEXT:    hint #27
++# CHECK-NEXT:    .seh_pac_sign_lr
++# CHECK-NEXT:    str x30, [sp, #-16]!
++# CHECK-NEXT:    .seh_save_reg_x x30, 16
++# CHECK-NEXT:    .seh_endprologue
++# CHECK-NEXT:    bl baz
++# CHECK-NEXT:    orr w9, wzr, #0x3
++# CHECK-NEXT:    bl baz
++# CHECK-NEXT:    orr w10, wzr, #0x7
++# CHECK-NEXT:    bl baz
++# CHECK-NEXT:    orr w11, wzr, #0xf
++# CHECK-NEXT:    .seh_startepilogue
++# CHECK-NEXT:    ldr x30, [sp], #16
++# CHECK-NEXT:    .seh_save_reg_x x30, 16
++# CHECK-NEXT:    hint #31
++# CHECK-NEXT:    .seh_pac_sign_lr
++# CHECK-NEXT:    .seh_endepilogue
++# CHECK-NEXT:    ret
++# CHECK-NEXT:    .seh_endfunclet
++# CHECK-NEXT:    .seh_endproc
+diff --git a/llvm/test/CodeGen/AArch64/machine-outliner-windows-unwind-table.ll b/llvm/test/CodeGen/AArch64/machine-outliner-windows-unwind-table.ll
+new file mode 100644
+index 000000000000..e8b193f62b29
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/machine-outliner-windows-unwind-table.ll
+@@ -0,0 +1,79 @@
++; RUN: llc -mtriple=aarch64-windows-msvc -enable-machine-outliner -verify-machineinstrs < %s | FileCheck %s --check-prefix=UNWIND
++; RUN: sed 's/ personality ptr @__CxxFrameHandler3//' %s | llc -mtriple=aarch64-windows-msvc -enable-machine-outliner -verify-machineinstrs | FileCheck %s --check-prefix=NOUNWIND
++
++; An outlined function needs Windows unwind info if the unwinder can walk
++; through any of the functions it was outlined from. The outliner derives the
++; nounwind and uwtable attributes of the outlined function from its callers,
++; but a function can also need unwind info because it has a personality.
++
++@g = dso_local global [4 x i32] zeroinitializer, align 4
++
++declare dso_local void @ext(i32, i32, i32, i32)
++declare dso_local i32 @__CxxFrameHandler3(...)
++
++define dso_local void @callee() nounwind {
++  ret void
++}
++
++; UNWIND-LABEL: f1:
++; UNWIND-NEXT:  .seh_proc f1
++; UNWIND:         bl OUTLINED_FUNCTION_0
++;
++; NOUNWIND-LABEL: f1:
++; NOUNWIND-NOT:   .seh_
++; NOUNWIND:       bl OUTLINED_FUNCTION_0
++; NOUNWIND-NOT:   .seh_
++define dso_local void @f1(i32 %x) nounwind personality ptr @__CxxFrameHandler3 {
++  call void @ext(i32 %x, i32 0, i32 0, i32 0)
++  store i32 1, ptr @g, align 4
++  call void @callee()
++  store i32 2, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 1), align 4
++  call void @callee()
++  store i32 3, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 2), align 4
++  call void @ext(i32 %x, i32 1, i32 1, i32 1)
++  ret void
++}
++
++define dso_local void @f2(i32 %x) nounwind personality ptr @__CxxFrameHandler3 {
++  call void @ext(i32 %x, i32 0, i32 0, i32 0)
++  store i32 1, ptr @g, align 4
++  call void @callee()
++  store i32 2, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 1), align 4
++  call void @callee()
++  store i32 3, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 2), align 4
++  call void @ext(i32 %x, i32 2, i32 2, i32 2)
++  ret void
++}
++
++define dso_local void @f3(i32 %x) nounwind personality ptr @__CxxFrameHandler3 {
++  call void @ext(i32 %x, i32 0, i32 0, i32 0)
++  store i32 1, ptr @g, align 4
++  call void @callee()
++  store i32 2, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 1), align 4
++  call void @callee()
++  store i32 3, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 2), align 4
++  call void @ext(i32 %x, i32 3, i32 3, i32 3)
++  ret void
++}
++
++; UNWIND-LABEL: OUTLINED_FUNCTION_0:
++; UNWIND-NEXT:  .seh_proc OUTLINED_FUNCTION_0
++; UNWIND-NEXT:  // %bb.0:
++; UNWIND-NEXT:    str x30, [sp, #-16]!
++; UNWIND-NEXT:    .seh_save_reg_x x30, 16
++; UNWIND-NEXT:    .seh_endprologue
++; UNWIND:         bl callee
++; UNWIND:         .seh_startepilogue
++; UNWIND-NEXT:    ldr x30, [sp], #16
++; UNWIND-NEXT:    .seh_save_reg_x x30, 16
++; UNWIND-NEXT:    .seh_endepilogue
++; UNWIND-NEXT:    ret
++;
++; NOUNWIND-LABEL: OUTLINED_FUNCTION_0:
++; NOUNWIND-NEXT:  // %bb.0:
++; NOUNWIND-NEXT:    str x30, [sp, #-16]!
++; NOUNWIND-NOT:     .seh_
++; NOUNWIND:         bl callee
++; NOUNWIND-NOT:     .seh_
++; NOUNWIND:         ldr x30, [sp], #16
++; NOUNWIND-NEXT:    ret
+diff --git a/llvm/test/CodeGen/AArch64/machine-outliner-windows.ll b/llvm/test/CodeGen/AArch64/machine-outliner-windows.ll
+new file mode 100644
+index 000000000000..8e2d618f4abd
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/machine-outliner-windows.ll
+@@ -0,0 +1,198 @@
++; RUN: llc -mtriple=aarch64-windows-msvc -enable-machine-outliner -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=aarch64-windows-msvc -enable-machine-outliner -filetype=obj < %s | llvm-readobj --unwind - | FileCheck %s --check-prefix=UNWIND
++
++; Check that the machine outliner keeps Windows unwind info intact: it must not
++; touch the prologues and epilogues which the unwind opcodes describe, and it
++; has to emit unwind info for the outlined functions which need it.
++
++@g = dso_local global [4 x i32] zeroinitializer, align 4
++
++declare dso_local void @ext(i32, i32, i32, i32)
++
++define dso_local void @callee() #0 {
++  ret void
++}
++
++; The prologue and the epilogue stay where they are, together with their unwind
++; opcodes. LR is saved by the prologue, so the outlined functions are called
++; without saving it again.
++;
++; CHECK-LABEL: f1:
++; CHECK:       .seh_proc f1
++; CHECK-NEXT:  // %bb.0:
++; CHECK-NEXT:    stp x19, x20, [sp, #-32]!
++; CHECK-NEXT:    .seh_save_regp_x x19, 32
++; CHECK-NEXT:    str x30, [sp, #16]
++; CHECK-NEXT:    .seh_save_reg x30, 16
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    bl OUTLINED_FUNCTION_1
++; CHECK-NEXT:    bl OUTLINED_FUNCTION_0
++; CHECK-NEXT:    mov w1, #1
++; CHECK-NEXT:    mov w2, #1
++; CHECK-NEXT:    mov w3, #1
++; CHECK-NEXT:    bl OUTLINED_FUNCTION_3
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    ldr x30, [sp, #16]
++; CHECK-NEXT:    .seh_save_reg x30, 16
++; CHECK-NEXT:    ldp x19, x20, [sp], #32
++; CHECK-NEXT:    .seh_save_regp_x x19, 32
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    ret
++; CHECK-NEXT:    .seh_endfunclet
++; CHECK-NEXT:    .seh_endproc
++define dso_local void @f1(i32 %x) #0 {
++  call void @ext(i32 %x, i32 0, i32 0, i32 0)
++  store i32 1, ptr @g, align 4
++  call void @callee()
++  store i32 2, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 1), align 4
++  call void @callee()
++  store i32 3, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 2), align 4
++  call void @ext(i32 %x, i32 1, i32 1, i32 1)
++  ret void
++}
++
++define dso_local void @f2(i32 %x) #0 {
++  call void @ext(i32 %x, i32 0, i32 0, i32 0)
++  store i32 1, ptr @g, align 4
++  call void @callee()
++  store i32 2, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 1), align 4
++  call void @callee()
++  store i32 3, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 2), align 4
++  call void @ext(i32 %x, i32 2, i32 2, i32 2)
++  ret void
++}
++
++define dso_local void @f3(i32 %x) #0 {
++  call void @ext(i32 %x, i32 0, i32 0, i32 0)
++  store i32 1, ptr @g, align 4
++  call void @callee()
++  store i32 2, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 1), align 4
++  call void @callee()
++  store i32 3, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 2), align 4
++  call void @ext(i32 %x, i32 3, i32 3, i32 3)
++  ret void
++}
++
++; The same with return address signing.
++;
++; CHECK-LABEL: p1:
++; CHECK:       .seh_proc p1
++; CHECK-NEXT:  // %bb.0:
++; CHECK-NEXT:    hint #27
++; CHECK-NEXT:    .seh_pac_sign_lr
++; CHECK:         .seh_endprologue
++; CHECK:         bl OUTLINED_FUNCTION_2
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK:         hint #31
++; CHECK-NEXT:    .seh_pac_sign_lr
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    ret
++define dso_local void @p1(ptr %p, ptr %q) #1 {
++  call void @ext(i32 1, i32 1, i32 1, i32 1)
++  store volatile i32 1, ptr %p, align 4
++  store volatile i32 3, ptr %q, align 4
++  store volatile i32 5, ptr %p, align 4
++  store volatile i32 7, ptr %q, align 4
++  store volatile i32 9, ptr %p, align 4
++  store volatile i32 11, ptr %q, align 4
++  ret void
++}
++
++define dso_local void @p2(ptr %p, ptr %q) #1 {
++  call void @ext(i32 2, i32 2, i32 2, i32 2)
++  store volatile i32 1, ptr %p, align 4
++  store volatile i32 3, ptr %q, align 4
++  store volatile i32 5, ptr %p, align 4
++  store volatile i32 7, ptr %q, align 4
++  store volatile i32 9, ptr %p, align 4
++  store volatile i32 11, ptr %q, align 4
++  ret void
++}
++
++define dso_local void @p3(ptr %p, ptr %q) #1 {
++  call void @ext(i32 3, i32 3, i32 3, i32 3)
++  store volatile i32 1, ptr %p, align 4
++  store volatile i32 3, ptr %q, align 4
++  store volatile i32 5, ptr %p, align 4
++  store volatile i32 7, ptr %q, align 4
++  store volatile i32 9, ptr %p, align 4
++  store volatile i32 11, ptr %q, align 4
++  ret void
++}
++
++; This outlined function contains calls, so it has to save LR. The unwinder
++; needs to know about that.
++;
++; CHECK-LABEL: OUTLINED_FUNCTION_0:
++; CHECK-NEXT:  .seh_proc OUTLINED_FUNCTION_0
++; CHECK-NEXT:  // %bb.0:
++; CHECK-NEXT:    str x30, [sp, #-16]!
++; CHECK-NEXT:    .seh_save_reg_x x30, 16
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    mov w8, #1
++; CHECK-NEXT:    adrp x20, g
++; CHECK-NEXT:    add x20, x20, :lo12:g
++; CHECK-NEXT:    str w8, [x20]
++; CHECK-NEXT:    bl callee
++; CHECK-NEXT:    mov w8, #2
++; CHECK-NEXT:    str w8, [x20, #4]
++; CHECK-NEXT:    bl callee
++; CHECK-NEXT:    mov w8, #3
++; CHECK-NEXT:    mov w0, w19
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    ldr x30, [sp], #16
++; CHECK-NEXT:    .seh_save_reg_x x30, 16
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    ret
++; CHECK-NEXT:    .seh_endfunclet
++; CHECK-NEXT:    .seh_endproc
++
++; This one neither saves nor signs LR. Without unwind info, the unwinder takes
++; the return address from LR, which is exactly what we want.
++;
++; CHECK-LABEL: OUTLINED_FUNCTION_1:
++; CHECK-NEXT:  // %bb.0:
++; CHECK-NEXT:    mov w1, wzr
++; CHECK-NEXT:    mov w2, wzr
++; CHECK-NEXT:    mov w3, wzr
++; CHECK-NEXT:    mov w19, w0
++; CHECK-NEXT:    b ext
++
++; This one signs LR, which the unwinder needs to know about as well.
++;
++; CHECK-LABEL: OUTLINED_FUNCTION_2:
++; CHECK-NEXT:  .seh_proc OUTLINED_FUNCTION_2
++; CHECK-NEXT:  // %bb.0:
++; CHECK-NEXT:    hint #27
++; CHECK-NEXT:    .seh_pac_sign_lr
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    str w8, [x19]
++; CHECK-NEXT:    mov w8, #9
++; CHECK-NEXT:    str w8, [x20]
++; CHECK-NEXT:    mov w8, #11
++; CHECK-NEXT:    str w8, [x19]
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    hint #31
++; CHECK-NEXT:    .seh_pac_sign_lr
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    ret
++; CHECK-NEXT:    .seh_endfunclet
++; CHECK-NEXT:    .seh_endproc
++
++; UNWIND:      Function: OUTLINED_FUNCTION_0
++; UNWIND:      CR: 1
++; UNWIND-NEXT: FrameSize: 16
++; UNWIND-NEXT: Prologue [
++; UNWIND-NEXT:   str lr, [sp, #-16]!
++; UNWIND-NEXT:   end
++; UNWIND-NEXT: ]
++; UNWIND-NOT:  Function: OUTLINED_FUNCTION_1
++; UNWIND:      Function: OUTLINED_FUNCTION_2
++; UNWIND:      Prologue [
++; UNWIND-NEXT:   0xfc ; pacibsp
++; UNWIND-NEXT:   0xe4 ; end
++; UNWIND-NEXT: ]
++; UNWIND-NOT:  Function: OUTLINED_FUNCTION_3
++
++attributes #0 = { nounwind uwtable }
++attributes #1 = { nounwind uwtable "sign-return-address"="all" "sign-return-address-key"="b_key" }

@@ -1,0 +1,407 @@
+From f36e49031cef3b806862cc7fdabc4dc7ec9562c2 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 24 Nov 2026 12:26:50 -0800
+Subject: [PATCH 3/8] [X86] Implement getInstSizeInBytes for a subset of
+ instructions
+
+The size of an x86 instruction depends on its operands in many ways, and
+the lowering to MC picks between alternative encodings on top of that.
+Rather than duplicating all of it in X86InstrInfo, lower the
+MachineInstr to an MCInst and encode it.
+
+There's no X86AsmPrinter when getInstSizeInBytes gets called. Move the
+part of X86MCInstLower::Lower which doesn't need one into a function of
+its own, and add X86::lowerToStandaloneMCInst for the instructions which
+can be lowered without it. The size of the other instructions isn't
+known yet, and getInstSizeInBytes returns ~0U for them: calls,
+instructions which refer to a symbol, the pseudo instructions which
+X86AsmPrinter expands, and EH labels.
+
+The sizes which are known are exact. Return ExactSize from
+getInstSizeVerifyMode for them, so that builds with assertions verify
+them against what AsmPrinter emits.
+---
+ llvm/lib/Target/X86/X86InstrInfo.cpp      |  36 ++++++
+ llvm/lib/Target/X86/X86InstrInfo.h        |  23 ++++
+ llvm/lib/Target/X86/X86MCInstLower.cpp    |  74 +++++++++--
+ llvm/test/CodeGen/X86/inst-size-verify.ll | 145 ++++++++++++++++++++++
+ 4 files changed, 266 insertions(+), 12 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/inst-size-verify.ll
+
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.cpp b/llvm/lib/Target/X86/X86InstrInfo.cpp
+index a7e95f79cd16..2f694a45beee 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.cpp
++++ b/llvm/lib/Target/X86/X86InstrInfo.cpp
+@@ -19,6 +19,7 @@
+ #include "X86TargetMachine.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/Sequence.h"
++#include "llvm/ADT/SmallString.h"
+ #include "llvm/CodeGen/LiveIntervals.h"
+ #include "llvm/CodeGen/LivePhysRegs.h"
+ #include "llvm/CodeGen/LiveVariables.h"
+@@ -37,8 +38,11 @@
+ #include "llvm/IR/InstrTypes.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/MC/MCAsmInfo.h"
++#include "llvm/MC/MCCodeEmitter.h"
+ #include "llvm/MC/MCExpr.h"
++#include "llvm/MC/MCFixup.h"
+ #include "llvm/MC/MCInst.h"
++#include "llvm/MC/TargetRegistry.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/ErrorHandling.h"
+@@ -10561,6 +10565,38 @@ X86InstrInfo::getSerializableDirectMachineOperandTargetFlags() const {
+   return ArrayRef(TargetFlags);
+ }
+ 
++unsigned X86InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
++  // With asynchronous EH, AsmPrinter may emit a nop after an EH label.
++  if (MI.isEHLabel())
++    return ~0U;
++
++  // Other meta instructions don't produce any machine code.
++  if (MI.isMetaInstruction())
++    return 0;
++
++  // The size of an x86 instruction depends on its operands in many ways, and
++  // the lowering to MC picks between alternative encodings on top of that.
++  // Rather than duplicating all of it, lower the instruction and encode it.
++  MCInst Inst;
++  if (!X86::lowerToStandaloneMCInst(MI, Inst))
++    return ~0U;
++
++  const MachineFunction &MF = *MI.getMF();
++  const TargetMachine &TM = MF.getTarget();
++  std::unique_ptr<MCCodeEmitter> Emitter(TM.getTarget().createMCCodeEmitter(
++      *TM.getMCInstrInfo(), MF.getContext()));
++  SmallString<16> Code;
++  SmallVector<MCFixup, 1> Fixups;
++  Emitter->encodeInstruction(Inst, Code, Fixups, MF.getSubtarget());
++  return Code.size();
++}
++
++TargetInstrInfo::InstSizeVerifyMode
++X86InstrInfo::getInstSizeVerifyMode(const MachineInstr &MI) const {
++  return getInstSizeInBytes(MI) == ~0U ? InstSizeVerifyMode::NoVerify
++                                       : InstSizeVerifyMode::ExactSize;
++}
++
+ /// Constants defining how certain sequences should be outlined.
+ ///
+ /// \p MachineOutlinerDefault implies that the function is called with a call
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.h b/llvm/lib/Target/X86/X86InstrInfo.h
+index 2db0731da3c5..d2de59752469 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.h
++++ b/llvm/lib/Target/X86/X86InstrInfo.h
+@@ -24,6 +24,7 @@
+ #include "X86GenInstrInfo.inc"
+ 
+ namespace llvm {
++class MCInst;
+ class X86Subtarget;
+ 
+ // X86 MachineCombiner patterns
+@@ -117,6 +118,15 @@ int getFirstAddrOperandIdx(const MachineInstr &MI);
+ /// Find any constant pool entry associated with a specific instruction operand.
+ const Constant *getConstantFromPool(const MachineInstr &MI, unsigned OpNo);
+ 
++/// Lower \p MI to the MCInst which X86AsmPrinter emits for it, without the
++/// help of an X86AsmPrinter. Returns false if that isn't possible, because
++/// \p MI refers to a symbol, or because X86AsmPrinter doesn't emit it as
++/// exactly that one instruction.
++///
++/// This is defined in X86MCInstLower.cpp, next to the lowering which it has to
++/// agree with.
++bool lowerToStandaloneMCInst(const MachineInstr &MI, MCInst &OutMI);
++
+ } // namespace X86
+ 
+ /// isGlobalStubReference - Return true if the specified TargetFlag operand is
+@@ -629,6 +639,19 @@ public:
+   ArrayRef<std::pair<unsigned, const char *>>
+   getSerializableDirectMachineOperandTargetFlags() const override;
+ 
++  /// Returns the size of \p MI in bytes, or ~0U if it isn't known.
++  ///
++  /// The size of an x86 instruction depends on its operands, so this encodes
++  /// the instruction to find out. That only works for the instructions which
++  /// X86::lowerToStandaloneMCInst can lower so far. Don't sum up the results
++  /// without checking for ~0U.
++  unsigned getInstSizeInBytes(const MachineInstr &MI) const override;
++
++  /// The sizes which getInstSizeInBytes knows are exact, so have them verified
++  /// against what gets emitted.
++  InstSizeVerifyMode
++  getInstSizeVerifyMode(const MachineInstr &MI) const override;
++
+   std::optional<std::unique_ptr<outliner::OutlinedFunction>>
+   getOutliningCandidateInfo(
+       const MachineModuleInfo &MMI,
+diff --git a/llvm/lib/Target/X86/X86MCInstLower.cpp b/llvm/lib/Target/X86/X86MCInstLower.cpp
+index ad0946b4c331..d4053e32b4c1 100644
+--- a/llvm/lib/Target/X86/X86MCInstLower.cpp
++++ b/llvm/lib/Target/X86/X86MCInstLower.cpp
+@@ -403,14 +403,18 @@ static unsigned convertTailJumpOpcode(unsigned Opcode, bool IsLarge = false) {
+   return Opcode;
+ }
+ 
+-void X86MCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
+-  OutMI.setOpcode(MI->getOpcode());
+-
+-  for (const MachineOperand &MO : MI->operands())
+-    if (auto Op = LowerMachineOperand(MI, MO); Op.isValid())
+-      OutMI.addOperand(Op);
+-
+-  bool In64BitMode = AsmPrinter.getSubtarget().is64Bit();
++/// Turn \p OutMI, which has the opcode and the lowered operands of \p MI, into
++/// the instruction which gets encoded: pick shorter encodings, replace opcodes
++/// which don't have encoding information, and add prefixes.
++///
++/// This doesn't depend on an X86AsmPrinter, so that
++/// X86::lowerToStandaloneMCInst can share it.
++static void finishLowering(const MachineInstr *MI, MCInst &OutMI) {
++  const MachineFunction &MF = *MI->getMF();
++  const TargetMachine &TM = MF.getTarget();
++  const X86Subtarget &Subtarget = MF.getSubtarget<X86Subtarget>();
++
++  bool In64BitMode = Subtarget.is64Bit();
+   if (X86::optimizeInstFromVEX3ToVEX2(OutMI, MI->getDesc()) ||
+       X86::optimizeShiftRotateWithImmediateOne(OutMI) ||
+       X86::optimizeVPCMPWithImmediateOneOrSix(OutMI) ||
+@@ -461,18 +465,17 @@ void X86MCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
+   case X86::EH_RETURN:
+   case X86::EH_RETURN64: {
+     OutMI = MCInst();
+-    OutMI.setOpcode(getRetOpcode(AsmPrinter.getSubtarget()));
++    OutMI.setOpcode(getRetOpcode(Subtarget));
+     break;
+   }
+   case X86::CLEANUPRET: {
+     // Replace CLEANUPRET with the appropriate RET.
+     OutMI = MCInst();
+-    OutMI.setOpcode(getRetOpcode(AsmPrinter.getSubtarget()));
++    OutMI.setOpcode(getRetOpcode(Subtarget));
+     break;
+   }
+   case X86::CATCHRET: {
+     // Replace CATCHRET with the appropriate RET.
+-    const X86Subtarget &Subtarget = AsmPrinter.getSubtarget();
+     unsigned ReturnReg = In64BitMode ? X86::RAX : X86::EAX;
+     OutMI = MCInst();
+     OutMI.setOpcode(getRetOpcode(Subtarget));
+@@ -491,7 +494,7 @@ void X86MCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
+   case X86::TAILJMPd64: {
+     assert(OutMI.getNumOperands() == 1 && "Unexpected number of operands!");
+     bool IsLarge = TM.getCodeModel() == CodeModel::Large;
+-    assert((!IsLarge || AsmPrinter.getSubtarget().hasJMPABS()) &&
++    assert((!IsLarge || Subtarget.hasJMPABS()) &&
+            "Unexpected TAILJMPd64 in large code model without JMPABS");
+     OutMI.setOpcode(convertTailJumpOpcode(OutMI.getOpcode(), IsLarge));
+     break;
+@@ -534,6 +537,53 @@ void X86MCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
+   }
+ }
+ 
++void X86MCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
++  OutMI.setOpcode(MI->getOpcode());
++
++  for (const MachineOperand &MO : MI->operands())
++    if (auto Op = LowerMachineOperand(MI, MO); Op.isValid())
++      OutMI.addOperand(Op);
++
++  finishLowering(MI, OutMI);
++}
++
++bool X86::lowerToStandaloneMCInst(const MachineInstr &MI, MCInst &OutMI) {
++  // X86AsmPrinter may emit more than the call itself: prefixes, NOPs for
++  // Windows EH or for import call optimization, stackmap shadow padding.
++  // FIXME: Support calls. See X86AsmPrinter::emitInstruction.
++  if (MI.isCall())
++    return false;
++
++  OutMI.setOpcode(MI.getOpcode());
++  for (const MachineOperand &MO : MI.operands()) {
++    switch (MO.getType()) {
++    case MachineOperand::MO_Register:
++      // Ignore all implicit register operands.
++      if (!MO.isImplicit())
++        OutMI.addOperand(MCOperand::createReg(MO.getReg()));
++      break;
++    case MachineOperand::MO_Immediate:
++      OutMI.addOperand(MCOperand::createImm(MO.getImm()));
++      break;
++    case MachineOperand::MO_RegisterMask:
++      // Ignore call clobbers.
++      break;
++    default:
++      // Anything else is lowered to a symbol, which takes an X86AsmPrinter.
++      // FIXME: The size of most of these doesn't depend on the symbol.
++      return false;
++    }
++  }
++
++  finishLowering(&MI, OutMI);
++
++  // What's left of the pseudo instructions is expanded by
++  // X86AsmPrinter::emitInstruction, usually into several instructions.
++  // FIXME: Support the ones with a fixed expansion.
++  const MCInstrInfo &MCII = *MI.getMF()->getSubtarget().getInstrInfo();
++  return !X86II::isPseudo(MCII.get(OutMI.getOpcode()).TSFlags);
++}
++
+ void X86AsmPrinter::LowerTlsAddr(X86MCInstLower &MCInstLowering,
+                                  const MachineInstr &MI) {
+   NoAutoPaddingScope NoPadScope(*OutStreamer);
+diff --git a/llvm/test/CodeGen/X86/inst-size-verify.ll b/llvm/test/CodeGen/X86/inst-size-verify.ll
+new file mode 100644
+index 000000000000..d5259a61ab3d
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/inst-size-verify.ll
+@@ -0,0 +1,145 @@
++; REQUIRES: asserts
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -filetype=obj -o /dev/null %s
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -mattr=+avx2,+bmi2,+popcnt -filetype=obj -o /dev/null %s
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -mattr=+avx512vl,+avx512bw -filetype=obj -o /dev/null %s
++; RUN: llc -mtriple=x86_64-windows-msvc -filetype=obj -o /dev/null %s
++; RUN: llc -mtriple=i686-unknown-linux-gnu -mattr=+sse2 -filetype=obj -o /dev/null %s
++
++; When writing an object file, a compiler built with assertions compares the
++; size which X86InstrInfo::getInstSizeInBytes reports for an instruction with
++; the number of bytes which are emitted for it. Run a mix of instruction forms
++; through that check: legacy, VEX and EVEX encodings, different operand sizes,
++; immediate sizes and addressing modes.
++
++@g = global i32 0
++
++define i64 @immediates(i64 %x, i32 %y, i16 %z, i8 %w) {
++  %a = add i64 %x, 1
++  %b = add i64 %a, 127
++  %c = add i64 %b, 128
++  %d = xor i64 %c, 4294967295
++  %e = or i64 %d, 81985529216486895
++  %f = add i32 %y, 100000
++  %g = and i32 %f, 255
++  %h = sub i16 %z, 1000
++  %i = xor i8 %w, 7
++  %j = zext i32 %g to i64
++  %k = zext i16 %h to i64
++  %l = sext i8 %i to i64
++  %m = add i64 %e, %j
++  %n = add i64 %m, %k
++  %o = add i64 %n, %l
++  ret i64 %o
++}
++
++define i64 @registers(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f, i64 %g, i64 %h) {
++  %1 = mul i64 %a, %b
++  %2 = sub i64 %c, %d
++  %3 = shl i64 %e, 1
++  %4 = lshr i64 %f, 7
++  %5 = ashr i64 %g, %h
++  %6 = udiv i64 %1, %2
++  %7 = add i64 %3, %4
++  %8 = xor i64 %5, %6
++  %9 = add i64 %7, %8
++  %10 = call i64 @llvm.bswap.i64(i64 %9)
++  %11 = call i64 @llvm.ctpop.i64(i64 %10)
++  %12 = icmp ugt i64 %11, 3
++  %13 = select i1 %12, i64 %a, i64 %b
++  ret i64 %13
++}
++
++define i32 @memory(ptr %p, ptr %q, i64 %i) {
++  %1 = load i32, ptr %p
++  %p8 = getelementptr inbounds i8, ptr %p, i64 8
++  %2 = load i32, ptr %p8
++  %p4096 = getelementptr inbounds i8, ptr %p, i64 4096
++  %3 = load i32, ptr %p4096
++  %pi = getelementptr inbounds i32, ptr %q, i64 %i
++  %4 = load i32, ptr %pi
++  %pi8 = getelementptr inbounds i8, ptr %pi, i64 -20
++  %5 = load i16, ptr %pi8
++  %6 = sext i16 %5 to i32
++  %7 = load i8, ptr %q
++  %8 = zext i8 %7 to i32
++  store volatile i32 1, ptr %p
++  store volatile i32 305419896, ptr %p4096
++  store volatile i16 258, ptr %pi8
++  store volatile i8 3, ptr %q
++  store volatile i64 -1, ptr %pi
++  %9 = add i32 %1, %2
++  %10 = add i32 %3, %4
++  %11 = add i32 %6, %8
++  %12 = add i32 %9, %10
++  %13 = add i32 %12, %11
++  ret i32 %13
++}
++
++define i32 @atomics(ptr %p, i32 %v) {
++  %1 = atomicrmw add ptr %p, i32 %v seq_cst
++  %2 = atomicrmw xchg ptr %p, i32 %1 seq_cst
++  %3 = cmpxchg ptr %p, i32 %2, i32 %v seq_cst seq_cst
++  %4 = extractvalue { i32, i1 } %3, 0
++  %5 = atomicrmw or ptr %p, i32 16 seq_cst
++  %6 = add i32 %4, %5
++  ret i32 %6
++}
++
++define double @scalar_fp(double %x, double %y, float %z, i32 %i) {
++  %1 = fadd double %x, %y
++  %2 = fmul double %1, %x
++  %3 = fpext float %z to double
++  %4 = fdiv double %2, %3
++  %5 = sitofp i32 %i to double
++  %6 = fsub double %4, %5
++  %7 = call double @llvm.sqrt.f64(double %6)
++  %8 = fcmp olt double %7, %x
++  %9 = select i1 %8, double %7, double %y
++  ret double %9
++}
++
++define <8 x i32> @vectors(<8 x i32> %a, <8 x i32> %b, ptr %p, <8 x i1> %m) {
++  %1 = add <8 x i32> %a, %b
++  %2 = load <8 x i32>, ptr %p, align 4
++  %3 = mul <8 x i32> %1, %2
++  %4 = shufflevector <8 x i32> %3, <8 x i32> %a, <8 x i32> <i32 0, i32 9, i32 2, i32 11, i32 4, i32 13, i32 6, i32 15>
++  %5 = select <8 x i1> %m, <8 x i32> %4, <8 x i32> %b
++  %6 = lshr <8 x i32> %5, <i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3>
++  store <8 x i32> %6, ptr %p, align 4
++  ret <8 x i32> %6
++}
++
++define <4 x float> @vector_fp(<4 x float> %a, <4 x float> %b, ptr %p) {
++  %1 = fadd <4 x float> %a, %b
++  %2 = load <4 x float>, ptr %p, align 16
++  %3 = fmul <4 x float> %1, %2
++  %4 = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %3, <4 x float> %a)
++  %5 = shufflevector <4 x float> %4, <4 x float> %b, <4 x i32> <i32 0, i32 5, i32 2, i32 7>
++  ret <4 x float> %5
++}
++
++define i32 @control(i32 %x, ptr %p) {
++entry:
++  %c = icmp slt i32 %x, 10
++  br i1 %c, label %then, label %else
++
++then:
++  %a = load i32, ptr @g
++  %b = add i32 %a, %x
++  store i32 %b, ptr @g
++  br label %exit
++
++else:
++  call void @callee(i32 %x)
++  br label %exit
++
++exit:
++  %r = phi i32 [ %b, %then ], [ 0, %else ]
++  ret i32 %r
++}
++
++declare void @callee(i32)
++declare i64 @llvm.bswap.i64(i64)
++declare i64 @llvm.ctpop.i64(i64)
++declare double @llvm.sqrt.f64(double)
++declare <4 x float> @llvm.maxnum.v4f32(<4 x float>, <4 x float>)
