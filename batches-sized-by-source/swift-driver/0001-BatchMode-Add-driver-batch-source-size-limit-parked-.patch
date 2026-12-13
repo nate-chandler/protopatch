@@ -1,0 +1,273 @@
+From f69fd1f8d1fca2a41b9142259edacb27da7616d7 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 11:58:47 -0800
+Subject: [PATCH] [BatchMode] Add -driver-batch-source-size-limit (parked
+ prototype)
+
+Enable a batch-mode module to be compiled in as many swift-frontend
+processes as its source calls for, with the source spread evenly over
+them, by adding the hidden option
+-driver-batch-source-size-limit <bytes>.
+
+Every swift-frontend process (a "batch") repeats fixed work, for example
+loading everything the module imports.  So a batch of little source is
+mostly that work, and a module is done when its heaviest batch is.
+
+Previously,
+1. a module was cut into max(-j, ceil(files / 25)) batches, so that a
+   module of four small files was compiled in four processes wherever
+   -j was four or more.
+2. the batches held equal numbers of files in the order given, so that a
+   module whose large files were named together waited for one heavy
+   batch.
+
+Here, given the option,
+1. the number of batches is ceil(source / limit), where a file counts as
+   its size and 4,096 bytes of its own, but no fewer than
+   ceil(files / 25) and no more than before.
+2. the files are assigned to the batches by size: the largest first,
+   each to the batch with the least source so far.  A batch gets at most
+   25 files, or an equal share of the files if that is more.
+
+Of note:
+- a prototype, and parked: the limit's value is not settled, only
+  CompileJobTests was run, and the option was tried on a made-up module
+  only.
+- without the option nothing changes.  With -driver-batch-seed, or when
+  no input's size can be read, the batches are formed by count as
+  before.
+- the number is computed over the files that a pass compiles, so an
+  incremental build gets the batches that fit what it recompiles.  A
+  given -driver-batch-count stands, and its batches are formed by size.
+- Options.swift is edited by hand here.  It is generated from swift's
+  Options.td, which needs the same entry.
+---
+ Sources/SwiftDriver/Driver/CompilerMode.swift |  1 +
+ Sources/SwiftDriver/Driver/Driver.swift       |  4 +-
+ Sources/SwiftDriver/Jobs/Planning.swift       | 78 +++++++++++++++++--
+ Sources/SwiftOptions/Options.swift            |  2 +
+ Tests/SwiftDriverTests/CompileJobTests.swift  | 48 ++++++++++++
+ 5 files changed, 127 insertions(+), 6 deletions(-)
+
+diff --git a/Sources/SwiftDriver/Driver/CompilerMode.swift b/Sources/SwiftDriver/Driver/CompilerMode.swift
+index 10a95915..74742a5c 100644
+--- a/Sources/SwiftDriver/Driver/CompilerMode.swift
++++ b/Sources/SwiftDriver/Driver/CompilerMode.swift
+@@ -45,6 +45,7 @@
+   let seed: Int?
+   let count: Int?
+   let sizeLimit: Int?
++  let sourceSizeLimit: Int?
+ }
+ 
+ extension CompilerMode {
+diff --git a/Sources/SwiftDriver/Driver/Driver.swift b/Sources/SwiftDriver/Driver/Driver.swift
+index fd7c01a3..8fd67557 100644
+--- a/Sources/SwiftDriver/Driver/Driver.swift
++++ b/Sources/SwiftDriver/Driver/Driver.swift
+@@ -2477,7 +2477,9 @@ extension Driver {
+       let batchSeed = parseIntOption(&parsedOptions, option: .driverBatchSeed, diagnosticsEngine: diagnosticsEngine)
+       let batchCount = parseIntOption(&parsedOptions, option: .driverBatchCount, diagnosticsEngine: diagnosticsEngine)
+       let batchSizeLimit = parseIntOption(&parsedOptions, option: .driverBatchSizeLimit, diagnosticsEngine: diagnosticsEngine)
+-      return .batchCompile(BatchModeInfo(seed: batchSeed, count: batchCount, sizeLimit: batchSizeLimit))
++      let batchSourceSizeLimit = parseIntOption(&parsedOptions, option: .driverBatchSourceSizeLimit, diagnosticsEngine: diagnosticsEngine)
++      return .batchCompile(BatchModeInfo(seed: batchSeed, count: batchCount, sizeLimit: batchSizeLimit,
++                                         sourceSizeLimit: batchSourceSizeLimit))
+     }
+ 
+     return .standardCompile
+diff --git a/Sources/SwiftDriver/Jobs/Planning.swift b/Sources/SwiftDriver/Jobs/Planning.swift
+index 885ab8e2..3c7d62ec 100644
+--- a/Sources/SwiftDriver/Jobs/Planning.swift
++++ b/Sources/SwiftDriver/Jobs/Planning.swift
+@@ -861,7 +861,8 @@ extension Driver {
+   /// Determine the number of partitions we'll use for batch mode.
+   private func numberOfBatchPartitions(
+     _ info: BatchModeInfo?,
+-    numInputFiles: Int
++    numInputFiles: Int,
++    sourceSize: Int? = nil
+   ) -> Int {
+     guard numInputFiles > 0 else {
+       return 0
+@@ -980,11 +981,67 @@ extension Driver {
+         return (num + div - 1) / div
+     }
+ 
+-    let defaultSizeLimit = 25
+-    let sizeLimit = info.sizeLimit ?? defaultSizeLimit
++    let sizeLimit = info.sizeLimit ?? Self.defaultBatchSizeLimit
+ 
+     let numTasks = numParallelJobs ?? 1
+-    return max(numTasks, divideRoundingUp(numInputFiles, sizeLimit))
++    let numPartitions = max(numTasks, divideRoundingUp(numInputFiles, sizeLimit))
++
++    // A partition per core gives four small files a frontend each, and
++    // each first loads the modules they import: most of what it does.
++    // Given an upper limit on a partition's source, form only as many
++    // partitions as that and the limit on its files call for.
++    guard let sourceSizeLimit = info.sourceSizeLimit, sourceSizeLimit > 0,
++          let sourceSize = sourceSize else {
++      return numPartitions
++    }
++    return min(numPartitions, max(divideRoundingUp(sourceSize, sourceSizeLimit),
++                                  divideRoundingUp(numInputFiles, sizeLimit)))
++  }
++
++  /// The upper limit on a dynamic partition's number of files.
++  private static let defaultBatchSizeLimit = 25
++
++  /// What a file adds to its partition's work whatever its size, as bytes
++  /// of source: about a hundred lines.
++  private static let sourceSizePerFile = 4096
++
++  /// The source sizes of the inputs if partitions are to be formed by them
++  /// (`-driver-batch-source-size-limit`), each with a file's own share.
++  private func sourceSizesForBatching(_ inputs: [TypedVirtualPath]) -> [Int]? {
++    guard let info = compilerMode.batchModeInfo, info.sourceSizeLimit != nil, info.seed == nil else {
++      return nil
++    }
++    let sizes = inputs.map { (try? fileSystem.getFileInfo($0.file)).map { Int($0.size) } }
++    guard sizes.contains(where: { $0 != nil }) else {
++      return nil
++    }
++    return sizes.map { ($0 ?? 0) + Self.sourceSizePerFile }
++  }
++
++  /// Assign each input, given its source size, to one of `numPartitions`
++  /// partitions of at most `maxCount` inputs each so that the partitions
++  /// hold about the same amount of source: the largest inputs first, each
++  /// to the partition with the least source so far.
++  private static func partitionIndices(
++    sourceSizes: [Int],
++    numPartitions: Int,
++    maxCount: Int
++  ) -> [Int] {
++    var partitionSizes = Array(repeating: 0, count: numPartitions)
++    var partitionCounts = Array(repeating: 0, count: numPartitions)
++    var partitionIndices = Array(repeating: 0, count: sourceSizes.count)
++    let largestFirst = sourceSizes.indices.sorted {
++      sourceSizes[$0] != sourceSizes[$1] ? sourceSizes[$0] > sourceSizes[$1] : $0 < $1
++    }
++    for fileIndex in largestFirst {
++      let partitionIdx = (0..<numPartitions)
++        .filter { partitionCounts[$0] < maxCount }
++        .min { partitionSizes[$0] < partitionSizes[$1] }!
++      partitionIndices[fileIndex] = partitionIdx
++      partitionSizes[partitionIdx] += sourceSizes[fileIndex]
++      partitionCounts[partitionIdx] += 1
++    }
++    return partitionIndices
+   }
+ 
+   /// Describes the partitions used when batching.
+@@ -1001,9 +1058,11 @@ extension Driver {
+     inputs: [TypedVirtualPath],
+     showJobLifecycle: Bool
+   ) -> BatchPartitions {
++    let sourceSizes = sourceSizesForBatching(inputs)
+     let numScheduledPartitions = numberOfBatchPartitions(
+       compilerMode.batchModeInfo,
+-      numInputFiles: inputs.count)
++      numInputFiles: inputs.count,
++      sourceSize: sourceSizes?.reduce(0, +))
+ 
+     if showJobLifecycle && inputs.count > 0 {
+       diagnosticEngine
+@@ -1045,6 +1104,15 @@ extension Driver {
+       fatalError("should be at most 1 partition if not in batch mode")
+     }
+ 
++    // Partitions of equal counts are of unequal work when the files are of
++    // unequal size, and the build waits for the largest.
++    if let sourceSizes = sourceSizes {
++      partitionIndices = Self.partitionIndices(
++        sourceSizes: sourceSizes,
++        numPartitions: numScheduledPartitions,
++        maxCount: max(info.sizeLimit ?? Self.defaultBatchSizeLimit, targetSize + (remainder > 0 ? 1 : 0)))
++    }
++
+     if let seed = info.seed {
+       var generator = PredictableRandomNumberGenerator(seed: UInt64(seed))
+       partitionIndices.shuffle(using: &generator)
+diff --git a/Sources/SwiftOptions/Options.swift b/Sources/SwiftOptions/Options.swift
+index d74eb786..f085caf4 100644
+--- a/Sources/SwiftOptions/Options.swift
++++ b/Sources/SwiftOptions/Options.swift
+@@ -316,6 +316,7 @@ extension Option {
+   public static let driverBatchCount: Option = Option("-driver-batch-count", .separate, attributes: [.helpHidden, .doesNotAffectIncrementalBuild], helpText: "Use the given number of batch-mode partitions, rather than partitioning dynamically", group: .internalDebug)
+   public static let driverBatchSeed: Option = Option("-driver-batch-seed", .separate, attributes: [.helpHidden, .doesNotAffectIncrementalBuild], helpText: "Use the given seed value to randomize batch-mode partitions", group: .internalDebug)
+   public static let driverBatchSizeLimit: Option = Option("-driver-batch-size-limit", .separate, attributes: [.helpHidden, .doesNotAffectIncrementalBuild], helpText: "Use the given number as the upper limit on dynamic batch-mode partition size", group: .internalDebug)
++  public static let driverBatchSourceSizeLimit: Option = Option("-driver-batch-source-size-limit", .separate, attributes: [.helpHidden, .doesNotAffectIncrementalBuild], helpText: "Use the given number of bytes as the upper limit on the source of a dynamic batch-mode partition, and partition by source size", group: .internalDebug)
+   public static let driverEmitFineGrainedDependencyDotFileAfterEveryImport: Option = Option("-driver-emit-fine-grained-dependency-dot-file-after-every-import", .flag, attributes: [.helpHidden, .doesNotAffectIncrementalBuild], helpText: "Emit dot files every time driver imports an fine-grained swiftdeps file.", group: .internalDebug)
+   public static let driverFilelistThresholdEQ: Option = Option("-driver-filelist-threshold=", .joined, alias: Option.driverFilelistThreshold)
+   public static let driverFilelistThreshold: Option = Option("-driver-filelist-threshold", .separate, attributes: [.helpHidden, .doesNotAffectIncrementalBuild], metaVar: "<n>", helpText: "Pass input or output file names as filelists if there are more than <n>", group: .internalDebug)
+@@ -1394,6 +1395,7 @@ extension Option {
+       Option.driverBatchCount,
+       Option.driverBatchSeed,
+       Option.driverBatchSizeLimit,
++      Option.driverBatchSourceSizeLimit,
+       Option.driverEmitFineGrainedDependencyDotFileAfterEveryImport,
+       Option.driverFilelistThresholdEQ,
+       Option.driverFilelistThreshold,
+diff --git a/Tests/SwiftDriverTests/CompileJobTests.swift b/Tests/SwiftDriverTests/CompileJobTests.swift
+index ea682b59..e2e9215a 100644
+--- a/Tests/SwiftDriverTests/CompileJobTests.swift
++++ b/Tests/SwiftDriverTests/CompileJobTests.swift
+@@ -217,6 +217,54 @@ import Testing
+     }
+   }
+ 
++  @Test func batchModeSourceSizeLimit() async throws {
++    try await withTemporaryDirectory { dir in
++      func source(_ name: String, bytes: Int) throws -> String {
++        let path = dir.appending(component: name)
++        try localFileSystem.writeFileContents(path, bytes: ByteString(Array(repeating: UInt8(ascii: "\n"), count: bytes)))
++        return path.pathString
++      }
++      func batches(_ args: [String]) async throws -> [[String]] {
++        var driver = try TestDriver(args: ["swiftc", "-module-name", "Test", "-enable-batch-mode", "-c"] + args)
++        let plannedJobs = try await driver.planBuild().removingAutolinkExtractJobs()
++        return plannedJobs.filter { $0.kind == .compile }.map { $0.primaryInputs.map { $0.file.basename } }
++      }
++      let small = try (1...4).map { try source("small\($0).swift", bytes: 1_000) }
++      let large = try source("large.swift", bytes: 100_000)
++
++      // A partition per core, as ever.
++      #expect(try await batches(small + ["-j", "4"]).count == 4)
++
++      // Four small files are not worth a frontend each.
++      #expect(try await batches(small + ["-j", "4", "-driver-batch-source-size-limit", "50000"])
++                == [["small1.swift", "small2.swift", "small3.swift", "small4.swift"]])
++
++      // 124,480 bytes with a file's own share each: two partitions of at
++      // most 100,000 where they can be, and the large file has one to itself.
++      #expect(try await batches([small[0], small[1], large, small[2], small[3], "-j", "4",
++                                 "-driver-batch-source-size-limit", "100000"])
++                == [["small1.swift", "small2.swift", "small3.swift", "small4.swift"], ["large.swift"]])
++
++      // No more partitions than there are cores.
++      let larges = try (1...6).map { try source("large\($0).swift", bytes: 100_000) }
++      #expect(try await batches(larges + ["-j", "2", "-driver-batch-source-size-limit", "50000"]).count == 2)
++
++      // A given count stands, and its partitions are formed by size.
++      #expect(try await batches([large] + small + ["-driver-batch-count", "2", "-driver-batch-source-size-limit", "50000"])
++                == [["large.swift"], ["small1.swift", "small2.swift", "small3.swift", "small4.swift"]])
++
++      // The upper limit on a partition's files stands: 60 files of little
++      // source are three partitions of 20, not one.
++      let many = try (1...60).map { try source("tiny\($0).swift", bytes: 10) }
++      let limited = try await batches(many + ["-j", "2", "-driver-batch-source-size-limit", "10000000"])
++      #expect(limited.map(\.count) == [20, 20, 20])
++
++      // Inputs which cannot be read are partitioned by count.
++      #expect(try await batches(["a.swift", "b.swift", "c.swift", "-j", "3",
++                                 "-driver-batch-source-size-limit", "50000"]).count == 3)
++    }
++  }
++
+   @Test func batchModeCompiles() async throws {
+     do {
+       var driver1 = try TestDriver(args: [
+
+base-commit: 053868d430deb3862c403a430c745bf5a0dd3f0c
