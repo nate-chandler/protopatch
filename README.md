@@ -43,7 +43,9 @@ for the latest, to a tag for one exact version.
   say so in the README.
 - Export and readme refuse text with a forbidden term (see `bin/protopatch`
   for the list's format and place). The list belongs to whoever runs the
-  tool and is not in this repository.
+  tool and is not in this repository. Read every match; let through only a
+  line which is not what its pattern means to catch, with
+  `--allow-line <text of that line>`.
 - Write the prototype's README in a file outside the clone and publish it
   with
 

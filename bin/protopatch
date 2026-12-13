@@ -3,11 +3,11 @@
 can be shared without being one click from a pull request.
 
   protopatch export PROTOTYPE CHECKOUT BRANCH --base COMMIT [--repo NAME]
-                    [--upstream URL] [--allow PATTERN]...
+                    [--upstream URL] [--allow-line TEXT]...
       Write BRANCH's commits since COMMIT, as `git format-patch` makes them,
       to PROTOTYPE/NAME/ (NAME: the upstream repository's name), replacing
       what was there, with a BASE file. Commit, tag PROTOTYPE/NAME/vN, push.
-  protopatch readme PROTOTYPE FILE [-m MESSAGE] [--allow PATTERN]...
+  protopatch readme PROTOTYPE FILE [-m MESSAGE] [--allow-line TEXT]...
       Make FILE PROTOTYPE's README.md. Commit, push.
   protopatch apply PROTOTYPE CHECKOUT [--repo NAME] [--branch BRANCH]
                    [--onto REV]
@@ -26,9 +26,12 @@ it can be shared: change it only through them.
 Before publishing, export and readme look for forbidden terms: one Python
 regular expression a line in PROTOPATCH_FORBIDDEN (default
 ~/.config/protopatch/forbidden; `#` starts a comment), matched without regard
-to case against a README, a BASE file, and each patch's commit message and
-added lines. A match refuses, unless that line's pattern is given with
---allow. The list is kept outside this repository so that it names nothing.
+to case (unless a pattern says otherwise, as `(?-i:...)` does) against a
+README, a BASE file, and each patch's commit message and added lines. A match
+refuses. A line which has been read and is not what its pattern means to
+catch is let through with --allow-line and text that line contains; every
+other line is still checked. The list is kept outside this repository so that
+it names nothing.
 
 PROTOPATCH_DIR names this repository's clone (default: the one holding this
 script). Exit status: 0 done; 1 refused; 2 bad arguments; 3 a command failed.
@@ -153,19 +156,28 @@ def published_lines(patch: str) -> list[str]:
     return lines
 
 
-def check_forbidden(texts: list[tuple[str, list[str]]], allowed: list[str]) -> None:
-    """Refuse if any of TEXTS, (where, lines), has a forbidden term."""
-    terms = [(source, term) for source, term in forbidden_terms() if source not in allowed]
-    found = []
+def check_forbidden(texts: list[tuple[str, list[str]]], allowed_lines: list[str]) -> None:
+    """Refuse if any of TEXTS, (where, lines), has a forbidden term, apart
+    from the lines which contain one of ALLOWED_LINES."""
+    terms = forbidden_terms()
+    found, used = [], set()
     for where, lines in texts:
         for line in lines:
-            for source, term in terms:
-                if term.search(line):
-                    found.append(f"  {where}: {line.strip()[:100]}  ({source})")
+            hits = [source for source, term in terms if term.search(line)]
+            if not hits:
+                continue
+            allowances = [text for text in allowed_lines if text in line]
+            if allowances:
+                used.update(allowances)
+                continue
+            found.append(f"  {where}: {line.strip()[:100]}  ({', '.join(hits)})")
+    for text in allowed_lines:
+        if text not in used:
+            print(f"protopatch: --allow-line {text!r} let nothing through", file=sys.stderr)
     if found:
         more = f"\n  and {len(found) - 10} more" if len(found) > 10 else ""
-        raise Refused("forbidden terms; take them out, or pass --allow <pattern> for a "
-                      "match which is not what the pattern means to catch:\n"
+        raise Refused("forbidden terms; take them out, or for a line which is not what its "
+                      "pattern means to catch pass --allow-line <text of that line>:\n"
                       + "\n".join(found[:10]) + more)
 
 
@@ -226,7 +238,7 @@ def cmd_export(args) -> None:
                 f"--base={base}", "-o", scratch, f"{base}..{head}")
             check_forbidden([(patch.name, published_lines(patch.read_text(errors="replace")))
                              for patch in sorted(Path(scratch).iterdir())]
-                            + [("BASE", [upstream, args.branch])], args.allow)
+                            + [("BASE", [upstream, args.branch])], args.allow_line)
             if folder.exists():
                 shutil.rmtree(folder)
             folder.mkdir(parents=True)
@@ -253,7 +265,7 @@ def cmd_export(args) -> None:
 def cmd_readme(args) -> None:
     directory = home()
     text = Path(args.file).read_text()
-    check_forbidden([(f"{args.prototype}/README.md", text.splitlines())], args.allow)
+    check_forbidden([(f"{args.prototype}/README.md", text.splitlines())], args.allow_line)
     with locked(directory):
         pull(directory)
         root = directory / args.prototype
@@ -319,14 +331,14 @@ def main(argv: list[str]) -> int:
     export.add_argument("--base", required=True)
     export.add_argument("--repo", help="the series' folder name (default: upstream's name)")
     export.add_argument("--upstream", help="the public upstream's URL (default: origin's)")
-    export.add_argument("--allow", action="append", default=[], metavar="PATTERN",
-                        help="a forbidden-terms pattern to let through")
+    export.add_argument("--allow-line", action="append", default=[], metavar="TEXT",
+                        help="let through a line with a forbidden term which contains TEXT")
     readme = commands.add_parser("readme", help="replace a prototype's README")
     readme.add_argument("prototype")
     readme.add_argument("file")
     readme.add_argument("-m", "--message")
-    readme.add_argument("--allow", action="append", default=[], metavar="PATTERN",
-                        help="a forbidden-terms pattern to let through")
+    readme.add_argument("--allow-line", action="append", default=[], metavar="TEXT",
+                        help="let through a line with a forbidden term which contains TEXT")
     apply = commands.add_parser("apply", help="rebuild a branch from a series")
     apply.add_argument("prototype")
     apply.add_argument("checkout")

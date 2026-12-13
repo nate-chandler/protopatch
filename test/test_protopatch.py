@@ -29,7 +29,8 @@ class ProtopatchTest(unittest.TestCase):
         os.environ.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                           GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         forbidden = self.root / "forbidden"
-        forbidden.write_text("# names this repository mustn't publish\n\\bacme\\b\n")
+        forbidden.write_text("# names this repository mustn't publish\n\\bacme\\b\n"
+                             "(?-i:\\b[Ww]idget\\b)\n")
         os.environ["PROTOPATCH_FORBIDDEN"] = str(forbidden)
         self.upstream = self.root / "swift"
         self.upstream.mkdir()
@@ -178,7 +179,23 @@ class ProtopatchTest(unittest.TestCase):
         result = self.export()
         self.assertEqual(result.returncode, 1)
         self.assertIn("+for acme", result.stderr)
-        self.assertEqual(self.export("--allow", "\\bacme\\b").returncode, 0)
+        self.assertEqual(self.export("--allow-line", "for acme").returncode, 0)
+
+    def test_an_allowed_line_lets_only_that_line_through(self):
+        commit(self.upstream, "c.txt", "for acme\nalso acme\n", "third step")
+        result = self.export("--allow-line", "for acme", "--allow-line", "nowhere")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("+also acme", result.stderr)
+        self.assertNotIn("+for acme", result.stderr)
+        self.assertIn("'nowhere' let nothing through", result.stderr)
+
+    def test_a_case_sensitive_pattern_lets_other_cases_through(self):
+        commit(self.upstream, "c.txt", "a WIDGET counter\n", "third step")
+        self.assertEqual(self.export().returncode, 0)
+        commit(self.upstream, "c.txt", "the Widget app\n", "fourth step")
+        result = self.export()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("+the Widget app", result.stderr)
 
     def test_a_removed_line_or_a_longer_word_is_not_a_match(self):
         commit(self.upstream, "a.txt", "acme\n", "third step")
