@@ -1,0 +1,33 @@
+From dcaf720c676501cab850480df9768ff1c62920b2 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 09:43:08 -0800
+Subject: [PATCH 25/31] [Tests] Preserve following module blocks when editing
+ fingerprints
+
+The imported-declaration fixture edits a dependency block in place. Its length and the parent length cover the edit even with another block following it. Check the word-aligned payload boundary and leave the following blocks intact.
+---
+ TestInputs/Incremental/ImportedDeclarations/check.py | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index f9f50c9d..f3a81142 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -144,14 +144,13 @@ def find_subblock(data, pos, end, width, wanted):
+ 
+ def edit_fingerprint(module, name, *, omit):
+     # Keep the actual AST, identifiers, node order and dependency arcs.
+-    # Fingerprint records are optional. Removing them realigns later blobs
+-    # and shortens the final dependency subblock and its parent module.
++    # Removing optional fingerprints shortens the dependency block and its
++    # parent. Sibling blocks after it move by a whole number of words.
+     data = bytearray(module.read_bytes())
+     outer_size, outer, outer_end, outer_width = find_subblock(data, 32, len(data) * 8, 2, 8)
+     size, begin, end, width = find_subblock(data, outer, outer_end, outer_width, 196)
+     _, pos = metadata(data)
+-    assert width == 8 and begin < pos < end and bits(data, end, outer_width) == 0
+-    assert (end + outer_width + 31) // 32 * 32 == outer_end
++    assert width == 8 and begin < pos < end and pos % 32 == 0
+     first = pos
+     output = []
+     identifiers = [b""]

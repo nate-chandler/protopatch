@@ -1,0 +1,115 @@
+From b2ba5394084d99d488359b89d375438aff071ffe Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 18:40:50 -0800
+Subject: [PATCH 16/31] [Incremental] Report dependency paths that reach Swift
+ sources
+
+Keep predecessors for imported binary declarations so a recompiled input still receives its full shortest path. Format node descriptions when they first appear on a reported path. Intermediate binary nodes have no compile job in this invocation.
+---
+ .../ModuleDependencyGraphParts/Tracer.swift   | 34 +++++++++++------
+ .../IncrementalImportedDeclarationTests.swift | 37 +++++++++++++++++++
+ 2 files changed, 59 insertions(+), 12 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift
+index 76a9c5bb..a3aab776 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift
+@@ -27,7 +27,7 @@ extension ModuleDependencyGraph {
+     private struct TraceStep {
+       let predecessor: Int?
+       let root: Int
+-      let description: String
++      var description: String? = nil
+     }
+     private var steps: [TraceStep] = []
+   }
+@@ -78,20 +78,30 @@ extension ModuleDependencyGraph.Tracer {
+     guard let reporter = graph.info.reporter else { return }
+     let index = steps.count
+     let root = predecessor.map { steps[$0].root } ?? index
+-    var label = node.key.description(in: graph)
+-    if case let .known(source) = node.definitionLocation, source.typedFile.type == .swift {
+-      label += " in " + source.file.basename
+-    }
+-    steps.append(TraceStep(predecessor: predecessor, root: root, description: label))
+-    guard case .known = node.definitionLocation,
++    steps.append(TraceStep(predecessor: predecessor, root: root))
++    // Binary declarations can lead to an input in this compilation. Include
++    // them on that input's path, once the walk has actually reached it.
++    guard case let .known(source) = node.definitionLocation,
++          source.typedFile.type == .swift,
+           node.definitionLocation != tracedUses.contents[root].definitionLocation else { return }
+ 
+-    var path = [label]
+-    var previous = predecessor
+-    while let parent = previous {
+-      path.append(steps[parent].description)
+-      previous = steps[parent].predecessor
++    var path: [String] = []
++    var next: Int? = index
++    while let step = next {
++      path.append(description(of: step))
++      next = steps[step].predecessor
+     }
+     reporter.report("Traced: " + path.reversed().joined(separator: " -> "))
+   }
++
++  private mutating func description(of index: Int) -> String {
++    if let cached = steps[index].description { return cached }
++    let node = tracedUses.contents[index]
++    var label = node.key.description(in: graph)
++    if case let .known(source) = node.definitionLocation, source.typedFile.type == .swift {
++      label += " in " + source.file.basename
++    }
++    steps[index].description = label
++    return label
++  }
+ }
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index f097dad7..6f301fe5 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -145,6 +145,43 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     }
+   }
+ 
++  func testIncrementalRemarksExplainRecompiledSourcesThroughBinaries() throws {
++    let diagnostics = DiagnosticsEngine()
++    let outputs = OutputFileMap.mock(maxIndex: 0)
++    let record = BuildRecordInfo.mock(diagnosticEngine: diagnostics, outputFileMap: outputs,
++                                      compilerVersion: "test")
++    let reporter = IncrementalCompilationState.Reporter(diagnosticEngine: diagnostics, outputFileMap: outputs)
++    let info = IncrementalCompilationState.IncrementalDependencyAndInputSetup(
++      [.showIncremental], outputs, record, reporter, [], localFileSystem, diagnostics)
++    let graph = ModuleDependencyGraph.createForBuildingFromSwiftDeps(record.buildRecord([], []), info)
++    try graph.blockingConcurrentAccessOrMutation {
++      let table = graph.internedStringTable
++      func node(_ name: String, in path: String, type: FileType) throws -> ModuleDependencyGraph.Node {
++        let source = DependencySource(
++          typedFile: TypedVirtualPath(file: try VirtualPath.intern(path: path), type: type),
++          internedFileName: path.intern(in: table))
++        let key = DependencyKey(aspect: .interface, designator: .topLevel(name: name.intern(in: table)))
++        let node = ModuleDependencyGraph.Node(key: key, fingerprint: nil, definitionLocation: .known(source))
++        graph.nodeFinder.insert(node)
++        return node
++      }
++      let flag = try node("flag", in: "/Flags.swiftmodule", type: .swiftModule)
++      let relay = try node("relay", in: "/Feature.swiftmodule", type: .swiftModule)
++      let input = try node("useFeature", in: "/0.swift", type: .swift)
++      _ = graph.nodeFinder.record(def: flag.key, use: relay)
++      _ = graph.nodeFinder.record(def: relay.key, use: input)
++
++      let files = graph.collectInputsUsingInvalidated(nodes: .init([flag]))
++      XCTAssertEqual(Set(files.map { $0.typedFile.file.basename }), ["0.swift"])
++      let paths = diagnostics.diagnostics.map { $0.message.text }.filter { $0.contains("Traced:") }
++      XCTAssertEqual(paths.count, 1, paths.joined(separator: "\n"))
++      let source = try XCTUnwrap(paths.first { $0.hasSuffix(" in 0.swift") })
++      let steps = source.components(separatedBy: " -> ")
++      XCTAssertEqual(steps.count, 3)
++      XCTAssertTrue(zip(steps, ["flag", "relay", "useFeature"]).allSatisfy { $0.0.contains($0.1) })
++    }
++  }
++
+   func testImportedGraphRecordOrder() throws {
+     try MockIncrementalCompilationSynchronizer.withInternedStringTable { table in
+       var reader = SourceFileDependencyGraph.RecordReader(

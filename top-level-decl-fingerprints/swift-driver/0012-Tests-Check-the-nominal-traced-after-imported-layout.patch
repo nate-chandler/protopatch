@@ -1,0 +1,60 @@
+From 9e8b49cb20a4f4a8f60dec09a9f2e3e0e6001385 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 12:35:32 -0800
+Subject: [PATCH 12/31] [Tests] Check the nominal traced after imported layout
+ changes
+
+Verify the changed nominal and the precise affected primary for stored field, enum case, and vtable reorderings across both imports. A layout can invalidate an importer through its independently fingerprinted representation.
+---
+ .../Incremental/ImportedDeclarations/check.py |  5 +++--
+ .../ImportedDeclarations/orders.py            | 19 ++++++++++---------
+ 2 files changed, 13 insertions(+), 11 deletions(-)
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 35f293d0..d3bce24e 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -273,8 +273,9 @@ def check_order(args):
+     for module, required in (("B", b_jobs), ("C", c_jobs)):
+         jobs, remarks = build(args.driver, work, module, modules[module])
+         expect(jobs, required)
+-        for job in required:
+-            assert any("Traced: interface of " in line and f"in {job}.swift" in line
++        for job, nominal in required.items():
++            assert any("Traced:" in line and f"type '{nominal}'" in line
++                       and line.endswith(f"in {job}.swift")
+                        for line in remarks.splitlines()), remarks
+ 
+ 
+diff --git a/TestInputs/Incremental/ImportedDeclarations/orders.py b/TestInputs/Incremental/ImportedDeclarations/orders.py
+index 70c814f7..86a4c826 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/orders.py
++++ b/TestInputs/Incremental/ImportedDeclarations/orders.py
+@@ -14,17 +14,18 @@ def move(decl):
+     return [(FIRST, decl, ""), (SECOND, "", "\n" + decl)]
+ 
+ 
+-# label, source transformations, expected B primaries, expected C primaries
++# Each expected primary names the imported nominal whose change it must trace.
+ CASES = {
+-    "functions": (swap(FIRST, FUNCTION, "public func second() {}\n"), [], []),
+-    "move-function": (move(FUNCTION), [], []),
+-    "move-type": (move(ENUM), [], []),
++    "functions": (swap(FIRST, FUNCTION, "public func second() {}\n"), {}, {}),
++    "move-function": (move(FUNCTION), {}, {}),
++    "move-type": (move(ENUM), {}, {}),
+     "extensions": (swap(SECOND, "extension Pair { public func one() {} }\n",
+-                        "extension Pair { public func two() {} }\n"), [], []),
+-    "inputs": ([], [], []),  # Reverse A's swiftc arguments in the second build.
++                        "extension Pair { public func two() {} }\n"), {}, {}),
++    "inputs": ([], {}, {}),  # Reverse A's swiftc arguments in the second build.
+     "fields": (swap(FIRST, "  public var small: UInt8\n", "  public var large: UInt64\n"),
+-               ["pair"], ["pairLayout"]),
+-    "cases": (swap(FIRST, "  case one\n", "  case two\n"), ["choice"], ["choiceLayout"]),
++               {"pair": "1A4PairV"}, {"pairLayout": "1B11WrappedPairV"}),
++    "cases": (swap(FIRST, "  case one\n", "  case two\n"),
++              {"choice": "1A6ChoiceO"}, {"choiceLayout": "1B13WrappedChoiceV"}),
+     "vtable": (swap(SECOND, "  open func one() {}\n", "  open func two() {}\n"),
+-               ["derived"], ["dispatch"]),
++               {"derived": "1A4BaseC"}, {"dispatch": "1B7DerivedC"}),
+ }

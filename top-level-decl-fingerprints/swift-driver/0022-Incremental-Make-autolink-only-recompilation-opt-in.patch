@@ -1,0 +1,168 @@
+From 7bb35e0c3d48a21bbc4f1bcf380191ef7e3b1b41 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 08:33:19 -0800
+Subject: [PATCH 22/31] [Incremental] Make autolink-only recompilation opt-in
+
+---
+ ...crementalCompilationState+Extensions.swift |  2 ++
+ .../IncrementalDependencyAndInputSetup.swift  |  3 +++
+ .../ModuleDependencyGraphParts/Tracer.swift   |  9 +++++++
+ Sources/SwiftOptions/Options.swift            |  2 ++
+ .../Incremental/ImportedDeclarations/check.py | 25 +++++++++++--------
+ .../IncrementalImportedDeclarationTests.swift |  4 +++
+ 6 files changed, 35 insertions(+), 10 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState+Extensions.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState+Extensions.swift
+index 96f55275..482890e4 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState+Extensions.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState+Extensions.swift
+@@ -380,6 +380,8 @@ extension IncrementalCompilationState {
+     /// integrity of the driver's dependency graph and aborts if any errors
+     /// are detected.
+     public static let verifyDependencyGraphAfterEveryImport  = Options(rawValue: 1 << 3)
++    /// Recompile inputs whose only dependency change is their embedded linker options.
++    public static let trackAutolinkOptions                   = Options(rawValue: 1 << 4)
+     /// Enables additional handling of explicit module build artifacts:
+     /// Additional reading and writing of the inter-module dependency graph.
+     public static let explicitModuleBuild                    = Options(rawValue: 1 << 6)
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+index 6718a99d..36adec87 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+@@ -106,6 +106,9 @@ extension IncrementalCompilationState {
+     if driver.parsedOptions.contains(veriOpt) {
+       options.formUnion(.verifyDependencyGraphAfterEveryImport)
+     }
++    if driver.parsedOptions.contains(.enableIncrementalAutolink) {
++      options.insert(.trackAutolinkOptions)
++    }
+     if !driver.parsedOptions.hasFlag(positive: .enableIncrementalImports,
+                                      negative: .disableIncrementalImports,
+                                      default: true) {
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift
+index a3aab776..f9d9f452 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift
+@@ -72,6 +72,15 @@ extension ModuleDependencyGraph.Tracer {
+ 
+   private mutating func enqueue(_ node: Graph.Node, from predecessor: Int?) {
+     guard node.isUntraced else { return }
++    // Keep the producer's graph intact for clients that rely on autolinking.
++    // Apply the consumer's policy to new graphs and previously saved priors.
++    if !graph.info.options.contains(.trackAutolinkOptions),
++       node.key.aspect == .interface, case .potentialMember(let context) = node.key.designator {
++      let name = context.lookup(in: graph)
++      if name.hasPrefix("module autolink ") || name.hasPrefix("object autolink ") {
++        return
++      }
++    }
+     node.setTraced()
+     tracedUses.append(node)
+ 
+diff --git a/Sources/SwiftOptions/Options.swift b/Sources/SwiftOptions/Options.swift
+index d74eb786..6e8c8737 100644
+--- a/Sources/SwiftOptions/Options.swift
++++ b/Sources/SwiftOptions/Options.swift
+@@ -504,6 +504,7 @@ extension Option {
+   public static let enableFragileResilientProtocolWitnesses: Option = Option("-enable-fragile-relative-protocol-tables", .flag, attributes: [.helpHidden, .frontend, .noDriver], helpText: "Enable relative protocol witness tables")
+   public static let enableImplicitDynamic: Option = Option("-enable-implicit-dynamic", .flag, attributes: [.helpHidden, .frontend, .noDriver], helpText: "Add 'dynamic' to all declarations")
+   public static let enableImportPtrauthFieldFunctionPointers: Option = Option("-enable-import-ptrauth-field-function-pointers", .flag, attributes: [.helpHidden, .frontend, .noDriver], helpText: "Enable import of custom ptrauth qualified field function pointers. This is on by default.")
++  public static let enableIncrementalAutolink: Option = Option("-enable-incremental-autolink", .flag, attributes: [], helpText: "Recompile incremental build inputs when their embedded autolink options change")
+   public static let enableIncrementalFileHashing: Option = Option("-enable-incremental-file-hashing", .flag, attributes: [], helpText: "Enable hashing of input and dependency file data that can prevent unnecessary invalidation")
+   public static let enableIncrementalImports: Option = Option("-enable-incremental-imports", .flag, attributes: [.frontend], helpText: "Enable cross-module incremental build metadata and driver scheduling for Swift modules")
+   public static let enableInvalidEphemeralnessAsError: Option = Option("-enable-invalid-ephemeralness-as-error", .flag, attributes: [.helpHidden, .frontend, .noDriver], helpText: "Diagnose invalid ephemeral to non-ephemeral conversions as errors")
+@@ -1582,6 +1583,7 @@ extension Option {
+       Option.enableFragileResilientProtocolWitnesses,
+       Option.enableImplicitDynamic,
+       Option.enableImportPtrauthFieldFunctionPointers,
++      Option.enableIncrementalAutolink,
+       Option.enableIncrementalFileHashing,
+       Option.enableIncrementalImports,
+       Option.enableInvalidEphemeralnessAsError,
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index fae10d68..70905010 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -353,6 +353,8 @@ def compatibility(args):
+ 
+ def added_source_autolink(args):
+     work = args.work
++    track = args.case == "added-source-autolink"
++    flags = ["-enable-incremental-autolink"] if track else []
+     source(work, "LinkA", "api", "public func leaf() {}")
+     build(args.producer, work, "LinkA", ["api"], ["-module-link-name", "LinkALibrary"])
+     objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
+@@ -367,7 +369,7 @@ def added_source_autolink(args):
+         names.append(name)
+         source(work, "B", name, imports + "\npublic func " + name + "() {}")
+ 
+-    def check_clean(label):
++    def check_clean(label, retained=None):
+         clean = work / label
+         clean.mkdir()
+         shutil.copy2(work / "LinkA.swiftmodule", clean)
+@@ -376,30 +378,32 @@ def added_source_autolink(args):
+             shutil.copy2(work / "B" / (name + ".swift"), clean / "B")
+         expect(build(args.driver, clean, "B", names)[0], names)
+         for name in names:
+-            assert options(work, name) == options(clean, name), name
++            expected = retained[name] if retained and name in retained else options(clean, name)
++            assert options(work, name) == expected, name
+         return options(clean, "unrelated")
+ 
+     add("depends", "import LinkA")
+     add("unrelated", "")
+-    expect(build(args.driver, work, "B", names)[0], names)
+-    expect(build(args.driver, work, "B", names)[0], [])
++    expect(build(args.driver, work, "B", names, flags)[0], names)
++    expect(build(args.driver, work, "B", names, flags)[0], [])
+     initial = options(work, "unrelated")
+     assert "-lLinkALibrary" in initial, initial
+ 
+     # Both existing sources already publish this module-wide library order.
+     add("added", "")
+-    jobs, _ = build(args.driver, work, "B", names)
++    jobs, _ = build(args.driver, work, "B", names, flags)
+     assert check_clean("clean-stable") == initial
+     expect(jobs, ["added"])
+ 
+     # Visiting LinkA from the last source changes the order without changing
+-    # the set of libraries. Every existing object must acquire the new order.
++    # the set of libraries. Only builds requesting exact records refresh them.
++    previous = {name: options(work, name) for name in names}
+     add("reordered", "import LinkA")
+-    jobs, _ = build(args.driver, work, "B", names)
+-    reordered = check_clean("clean-reordered")
++    jobs, _ = build(args.driver, work, "B", names, flags)
++    expect(jobs, names if track else ["reordered"])
++    reordered = check_clean("clean-reordered", None if track else previous)
+     assert reordered != initial and sorted(reordered) == sorted(initial), (initial, reordered)
+-    expect(jobs, names)
+-    expect(build(args.driver, work, "B", names)[0], [])
++    expect(build(args.driver, work, "B", names, flags)[0], [])
+ 
+ 
+ def coarse_import(args):
+@@ -431,6 +435,7 @@ if __name__ == "__main__":
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
+               "no-graph": coarse_import, "scope": coarse_import, "unsupported": unreadable_graph,
+               "bad-digest": unreadable_graph, "added-source-autolink": added_source_autolink,
++              "default-autolink": added_source_autolink,
+               "missing": missing_provider, "lost": missing_provider}
+     parser.add_argument("case", choices=checks)
+     parser.add_argument("work", type=Path)
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index eea92d81..8830fe15 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -229,6 +229,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("added-source-autolink")
+   }
+ 
++  func testAutolinkOnlyChangesSkipSiblingsByDefault() throws {
++    try check("default-autolink")
++  }
++
+   func testLookupAppearanceDisappearanceAndSignature() throws {
+     try check("lookup")
+   }

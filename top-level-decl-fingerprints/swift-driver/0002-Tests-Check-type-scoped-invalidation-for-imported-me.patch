@@ -1,0 +1,75 @@
+From c2ddbe3bdb030628491ae108cb7743e8120ecfd5 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 00:47:32 -0800
+Subject: [PATCH 02/31] [Tests] Check type-scoped invalidation for imported
+ members
+
+Edit class and struct extensions independently and check the exact primaries that rebuild. Changing member visibility on S must leave clients that only use T up to date.
+---
+ .../AddFuncInImportedExtensionTest.swift      | 20 +++++++++----------
+ ...eAndShowFuncInStructAndExtensionTest.swift |  5 ++---
+ 2 files changed, 12 insertions(+), 13 deletions(-)
+
+diff --git a/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift b/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift
+index 68968f6d..e51ffcdf 100644
+--- a/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift
++++ b/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift
+@@ -31,13 +31,13 @@ import IncrementalTestFramework
+     let structExtension = Source( named: "structExtension", containing: """
+         // Extend the struct, possibly with an additional function.
+         public extension S{
+-          //# withFunc func foo() {}
++          //# structFunc func foo() {}
+         }
+         """)
+     let  classExtension = Source( named:  "classExtension", containing: """
+         // Extend the class, possibly with an additional function.
+         public extension C{
+-          //# withFunc func foo() {}
++          //# classFunc func foo() {}
+         }
+         """)
+ 
+@@ -71,17 +71,17 @@ import IncrementalTestFramework
+     // Define module ordering & what to compile
+     let modules = [importedModule, mainModule]
+ 
+-    // Adding or removing a public method changes the imported module's
+-    // interface root. Both consumers recompile. mainFile has no dependency.
+-    let whenAddOrRmFunc = ExpectedCompilations(
++    let structChanged = ExpectedCompilations(expected: [structExtension, structConstructor])
++    let classChanged = ExpectedCompilations(expected: [classExtension, classConstructor])
++    let bothChanged = ExpectedCompilations(
+       expected: [structExtension, classExtension, structConstructor, classConstructor])
+ 
+     let steps = [
+-      Step(                    building: modules, .expecting(modules.allSourcesToCompile)),
+-      Step(                    building: modules, .expecting(.none)),
+-      Step(adding: "withFunc", building: modules, .expecting(whenAddOrRmFunc)),
+-      Step(                    building: modules, .expecting(whenAddOrRmFunc)),
+-      Step(adding: "withFunc", building: modules, .expecting(whenAddOrRmFunc)),
++      Step(building: modules, .expecting(modules.allSourcesToCompile)),
++      Step(building: modules, .expecting(.none)),
++      Step(adding: "structFunc", building: modules, .expecting(structChanged)),
++      Step(adding: "structFunc", "classFunc", building: modules, .expecting(classChanged)),
++      Step(building: modules, .expecting(bothChanged)),
+     ]
+ 
+     // Do the test
+diff --git a/Tests/IncrementalImportTests/HideAndShowFuncInStructAndExtensionTest.swift b/Tests/IncrementalImportTests/HideAndShowFuncInStructAndExtensionTest.swift
+index 12d27356..4eac73c8 100644
+--- a/Tests/IncrementalImportTests/HideAndShowFuncInStructAndExtensionTest.swift
++++ b/Tests/IncrementalImportTests/HideAndShowFuncInStructAndExtensionTest.swift
+@@ -159,10 +159,9 @@ fileprivate extension Array where Element == Change {
+     guard Set(map { $0.name }) != Set(prevStep.addOns.map { $0.name }) else {
+       return .none
+     }
+-    // Either visibility change moves the whole-module interface root. The
+-    // client of T depends on it too, while the independent source skips.
++    // Both changes affect S. The client of T can reuse its object.
+     return ExpectedCompilations(expected: [
+-      imported, instantiatesS, callFunctionInExtension, noUseOfS, main
++      imported, instantiatesS, callFunctionInExtension, main
+     ])
+   }
+ 

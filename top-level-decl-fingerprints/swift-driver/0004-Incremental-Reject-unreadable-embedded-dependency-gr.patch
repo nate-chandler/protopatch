@@ -1,0 +1,247 @@
+From 13c8d3795de452111c5a20ab60631051419165ed Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 07:02:23 -0800
+Subject: [PATCH 04/31] [Incremental] Reject unreadable embedded dependency
+ graphs before integration
+
+---
+ .../SourceFileDependencyGraph.swift           |  29 ++++-
+ .../Incremental/ImportedDeclarations/check.py | 108 ++++++++++++++++++
+ .../IncrementalImportedDeclarationTests.swift |  40 +++++++
+ 3 files changed, 173 insertions(+), 4 deletions(-)
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/check.py
+ create mode 100644 Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+index 093faacc..55bcdbfb 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+@@ -121,6 +121,7 @@ extension SourceFileDependencyGraph {
+     case swiftModuleHasNoDependencies
+     case noRecordBlock
+     case malformedMetadataRecord
++    case unsupportedDependencyFormat
+     case unexpectedMetadataRecord
+     case malformedFingerprintRecord
+     case malformedDependsOnDefinitionRecord
+@@ -259,12 +260,17 @@ extension SourceFileDependencyGraph {
+                 case .blob(let compilerVersionBlob) = record.payload
+           else { throw ReadError.malformedMetadataRecord }
+ 
++          // Keep embedded dependency metadata in sync with the importing
++          // frontend's FineGrainedDependencyFormat. An unknown format cannot
++          // establish that an imported declaration stayed the same.
++          if extractFromSwiftModule && (record.fields[0] != 1 || record.fields[1] != 0) {
++            throw ReadError.unsupportedDependencyFormat
++          }
+           self.majorVersion = record.fields[0]
+           self.minorVersion = record.fields[1]
+           self.compilerVersionString = String(decoding: compilerVersionBlob, as: UTF8.self)
+         case .sourceFileDepGraphNode:
+           try finalizeNode()
+-          let kindCode = record.fields[0]
+           guard record.fields.count == 5,
+                 let declAspect = DependencyKey.DeclAspect(record.fields[1]),
+                 record.fields[2] < identifiers.count,
+@@ -275,7 +281,7 @@ extension SourceFileDependencyGraph {
+           let identifier = identifiers[Int(record.fields[3])]
+             self.definitionVsUse = .deserializing(record.fields[4])
+           let designator = try DependencyKey.Designator(
+-            kindCode: kindCode, context: context, name: identifier,
++            kindCode: record.fields[0], context: context, name: identifier,
+             internedStringTable: internedStringTable)
+           self.key = DependencyKey(aspect: declAspect, designator: designator)
+           self.fingerprint = nil
+@@ -293,8 +299,11 @@ extension SourceFileDependencyGraph {
+           self.fingerprint = String(decoding: fingerprintBlob, as: UTF8.self)
+         case .dependsOnDefinitionNode:
+           guard key != nil,
+-                record.fields.count == 1 else { throw ReadError.malformedDependsOnDefinitionRecord }
+-          self.defsNodeDependUpon.append(Int(record.fields[0]))
++                record.fields.count == 1,
++                let index = Int(exactly: record.fields[0]) else {
++            throw ReadError.malformedDependsOnDefinitionRecord
++          }
++          self.defsNodeDependUpon.append(index)
+         case .identifierNode:
+           guard record.fields.count == 0,
+                 case .blob(let identifierBlob) = record.payload
+@@ -324,6 +333,18 @@ extension SourceFileDependencyGraph {
+           let versionString = visitor.compilerVersionString else {
+       throw ReadError.malformedMetadataRecord
+     }
++    if extractFromSwiftModule {
++      // Integration indexes these roots and edges directly. Reject a partial
++      // graph before changing the destination graph or its currency cache.
++      let nodes = visitor.nodes
++      guard nodes.count >= 2, case .sourceFileProvide = nodes[0].key.designator,
++            nodes[0].key.aspect == .interface, nodes[0].definitionVsUse == .definition,
++            nodes[0].fingerprint != nil, nodes[1].key == nodes[0].key.correspondingImplementation,
++            nodes[1].definitionVsUse == .definition,
++            nodes.allSatisfy({ $0.defsIDependUpon.allSatisfy(nodes.indices.contains) }) else {
++        throw ReadError.malformedSourceFileDepGraphNodeRecord
++      }
++    }
+     self.majorVersion = major
+     self.minorVersion = minor
+     self.compilerVersionString = versionString
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+new file mode 100644
+index 00000000..4e62d754
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -0,0 +1,108 @@
++"""Exercise the installed frontend with a driver under test and a real module on disk."""
++
++import argparse
++import json
++from pathlib import Path
++import re
++import shlex
++import subprocess
++
++
++def build(driver, directory, module, files, extra=()):
++    names = [f"{module}/{name}.swift" for name in files]
++    outputs = {"": {"swift-dependencies": f"{module}/master.swiftdeps"}}
++    for source in names:
++        stem = source[:-6]
++        outputs[source] = {"object": stem + ".o", "swift-dependencies": stem + ".swiftdeps"}
++    output_map = directory / module / "outputs.json"
++    output_map.write_text(json.dumps(outputs))
++    command = [driver, "-c", "-parse-as-library", "-emit-module", "-incremental",
++               "-driver-show-incremental", "-driver-show-job-lifecycle", "-I", ".",
++               "-module-name", module, "-emit-module-path", module + ".swiftmodule",
++               "-module-cache-path", "cache", "-output-file-map", str(output_map), *extra, *names]
++    print("$", shlex.join(command), flush=True)
++    result = subprocess.run(command, cwd=directory, stderr=subprocess.STDOUT,
++                            stdout=subprocess.PIPE, text=True)
++    print(result.stdout, flush=True)
++    result.check_returncode()
++    started = set()
++    for batch in re.findall(r"^remark: Starting Compiling (.*)$", result.stdout, re.M):
++        started.update(batch.split(", "))
++    return started, result.stdout
++
++
++def expect(actual, names):
++    wanted = {name + ".swift" for name in names}
++    assert actual == wanted, (sorted(actual), sorted(wanted))
++
++
++def source(work, module, name, contents):
++    path = work / module / (name + ".swift")
++    path.parent.mkdir(exist_ok=True)
++    path.write_text(contents + "\n")
++
++
++def bits(data, start, width):
++    end = (start + width + 7) // 8
++    word = int.from_bytes(data[start // 8:end], "little")
++    return (word >> (start % 8)) & ((1 << width) - 1)
++
++
++def metadata(data):
++    # MetadataLayout in FineGrainedDependencyFormat.h uses abbrev 4,
++    # two fixed 16-bit fields and an aligned LLVM blob (VBR6 length).
++    # Match the complete record, since the AST also stores a version string.
++    records = []
++    for blob in re.finditer(rb"(?:Apple )?Swift version [ -~]+", data):
++        length = len(blob.group())
++        for padding in range(32):
++            end = 8 * blob.start() - padding
++            chunks = max(1, (length.bit_length() + 4) // 5)
++            start = end - 6 * chunks - 40
++            if bits(data, start, 40) != (1 << 8) + 4:
++                continue
++            if all(bits(data, start + 40 + i * 6, 6) ==
++                   ((length >> (i * 5)) & 31) + (32 if i + 1 < chunks else 0)
++                   for i in range(chunks)):
++                records.append((start, (blob.end() + 3) // 4 * 32))
++    assert len(records) == 1, records
++    return records[0]
++
++
++def replace_bits(data, start, width, value):
++    for i in range(width):
++        byte, bit = divmod(start + i, 8)
++        data[byte] = (data[byte] & ~(1 << bit)) | (((value >> i) & 1) << bit)
++
++
++def unsupported_graph(args):
++    work = args.work
++    source(work, "A", "api", "public func focus() {}")
++    source(work, "B", "caller", "import A\nfunc caller() { focus() }")
++    source(work, "B", "other", "import A\nfunc other() {}")
++    clients = ["caller", "other"]
++    expect(build(args.producer, work, "A", ["api"])[0], ["api"])
++    expect(build(args.driver, work, "B", clients)[0], clients)
++    expect(build(args.driver, work, "B", clients)[0], [])
++
++    # Change only the optional dependency metadata. The AST remains importable.
++    module = work / "A.swiftmodule"
++    data = bytearray(module.read_bytes())
++    start, _ = metadata(data)
++    replace_bits(data, start + 8, 16, 2)
++    module.write_bytes(data)
++    jobs, remarks = build(args.driver, work, "B", clients)
++    expect(jobs, clients)
++    assert "Could not read: Invalidating all nodes" in remarks, remarks
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("case", choices=["unsupported"])
++    parser.add_argument("work", type=Path)
++    parser.add_argument("driver")
++    parser.add_argument("--producer")
++    args = parser.parse_args()
++    args.producer = args.producer or args.driver
++    args.work.mkdir(parents=True, exist_ok=True)
++    unsupported_graph(args)
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+new file mode 100644
+index 00000000..0ff229b7
+--- /dev/null
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -0,0 +1,40 @@
++//===----------------------------------------------------------------------===//
++//
++// This source file is part of the Swift open source project
++//
++// Copyright (c) 2026 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0
++//
++// See LICENSE.txt for license information
++// See CONTRIBUTORS.txt for the list of Swift project authors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++//===----------------------------------------------------------------------===//
++
++#if os(macOS)
++import Foundation
++import TSCBasic
++import XCTest
++
++final class IncrementalImportedDeclarationTests: XCTestCase {
++  private func check(_ scenario: String, producer: String? = nil) throws {
++    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++      .deletingLastPathComponent().deletingLastPathComponent()
++    let fixture = root.appendingPathComponent("TestInputs/Incremental/ImportedDeclarations/check.py")
++    try withTemporaryDirectory { directory in
++      let tools = try makeDriverSymlinks(in: directory)
++      let work = directory.appending(component: "work")
++      var args = ["python3", fixture.path, scenario, work.pathString, tools.swiftc.pathString]
++      if let producer = producer {
++        args += ["--producer", producer]
++      }
++      _ = try TSCBasic.Process.checkNonZeroExit(arguments: args)
++    }
++  }
++
++  func testUnsupportedEmbeddedGraphInvalidatesImporters() throws {
++    try check("unsupported")
++  }
++}
++#endif

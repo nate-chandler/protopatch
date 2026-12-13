@@ -1,0 +1,359 @@
+From 4861ed08fd21e65b2844de3f60a262cca792e37e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 08:19:55 -0800
+Subject: [PATCH 10/31] [Incremental] Enforce record order in imported
+ dependency graphs
+
+---
+ .../SourceFileDependencyGraph.swift           | 277 +++++++++---------
+ .../IncrementalImportedDeclarationTests.swift |  22 +-
+ 2 files changed, 162 insertions(+), 137 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+index b2f5fe4a..8ff8157d 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+@@ -108,7 +108,7 @@ extension SourceFileDependencyGraph {
+ }
+ 
+ extension SourceFileDependencyGraph {
+-  private enum RecordKind: UInt64 {
++  enum RecordKind: UInt64 {
+     case metadata = 1
+     case sourceFileDepGraphNode
+     case fingerprintNode
+@@ -186,154 +186,159 @@ extension SourceFileDependencyGraph {
+     }
+   }
+ 
+-  /// Returns nil for a swiftmodule with no dependencies
+-  /*@_spi(Testing)*/ public init?(
+-    internedStringTable: InternedStringTable,
+-    data: ByteString,
+-    fromSwiftModule extractFromSwiftModule: Bool = false,
+-    pathReverser: ((String) -> String)? = nil
+-  ) throws {
+-    struct Visitor: BitstreamVisitor, InternedStringTableHolder {
+-      let extractFromSwiftModule: Bool
+-      let internedStringTable: InternedStringTable
+-      let pathReverser: ((String) -> String)?
+-
+-      init(extractFromSwiftModule: Bool,
+-           internedStringTable: InternedStringTable,
+-           pathReverser: ((String) -> String)?) {
+-        self.extractFromSwiftModule = extractFromSwiftModule
+-        self.internedStringTable = internedStringTable
+-        self.pathReverser = pathReverser
+-        self.identifiers = ["".intern(in: internedStringTable)]
+-      }
++  struct RecordReader: BitstreamVisitor, InternedStringTableHolder {
++    let extractFromSwiftModule: Bool
++    let internedStringTable: InternedStringTable
++    let pathReverser: ((String) -> String)?
++
++    init(extractFromSwiftModule: Bool,
++         internedStringTable: InternedStringTable,
++         pathReverser: ((String) -> String)?) {
++      self.extractFromSwiftModule = extractFromSwiftModule
++      self.internedStringTable = internedStringTable
++      self.pathReverser = pathReverser
++      self.identifiers = ["".intern(in: internedStringTable)]
++    }
+ 
+-      var nodes: [Node] = []
+-      var majorVersion: UInt64?
+-      var minorVersion: UInt64?
+-      var compilerVersionString: String?
+-
+-      // Node ingredients
+-      private var key: DependencyKey?
+-      private var fingerprint: String?
+-      private var nodeSequenceNumber = 0
+-      private var defsNodeDependUpon: [Int] = []
+-      private var definitionVsUse: DefinitionVsUse = .use
+-
+-      private var nextSequenceNumber = 0
+-      private var identifiers: [InternedString] // The empty string is hardcoded as identifiers[0]
+-
+-      func validate(signature: Bitcode.Signature) throws {
+-        if extractFromSwiftModule {
+-          guard signature == .init(value: 0x0EA89CE2) else { throw ReadError.swiftModuleHasNoDependencies }
+-        } else {
+-          guard signature == .init(string: "DEPS") else { throw ReadError.badMagic }
+-        }
++    var nodes: [Node] = []
++    var majorVersion: UInt64?
++    var minorVersion: UInt64?
++    var compilerVersionString: String?
++
++    // Node ingredients
++    private var key: DependencyKey?
++    private var fingerprint: String?
++    private var nodeSequenceNumber = 0
++    private var defsNodeDependUpon: [Int] = []
++    private var definitionVsUse: DefinitionVsUse = .use
++
++    private var nextSequenceNumber = 0
++    private var identifiers: [InternedString] // The empty string is hardcoded as identifiers[0]
++
++    func validate(signature: Bitcode.Signature) throws {
++      if extractFromSwiftModule {
++        guard signature == .init(value: 0x0EA89CE2) else { throw ReadError.swiftModuleHasNoDependencies }
++      } else {
++        guard signature == .init(string: "DEPS") else { throw ReadError.badMagic }
+       }
++    }
+ 
+-      mutating func shouldEnterBlock(id: UInt64) throws -> Bool {
+-        if extractFromSwiftModule {
+-          // Enter the top-level module block, and the incremental info
+-          // subblock, ignoring the rest of the file.
+-          return id == /*Module block*/ 8 || id == /*Incremental record block*/ 196
+-        } else {
+-          guard id == /*Incremental record block*/ 8 else {
+-            throw ReadError.unexpectedSubblock
+-          }
+-          return true
++    mutating func shouldEnterBlock(id: UInt64) throws -> Bool {
++      if extractFromSwiftModule {
++        // Enter the top-level module block, and the incremental info
++        // subblock, ignoring the rest of the file.
++        return id == /*Module block*/ 8 || id == /*Incremental record block*/ 196
++      } else {
++        guard id == /*Incremental record block*/ 8 else {
++          throw ReadError.unexpectedSubblock
+         }
++        return true
+       }
++    }
+ 
+-      mutating func didExitBlock() throws {
+-        try finalizeNode()
+-      }
+-      private mutating func finalizeNode() throws {
+-        guard let key = key else {return}
++    mutating func didExitBlock() throws {
++      try finalizeNode()
++    }
++    private mutating func finalizeNode() throws {
++      guard let key = key else {return}
+ 
+-          let defsIDependUpon: [Int] = Array(unsafeUninitializedCapacity: defsNodeDependUpon.count) { destinationBuffer, initializedCount in
+-            _ = destinationBuffer.initialize(from: defsNodeDependUpon)
+-            initializedCount = defsNodeDependUpon.count
++      let defsIDependUpon: [Int] = Array(unsafeUninitializedCapacity: defsNodeDependUpon.count) { destinationBuffer, initializedCount in
++        _ = destinationBuffer.initialize(from: defsNodeDependUpon)
++        initializedCount = defsNodeDependUpon.count
++      }
++      let node = try Node(key: key,
++                          fingerprint: fingerprint?.intern(in: internedStringTable),
++                          sequenceNumber: nodeSequenceNumber,
++                          defsIDependUpon: defsIDependUpon,
++                          definitionVsUse: definitionVsUse)
++      self.key = nil
++      self.defsNodeDependUpon.removeAll(keepingCapacity: true)
++      self.nodes.append(node)
++    }
++    mutating func visit(record: BitcodeElement.Record) throws {
++      guard let kind = RecordKind(rawValue: record.id) else { throw ReadError.unknownRecord }
++      if extractFromSwiftModule && majorVersion == nil && kind != .metadata {
++        throw ReadError.malformedMetadataRecord
++      }
++      switch kind {
++      case .metadata:
++        // If we've already read metadata, this is an unexpected duplicate.
++        guard majorVersion == nil, minorVersion == nil, compilerVersionString == nil else {
++          throw ReadError.unexpectedMetadataRecord
++        }
++        guard record.fields.count == 2,
++              case .blob(let compilerVersionBlob) = record.payload
++        else { throw ReadError.malformedMetadataRecord }
++
++        // Keep embedded dependency metadata in sync with the importing
++        // frontend's FineGrainedDependencyFormat. An unknown format cannot
++        // establish that an imported declaration stayed the same.
++        if extractFromSwiftModule && (record.fields[0] != 1 || record.fields[1] != 0) {
++          throw ReadError.unsupportedDependencyFormat
++        }
++        self.majorVersion = record.fields[0]
++        self.minorVersion = record.fields[1]
++        self.compilerVersionString = String(decoding: compilerVersionBlob, as: UTF8.self)
++      case .sourceFileDepGraphNode:
++        try finalizeNode()
++        guard record.fields.count == 5,
++              let declAspect = DependencyKey.DeclAspect(record.fields[1]),
++              record.fields[2] < identifiers.count,
++              record.fields[3] < identifiers.count else {
++          throw ReadError.malformedSourceFileDepGraphNodeRecord
+         }
+-        let node = try Node(key: key,
+-                            fingerprint: fingerprint?.intern(in: internedStringTable),
+-                            sequenceNumber: nodeSequenceNumber,
+-                            defsIDependUpon: defsIDependUpon,
+-                            definitionVsUse: definitionVsUse)
+-        self.key = nil
++        let context = identifiers[Int(record.fields[2])]
++        let identifier = identifiers[Int(record.fields[3])]
++        self.definitionVsUse = .deserializing(record.fields[4])
++        let designator = try DependencyKey.Designator(
++          kindCode: record.fields[0], context: context, name: identifier,
++          internedStringTable: internedStringTable)
++        self.key = DependencyKey(aspect: declAspect, designator: designator)
++        self.fingerprint = nil
++        self.nodeSequenceNumber = nextSequenceNumber
+         self.defsNodeDependUpon.removeAll(keepingCapacity: true)
+-        self.nodes.append(node)
+-      }
+-      mutating func visit(record: BitcodeElement.Record) throws {
+-        guard let kind = RecordKind(rawValue: record.id) else { throw ReadError.unknownRecord }
+-        switch kind {
+-        case .metadata:
+-          // If we've already read metadata, this is an unexpected duplicate.
+-          guard majorVersion == nil, minorVersion == nil, compilerVersionString == nil else {
+-            throw ReadError.unexpectedMetadataRecord
+-          }
+-          guard record.fields.count == 2,
+-                case .blob(let compilerVersionBlob) = record.payload
+-          else { throw ReadError.malformedMetadataRecord }
+-
+-          // Keep embedded dependency metadata in sync with the importing
+-          // frontend's FineGrainedDependencyFormat. An unknown format cannot
+-          // establish that an imported declaration stayed the same.
+-          if extractFromSwiftModule && (record.fields[0] != 1 || record.fields[1] != 0) {
+-            throw ReadError.unsupportedDependencyFormat
+-          }
+-          self.majorVersion = record.fields[0]
+-          self.minorVersion = record.fields[1]
+-          self.compilerVersionString = String(decoding: compilerVersionBlob, as: UTF8.self)
+-        case .sourceFileDepGraphNode:
+-          try finalizeNode()
+-          guard record.fields.count == 5,
+-                let declAspect = DependencyKey.DeclAspect(record.fields[1]),
+-                record.fields[2] < identifiers.count,
+-                record.fields[3] < identifiers.count else {
+-            throw ReadError.malformedSourceFileDepGraphNodeRecord
+-          }
+-          let context = identifiers[Int(record.fields[2])]
+-          let identifier = identifiers[Int(record.fields[3])]
+-            self.definitionVsUse = .deserializing(record.fields[4])
+-          let designator = try DependencyKey.Designator(
+-            kindCode: record.fields[0], context: context, name: identifier,
+-            internedStringTable: internedStringTable)
+-          self.key = DependencyKey(aspect: declAspect, designator: designator)
+-          self.fingerprint = nil
+-          self.nodeSequenceNumber = nextSequenceNumber
+-          self.defsNodeDependUpon.removeAll(keepingCapacity: true)
+-
+-          nextSequenceNumber += 1
+-        case .fingerprintNode:
+-          guard key != nil,
+-                record.fields.count == 0,
+-                case .blob(let fingerprintBlob) = record.payload
+-          else {
+-            throw ReadError.malformedFingerprintRecord
+-          }
+-          self.fingerprint = String(decoding: fingerprintBlob, as: UTF8.self)
+-        case .dependsOnDefinitionNode:
+-          guard key != nil,
+-                record.fields.count == 1,
+-                let index = Int(exactly: record.fields[0]) else {
+-            throw ReadError.malformedDependsOnDefinitionRecord
+-          }
+-          self.defsNodeDependUpon.append(index)
+-        case .identifierNode:
+-          guard record.fields.count == 0,
+-                case .blob(let identifierBlob) = record.payload
+-          else {
+-            throw ReadError.malformedIdentifierRecord
+-          }
+-          var identifier = String(decoding: identifierBlob, as: UTF8.self)
+-          if let reverser = pathReverser {
+-            identifier = reverser(identifier)
+-          }
+-          identifiers.append(identifier.intern(in: internedStringTable))
++
++        nextSequenceNumber += 1
++      case .fingerprintNode:
++        guard key != nil,
++              record.fields.count == 0,
++              case .blob(let fingerprintBlob) = record.payload
++        else {
++          throw ReadError.malformedFingerprintRecord
++        }
++        self.fingerprint = String(decoding: fingerprintBlob, as: UTF8.self)
++      case .dependsOnDefinitionNode:
++        guard key != nil,
++              record.fields.count == 1,
++              let index = Int(exactly: record.fields[0]) else {
++          throw ReadError.malformedDependsOnDefinitionRecord
+         }
++        self.defsNodeDependUpon.append(index)
++      case .identifierNode:
++        // In an embedded graph the entire identifier table precedes the nodes.
++        guard (!extractFromSwiftModule || nextSequenceNumber == 0),
++              record.fields.count == 0,
++              case .blob(let identifierBlob) = record.payload
++        else {
++          throw ReadError.malformedIdentifierRecord
++        }
++        var identifier = String(decoding: identifierBlob, as: UTF8.self)
++        if let reverser = pathReverser {
++          identifier = reverser(identifier)
++        }
++        identifiers.append(identifier.intern(in: internedStringTable))
+       }
+     }
++  }
+ 
+-    var visitor = Visitor(
++  /// Returns nil for a swiftmodule with no dependencies
++  /*@_spi(Testing)*/ public init?(
++    internedStringTable: InternedStringTable,
++    data: ByteString,
++    fromSwiftModule extractFromSwiftModule: Bool = false,
++    pathReverser: ((String) -> String)? = nil
++  ) throws {
++    var visitor = RecordReader(
+       extractFromSwiftModule: extractFromSwiftModule,
+       internedStringTable: internedStringTable,
+       pathReverser: pathReverser)
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 560fa1bf..df4c74c0 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -14,7 +14,7 @@
+ 
+ #if os(macOS)
+ import Foundation
+-@_spi(Testing) import SwiftDriver
++@_spi(Testing) @testable import SwiftDriver
+ import TSCBasic
+ import TestUtilities
+ import XCTest
+@@ -43,6 +43,26 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("bad-digest")
+   }
+ 
++  func testImportedGraphRecordOrder() throws {
++    try MockIncrementalCompilationSynchronizer.withInternedStringTable { table in
++      var reader = SourceFileDependencyGraph.RecordReader(
++        extractFromSwiftModule: true, internedStringTable: table, pathReverser: nil)
++      func visit(_ kind: SourceFileDependencyGraph.RecordKind, fields: [UInt64] = [],
++                 text: String? = nil) throws {
++        let payload: BitcodeElement.Record.Payload = text.map { .blob(ArraySlice($0.utf8)) } ?? .none
++        try fields.withUnsafeBufferPointer {
++          try reader.visit(record: .init(id: kind.rawValue, fields: $0, payload: payload))
++        }
++      }
++
++      XCTAssertThrowsError(try visit(.identifierNode, text: "before metadata"))
++      try visit(.metadata, fields: [1, 0], text: "Swift")
++      try visit(.identifierNode, text: "A.swiftmodule")
++      try visit(.sourceFileDepGraphNode, fields: [6, 0, 0, 1, 1])
++      XCTAssertThrowsError(try visit(.identifierNode, text: "after a node"))
++    }
++  }
++
+   func testLegacyModulePlaceholderIsReadableButCannotDriveAnIncrementalBuild() throws {
+     let path = try XCTUnwrap(Fixture.fixturePath(
+       at: RelativePath(validating: "Incremental"), for: "hello.swiftmodule"))

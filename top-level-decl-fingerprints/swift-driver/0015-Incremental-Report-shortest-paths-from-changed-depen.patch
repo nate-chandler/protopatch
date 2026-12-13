@@ -1,0 +1,246 @@
+From 281b127cc3891ce0a33242ef0d2f851b02f78cfe Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 16:49:42 -0800
+Subject: [PATCH 15/31] [Incremental] Report shortest paths from changed
+ dependencies
+
+Seed the traversal with every changed definition before visiting their users. Cache each reported node description and follow predecessor indices to explain the shortest path. A cycle can no longer inflate the path printed for a direct consumer.
+---
+ .../ModuleDependencyGraph.swift               |   3 +-
+ .../ModuleDependencyGraphParts/Tracer.swift   | 129 ++++++------------
+ .../IncrementalImportedDeclarationTests.swift |  39 ++++++
+ 3 files changed, 83 insertions(+), 88 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 424d2eb5..8090facf 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -291,8 +291,7 @@ extension ModuleDependencyGraph {
+     //  2. otherwise, it will have been reread, which should create changed nodes, etc.
+     let affectedNodes = Tracer.collectPreviouslyUntracedNodesUsing(
+       defNodes: nodes,
+-      in: self,
+-      diagnosticEngine: info.diagnosticEngine)
++      in: self)
+       .tracedUses
+     return affectedNodes.reduce(into: TransitivelyInvalidatedSwiftSourceFileSet()) {
+       invalidatedInputs, affectedNode in
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift
+index 1ff72e89..76a9c5bb 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift
+@@ -12,8 +12,6 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
+-import class TSCBasic.DiagnosticsEngine
+-
+ extension ModuleDependencyGraph {
+ 
+ /// Trace dependencies through the graph
+@@ -25,12 +23,13 @@ extension ModuleDependencyGraph {
+ 
+     private(set) var tracedUses = TransitivelyInvalidatedNodeArray()
+ 
+-    /// Record the paths taking so that  -driver-show-incremental can explain why things are recompiled
+-    /// If tracing dependencies, holds a vector used to hold the current path
+-    /// def - use/def - use/def - ...
+-    private var currentPathIfTracing: [Node]?
+-
+-    private let diagnosticEngine: DiagnosticsEngine
++    /// Indexed alongside tracedUses when the driver is explaining the queue.
++    private struct TraceStep {
++      let predecessor: Int?
++      let root: Int
++      let description: String
++    }
++    private var steps: [TraceStep] = []
+   }
+ }
+ 
+@@ -42,99 +41,57 @@ extension ModuleDependencyGraph.Tracer {
+   /// - Parameters:
+   ///   - defNodes: Nodes for changed declarations
+   ///   - graph: The graph hosting the nodes
+-  ///   - diagnosticEngine: The complaint department
+   /// - Returns: all uses of the changed nodes that have not already been traced. These represent
+   /// heretofore-unschedule compilations that are now required.
+   static func collectPreviouslyUntracedNodesUsing(
+     defNodes: DirectlyInvalidatedNodeSet,
+-    in graph: ModuleDependencyGraph,
+-    diagnosticEngine: DiagnosticsEngine
++    in graph: ModuleDependencyGraph
+   ) -> Self {
+-    var tracer = Self(collectingUsesOf: defNodes,
+-                      in: graph,
+-                      diagnosticEngine: diagnosticEngine)
++    var tracer = Self(startingPoints: defNodes, graph: graph)
+     tracer.collectPreviouslyUntracedDependents()
+     return tracer
+   }
+ 
+-  private init(collectingUsesOf defs: DirectlyInvalidatedNodeSet,
+-               in graph: ModuleDependencyGraph,
+-               diagnosticEngine: DiagnosticsEngine) {
+-    self.graph = graph
+-    self.startingPoints = defs
+-    self.currentPathIfTracing = graph.info.reporter != nil ? [] : nil
+-    self.diagnosticEngine = diagnosticEngine
+-  }
+-
+   private mutating func collectPreviouslyUntracedDependents() {
+-    for n in startingPoints {
+-      collectNextPreviouslyUntracedDependent(of: n)
++    // Seed the entire first wave before visiting its users. A cycle through
++    // imported modules should never hide a shorter reason for recompilation.
++    for node in startingPoints {
++      enqueue(node, from: nil)
+     }
+-  }
+-
+-  private mutating func collectNextPreviouslyUntracedDependent(
+-    of definition: ModuleDependencyGraph.Node
+-  ) {
+-    guard definition.isUntraced else { return }
+-    definition.setTraced()
+-
+-    tracedUses.append(definition)
+-
+-    // If this node is merely used, but not defined anywhere, nothing else
+-    // can possibly depend upon it
+-    if case .unknown = definition.definitionLocation { return }
+-
+-    let pathLengthAfterArrival = traceArrival(at: definition);
+-
+-    // If this use also provides something, follow it
+-    for use in graph.nodeFinder.uses(of: definition) {
+-      collectNextPreviouslyUntracedDependent(of: use)
++    var index = 0
++    while index < tracedUses.contents.count {
++      let definition = tracedUses.contents[index]
++      if case .known = definition.definitionLocation {
++        for use in graph.nodeFinder.uses(of: definition) {
++          enqueue(use, from: index)
++        }
++      }
++      index += 1
+     }
+-    traceDeparture(pathLengthAfterArrival);
+   }
+ 
+-
+-
+-  private mutating func traceArrival(at visitedNode: ModuleDependencyGraph.Node
+-  ) -> Int {
+-    guard var currentPath = currentPathIfTracing else {
+-      return 0
++  private mutating func enqueue(_ node: Graph.Node, from predecessor: Int?) {
++    guard node.isUntraced else { return }
++    node.setTraced()
++    tracedUses.append(node)
++
++    guard let reporter = graph.info.reporter else { return }
++    let index = steps.count
++    let root = predecessor.map { steps[$0].root } ?? index
++    var label = node.key.description(in: graph)
++    if case let .known(source) = node.definitionLocation, source.typedFile.type == .swift {
++      label += " in " + source.file.basename
+     }
+-    currentPath.append(visitedNode)
+-    currentPathIfTracing = currentPath
+-
+-    printPath(currentPath)
+-
+-    return currentPath.count
+-  }
+-
+-
+-  private mutating func traceDeparture(_ pathLengthAfterArrival: Int) {
+-    guard var currentPath = currentPathIfTracing else { return }
+-    assert(pathLengthAfterArrival == currentPath.count,
+-           "Path must be maintained throughout recursive visits.")
+-    currentPath.removeLast()
+-    currentPathIfTracing = currentPath
+-  }
+-
+-  private func printPath(_ path: [Graph.Node]) {
+-    guard path.first?.definitionLocation != path.last?.definitionLocation
+-    else {
+-      return
++    steps.append(TraceStep(predecessor: predecessor, root: root, description: label))
++    guard case .known = node.definitionLocation,
++          node.definitionLocation != tracedUses.contents[root].definitionLocation else { return }
++
++    var path = [label]
++    var previous = predecessor
++    while let parent = previous {
++      path.append(steps[parent].description)
++      previous = steps[parent].predecessor
+     }
+-    graph.info.reporter?.report(
+-      [
+-        "Traced:",
+-        path.compactMap { node in
+-          guard case let .known(source) = node.definitionLocation else {
+-            return nil
+-          }
+-          return source.typedFile.type == .swift
+-          ? "\(node.key.description(in: graph)) in \(source.file.basename)"
+-          : "\(node.key.description(in: graph))"
+-        }
+-        .joined(separator: " -> ")
+-      ].joined(separator: " ")
+-    )
++    reporter.report("Traced: " + path.reversed().joined(separator: " -> "))
+   }
+ }
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 1483e1e2..f097dad7 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -106,6 +106,45 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     }
+   }
+ 
++  func testIncrementalRemarksFollowShortestDependencyPaths() throws {
++    let diagnostics = DiagnosticsEngine()
++    let outputs = OutputFileMap.mock(maxIndex: 2)
++    let record = BuildRecordInfo.mock(diagnosticEngine: diagnostics, outputFileMap: outputs,
++                                      compilerVersion: "test")
++    let reporter = IncrementalCompilationState.Reporter(diagnosticEngine: diagnostics, outputFileMap: outputs)
++    let info = IncrementalCompilationState.IncrementalDependencyAndInputSetup(
++      [.showIncremental], outputs, record, reporter, [], localFileSystem, diagnostics)
++    let graph = ModuleDependencyGraph.createForBuildingFromSwiftDeps(record.buildRecord([], []), info)
++    try graph.blockingConcurrentAccessOrMutation {
++      let table = graph.internedStringTable
++      func node(_ name: String, _ index: Int) throws -> ModuleDependencyGraph.Node {
++        let path = "/\(index).swift"
++        let source = DependencySource(
++          typedFile: TypedVirtualPath(file: try VirtualPath.intern(path: path), type: .swift),
++          internedFileName: path.intern(in: table))
++        let key = DependencyKey(aspect: .interface, designator: .topLevel(name: name.intern(in: table)))
++        let node = ModuleDependencyGraph.Node(key: key, fingerprint: nil, definitionLocation: .known(source))
++        graph.nodeFinder.insert(node)
++        return node
++      }
++      let flag = try node("flag", 0)
++      let left = try node("left", 1)
++      let right = try node("right", 2)
++      // Both declarations use the flag directly and also refer to each
++      // other. A depth-first walk reports a detour through one of them.
++      for use in [left, right] {
++        _ = graph.nodeFinder.record(def: flag.key, use: use)
++      }
++      _ = graph.nodeFinder.record(def: left.key, use: right)
++      _ = graph.nodeFinder.record(def: right.key, use: left)
++      let files = graph.collectInputsUsingInvalidated(nodes: .init([flag]))
++      XCTAssertEqual(Set(files.map { $0.typedFile.file.basename }), ["0.swift", "1.swift", "2.swift"])
++      let paths = diagnostics.diagnostics.map { $0.message.text }.filter { $0.contains("Traced:") }
++      XCTAssertEqual(paths.count, 2)
++      XCTAssertTrue(paths.allSatisfy { $0.components(separatedBy: " -> ").count == 2 }, paths.joined(separator: "\n"))
++    }
++  }
++
+   func testImportedGraphRecordOrder() throws {
+     try MockIncrementalCompilationSynchronizer.withInternedStringTable { table in
+       var reader = SourceFileDependencyGraph.RecordReader(

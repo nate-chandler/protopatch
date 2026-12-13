@@ -1,0 +1,91 @@
+From d5838314564682f4c4c926948fae2872cfe60f2f Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 15:55:01 -0800
+Subject: [PATCH 01/31] [Tests] Check whole-module invalidation for public
+ member edits
+
+Expect clients of the changed module to recompile when members become visible or are removed. Keep an independent source in the fixture to check that unrelated clients still skip.
+---
+ .../AddFuncInImportedExtensionTest.swift      |  5 ++--
+ ...eAndShowFuncInStructAndExtensionTest.swift | 28 ++++++++-----------
+ 2 files changed, 14 insertions(+), 19 deletions(-)
+
+diff --git a/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift b/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift
+index 3961a920..68968f6d 100644
+--- a/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift
++++ b/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift
+@@ -71,9 +71,10 @@ import IncrementalTestFramework
+     // Define module ordering & what to compile
+     let modules = [importedModule, mainModule]
+ 
+-    // Define what is expected
++    // Adding or removing a public method changes the imported module's
++    // interface root. Both consumers recompile. mainFile has no dependency.
+     let whenAddOrRmFunc = ExpectedCompilations(
+-      expected: [structExtension, classExtension, ])
++      expected: [structExtension, classExtension, structConstructor, classConstructor])
+ 
+     let steps = [
+       Step(                    building: modules, .expecting(modules.allSourcesToCompile)),
+diff --git a/Tests/IncrementalImportTests/HideAndShowFuncInStructAndExtensionTest.swift b/Tests/IncrementalImportTests/HideAndShowFuncInStructAndExtensionTest.swift
+index bbf891e2..12d27356 100644
+--- a/Tests/IncrementalImportTests/HideAndShowFuncInStructAndExtensionTest.swift
++++ b/Tests/IncrementalImportTests/HideAndShowFuncInStructAndExtensionTest.swift
+@@ -106,6 +106,8 @@ fileprivate let noUseOfS = Source(named: "noUseOfS", containing: """
+         func baz() { T.bar("asdf") }
+         """)
+ 
++fileprivate let noImport = Source(named: "noImport", containing: "func independent() {}")
++
+ fileprivate let main = Source(named: "main", containing: """
+         /// Extend S with general functions
+         import \(importedModule.name)
+@@ -125,6 +127,7 @@ fileprivate let mainModule = Module(named: "mainModule",
+                                     containing: [instantiatesS,
+                                                  callFunctionInExtension,
+                                                  noUseOfS,
++                                                 noImport,
+                                                  main],
+                                     importing: [importedModule],
+                                     producing: .executable)
+@@ -134,13 +137,6 @@ fileprivate let modules = [importedModule, mainModule]
+ 
+ // MARK: - Compute the expectations
+ fileprivate extension Change {
+-  var expectedCompilationsWithIncrementalImports: [Source] {
+-    switch self {
+-    case .exposeFuncInStruct:    return [callFunctionInExtension, imported, instantiatesS, main]
+-    case .exposeFuncInExtension: return [callFunctionInExtension, imported,                main]
+-    }
+-  }
+-
+   var locusOfExposure: String {
+     switch self {
+     case .exposeFuncInStruct:    return "struct"
+@@ -160,16 +156,14 @@ fileprivate extension Array where Element == Change {
+     guard let prevStep = prevStep else {
+       return modules.allSourcesToCompile
+     }
+-    let deltas = Set(map{$0.name}).symmetricDifference(prevStep.addOns.map{$0.name})
+-      .map {Change.init(rawValue: $0)!}
+-
+-    let expectedCompilationsWithIncrementalImports: [Source] =
+-      deltas.reduce(into: Set<Source>()) {sources, change in
+-        sources.formUnion(change.expectedCompilationsWithIncrementalImports)
+-      }
+-      .sorted()
+-
+-    return ExpectedCompilations(expected: Set(expectedCompilationsWithIncrementalImports))
++    guard Set(map { $0.name }) != Set(prevStep.addOns.map { $0.name }) else {
++      return .none
++    }
++    // Either visibility change moves the whole-module interface root. The
++    // client of T depends on it too, while the independent source skips.
++    return ExpectedCompilations(expected: [
++      imported, instantiatesS, callFunctionInExtension, noUseOfS, main
++    ])
+   }
+ 
+   var expectedOutput: ExpectedProcessResult {
+
+base-commit: 053868d430deb3862c403a430c745bf5a0dd3f0c

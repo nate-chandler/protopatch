@@ -1,0 +1,449 @@
+From f90bd2a5120b829d926c7cd62fb4dc06a5daf9a0 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 07:06:38 -0800
+Subject: [PATCH 06/31] [Tests] Exercise incremental import lookup, placement
+ and ABI ordering
+
+---
+ .../Incremental/ImportedDeclarations/check.py | 148 +++++++++++++++++-
+ .../ImportedDeclarations/order/A/first.swift  |  12 ++
+ .../ImportedDeclarations/order/A/second.swift |   8 +
+ .../ImportedDeclarations/order/B/choice.swift |   2 +
+ .../order/B/derived.swift                     |   4 +
+ .../order/B/functions.swift                   |   2 +
+ .../ImportedDeclarations/order/B/pair.swift   |   2 +
+ .../order/B/unrelated.swift                   |   2 +
+ .../order/C/choiceLayout.swift                |   2 +
+ .../order/C/dispatch.swift                    |   2 +
+ .../order/C/pairLayout.swift                  |   2 +
+ .../order/C/unrelatedClient.swift             |   2 +
+ .../ImportedDeclarations/orders.py            |  30 ++++
+ .../IncrementalImportedDeclarationTests.swift |  29 ++++
+ .../ModuleDependencyGraphTests.swift          |  23 ++-
+ 15 files changed, 261 insertions(+), 9 deletions(-)
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/order/A/first.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/order/A/second.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/order/B/choice.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/order/B/derived.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/order/B/functions.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/order/B/pair.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/order/B/unrelated.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/order/C/choiceLayout.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/order/C/dispatch.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/order/C/pairLayout.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/order/C/unrelatedClient.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/orders.py
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index c283a913..d53298bc 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -2,10 +2,20 @@
+ 
+ import argparse
+ import json
++import os
+ from pathlib import Path
+ import re
+ import shlex
++import shutil
+ import subprocess
++import sys
++
++
++def sdk_flags():
++    sdk = os.environ.get("SDKROOT")
++    if not sdk and sys.platform == "darwin":
++        sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
++    return ["-sdk", sdk] if sdk else []
+ 
+ 
+ def build(driver, directory, module, files, extra=()):
+@@ -16,12 +26,17 @@ def build(driver, directory, module, files, extra=()):
+         outputs[source] = {"object": stem + ".o", "swift-dependencies": stem + ".swiftdeps"}
+     output_map = directory / module / "outputs.json"
+     output_map.write_text(json.dumps(outputs))
+-    command = [driver, "-c", "-parse-as-library", "-emit-module", "-incremental",
++    command = [driver, *sdk_flags(), "-c", "-parse-as-library", "-emit-module", "-incremental",
+                "-driver-show-incremental", "-driver-show-job-lifecycle", "-I", ".",
+                "-module-name", module, "-emit-module-path", module + ".swiftmodule",
+                "-module-cache-path", "cache", "-output-file-map", str(output_map), *extra, *names]
+-    print("$", shlex.join(command), flush=True)
+-    result = subprocess.run(command, cwd=directory, stderr=subprocess.STDOUT,
++    env = os.environ.copy()
++    frontend = Path(driver).with_name("swift-frontend")
++    if frontend.is_file():
++        env["SWIFT_DRIVER_SWIFT_FRONTEND_EXEC"] = str(frontend)
++    print("$", shlex.join(["env", "SWIFT_DRIVER_SWIFT_FRONTEND_EXEC=" +
++                          env.get("SWIFT_DRIVER_SWIFT_FRONTEND_EXEC", ""), *command]), flush=True)
++    result = subprocess.run(command, cwd=directory, env=env, stderr=subprocess.STDOUT,
+                             stdout=subprocess.PIPE, text=True)
+     print(result.stdout, flush=True)
+     result.check_returncode()
+@@ -176,16 +191,133 @@ def missing_provider(args):
+     expect(build(args.driver, work, "B", clients)[0], [])
+ 
+ 
++def check_order(args):
++    from orders import CASES
++
++    edits, b_jobs, c_jobs = CASES[args.case]
++    work = args.work
++    fixture = Path(__file__).parent / "order"
++    modules = {}
++    for module in ("A", "B", "C"):
++        shutil.copytree(fixture / module, work / module)
++        files = sorted(p.stem for p in (work / module).glob("*.swift"))
++        modules[module] = files
++        expect(build(args.driver, work, module, files)[0], files)
++    for file, old, new in edits:
++        path = work / file
++        text = path.read_text()
++        if old:
++            assert text.count(old) == 1, old
++        path.write_text(text.replace(old, new) if old else text + new)
++    if args.case == "inputs":
++        modules["A"].reverse()
++        (work / "A/first.swift").touch()
++    _, output = build(args.driver, work, "A", modules["A"])
++    assert "Starting Emitting module for A" in output, output
++    for module, required in (("B", b_jobs), ("C", c_jobs)):
++        jobs, remarks = build(args.driver, work, module, modules[module])
++        expect(jobs, required)
++        for job in required:
++            assert any("Traced: interface of " in line and f"in {job}.swift" in line
++                       for line in remarks.splitlines()), remarks
++
++
++def lookup(args):
++    work = args.work
++    source(work, "Fallback", "generic", "public func pick<T>(_ x: T) -> Int { 1 }")
++    original = "public func stable() {}"
++    source(work, "A", "api", original)
++    source(work, "B", "user", "import A\nimport Fallback\npublic func answer() -> Int { pick(1) }")
++    source(work, "B", "spare", "import A\npublic func spare() { stable() }")
++    expect(build(args.driver, work, "Fallback", ["generic"])[0], ["generic"])
++    clients = ["user", "spare"]
++    main = work / "main.swift"
++    main.write_text("import B\nprint(answer())\n")
++    for step, api, required, value, key in (
++        ("baseline", original, clients, "1", None),
++        ("unused", original + "\npublic func unused() {}", [], "1", None),
++        ("appeared", original + "\npublic func pick(_ x: Int) -> Int { 2 }", ["user"], "2", "pick"),
++        ("disappeared", original, ["user"], "1", "pick"),
++        ("signature", "public func stable(_ x: () = ()) {}", ["spare"], "1", "stable"),
++    ):
++        if step != "baseline":
++            source(work, "A", "api", api)
++        expect(build(args.driver, work, "A", ["api"])[0], ["api"])
++        jobs, remarks = build(args.driver, work, "B", clients)
++        expect(jobs, required)
++        if key:
++            assert any(f"top-level name '{key}'" in line and "Traced:" in line and
++                       f"in {required[0]}.swift" in line for line in remarks.splitlines()), remarks
++        objects = sorted(str(obj) for obj in work.glob("*/*.o"))
++        command = [args.driver, *sdk_flags(), "-I", ".", "main.swift", *objects, "-o", "client"]
++        print("$", shlex.join(command), flush=True)
++        subprocess.run(command, cwd=work, check=True)
++        got = subprocess.check_output([str(work / "client")], cwd=work, text=True).strip()
++        print(f"{step} client printed {got}", flush=True)
++        assert got == value, (step, got, value)
++
++
++def compatibility(args):
++    # Each pair reads modules emitted by the very same historical producer.
++    # Compare started jobs (including a no-change build) against its own driver.
++    original = "public func focus() {}\npublic func stable() {}"
++    clients = ["user", "spare", "local"]
++    states = []
++    for label, driver in (("reference", args.producer), ("candidate", args.driver)):
++        work = args.work / label
++        work.mkdir()
++        source(work, "B", "user", "import A\nfunc user() { focus() }")
++        source(work, "B", "spare", "import A\nfunc spare() { stable() }")
++        source(work, "B", "local", "func local() {}")
++        results = []
++        for edit in (original, None, original + "\npublic func unused() {}",
++                     original.replace("focus()", "focus(_ x: () = ())"), original):
++            if edit:
++                source(work, "A", "api", edit)
++            build(args.producer, work, "A", ["api"])
++            jobs, _ = build(driver, work, "B", clients)
++            results.append(sorted(jobs))
++        print(label, results, flush=True)
++        states.append(results)
++    assert states[0] == states[1], states
++    assert states[0] == [sorted(x + ".swift" for x in clients), [],
++                         *([["spare.swift", "user.swift"]] * 3)], states
++
++
++def coarse_import(args):
++    work = args.work
++    original = "public func focus() {}\npublic func stable() {}"
++    source(work, "A", "api", original)
++    source(work, "B", "user", "import A\nfunc use() { focus() }")
++    source(work, "B", "spare", "import A\nfunc spare() { stable() }")
++    clients = ["user", "spare"]
++    # A module ABI name is a scope-wide fact even with a complete graph.
++    flags = ["-Xfrontend", "-disable-incremental-imports"] if args.case == "no-graph" else []
++    expect(build(args.producer, work, "A", ["api"], flags)[0], ["api"])
++    expect(build(args.driver, work, "B", clients)[0], clients)
++    if flags:
++        source(work, "A", "api", original + "\npublic func unused() {}")
++    else:
++        flags = ["-module-abi-name", "Alternate"]
++    expect(build(args.producer, work, "A", ["api"], flags)[0], ["api"])
++    jobs, remarks = build(args.driver, work, "B", clients)
++    expect(jobs, clients)
++    if args.case == "scope":
++        assert "module scope A" in remarks, remarks
++
++
+ if __name__ == "__main__":
+     parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument("case", choices=["unsupported", "missing", "lost"])
++    from orders import CASES
++
++    checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
++              "no-graph": coarse_import, "scope": coarse_import, "unsupported": unsupported_graph,
++              "missing": missing_provider, "lost": missing_provider}
++    parser.add_argument("case", choices=checks)
+     parser.add_argument("work", type=Path)
+     parser.add_argument("driver")
+     parser.add_argument("--producer")
+     args = parser.parse_args()
+     args.producer = args.producer or args.driver
+     args.work.mkdir(parents=True, exist_ok=True)
+-    if args.case == "unsupported":
+-        unsupported_graph(args)
+-    else:
+-        missing_provider(args)
++    checks[args.case](args)
+diff --git a/TestInputs/Incremental/ImportedDeclarations/order/A/first.swift b/TestInputs/Incremental/ImportedDeclarations/order/A/first.swift
+new file mode 100644
+index 00000000..6430ef79
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/order/A/first.swift
+@@ -0,0 +1,12 @@
++public func first() {}
++public func second() {}
++
++public struct Pair {
++  public var small: UInt8
++  public var large: UInt64
++}
++
++public enum Choice {
++  case one
++  case two
++}
+diff --git a/TestInputs/Incremental/ImportedDeclarations/order/A/second.swift b/TestInputs/Incremental/ImportedDeclarations/order/A/second.swift
+new file mode 100644
+index 00000000..c578ed35
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/order/A/second.swift
+@@ -0,0 +1,8 @@
++open class Base {
++  public init() {}
++  open func one() {}
++  open func two() {}
++}
++
++extension Pair { public func one() {} }
++extension Pair { public func two() {} }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/order/B/choice.swift b/TestInputs/Incremental/ImportedDeclarations/order/B/choice.swift
+new file mode 100644
+index 00000000..765fc7b3
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/order/B/choice.swift
+@@ -0,0 +1,2 @@
++import A
++public struct WrappedChoice { public var value: Choice }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/order/B/derived.swift b/TestInputs/Incremental/ImportedDeclarations/order/B/derived.swift
+new file mode 100644
+index 00000000..f2ab1754
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/order/B/derived.swift
+@@ -0,0 +1,4 @@
++import A
++open class Derived: Base {
++  open func third() {}
++}
+diff --git a/TestInputs/Incremental/ImportedDeclarations/order/B/functions.swift b/TestInputs/Incremental/ImportedDeclarations/order/B/functions.swift
+new file mode 100644
+index 00000000..9d753dfa
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/order/B/functions.swift
+@@ -0,0 +1,2 @@
++import A
++public func callFirst() { first() }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/order/B/pair.swift b/TestInputs/Incremental/ImportedDeclarations/order/B/pair.swift
+new file mode 100644
+index 00000000..23f23f52
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/order/B/pair.swift
+@@ -0,0 +1,2 @@
++import A
++public struct WrappedPair { public var value: Pair }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/order/B/unrelated.swift b/TestInputs/Incremental/ImportedDeclarations/order/B/unrelated.swift
+new file mode 100644
+index 00000000..b6877c88
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/order/B/unrelated.swift
+@@ -0,0 +1,2 @@
++import A
++public func unrelated() {}
+diff --git a/TestInputs/Incremental/ImportedDeclarations/order/C/choiceLayout.swift b/TestInputs/Incremental/ImportedDeclarations/order/C/choiceLayout.swift
+new file mode 100644
+index 00000000..6df0dab3
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/order/C/choiceLayout.swift
+@@ -0,0 +1,2 @@
++import B
++public func choiceSize() -> Int { MemoryLayout<WrappedChoice>.size }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/order/C/dispatch.swift b/TestInputs/Incremental/ImportedDeclarations/order/C/dispatch.swift
+new file mode 100644
+index 00000000..1766e028
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/order/C/dispatch.swift
+@@ -0,0 +1,2 @@
++import B
++public func dispatch(_ instance: Derived) { instance.third() }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/order/C/pairLayout.swift b/TestInputs/Incremental/ImportedDeclarations/order/C/pairLayout.swift
+new file mode 100644
+index 00000000..ee1cec56
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/order/C/pairLayout.swift
+@@ -0,0 +1,2 @@
++import B
++public func pairSize() -> Int { MemoryLayout<WrappedPair>.size }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/order/C/unrelatedClient.swift b/TestInputs/Incremental/ImportedDeclarations/order/C/unrelatedClient.swift
+new file mode 100644
+index 00000000..f66d5aa1
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/order/C/unrelatedClient.swift
+@@ -0,0 +1,2 @@
++import B
++public func untouched() { unrelated() }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/orders.py b/TestInputs/Incremental/ImportedDeclarations/orders.py
+new file mode 100644
+index 00000000..70c814f7
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/orders.py
+@@ -0,0 +1,30 @@
++"""Single-edit variations of the three-module declaration-order fixture."""
++
++FIRST = "A/first.swift"
++SECOND = "A/second.swift"
++FUNCTION = "public func first() {}\n"
++ENUM = "public enum Choice {\n  case one\n  case two\n}\n"
++
++
++def swap(file, first, second):
++    return [(file, first + second, second + first)]
++
++
++def move(decl):
++    return [(FIRST, decl, ""), (SECOND, "", "\n" + decl)]
++
++
++# label, source transformations, expected B primaries, expected C primaries
++CASES = {
++    "functions": (swap(FIRST, FUNCTION, "public func second() {}\n"), [], []),
++    "move-function": (move(FUNCTION), [], []),
++    "move-type": (move(ENUM), [], []),
++    "extensions": (swap(SECOND, "extension Pair { public func one() {} }\n",
++                        "extension Pair { public func two() {} }\n"), [], []),
++    "inputs": ([], [], []),  # Reverse A's swiftc arguments in the second build.
++    "fields": (swap(FIRST, "  public var small: UInt8\n", "  public var large: UInt64\n"),
++               ["pair"], ["pairLayout"]),
++    "cases": (swap(FIRST, "  case one\n", "  case two\n"), ["choice"], ["choiceLayout"]),
++    "vtable": (swap(SECOND, "  open func one() {}\n", "  open func two() {}\n"),
++               ["derived"], ["dispatch"]),
++}
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 8a380b65..deb90326 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -36,6 +36,7 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+   func testUnsupportedEmbeddedGraphInvalidatesImporters() throws {
+     try check("unsupported")
+   }
++
+   func testImportedDeclarationWithoutFingerprintUsesModuleRoot() throws {
+     try check("missing")
+   }
+@@ -43,5 +44,33 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+   func testLossOfImportedDeclarationFingerprintInvalidatesItsUsers() throws {
+     try check("lost")
+   }
++
++  func testLookupAppearanceDisappearanceAndSignature() throws {
++    try check("lookup")
++  }
++
++  func testDeclarationOrderAndPlacement() throws {
++    for scenario in ["functions", "move-function", "move-type", "extensions", "inputs"] {
++      try check(scenario)
++    }
++  }
++
++  func testLayoutAndDispatchOrderThroughAnotherModule() throws {
++    for scenario in ["fields", "cases", "vtable"] {
++      try check(scenario)
++    }
++  }
++
++  func testModuleWideFallback() throws {
++    try check("no-graph")
++    try check("scope")
++  }
++
++  func testLegacyProducerMatchesItsOwnDriver() throws {
++    guard let producer = ProcessInfo.processInfo.environment["SWIFT_DRIVER_TEST_LEGACY_SWIFTC"] else {
++      throw XCTSkip("Set SWIFT_DRIVER_TEST_LEGACY_SWIFTC to a toolchain predating declaration fingerprints")
++    }
++    try check("legacy", producer: producer)
++  }
+ }
+ #endif
+diff --git a/Tests/SwiftDriverTests/ModuleDependencyGraphTests.swift b/Tests/SwiftDriverTests/ModuleDependencyGraphTests.swift
+index b7608336..01e88e63 100644
+--- a/Tests/SwiftDriverTests/ModuleDependencyGraphTests.swift
++++ b/Tests/SwiftDriverTests/ModuleDependencyGraphTests.swift
+@@ -12,13 +12,34 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
+-@_spi(Testing) import SwiftDriver
++@_spi(Testing) @testable import SwiftDriver
+ import TSCBasic
+ import Testing
+ 
+ @Suite struct ModuleDependencyGraphTests: ModuleDependencyGraphMocker {
+   static let mockGraphCreator = MockModuleDependencyGraphCreator(maxIndex: 12)
+ 
++  @Test func importedNameSatisfiesPreviouslyUnresolvedLookup() throws {
++    let graph = Self.mockGraphCreator.mockUpAGraph()
++    graph.simulateLoad(0, [.topLevel: ["searched->"]])
++    graph.simulateLoad(1, [.topLevel: ["unrelated->"]])
++    try graph.blockingConcurrentAccessOrMutation {
++      let table = graph.internedStringTable
++      let path = "/A.swiftmodule"
++      let source = DependencySource(typedFile: try TypedVirtualPath(file: VirtualPath.intern(path: path),
++                                                                    type: .swiftModule),
++                                    internedFileName: path.intern(in: table))
++      graph.setPhase(to: .updatingFromAPrior)
++      let imported = SourceFileDependencyGraphMocker.mock(
++        includePrivateDeps: true, hadCompilationError: false, dependencySource: source,
++        interfaceHash: "root", [.topLevel: ["searched@new"]], in: table)
++      let changed = ModuleDependencyGraph.Integrator.integrate(from: imported, dependencySource: source,
++                                                               into: graph)
++      let queued = graph.collectInputsUsingInvalidated(nodes: changed)
++      #expect(queued.map { $0.mockID } == [0])
++    }
++  }
++
+   @Test func basicLoad() {
+     let graph = Self.mockGraphCreator.mockUpAGraph()
+ 

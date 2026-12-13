@@ -1,0 +1,219 @@
+From 5d5973b682893b35387f0d5d4d468439993e0981 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 13:21:34 -0800
+Subject: [PATCH 29/31] [Incremental] Compare emitted autolink records across
+ local source edits
+
+Use the module emission or a completed primary to compare each pending object's ordered linker directives. For an object-only build with no other work, start one primary to supply the comparison. Cover concurrent source and import edits, a real new library, and the order of linker directives in incremental and clean objects.
+---
+ .../FirstWaveComputer.swift                   | 24 +++---
+ ...IncrementalCompilationProtectedState.swift | 10 ++-
+ .../Incremental/ImportedDeclarations/check.py | 81 ++++++++++++++++++-
+ .../IncrementalImportedDeclarationTests.swift |  8 ++
+ 4 files changed, 109 insertions(+), 14 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift b/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift
+index 9314ba09..d7feaeb4 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift
+@@ -124,16 +124,11 @@ extension IncrementalCompilationState.FirstWaveComputer {
+     moduleDependencyGraph.setPhase(to: .updatingAfterCompilation)
+ 
+     let changedInputs = computeChangedInputs(buildRecord)
+-    var externalInputs = inputsInvalidatedByExternals
+-    // With different local inputs, IRGen may visit imports in a different
+-    // order. Without a separate module job there is no independent result.
+-    if !changedInputs.isEmpty || jobEmitModule?.outputs.filter({ $0.type == .swiftModule }).count != 1 {
+-      externalInputs.formUnion(moduleDependencyGraph.changedObjectAutolinkInputs(after: nil))
+-    }
+     let initiallySkippedInputs = computeInitiallySkippedCompilationInputs(
+-      inputsInvalidatedByExternals: externalInputs,
++      inputsInvalidatedByExternals: inputsInvalidatedByExternals,
+       moduleDependencyGraph,
+-      changedInputs)
++      changedInputs,
++      needsAutolinkPrimary: jobEmitModule == nil && !moduleDependencyGraph.pendingAutolinkInputs.isEmpty)
+ 
+     let initiallySkippedCompileJobs = compileJobs.filter { initiallySkippedInputs.contains($0.key) }
+ 
+@@ -267,7 +262,8 @@ extension IncrementalCompilationState.FirstWaveComputer {
+   private func computeInitiallySkippedCompilationInputs(
+     inputsInvalidatedByExternals: TransitivelyInvalidatedSwiftSourceFileSet,
+     _ moduleDependencyGraph: ModuleDependencyGraph,
+-    _ changedInputs: [ChangedInput]
++    _ changedInputs: [ChangedInput],
++    needsAutolinkPrimary: Bool
+   ) -> Set<TypedVirtualPath> {
+     let allCompileJobs = jobsInPhases.compileJobs
+ 
+@@ -327,7 +323,15 @@ extension IncrementalCompilationState.FirstWaveComputer {
+         reporter.report("Queuing because of the initial set:", dependent)
+       }
+     }
+-    let immediatelyCompiledInputs = definitelyRequiredInputs.union(speculativeInputs.lazy.map {$0.typedFile})
++    var immediatelyCompiledInputs = definitelyRequiredInputs.union(speculativeInputs.lazy.map {$0.typedFile})
++    // A module emission and a primary compile both see the ordered source
++    // list. If neither would run, compile one pending object to obtain the
++    // current linker records before scheduling its siblings.
++    if needsAutolinkPrimary && immediatelyCompiledInputs.isEmpty,
++       let input = inputFiles.swiftSourceFiles.first(where: { moduleDependencyGraph.pendingAutolinkInputs[$0] != nil }) {
++      reporter?.report("Scheduling input to compare emitted autolink directives:", input)
++      immediatelyCompiledInputs.insert(input.typedFile)
++    }
+ 
+     let initiallySkippedInputs = Set(buildRecordInfo.compilationInputModificationDates.keys)
+       .subtracting(immediatelyCompiledInputs)
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift
+index ed5663eb..0742f3c5 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift
+@@ -113,7 +113,15 @@ extension IncrementalCompilationState.ProtectedState {
+     guard job.kind == .compile else {
+       return Set<SwiftSourceFile>()
+     }
+-    return job.primaryInputs.reduce(into: Set()) { invalidatedInputs, primaryInput in
++    // With no separate module emission the first completed compile supplies
++    // the same module-wide record. Each saved object is compared with it
++    // individually, including the import order and the consumer's filters.
++    var autolinkInputs = Set<SwiftSourceFile>()
++    if jobEmitModule == nil && !moduleDependencyGraph.pendingAutolinkInputs.isEmpty {
++      let output = job.outputs.first { $0.type == .swiftDeps }
++      autolinkInputs = moduleDependencyGraph.changedObjectAutolinkInputs(after: output)
++    }
++    return job.primaryInputs.reduce(into: autolinkInputs) { invalidatedInputs, primaryInput in
+       if let primary = SwiftSourceFile(ifSource: primaryInput) {
+         invalidatedInputs.formUnion(collectInputsInvalidated(byCompiling: primary))
+       }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 866153c5..28462b06 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -18,7 +18,7 @@ def sdk_flags():
+     return ["-sdk", sdk] if sdk else []
+ 
+ 
+-def build(driver, directory, module, files, extra=()):
++def build(driver, directory, module, files, extra=(), *, emit_module=True):
+     names = [f"{module}/{name}.swift" for name in files]
+     outputs = {"": {"swift-dependencies": f"{module}/master.swiftdeps"}}
+     for source in names:
+@@ -26,9 +26,10 @@ def build(driver, directory, module, files, extra=()):
+         outputs[source] = {"object": stem + ".o", "swift-dependencies": stem + ".swiftdeps"}
+     output_map = directory / module / "outputs.json"
+     output_map.write_text(json.dumps(outputs))
+-    command = [driver, *sdk_flags(), "-c", "-parse-as-library", "-emit-module", "-incremental",
++    module_flags = ["-emit-module", "-emit-module-path", module + ".swiftmodule"] if emit_module else []
++    command = [driver, *sdk_flags(), "-c", "-parse-as-library", *module_flags, "-incremental",
+                "-driver-show-incremental", "-driver-show-job-lifecycle", "-I", ".",
+-               "-module-name", module, "-emit-module-path", module + ".swiftmodule",
++               "-module-name", module,
+                "-module-cache-path", "cache", "-output-file-map", str(output_map), *extra, *names]
+     env = os.environ.copy()
+     frontend = Path(driver).with_name("swift-frontend")
+@@ -486,6 +487,79 @@ def overlapping_autolink(args):
+     expect(build(args.driver, work, "C", names, filtered)[0], [])
+ 
+ 
++def local_edit_autolink(args):
++    work = args.work
++    emit_module = args.case == "edited-input-autolink"
++    names = ["uses", "edited", "other"]
++    flags = ["-Xfrontend", "-disable-autolink-library", "-Xfrontend", "Ignored"]
++    objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
++    source(work, "P", "p", "public func p() {}")
++    source(work, "Q", "q", "public func q() {}")
++    source(work, "C", "uses", "import P\nimport Q\npublic func uses() { p() }")
++    source(work, "C", "edited", "func edited() -> Int { 0 }")
++    source(work, "C", "other", "func other() {}")
++    build(args.producer, work, "Q", ["q"], ["-module-link-name", "Kept"])
++
++    def provider(library):
++        build(args.producer, work, "P", ["p"], ["-module-link-name", library])
++
++    def consumer():
++        return build(args.driver, work, "C", names, flags, emit_module=emit_module)[0]
++
++    def options(directory):
++        result = []
++        for name in names:
++            dump = subprocess.check_output([objdump, "--macho", "--private-headers",
++                                           directory / "C" / (name + ".o")], text=True)
++            result.append(re.findall(r"^\s*string #\d+ (.+)$", dump, re.M))
++        return result
++
++    provider("Ignored")
++    expect(consumer(), names)
++    initial = options(work)
++    assert all(row.count("-lKept") == 1 and "-lIgnored" not in row for row in initial)
++    expect(consumer(), [])
++
++    # A duplicate directive arrived from P, and the edited primary has to run
++    # for its new body. Neither change alters another object's linker options.
++    source(work, "C", "edited", "func edited() -> Int { 1 }")
++    provider("Kept")
++    expect(consumer(), ["edited"])
++    assert options(work) == initial
++
++    # With no other work the library has a fresh module emission. An
++    # object-only build needs just one current primary to make the comparison.
++    provider("Ignored")
++    jobs = consumer()
++    if emit_module:
++        expect(jobs, [])
++    else:
++        assert len(jobs) == 1 and jobs <= {name + ".swift" for name in names}, jobs
++    assert options(work) == initial
++
++    # A new unfiltered library must reach even the object with no imports.
++    source(work, "C", "edited", "func edited() -> Int { 2 }")
++    provider("Other")
++    expect(consumer(), names)
++    assert all("-lOther" in row for row in options(work))
++
++    # Reordering local imports can change the first occurrence of a library.
++    # Compare every incremental object's ordered directives with a clean build.
++    source(work, "C", "uses", "import Q\nimport P\npublic func uses() { p() }")
++    provider("Kept")
++    consumer()
++    clean = work / "clean"
++    clean.mkdir()
++    for mod in ("P", "Q"):
++        shutil.copy2(work / (mod + ".swiftmodule"), clean)
++    (clean / "C").mkdir()
++    for name in names:
++        shutil.copy2(work / "C" / (name + ".swift"), clean / "C")
++    expect(build(args.driver, clean, "C", names, flags, emit_module=emit_module)[0], names)
++    assert options(work) == options(clean)
++    expect(consumer(), [])
++
++
+ def published_autolink(args):
+     work = args.work
+     env = os.environ.copy()
+@@ -592,6 +666,7 @@ if __name__ == "__main__":
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
+               "overlapping-autolink": overlapping_autolink, "disabled-autolink": disabled_autolink, "published-autolink": published_autolink,
++              "edited-input-autolink": local_edit_autolink, "object-only-autolink": local_edit_autolink,
+               "no-graph": coarse_import, "scope": coarse_import, "unsupported": unreadable_graph,
+               "bad-digest": unreadable_graph, "added-source-autolink": added_source_autolink,
+               "missing": missing_provider, "lost": missing_provider}
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 10e4cfa7..ca62fd82 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -250,6 +250,14 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("overlapping-autolink")
+   }
+ 
++  func testUnchangedObjectAutolinkWithALocalEdit() throws {
++    try check("edited-input-autolink")
++  }
++
++  func testUnchangedObjectAutolinkWithoutAModuleEmission() throws {
++    try check("object-only-autolink")
++  }
++
+   func testFilteredProducerPublishesAutolinkChangesForItsClients() throws {
+     try check("published-autolink")
+   }

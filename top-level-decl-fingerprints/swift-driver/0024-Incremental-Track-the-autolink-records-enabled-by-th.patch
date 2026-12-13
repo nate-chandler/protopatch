@@ -1,0 +1,370 @@
+From bd9438f177c39ab70050c54f9f9ccef35fe93ce1 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 09:11:08 -0800
+Subject: [PATCH 24/31] [Incremental] Track the autolink records enabled by the
+ consumer
+
+Project ordered module link records through the consuming frontend options.
+Keep the original fingerprint for older modules and opaque options. Cover
+changes to both disabled and enabled libraries in an existing incremental
+build.
+---
+ Sources/SwiftDriver/CMakeLists.txt            |   1 +
+ .../IncrementalAutolink.swift                 | 103 ++++++++++++++++++
+ .../IncrementalDependencyAndInputSetup.swift  |  26 +++--
+ .../DependencySource.swift                    |   3 +-
+ .../SourceFileDependencyGraph.swift           |  25 ++++-
+ Sources/SwiftOptions/OptionParsing.swift      |  15 ++-
+ .../Incremental/ImportedDeclarations/check.py |  32 +++++-
+ .../IncrementalImportedDeclarationTests.swift |   4 +
+ 8 files changed, 190 insertions(+), 19 deletions(-)
+ create mode 100644 Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+
+diff --git a/Sources/SwiftDriver/CMakeLists.txt b/Sources/SwiftDriver/CMakeLists.txt
+index fc445621..7933e165 100644
+--- a/Sources/SwiftDriver/CMakeLists.txt
++++ b/Sources/SwiftDriver/CMakeLists.txt
+@@ -67,6 +67,7 @@ add_library(SwiftDriver
+   "IncrementalCompilation/ModuleDependencyGraphParts/Tracer.swift"
+   "IncrementalCompilation/Multidictionary.swift"
+   "IncrementalCompilation/SwiftSourceFile.swift"
++  "IncrementalCompilation/IncrementalAutolink.swift"
+   "IncrementalCompilation/SourceFileDependencyGraph.swift"
+   "IncrementalCompilation/TwoDMap.swift"
+   "IncrementalCompilation/TwoLevelMap.swift"
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+new file mode 100644
+index 00000000..19e37fc1
+--- /dev/null
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+@@ -0,0 +1,103 @@
++//===----------------------------------------------------------------------===//
++//
++// This source file is part of the Swift open source project
++//
++// Copyright (c) 2026 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0 with Runtime Library Exception
++//
++// See https://swift.org/LICENSE.txt for license information
++// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++//===----------------------------------------------------------------------===//
++
++import SwiftOptions
++import struct TSCBasic.ByteString
++import struct TSCBasic.SHA256
++
++/// Project a producer's ordered link records using the options of the
++/// consumer that will emit the object. Older producers retain their full key.
++struct IncrementalAutolinkFilter {
++  let all: Bool
++  let allFrameworks: Bool
++  let disableForceLoad: Bool
++  let frameworks: Set<[UInt8]>
++  let libraries: Set<[UInt8]>
++
++  init?(options: inout ParsedOptions) {
++    let explicit = options.contains(.explicitAutoLinking)
++    let forwarded = options.arguments(for: .Xfrontend).map { $0.argument.asSingle }
++    let switches: Set<String> = [Option.disableAllAutolinking.spelling, Option.disableAutolinkFrameworks.spelling,
++                                 Option.disableAutolinkLibrary.spelling, Option.disableAutolinkFramework.spelling]
++    guard explicit || forwarded.contains(where: switches.contains) else { return nil }
++    // A nested response file or unknown frontend option can change argument
++    // boundaries. Use the original fingerprint when the invocation is opaque.
++    guard !forwarded.contains(where: { $0.hasPrefix("@") }),
++          var frontend = try? OptionTable().parseFrontend(forwarded) else { return nil }
++    all = explicit || frontend.contains(.disableAllAutolinking)
++    allFrameworks = frontend.contains(.disableAutolinkFrameworks)
++    disableForceLoad = frontend.contains(.disableForceLoadSymbols)
++    libraries = Set(frontend.arguments(for: .disableAutolinkLibrary).map { Array($0.argument.asSingle.utf8) })
++    frameworks = Set(frontend.arguments(for: .disableAutolinkFramework).map { Array($0.argument.asSingle.utf8) })
++    if !all && !allFrameworks && libraries.isEmpty && frameworks.isEmpty { return nil }
++  }
++
++  func fingerprint(in module: ByteString) throws -> String? {
++    var reader = Reader(filter: self)
++    try Bitcode.read(bytes: module, using: &reader)
++    guard reader.found else { return nil }
++    return String(SHA256().hash(ByteString(reader.projected)).hexadecimalRepresentation.prefix(32))
++  }
++
++  private struct Reader: BitstreamVisitor {
++    let filter: IncrementalAutolinkFilter
++    var found = false
++    var reading = false
++    var projected = [UInt8]()
++    enum Invalid: Error { case module, record }
++
++    func validate(signature: Bitcode.Signature) throws {
++      guard signature == .init(value: 0x0EA89CE2) else { throw Invalid.module }
++    }
++
++    mutating func shouldEnterBlock(id: UInt64) throws -> Bool {
++      if id == 8 { return true } // The outer module block.
++      guard id == 197 else { return false } // INCREMENTAL_AUTOLINK_BLOCK_ID.
++      guard !found else { throw Invalid.record }
++      found = true
++      reading = true
++      return true
++    }
++
++    mutating func didExitBlock() throws { reading = false }
++
++    mutating func visit(record: BitcodeElement.Record) throws {
++      guard reading else { return }
++      guard record.id == 1, record.fields.count == 2, record.fields[0] < 8,
++            case .blob(let blob) = record.payload, record.fields[1] <= UInt64(blob.count)
++      else { throw Invalid.record }
++      let flags = UInt8(record.fields[0])
++      let ownerLength = Int(record.fields[1])
++      let name = Array(blob.dropFirst(ownerLength))
++      let framework = flags & 1 != 0
++      let directive = !filter.all && !(framework && filter.allFrameworks)
++      if directive {
++        guard !(framework ? filter.frameworks : filter.libraries).contains(name) else { return }
++        projected.append(filter.disableForceLoad ? flags & ~4 : flags)
++        appendLength(ownerLength)
++        appendLength(name.count)
++        projected.append(contentsOf: blob)
++      } else if flags & 4 != 0 && !filter.disableForceLoad {
++        // IRGen can still emit a reference to the library's force-load symbol.
++        projected.append(8)
++        appendLength(name.count)
++        projected.append(contentsOf: name)
++      }
++    }
++
++    private mutating func appendLength(_ length: Int) {
++      withUnsafeBytes(of: UInt64(length).littleEndian) { projected.append(contentsOf: $0) }
++    }
++  }
++}
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+index 6718a99d..fe9ce345 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+@@ -34,6 +34,8 @@ extension IncrementalCompilationState {
+ 
+     let options = computeIncrementalOptions(driver: &driver)
+ 
++    let autolinkFilter = IncrementalAutolinkFilter(options: &driver.parsedOptions)
++
+     guard let outputFileMap = driver.outputFileMap else {
+       driver.diagnosticEngine.emit(.warning_incremental_requires_output_file_map)
+       return nil
+@@ -55,18 +57,17 @@ extension IncrementalCompilationState {
+ 
+     // FIXME: This should work without an output file map. We should have
+     // another way to specify a build record and where to put intermediates.
+-    guard
+-      let initialState =
+-        try IncrementalCompilationState
+-        .IncrementalDependencyAndInputSetup(
+-          options, outputFileMap,
+-          buildRecordInfo,
+-          reporter, driver.inputFiles,
+-          driver.fileSystem,
+-          driver.diagnosticEngine,
+-          prefixMapping: driver.prefixMapping
+-        ).computeInitialStateForPlanning(driver: &driver)
+-    else {
++    var setup = IncrementalDependencyAndInputSetup(
++      options, outputFileMap,
++      buildRecordInfo,
++      reporter,
++      driver.inputFiles,
++      driver.fileSystem,
++      driver.diagnosticEngine,
++      prefixMapping: driver.prefixMapping
++    )
++    setup.autolinkFilter = autolinkFilter
++    guard let initialState = try setup.computeInitialStateForPlanning(driver: &driver) else {
+       Self.removeDependencyGraphFile(driver)
+       return nil
+     }
+@@ -134,6 +135,7 @@ extension IncrementalCompilationState {
+     @_spi(Testing) public let buildRecordInfo: BuildRecordInfo
+     @_spi(Testing) public let reporter: IncrementalCompilationState.Reporter?
+     @_spi(Testing) public let options: IncrementalCompilationState.Options
++    var autolinkFilter: IncrementalAutolinkFilter?
+     @_spi(Testing) public let inputFiles: [TypedVirtualPath]
+     @_spi(Testing) public let fileSystem: FileSystem
+ 
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/DependencySource.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/DependencySource.swift
+index 111a9c2e..1d33136c 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/DependencySource.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/DependencySource.swift
+@@ -78,7 +78,8 @@ extension DependencySource {
+       return try SourceFileDependencyGraph.read(from: fileToRead,
+                                                 on: info.fileSystem,
+                                                 internedStringTable: internedStringTable,
+-                                                pathReverser: info.pathReverser)
++                                                pathReverser: info.pathReverser,
++                                                autolinkFilter: info.autolinkFilter)
+     }
+     catch {
+       let msg = "Could not read \(fileToRead) \(error.localizedDescription)"
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+index 8ff8157d..cc265014 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+@@ -142,11 +142,12 @@ extension SourceFileDependencyGraph {
+     from typedFile: TypedVirtualPath,
+     on fileSystem: FileSystem,
+     internedStringTable: InternedStringTable,
+-    pathReverser: ((String) -> String)? = nil
++    pathReverser: ((String) -> String)? = nil,
++    autolinkFilter: IncrementalAutolinkFilter? = nil
+   ) throws -> Self? {
+     try self.init(contentsOf: typedFile, on: fileSystem,
+                   internedStringTable: internedStringTable,
+-                  pathReverser: pathReverser)
++                  pathReverser: pathReverser, autolinkFilter: autolinkFilter)
+   }
+ 
+   /*@_spi(Testing)*/ public init(nodesForTesting: [Node],
+@@ -164,6 +165,13 @@ extension SourceFileDependencyGraph {
+     internedStringTable: InternedStringTable,
+     pathReverser: ((String) -> String)? = nil
+   ) throws {
++    try self.init(contentsOf: typedFile, on: fileSystem, internedStringTable: internedStringTable,
++                  pathReverser: pathReverser, autolinkFilter: nil)
++  }
++
++  private init?(contentsOf typedFile: TypedVirtualPath, on fileSystem: FileSystem,
++                internedStringTable: InternedStringTable, pathReverser: ((String) -> String)?,
++                autolinkFilter: IncrementalAutolinkFilter?) throws {
+     assert(typedFile.type == .swiftDeps || typedFile.type == .swiftModule)
+     let data = try fileSystem.readFileContents(typedFile.file)
+     try self.init(internedStringTable: internedStringTable,
+@@ -183,6 +191,19 @@ extension SourceFileDependencyGraph {
+           }
+         }) else { throw ReadError.malformedFingerprintRecord }
+       }
++      if let filter = autolinkFilter,
++         let digest = try filter.fingerprint(in: data) {
++        guard case .sourceFileProvide(let module) = sourceFileNodePair.interface.key.designator
++        else { throw ReadError.malformedSourceFileDepGraphNodeRecord }
++        let name = ("module autolink " + module.lookup(in: internedStringTable)).intern(in: internedStringTable)
++        let key = DependencyKey(aspect: .interface, designator: .potentialMember(context: name))
++        guard let index = allNodes.firstIndex(where: { $0.key == key && $0.definitionVsUse == .definition }),
++              allNodes[index].fingerprint != nil else { throw ReadError.malformedFingerprintRecord }
++        let node = allNodes[index]
++        allNodes[index] = try Node(key: key, fingerprint: digest.intern(in: internedStringTable),
++                                   sequenceNumber: node.sequenceNumber, defsIDependUpon: node.defsIDependUpon,
++                                   definitionVsUse: node.definitionVsUse)
++      }
+     }
+   }
+ 
+diff --git a/Sources/SwiftOptions/OptionParsing.swift b/Sources/SwiftOptions/OptionParsing.swift
+index 513ecf5d..a8d3b97d 100644
+--- a/Sources/SwiftOptions/OptionParsing.swift
++++ b/Sources/SwiftOptions/OptionParsing.swift
+@@ -40,9 +40,19 @@ extension OptionTable {
+   /// Throws an error if the command line contains any errors.
+   public func parse(_ arguments: [String],
+                     for driverKind: DriverKind, delayThrows: Bool = false) throws -> ParsedOptions {
++    try parse(arguments, driverKind: driverKind, delayThrows: delayThrows)
++  }
++
++  /// Parse options forwarded to the frontend, preserving argument boundaries.
++  public func parseFrontend(_ arguments: [String]) throws -> ParsedOptions {
++    try parse(arguments, driverKind: nil, delayThrows: false)
++  }
++
++  private func parse(_ arguments: [String], driverKind: DriverKind?,
++                     delayThrows: Bool) throws -> ParsedOptions {
+     var trie = PrefixTrie<Option>()
+-    // Add all options, ignoring the .noDriver ones
+-    for opt in options where !opt.attributes.contains(.noDriver) {
++    for opt in options where driverKind == nil ? opt.attributes.contains(.frontend)
++                                               : !opt.attributes.contains(.noDriver) {
+       trie[opt.spelling] = opt
+     }
+ 
+@@ -93,6 +103,7 @@ extension OptionTable {
+ 
+       let verifyOptionIsAcceptedByDriverKind = {
+         // Make sure this option is supported by the current driver kind.
++        guard let driverKind = driverKind else { return }
+         guard option.isAccepted(by: driverKind) else {
+           throw OptionParseError.unsupportedOption(
+             index: index - 1, argument: argument, option: option,
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 38a74ce2..f9f50c9d 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -398,6 +398,7 @@ def added_source_autolink(args):
+     jobs, _ = build(args.driver, work, "B", names)
+     reordered = check_clean("clean-reordered")
+     assert reordered != initial and sorted(reordered) == sorted(initial), (initial, reordered)
++    expect(jobs, names)
+     # Removing the only source that contributes this new order must also
+     # restore all three original records on a default incremental invocation.
+     names.remove("reordered")
+@@ -405,10 +406,37 @@ def added_source_autolink(args):
+     jobs, _ = build(args.driver, work, "B", names)
+     expect(jobs, names)
+     assert check_clean("clean-removed") == initial
+-    expect(jobs, names)
+     expect(build(args.driver, work, "B", names)[0], [])
+ 
+ 
++def disabled_autolink(args):
++    work = args.work
++    source(work, "A", "api", "public func stable() {}")
++    source(work, "B", "client", "import A\npublic func use() { stable() }")
++    flags = ["-Xfrontend", "-disable-autolink-library", "-Xfrontend", "DropOne",
++             "-Xfrontend", "-disable-autolink-library", "-Xfrontend", "DropTwo"]
++
++    def provider(name):
++        build(args.producer, work, "A", ["api"], ["-module-link-name", name])
++
++    def client(expected, options):
++        expect(build(args.driver, work, "B", ["client"], options)[0], expected)
++
++    provider("DropOne")
++    client(["client"], flags)
++    provider("DropTwo")
++    client([], flags)
++    provider("Keep")
++    client(["client"], flags)
++    # A change in the consumer's argument hash refreshes an existing tree.
++    client(["client"], [])
++    provider("DropTwo")
++    client(["client"], [])
++    client(["client"], ["-Xfrontend", "-disable-all-autolinking"])
++    provider("Another")
++    client([], ["-Xfrontend", "-disable-all-autolinking"])
++
++
+ def coarse_import(args):
+     work = args.work
+     original = "public func focus() {}\npublic func stable() {}"
+@@ -436,7 +464,7 @@ if __name__ == "__main__":
+     from orders import CASES
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
+-              "no-graph": coarse_import, "scope": coarse_import, "unsupported": unreadable_graph,
++              "disabled-autolink": disabled_autolink, "no-graph": coarse_import, "scope": coarse_import, "unsupported": unreadable_graph,
+               "bad-digest": unreadable_graph, "added-source-autolink": added_source_autolink,
+               "missing": missing_provider, "lost": missing_provider}
+     parser.add_argument("case", choices=checks)
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index eea92d81..7be9a60a 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -229,6 +229,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("added-source-autolink")
+   }
+ 
++  func testDisabledAutolinkLibrariesDoNotQueueImporters() throws {
++    try check("disabled-autolink")
++  }
++
+   func testLookupAppearanceDisappearanceAndSignature() throws {
+     try check("lookup")
+   }

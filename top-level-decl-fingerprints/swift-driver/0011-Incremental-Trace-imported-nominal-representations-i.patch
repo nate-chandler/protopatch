@@ -1,0 +1,106 @@
+From 2ef6f0f440fbe7a86a396c3b6805a027dcf01e1f Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 10:48:24 -0800
+Subject: [PATCH 11/31] [Incremental] Trace imported nominal representations
+ independently
+
+A module can supply separate fingerprints for source lookups on a nominal and its lowered representation. Trace changes to each fingerprint directly while preserving the implicit covering edge for source files and older module graphs.
+---
+ .../DependencyKey.swift                       |  5 ++++
+ .../Integrator.swift                          |  3 ++-
+ .../NodeFinder.swift                          | 15 +++++++++--
+ .../IncrementalImportedDeclarationTests.swift | 25 +++++++++++++++++++
+ 4 files changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+index 00a01630..7611ebd2 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+@@ -344,6 +344,11 @@ public struct DependencyKey {
+     return Self(aspect: .implementation, designator: designator)
+   }
+ 
++  var isNominalRepresentation: Bool {
++    guard aspect == .implementation, case .nominal = designator else { return false }
++    return true
++  }
++
+   public func description(in holder: InternedStringTableHolder) -> String {
+     "\(aspect) of \(designator.description(in: holder))"
+   }
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index 01a9d0d4..db46dcad 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -185,7 +185,8 @@ extension ModuleDependencyGraph.Integrator {
+       }
+     } else {
+       reporter?.report("Fingerprint missing for existing \(matchHere.description(in: destination))")
+-      if sourceType == .swiftModule && integrand.key.aspect == .interface {
++      if sourceType == .swiftModule &&
++          (integrand.key.aspect == .interface || integrand.key.isNominalRepresentation) {
+         if matchHere.fingerprint != nil {
+           // Losing precision is itself a change. Do not save a stale digest
+           // into the next build's priors.
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+index 7316cb2a..f491b989 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+@@ -48,8 +48,19 @@ extension ModuleDependencyGraph.NodeFinder {
+     nodeMap[mapKey]
+   }
+   func findCorrespondingImplementation(of n: Graph.Node) -> Graph.Node? {
+-    n.key.correspondingImplementation
+-      .flatMap {findNode((n.definitionLocation, $0))}
++    guard let key = n.key.correspondingImplementation,
++          let implementation = findNode((n.definitionLocation, key)) else {
++      return nil
++    }
++    // A binary module can independently fingerprint the representation used
++    // by lowered SIL. Its lookup interface may acquire a member while the
++    // representation stays identical. Older modules pair the same digest.
++    if key.isNominalRepresentation, case .known(let source) = n.definitionLocation,
++       source.typedFile.type == .swiftModule, let interface = n.fingerprint,
++       let representation = implementation.fingerprint, interface != representation {
++      return nil
++    }
++    return implementation
+   }
+ 
+   @_spi(Testing) public func findNodes(for definitionLocation: DefinitionLocation)
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index df4c74c0..242fcaaf 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -43,6 +43,31 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("bad-digest")
+   }
+ 
++  func testSeparateImportedNominalRepresentation() throws {
++    try MockIncrementalCompilationSynchronizer.withInternedStringTable { table in
++      func tracesImplementation(_ type: FileType, _ interface: String?, _ implementation: String?) throws -> Bool {
++        var finder = ModuleDependencyGraph.NodeFinder()
++        let name = "/A." + type.rawValue
++        let source = DependencySource(typedFile: TypedVirtualPath(file: try VirtualPath.intern(path: name), type: type),
++                                      internedFileName: name.intern(in: table))
++        let nominal = DependencyKey.Designator.nominal(context: "1A7PayloadV".intern(in: table))
++        func node(_ aspect: DependencyKey.DeclAspect, _ fingerprint: String?) -> ModuleDependencyGraph.Node {
++          ModuleDependencyGraph.Node(key: DependencyKey(aspect: aspect, designator: nominal),
++                                     fingerprint: fingerprint?.intern(in: table), definitionLocation: .known(source))
++        }
++        let lookup = node(.interface, interface)
++        let layout = node(.implementation, implementation)
++        _ = finder.insert(lookup)
++        _ = finder.insert(layout)
++        return finder.uses(of: lookup).contains(layout)
++      }
++      XCTAssertFalse(try tracesImplementation(.swiftModule, "lookup", "layout"))
++      XCTAssertTrue(try tracesImplementation(.swiftModule, "same", "same"))
++      XCTAssertTrue(try tracesImplementation(.swiftModule, nil, nil))
++      XCTAssertTrue(try tracesImplementation(.swift, "lookup", "layout"))
++    }
++  }
++
+   func testImportedGraphRecordOrder() throws {
+     try MockIncrementalCompilationSynchronizer.withInternedStringTable { table in
+       var reader = SourceFileDependencyGraph.RecordReader(

@@ -1,0 +1,29 @@
+From 3f0eee33b1394ff75df06bae08ee0362202c3a37 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 05:45:46 -0800
+Subject: [PATCH 03/31] [Tests] Expect importers to skip an unused new type
+
+B calls the unchanged fromC() before it has any use of CStruct. Require only the defining module to compile when that name first appears. Keep the transitive rebuild assertion for the later change to the embedded layout.
+---
+ Tests/IncrementalImportTests/Transitivity.swift | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/Tests/IncrementalImportTests/Transitivity.swift b/Tests/IncrementalImportTests/Transitivity.swift
+index 224b214c..5c840030 100644
+--- a/Tests/IncrementalImportTests/Transitivity.swift
++++ b/Tests/IncrementalImportTests/Transitivity.swift
+@@ -57,11 +57,11 @@ import IncrementalTestFramework
+       Step(adding: "transitive-baseline",
+            building: [.C, .B, .A],
+            .expecting(.init(expected: [ .A, .B, .C ]))),
+-      // Add the def of a struct to C, which B imports and has a use of so
+-      // B rebuilds but A does not unless incremental imports are disabled.
++      // B calls the unchanged fromC() and has not looked up CStruct yet.
++      // Adding CStruct only recompiles C.
+       Step(adding: "transitive-baseline", "transitive-struct-def-in-C",
+            building: [.C, .B, .A],
+-           .expecting(.init(expected: [ .B, .C ]))),
++           .expecting(.init(expected: [ .C ]))),
+       // Now add a use in B, make sure C doesn't rebuild.
+       Step(adding: "transitive-baseline", "transitive-struct-def-in-C", "transitive-struct-def-in-B",
+            building: [.C, .B, .A],

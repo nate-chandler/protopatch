@@ -1,0 +1,182 @@
+From 8013eece55030c36c42e351ff7f1273f0722f2ec Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 16:15:11 -0800
+Subject: [PATCH 14/31] [Incremental] Trace resolved binary member uses
+ independently
+
+---
+ .../DependencyKey.swift                       |  9 ++-
+ .../Integrator.swift                          |  2 +-
+ .../NodeFinder.swift                          | 31 ++++++++--
+ .../IncrementalImportedDeclarationTests.swift | 60 +++++++++++++++----
+ 4 files changed, 81 insertions(+), 21 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+index 7611ebd2..29d51a42 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+@@ -344,9 +344,12 @@ public struct DependencyKey {
+     return Self(aspect: .implementation, designator: designator)
+   }
+ 
+-  var isNominalRepresentation: Bool {
+-    guard aspect == .implementation, case .nominal = designator else { return false }
+-    return true
++  var supportsIndependentImplementation: Bool {
++    guard aspect == .implementation else { return false }
++    switch designator {
++    case .nominal, .potentialMember: return true
++    default: return false
++    }
+   }
+ 
+   public func description(in holder: InternedStringTableHolder) -> String {
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index db46dcad..7ff39354 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -186,7 +186,7 @@ extension ModuleDependencyGraph.Integrator {
+     } else {
+       reporter?.report("Fingerprint missing for existing \(matchHere.description(in: destination))")
+       if sourceType == .swiftModule &&
+-          (integrand.key.aspect == .interface || integrand.key.isNominalRepresentation) {
++          (integrand.key.aspect == .interface || integrand.key.supportsIndependentImplementation) {
+         if matchHere.fingerprint != nil {
+           // Losing precision is itself a change. Do not save a stale digest
+           // into the next build's priors.
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+index f491b989..cfb7b598 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+@@ -52,17 +52,22 @@ extension ModuleDependencyGraph.NodeFinder {
+           let implementation = findNode((n.definitionLocation, key)) else {
+       return nil
+     }
+-    // A binary module can independently fingerprint the representation used
+-    // by lowered SIL. Its lookup interface may acquire a member while the
+-    // representation stays identical. Older modules pair the same digest.
+-    if key.isNominalRepresentation, case .known(let source) = n.definitionLocation,
+-       source.typedFile.type == .swiftModule, let interface = n.fingerprint,
+-       let representation = implementation.fingerprint, interface != representation {
++    // A binary can fingerprint lowered types and already-resolved uses
++    // independently of lookup. Older binaries pair the same digest.
++    if key.supportsIndependentImplementation, case .known(let source) = n.definitionLocation,
++       source.typedFile.type == .swiftModule, hasDistinctFingerprints(n, implementation) {
+       return nil
+     }
+     return implementation
+   }
+ 
++  private func hasDistinctFingerprints(_ lookup: Graph.Node?, _ implementation: Graph.Node?) -> Bool {
++    guard let first = lookup?.fingerprint, let second = implementation?.fingerprint else {
++      return false
++    }
++    return first != second
++  }
++
+   @_spi(Testing) public func findNodes(for definitionLocation: DefinitionLocation)
+   -> [DependencyKey: Graph.Node]? {
+     nodeMap[definitionLocation]
+@@ -94,6 +99,20 @@ extension ModuleDependencyGraph.NodeFinder {
+     if let impl = findCorrespondingImplementation(of: def) {
+       uses.insert(impl)
+     }
++    // Older producers attach dependencies of serialized members to the
++    // nominal. A client using the newer resolved key must still see them.
++    if def.key.aspect == .interface, case .nominal(let context) = def.key.designator,
++       case .known(let source) = def.definitionLocation, source.typedFile.type == .swiftModule {
++      let members = DependencyKey.Designator.potentialMember(context: context)
++      let resolved = DependencyKey(aspect: .implementation, designator: members)
++      if let clients = usesByDef[resolved] {
++        let lookup = DependencyKey(aspect: .interface, designator: members)
++        if !hasDistinctFingerprints(findNode((def.definitionLocation, lookup)),
++                                    findNode((def.definitionLocation, resolved))) {
++          uses.formUnion(clients)
++        }
++      }
++    }
+     #if DEBUG
+     for use in uses {
+       assert(self.verifyOKTODependUponSomeKey(use))
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 242fcaaf..1483e1e2 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -43,28 +43,66 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("bad-digest")
+   }
+ 
+-  func testSeparateImportedNominalRepresentation() throws {
++  func testIndependentBinaryImplementationFingerprints() throws {
+     try MockIncrementalCompilationSynchronizer.withInternedStringTable { table in
+-      func tracesImplementation(_ type: FileType, _ interface: String?, _ implementation: String?) throws -> Bool {
++      func tracesImplementation(_ key: DependencyKey.Designator, _ type: FileType,
++                                _ interface: String?, _ implementation: String?) throws -> Bool {
+         var finder = ModuleDependencyGraph.NodeFinder()
+         let name = "/A." + type.rawValue
+         let source = DependencySource(typedFile: TypedVirtualPath(file: try VirtualPath.intern(path: name), type: type),
+                                       internedFileName: name.intern(in: table))
+-        let nominal = DependencyKey.Designator.nominal(context: "1A7PayloadV".intern(in: table))
+         func node(_ aspect: DependencyKey.DeclAspect, _ fingerprint: String?) -> ModuleDependencyGraph.Node {
+-          ModuleDependencyGraph.Node(key: DependencyKey(aspect: aspect, designator: nominal),
++          ModuleDependencyGraph.Node(key: DependencyKey(aspect: aspect, designator: key),
+                                      fingerprint: fingerprint?.intern(in: table), definitionLocation: .known(source))
+         }
+         let lookup = node(.interface, interface)
+-        let layout = node(.implementation, implementation)
++        let impl = node(.implementation, implementation)
+         _ = finder.insert(lookup)
+-        _ = finder.insert(layout)
+-        return finder.uses(of: lookup).contains(layout)
++        _ = finder.insert(impl)
++        return finder.uses(of: lookup).contains(impl)
+       }
+-      XCTAssertFalse(try tracesImplementation(.swiftModule, "lookup", "layout"))
+-      XCTAssertTrue(try tracesImplementation(.swiftModule, "same", "same"))
+-      XCTAssertTrue(try tracesImplementation(.swiftModule, nil, nil))
+-      XCTAssertTrue(try tracesImplementation(.swift, "lookup", "layout"))
++      let context = "1A7PayloadV".intern(in: table)
++      for key in [DependencyKey.Designator.nominal(context: context), .potentialMember(context: context)] {
++        XCTAssertFalse(try tracesImplementation(key, .swiftModule, "lookup", "layout"))
++        XCTAssertTrue(try tracesImplementation(key, .swiftModule, "same", "same"))
++        XCTAssertTrue(try tracesImplementation(key, .swiftModule, nil, nil))
++        XCTAssertTrue(try tracesImplementation(key, .swiftModule, "lookup", nil))
++        XCTAssertTrue(try tracesImplementation(key, .swiftModule, nil, "layout"))
++        XCTAssertTrue(try tracesImplementation(key, .swift, "lookup", "layout"))
++      }
++    }
++  }
++
++  func testResolvedUseThroughLegacyBinaryNominal() throws {
++    try MockIncrementalCompilationSynchronizer.withInternedStringTable { table in
++      let path = "/Flags.swiftmodule"
++      let file = TypedVirtualPath(file: try VirtualPath.intern(path: path), type: .swiftModule)
++      let location = ModuleDependencyGraph.DefinitionLocation.known(
++        DependencySource(typedFile: file, internedFileName: path.intern(in: table)))
++      let type = "1A6FlagIDV".intern(in: table)
++      let members = DependencyKey.Designator.potentialMember(context: type)
++      let resolved = DependencyKey(aspect: .implementation, designator: members)
++      func node(_ designator: DependencyKey.Designator, _ aspect: DependencyKey.DeclAspect,
++                _ fingerprint: String) -> ModuleDependencyGraph.Node {
++        ModuleDependencyGraph.Node(key: DependencyKey(aspect: aspect, designator: designator),
++                                   fingerprint: fingerprint.intern(in: table), definitionLocation: location)
++      }
++      let nominal = node(.nominal(context: type), .interface, "body")
++      let client = node(.topLevel(name: "use".intern(in: table)), .interface, "function")
++      var finder = ModuleDependencyGraph.NodeFinder()
++      finder.insert(nominal)
++      finder.insert(client)
++      _ = finder.record(def: resolved, use: client)
++
++      // Older binaries can attach their own serialized dependencies only to
++      // the nominal. A new client's resolved call still follows that path.
++      XCTAssertTrue(finder.uses(of: nominal).contains(client))
++      finder.insert(node(members, .interface, "lookup"))
++      finder.insert(node(members, .implementation, "lookup"))
++      XCTAssertTrue(finder.uses(of: nominal).contains(client))
++
++      finder.insert(node(members, .implementation, "resolved"))
++      XCTAssertFalse(finder.uses(of: nominal).contains(client))
+     }
+   }
+ 

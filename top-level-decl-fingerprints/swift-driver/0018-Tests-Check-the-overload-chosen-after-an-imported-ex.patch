@@ -1,0 +1,96 @@
+From 4a3f65a8d921db4c2af9e69ec965b5f678489732 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 20:10:42 -0800
+Subject: [PATCH 18/31] [Tests] Check the overload chosen after an imported
+ extension changes
+
+Exercise calls to the changed member separately from constructor-only clients. Verify the executable calls the newly available overload and returns to the previous one on removal.
+---
+ .../AddFuncInImportedExtensionTest.swift      | 44 ++++++++++++-------
+ 1 file changed, 28 insertions(+), 16 deletions(-)
+
+diff --git a/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift b/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift
+index e51ffcdf..ecd1abff 100644
+--- a/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift
++++ b/Tests/IncrementalImportTests/AddFuncInImportedExtensionTest.swift
+@@ -30,14 +30,16 @@ import IncrementalTestFramework
+         """)
+     let structExtension = Source( named: "structExtension", containing: """
+         // Extend the struct, possibly with an additional function.
+-        public extension S{
+-          //# structFunc func foo() {}
++        public extension S {
++          func foo(_ value: Int = 0) -> String { "general" }
++          //# structFunc func foo() -> String { "specific" }
+         }
+         """)
+     let  classExtension = Source( named:  "classExtension", containing: """
+         // Extend the class, possibly with an additional function.
+-        public extension C{
+-          //# classFunc func foo() {}
++        public extension C {
++          func foo(_ value: Int = 0) -> String { "general" }
++          //# classFunc func foo() -> String { "specific" }
+         }
+         """)
+ 
+@@ -50,19 +52,27 @@ import IncrementalTestFramework
+     let structConstructor = Source(named: "structConstructor", containing: """
+       // Instantiate the struct
+       import ImportedModule
+-      func su() {_ = S()}
++      func makeS() -> S { S() }
+       """)
+     let  classConstructor = Source(named:  "classConstructor", containing: """
+       /// Instantiate the class
+       import ImportedModule
+-      func cu() {_ = C()}
++      func makeC() -> C { C() }
+       """)
+ 
+-    let mainFile = Source(named: "main", containing: "")
++    let structCaller = Source(named: "structCaller", containing: """
++      import ImportedModule
++      func callStruct() -> String { makeS().foo() }
++      """)
++    let classCaller = Source(named: "classCaller", containing: """
++      import ImportedModule
++      func callClass() -> String { makeC().foo() }
++      """)
++    let mainFile = Source(named: "main", containing: "print(callStruct(), callClass())")
+ 
+     let mainModule = Module(
+       named: "main",
+-      containing: [mainFile, structConstructor, classConstructor],
++      containing: [mainFile, structConstructor, classConstructor, structCaller, classCaller],
+       importing: [importedModule],
+       producing: .executable)
+ 
+@@ -71,17 +81,19 @@ import IncrementalTestFramework
+     // Define module ordering & what to compile
+     let modules = [importedModule, mainModule]
+ 
+-    let structChanged = ExpectedCompilations(expected: [structExtension, structConstructor])
+-    let classChanged = ExpectedCompilations(expected: [classExtension, classConstructor])
++    // Changing the overload set affects calls to foo. Both constructor-only
++    // primaries still instantiate the same types and initializers.
++    let structChanged = ExpectedCompilations(expected: [structExtension, structCaller])
++    let classChanged = ExpectedCompilations(expected: [classExtension, classCaller])
+     let bothChanged = ExpectedCompilations(
+-      expected: [structExtension, classExtension, structConstructor, classConstructor])
++      expected: [structExtension, classExtension, structCaller, classCaller])
+ 
+     let steps = [
+-      Step(building: modules, .expecting(modules.allSourcesToCompile)),
+-      Step(building: modules, .expecting(.none)),
+-      Step(adding: "structFunc", building: modules, .expecting(structChanged)),
+-      Step(adding: "structFunc", "classFunc", building: modules, .expecting(classChanged)),
+-      Step(building: modules, .expecting(bothChanged)),
++      Step(building: modules, .expecting(modules.allSourcesToCompile, "general general")),
++      Step(building: modules, .expecting(.none, "general general")),
++      Step(adding: "structFunc", building: modules, .expecting(structChanged, "specific general")),
++      Step(adding: "structFunc", "classFunc", building: modules, .expecting(classChanged, "specific specific")),
++      Step(building: modules, .expecting(bothChanged, "general general")),
+     ]
+ 
+     // Do the test

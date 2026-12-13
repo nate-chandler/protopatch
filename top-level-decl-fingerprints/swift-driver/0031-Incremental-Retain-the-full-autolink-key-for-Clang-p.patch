@@ -1,0 +1,77 @@
+From 022b243988b0111e5bb984b34afd0f3051c003b2 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 00:00:22 -0800
+Subject: [PATCH 31/31] [Incremental] Retain the full autolink key for Clang
+ pragmas
+
+Pragma comment directives can survive Swift autolink suppression. Honor the optional marker in a published module by using its original fingerprint. An empty list of ordinary library records can still be projected.
+---
+ .../IncrementalAutolink.swift                 | 10 +++++++++-
+ .../IncrementalImportedDeclarationTests.swift | 19 +++++++++++++++++++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+index 2753462c..9e401029 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+@@ -50,7 +50,7 @@ struct IncrementalAutolinkFilter {
+   func fingerprint(in module: ByteString) throws -> String? {
+     var reader = Reader(filter: self)
+     try Bitcode.read(bytes: module, using: &reader)
+-    guard reader.found else { return nil }
++    guard reader.found && reader.canProject else { return nil }
+     return String(SHA256().hash(ByteString(reader.projected)).hexadecimalRepresentation.prefix(32))
+   }
+ 
+@@ -129,6 +129,7 @@ struct IncrementalAutolinkFilter {
+     var found = false
+     var reading = false
+     var projected = [UInt8]()
++    var canProject = true
+     enum Invalid: Error { case module, record }
+ 
+     func validate(signature: Bitcode.Signature) throws {
+@@ -150,6 +151,13 @@ struct IncrementalAutolinkFilter {
+       guard reading else { return }
+       // Reachability metadata has no linker directive of its own.
+       if record.id == 2 { return }
++      if record.id == 3 { // UNPROJECTABLE_PRAGMA
++        guard record.fields.isEmpty, case .none = record.payload else {
++          throw Invalid.record
++        }
++        canProject = false
++        return
++      }
+       guard record.id == 1, record.fields.count == 2, record.fields[0] < 8,
+             case .blob(let blob) = record.payload, record.fields[1] <= UInt64(blob.count)
+       else { throw Invalid.record }
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 47e93a0e..ab2bf5e3 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -258,6 +258,25 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("object-only-autolink")
+   }
+ 
++  func testClangPragmasKeepTheCompleteAutolinkFingerprint() throws {
++    enum Record: UInt8 { case unprojectablePragma = 3 }
++    func module(hasPragma: Bool) -> ByteString {
++      let stream = BitstreamWriter(data: [0xe2, 0x9c, 0xa8, 0x0e])
++      stream.withSubBlock(.firstApplicationID, abbreviationBitWidth: 3) {
++        stream.withSubBlock(.init(rawValue: 197), abbreviationBitWidth: 3) {
++          if hasPragma {
++            stream.writeRecord(Record.unprojectablePragma) { _ in }
++          }
++        }
++      }
++      return ByteString(stream.data)
++    }
++    var options = try OptionTable().parse(["-Xfrontend", "-disable-all-autolinking"], for: .batch)
++    let filter = try XCTUnwrap(IncrementalAutolinkFilter(options: &options))
++    XCTAssertNotNil(try filter.fingerprint(in: module(hasPragma: false)))
++    XCTAssertNil(try filter.fingerprint(in: module(hasPragma: true)))
++  }
++
+   func testFilteredProducerRepublishesAnOverlayBehindAClangImport() throws {
+     try check("published-overlay-autolink")
+   }

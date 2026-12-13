@@ -1,0 +1,280 @@
+From 2f259ee126697b924267858b8862892304b4ed5b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 16:08:34 -0800
+Subject: [PATCH 26/31] [Incremental] Refresh published autolink records for
+ filtered producers
+
+---
+ .../FirstWaveComputer.swift                   | 11 +++
+ .../IncrementalAutolink.swift                 | 55 +++++++++++++
+ .../ModuleDependencyGraph.swift               | 28 ++++++-
+ .../Incremental/ImportedDeclarations/check.py | 81 ++++++++++++++++++-
+ .../IncrementalImportedDeclarationTests.swift |  4 +
+ 5 files changed, 175 insertions(+), 4 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift b/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift
+index 1e29bd16..59659474 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift
+@@ -207,6 +207,17 @@ extension IncrementalCompilationState.FirstWaveComputer {
+       return false
+     }
+ 
++    let changed = moduleDependencyGraph.changedAutolinkModules
++    if !changed.isEmpty {
++      guard let output = emitModuleJob.outputs.first(where: { $0.type == .swiftModule }),
++            let bytes = try? fileSystem.readFileContents(output.file),
++            IncrementalAutolinkFilter.canReusePublishedImports(in: bytes, changed: changed)
++      else {
++        reporter?.report("Re-emitting module for changed imported autolink records")
++        return false
++      }
++    }
++
+     // If all the modules are older than the outputs, we can skip
+     let oldestOutputModTime: TimePoint = try emitModuleJob.outputs.map { try fileSystem.lastModificationTime(for: $0.file) }.min() ?? .distantPast
+     let areModulesOlderThanOutput = try emitModuleJob.inputs.swiftSourceFiles.allSatisfy({ try fileSystem.lastModificationTime(for: $0.typedFile.file) < oldestOutputModTime })
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+index 19e37fc1..fd0364e2 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+@@ -50,6 +50,61 @@ struct IncrementalAutolinkFilter {
+     return String(SHA256().hash(ByteString(reader.projected)).hexadecimalRepresentation.prefix(32))
+   }
+ 
++  /// The compiler publishes the libraries reachable through normal and
++  /// exported imports, even when this invocation suppresses them in IRGen.
++  /// A change behind another Swift module is carried by that module's own
++  /// ordered fingerprint. Consult the direct imports of the previous output
++  /// only when no object needs compiling.
++  static func canReusePublishedImports(in module: ByteString, changed: Set<String>) -> Bool {
++    var reader = PublishedImports(changed: changed)
++    do {
++      try Bitcode.read(bytes: module, using: &reader)
++      return reader.foundInputs && !reader.needsEmission
++    } catch {
++      return false
++    }
++  }
++
++  private struct PublishedImports: BitstreamVisitor {
++    let changed: Set<String>
++    var foundInputs = false
++    var insideInputs = false
++    var needsEmission = false
++
++    func validate(signature: Bitcode.Signature) throws {
++      guard signature == .init(value: 0x0EA89CE2) else { throw Reader.Invalid.module }
++    }
++
++    mutating func shouldEnterBlock(id: UInt64) throws -> Bool {
++      if id == 8 { return true } // MODULE_BLOCK_ID
++      guard id == 10 else { return false } // INPUT_BLOCK_ID
++      guard !foundInputs else { throw Reader.Invalid.record }
++      insideInputs = true
++      foundInputs = true
++      return true
++    }
++
++    mutating func didExitBlock() throws { insideInputs = false }
++
++    mutating func visit(record: BitcodeElement.Record) throws {
++      guard insideInputs, !needsEmission else { return }
++      if record.id == 3 { // IMPORTED_HEADER can introduce other modules.
++        needsEmission = true
++        return
++      }
++      guard record.id == 1 else { return } // IMPORTED_MODULE
++      guard record.fields.count == 3, record.fields[0] <= 4,
++            record.fields[1] <= 1, record.fields[2] <= 1,
++            case .blob(let path) = record.payload else { throw Reader.Invalid.record }
++      guard record.fields[0] <= 1 else { return } // Normal or exported
++      var parts = path.split(separator: 0, omittingEmptySubsequences: false)
++      if record.fields[1] == 1, !parts.isEmpty { parts.removeLast() } // Scoped declaration
++      guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty }) else { throw Reader.Invalid.record }
++      let name = parts.map { String(decoding: $0, as: UTF8.self) }.joined(separator: ".")
++      needsEmission = changed.contains(name)
++    }
++  }
++
+   private struct Reader: BitstreamVisitor {
+     let filter: IncrementalAutolinkFilter
+     var found = false
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index eb9c8cf3..3e5c86db 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -37,6 +37,10 @@ import struct Foundation.TimeInterval
+   // The set of paths to external dependencies known to be in the graph
+   public internal(set) var fingerprintedExternalDependencies:  Set<FingerprintedExternalDependency>
+ 
++  /// Libraries published by these modules changed before this invocation.
++  /// A consumer's filter applies to its objects, not to the module it emits.
++  private(set) var changedAutolinkModules = Set<String>()
++
+   /// A lot of initial state that it's handy to have around.
+   @_spi(Testing) public let info: IncrementalCompilationState.IncrementalDependencyAndInputSetup
+ 
+@@ -203,11 +207,24 @@ extension ModuleDependencyGraph {
+ // MARK: - Getting a graph read from priors ready to use
+ extension ModuleDependencyGraph {
+   func collectNodesInvalidatedByChangedOrAddedExternals() -> DirectlyInvalidatedNodeSet {
+-    fingerprintedExternalDependencies.reduce(into: DirectlyInvalidatedNodeSet()) {
++    let changed = fingerprintedExternalDependencies.reduce(into: DirectlyInvalidatedNodeSet()) {
+       invalidatedNodes, fed in
+       invalidatedNodes.formUnion(self.findNodesInvalidated(
+         by: ExternalIntegrand(fed, shouldBeIn: self)))
+     }
++    if info.autolinkFilter != nil {
++      for node in changed.contents {
++        guard node.key.aspect == .implementation,
++              case .known(let source) = node.definitionLocation, source.typedFile.type == .swiftModule,
++              case .potentialMember(let context) = node.key.designator else { continue }
++        let name = context.lookup(in: internedStringTable)
++        let prefix = "module autolink "
++        if name.hasPrefix(prefix) {
++          changedAutolinkModules.insert(String(name.dropFirst(prefix.count)))
++        }
++      }
++    }
++    return changed
+   }
+ }
+ 
+@@ -687,7 +704,8 @@ extension ModuleDependencyGraph {
+   /// - Minor number 4: Absorb the data in the ``BuildRecord`` into the module dependency graph.
+   /// - Minor number 5: SHA256 hashes for files in externalDepNode and inputInfo blobs.
+   /// - Minor number 6: externalModulePathNode for resolving abstract module paths.
+-  @_spi(Testing) public static let serializedGraphVersion = Version(1, 6, 0)
++  /// - Minor number 7: filtered objects and their published module are tracked separately.
++  @_spi(Testing) public static let serializedGraphVersion = Version(1, 7, 0)
+ 
+   /// The IDs of the records used by the module dependency graph.
+   fileprivate enum RecordID: UInt64 {
+@@ -1097,7 +1115,11 @@ extension ModuleDependencyGraph {
+       throw ReadError.malformedMetadataRecord
+     }
+     let readVersion = Version(Int(major), Int(minor), 0)
+-    guard readVersion == Self.serializedGraphVersion
++    // A 1.6 filtered prior may have marked an external change current
++    // without refreshing the module that publishes its libraries. The
++    // unfiltered prior already tracked the full fingerprint.
++    guard readVersion == Self.serializedGraphVersion ||
++            (readVersion == Version(1, 6, 0) && info.autolinkFilter == nil)
+     else {
+       throw ReadError.mismatchedSerializedGraphVersion(
+         expected: Self.serializedGraphVersion, read: readVersion)
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index f3a81142..48e07bec 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -436,6 +436,84 @@ def disabled_autolink(args):
+     client([], ["-Xfrontend", "-disable-all-autolinking"])
+ 
+ 
++def published_autolink(args):
++    work = args.work
++    env = os.environ.copy()
++    frontend = Path(args.driver).with_name("swift-frontend")
++    if frontend.is_file():
++        env["SWIFT_DRIVER_SWIFT_FRONTEND_EXEC"] = str(frontend)
++
++    def run(*command):
++        print("$", shlex.join(command), flush=True)
++        return subprocess.check_output(command, cwd=work, env=env, text=True)
++
++    target = json.loads(run(args.driver, "-print-target-info"))["target"]["triple"]
++    flags = ["-target", target]
++    disabled = ["-Xfrontend", "-disable-autolink-library", "-Xfrontend", "CalledExtra"]
++    source(work, "A", "api", "public struct Marker {}")
++    source(work, "B", "middle", "public import struct A.Marker\npublic struct Middle {}")
++    source(work, "Hidden", "hidden", "internal import A\npublic struct Hidden {}")
++    source(work, "C", "entry", 'import B\n@_silgen_name("choice") func choice() -> Int32\n'
++           '@_cdecl("client_entry") public func entry() -> Int32 { choice() }')
++    source(work, "Anchor", "anchor", "public struct Anchor {}")
++    source(work, "Main", "main", 'import Anchor\n@_silgen_name("client_entry") func entry() -> Int32\nprint(entry())')
++
++    def compile(module, name, options=()):
++        return build(args.driver, work, module, [name], [*flags, *options])
++
++    def archive(name, member):
++        path = work / ("lib" + name + ".a")
++        if path.exists():
++            path.unlink()
++        run("xcrun", "ar", "crs", path.name, member)
++
++    def link(expected):
++        # Anchor is the sole route to C's archive. Only C's object can tell
++        # the linker where to find choice() and its new dependency, extra().
++        archive("TestClient", "C/entry.o")
++        run(args.driver, *sdk_flags(), *flags, "main.o", "-L", ".", "-Xlinker", "-fatal_warnings", "-o", "app")
++        assert run("./app").strip() == str(expected)
++        return (work / "app").read_bytes()
++
++    for name, body in [("one", "int choice(void) { return 11; }"),
++                       ("two", "extern int extra(void); int choice(void) { return extra(); }"),
++                       ("extra", "int extra(void) { return 33; }")]:
++        (work / (name + ".c")).write_text(body + "\n")
++        run("xcrun", "--sdk", "macosx", "clang", *flags, "-c", name + ".c", "-o", name + ".o")
++    archive("FirstChoice", "one.o")
++    archive("CalledExtra", "extra.o")
++    compile("Anchor", "anchor", ["-module-link-name", "TestClient"])
++    run(args.driver, *sdk_flags(), *flags, "-I", ".", "-c", "Main/main.swift", "-o", "main.o")
++    provider = ["-module-link-name", "FirstChoice"]
++    compile("A", "api", provider)
++    compile("B", "middle", disabled)
++    compile("Hidden", "hidden", disabled)
++    compile("C", "entry")
++    link(11)
++    archive("FirstChoice", "two.o")
++    compile("A", "api", [*provider, "-Xfrontend", "-public-autolink-library", "-Xfrontend", "CalledExtra"])
++    middle, remarks = compile("B", "middle", disabled)
++    hidden, private_remarks = compile("Hidden", "hidden", disabled)
++    client, _ = compile("C", "entry")
++    incremental = link(33)
++    expect(middle, [])
++    expect(hidden, [])
++    expect(client, ["entry"])
++    assert "Starting Emitting module for B" in remarks
++    assert "Starting Emitting module for Hidden" not in private_remarks
++    assert "Starting Emitting module for B" not in compile("B", "middle", disabled)[1]
++
++    modules = {module: (work / (module + ".swiftmodule")).read_bytes() for module in ("B", "Hidden", "C")}
++    for module, name, options in [("B", "middle", disabled), ("Hidden", "hidden", disabled), ("C", "entry", [])]:
++        for output in (work / module).iterdir():
++            if output.suffix != ".swift":
++                output.unlink()
++        (work / (module + ".swiftmodule")).unlink()
++        expect(compile(module, name, options)[0], [name])
++        assert modules[module] == (work / (module + ".swiftmodule")).read_bytes(), module
++    assert incremental == link(33)
++
++
+ def coarse_import(args):
+     work = args.work
+     original = "public func focus() {}\npublic func stable() {}"
+@@ -463,7 +541,8 @@ if __name__ == "__main__":
+     from orders import CASES
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
+-              "disabled-autolink": disabled_autolink, "no-graph": coarse_import, "scope": coarse_import, "unsupported": unreadable_graph,
++              "disabled-autolink": disabled_autolink, "published-autolink": published_autolink,
++              "no-graph": coarse_import, "scope": coarse_import, "unsupported": unreadable_graph,
+               "bad-digest": unreadable_graph, "added-source-autolink": added_source_autolink,
+               "missing": missing_provider, "lost": missing_provider}
+     parser.add_argument("case", choices=checks)
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 7be9a60a..0853e868 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -233,6 +233,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("disabled-autolink")
+   }
+ 
++  func testFilteredProducerPublishesAutolinkChangesForItsClients() throws {
++    try check("published-autolink")
++  }
++
+   func testLookupAppearanceDisappearanceAndSignature() throws {
+     try check("lookup")
+   }

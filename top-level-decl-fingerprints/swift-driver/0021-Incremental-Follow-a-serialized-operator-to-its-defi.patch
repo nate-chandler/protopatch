@@ -1,0 +1,176 @@
+From 0476fedbf2ce99f0f06bfe4201bda7b5a5668f1d Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 07:20:59 -0800
+Subject: [PATCH 21/31] [Incremental] Follow a serialized operator to its
+ defining module
+
+---
+ .../DependencyKey.swift                       |  3 ++
+ .../ModuleDependencyGraph.swift               |  1 +
+ .../Integrator.swift                          | 15 ++++++
+ .../NodeFinder.swift                          | 18 +++++++
+ .../ModuleDependencyGraphTests.swift          | 48 +++++++++++++++++++
+ 5 files changed, 85 insertions(+)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+index 272eeadc..7fa47e0b 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+@@ -130,6 +130,9 @@ extension FingerprintedExternalDependency {
+ /// identify a dependency node in the graph, and serves as a point of identity
+ /// for the dependency graph's map from definitions to uses.
+ public struct DependencyKey {
++  /// A foreign free operator already chosen in serialized SIL.
++  static let serializedOperatorContextPrefix = "operator module "
++
+   /// Captures which facet of the dependency structure a dependency key represents.
+   ///
+   /// A `DeclAspect` is used to separate dependencies with a scope limited to
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 8090facf..eb9c8cf3 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -890,6 +890,7 @@ extension ModuleDependencyGraph {
+           return
+         }
+         self.potentiallyUsedNodes.append(newNode)
++        self.nodeFinder.recordModuleRoot(newNode.key, at: newNode.definitionLocation, in: internedStringTable)
+         let oldNode = self.nodeFinder.insert(newNode)
+         assert(oldNode == nil,
+                "Integrated the same node twice: \(oldNode!), \(newNode)")
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index 456f501c..d1379e1d 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -102,6 +102,8 @@ extension ModuleDependencyGraph.Integrator {
+   }
+ 
+   private mutating func integrate() {
++    destination.nodeFinder.recordModuleRoot(sourceGraph.sourceFileNodePair.interface.key,
++                                            at: .known(dependencySource), in: destination.internedStringTable)
+     integrateEachSourceNode()
+     handleDisappearedNodes()
+     invalidateUnfingerprintedImports()
+@@ -267,7 +269,20 @@ extension ModuleDependencyGraph.Integrator {
+     _ sourceFileUseNode: SourceFileDependencyGraph.Node,
+     _ moduleUseNode: Graph.Node
+   ) {
++    var selectedOperators = Set<InternedString>()
++    if sourceType == .swiftModule && sourceFileUseNode.defsIDependUpon.count > 1 {
++      sourceGraph.forEachDefDependedUpon(by: sourceFileUseNode) { def in
++        if def.key.aspect == .interface, case .member(let context, let name) = def.key.designator,
++           context.lookup(in: destination).hasPrefix(DependencyKey.serializedOperatorContextPrefix) {
++          selectedOperators.insert(name)
++        }
++      }
++    }
+     sourceGraph.forEachDefDependedUpon(by: sourceFileUseNode) { def in
++      // The frontend emits both keys for compatibility with older drivers.
++      // Keep ordinary source lookups and binaries without a binding unqualified.
++      if def.key.aspect == .interface, case .topLevel(let name) = def.key.designator,
++         selectedOperators.contains(name) { return }
+       let isNewUse = destination.nodeFinder.record(def: def.key,
+                                                    use: moduleUseNode)
+       guard
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+index 943c3890..62a12be3 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+@@ -25,6 +25,9 @@ extension ModuleDependencyGraph {
+     fileprivate typealias NodeMap = TwoDMap<DefinitionLocation, DependencyKey, Node>
+     fileprivate var nodeMap = NodeMap()
+ 
++    /// Use the name in the binary graph. The file can be named for the target architecture.
++    private var operatorContexts = [DefinitionLocation: InternedString]()
++
+     /// Since dependency keys use baseNames, they are coarser than individual
+     /// decls. So two decls might map to the same key. Given a use, which is
+     /// denoted by a node, the code needs to find the files to recompile. So, the
+@@ -47,6 +50,14 @@ extension ModuleDependencyGraph.NodeFinder {
+   @_spi(Testing) public func findNode(_ mapKey: (DefinitionLocation, DependencyKey)) -> Graph.Node? {
+     nodeMap[mapKey]
+   }
++  mutating func recordModuleRoot(_ key: DependencyKey, at location: DefinitionLocation,
++                                 in table: InternedStringTable) {
++    guard key.aspect == .interface, case .sourceFileProvide(let name) = key.designator,
++          case .known(let source) = location, source.typedFile.type == .swiftModule else { return }
++    let context = DependencyKey.serializedOperatorContextPrefix + name.lookup(in: table)
++    operatorContexts[location] = context.intern(in: table)
++  }
++
+   func findCorrespondingImplementation(of n: Graph.Node) -> Graph.Node? {
+     guard let key = n.key.correspondingImplementation,
+           let implementation = findNode((n.definitionLocation, key)) else {
+@@ -97,6 +108,13 @@ extension ModuleDependencyGraph.NodeFinder {
+   ///            definition node.
+   func uses(of def: Graph.Node) -> Set<Graph.Node> {
+     var uses = usesByDef[def.key, default: Set()]
++    // A producer from any compiler can provide an operator by its unqualified
++    // name. Calls bound in another binary can use only this producer's overloads.
++    if def.key.aspect == .interface, case .topLevel(let name) = def.key.designator,
++       let context = operatorContexts[def.definitionLocation] {
++      let bound = DependencyKey(aspect: .interface, designator: .member(context: context, name: name))
++      if let clients = usesByDef[bound] { uses.formUnion(clients) }
++    }
+     if let impl = findCorrespondingImplementation(of: def) {
+       uses.insert(impl)
+     }
+diff --git a/Tests/SwiftDriverTests/ModuleDependencyGraphTests.swift b/Tests/SwiftDriverTests/ModuleDependencyGraphTests.swift
+index 01e88e63..b25c8ae9 100644
+--- a/Tests/SwiftDriverTests/ModuleDependencyGraphTests.swift
++++ b/Tests/SwiftDriverTests/ModuleDependencyGraphTests.swift
+@@ -40,6 +40,54 @@ import Testing
+     }
+   }
+ 
++  @Test func serializedOperatorUsesOnlyItsDefiningModule() throws {
++    let graph = Self.mockGraphCreator.mockUpAGraph()
++    try graph.blockingConcurrentAccessOrMutation {
++      let table = graph.internedStringTable
++      let equality = "==".intern(in: table)
++      let lookup = DependencyKey.Designator.topLevel(name: equality)
++      let bound = DependencyKey.Designator.member(context: "operator module E".intern(in: table),
++                                                  name: equality)
++      func integrate(_ module: String, _ entries: [(DependencyKey.Designator, DefinitionVsUse, [Int])])
++      throws -> ModuleDependencyGraph.DefinitionLocation {
++        let path = "/modules/\(module).swiftmodule/arm64-apple-macos.swiftmodule"
++        let source = DependencySource(
++          typedFile: TypedVirtualPath(file: try VirtualPath.intern(path: path), type: .swiftModule),
++          internedFileName: path.intern(in: table))
++        let root = DependencyKey.Designator.sourceFileProvide(name: module.intern(in: table))
++        let nodes = try ([(root, DefinitionVsUse.definition, [Int]()), (root, .definition, [])] + entries)
++          .enumerated().map { index, entry in
++            try SourceFileDependencyGraph.Node(
++              key: DependencyKey(aspect: index == 1 ? .implementation : .interface, designator: entry.0),
++              fingerprint: entry.1 == .definition ? "digest".intern(in: table) : nil,
++              sequenceNumber: index, defsIDependUpon: entry.2, definitionVsUse: entry.1)
++          }
++        let imported = SourceFileDependencyGraph(nodesForTesting: nodes, internedStringTable: table)
++        _ = ModuleDependencyGraph.Integrator.integrate(from: imported, dependencySource: source, into: graph)
++        return .known(source)
++      }
++      // Both producers have ordinary graphs from before bound operators were recorded.
++      let e = try integrate("E", [(lookup, .definition, [])])
++      let other = try integrate("Other", [(lookup, .definition, [])])
++      let compare = DependencyKey.Designator.topLevel(name: "compare".intern(in: table))
++      let legacy = DependencyKey.Designator.topLevel(name: "legacy".intern(in: table))
++      let relay = try integrate("Relay", [(lookup, .use, []), (bound, .use, []),
++                                          (compare, .definition, [2, 3]), (legacy, .definition, [2])])
++      func node(_ location: ModuleDependencyGraph.DefinitionLocation, _ key: DependencyKey.Designator)
++      throws -> ModuleDependencyGraph.Node {
++        try #require(graph.nodeFinder.findNode((location, DependencyKey(aspect: .interface, designator: key))))
++      }
++      let chosen = try node(relay, compare)
++      let unqualified = try node(relay, legacy)
++      let correct = try graph.nodeFinder.uses(of: node(e, lookup))
++      let unrelated = try graph.nodeFinder.uses(of: node(other, lookup))
++      #expect(correct.contains(chosen))
++      #expect(!unrelated.contains(chosen))
++      #expect(correct.contains(unqualified))
++      #expect(unrelated.contains(unqualified))
++    }
++  }
++
+   @Test func basicLoad() {
+     let graph = Self.mockGraphCreator.mockUpAGraph()
+ 

@@ -1,0 +1,167 @@
+From f513443f46e33c9c45823d7a5128b47c16e142af Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 23:53:08 -0800
+Subject: [PATCH 30/31] [Incremental] Check indirect overlays before reusing a
+ published module
+
+An intermediate module that suppresses object-level autolinking can still publish different libraries to its own clients. Read the Swift roots reached through Clang imports when deciding whether the emit-module job can be skipped.
+---
+ .../IncrementalAutolink.swift                 | 25 +++++++--
+ .../Incremental/ImportedDeclarations/check.py | 55 +++++++++++++++++++
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 3 files changed, 80 insertions(+), 4 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+index e8518293..2753462c 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+@@ -57,8 +57,8 @@ struct IncrementalAutolinkFilter {
+   /// The compiler publishes the libraries reachable through normal and
+   /// exported imports, even when this invocation suppresses them in IRGen.
+   /// A change behind another Swift module is carried by that module's own
+-  /// ordered fingerprint. Consult the direct imports of the previous output
+-  /// only when no object needs compiling.
++  /// ordered fingerprint. Check both the published imports and the Swift
++  /// overlays reached indirectly through Clang when no object needs compiling.
+   static func canReusePublishedImports(in module: ByteString, changed: Set<String>) -> Bool {
+     var reader = PublishedImports(changed: changed)
+     do {
+@@ -73,6 +73,7 @@ struct IncrementalAutolinkFilter {
+     let changed: Set<String>
+     var foundInputs = false
+     var insideInputs = false
++    var insideAutolink = false
+     var needsEmission = false
+ 
+     func validate(signature: Bitcode.Signature) throws {
+@@ -81,6 +82,10 @@ struct IncrementalAutolinkFilter {
+ 
+     mutating func shouldEnterBlock(id: UInt64) throws -> Bool {
+       if id == 8 { return true } // MODULE_BLOCK_ID
++      if id == 197 { // INCREMENTAL_AUTOLINK_BLOCK_ID
++        insideAutolink = true
++        return true
++      }
+       guard id == 10 else { return false } // INPUT_BLOCK_ID
+       guard !foundInputs else { throw Reader.Invalid.record }
+       insideInputs = true
+@@ -88,10 +93,20 @@ struct IncrementalAutolinkFilter {
+       return true
+     }
+ 
+-    mutating func didExitBlock() throws { insideInputs = false }
++    mutating func didExitBlock() throws {
++      insideInputs = false
++      insideAutolink = false
++    }
+ 
+     mutating func visit(record: BitcodeElement.Record) throws {
+-      guard insideInputs, !needsEmission else { return }
++      guard !needsEmission else { return }
++      if insideAutolink && record.id == 2 { // CLANG_OVERLAY
++        guard record.fields.isEmpty, case .blob(let name) = record.payload,
++              !name.isEmpty else { throw Reader.Invalid.record }
++        needsEmission = changed.contains(String(decoding: name, as: UTF8.self))
++        return
++      }
++      guard insideInputs else { return }
+       if record.id == 3 { // IMPORTED_HEADER can introduce other modules.
+         needsEmission = true
+         return
+@@ -133,6 +148,8 @@ struct IncrementalAutolinkFilter {
+ 
+     mutating func visit(record: BitcodeElement.Record) throws {
+       guard reading else { return }
++      // Reachability metadata has no linker directive of its own.
++      if record.id == 2 { return }
+       guard record.id == 1, record.fields.count == 2, record.fields[0] < 8,
+             case .blob(let blob) = record.payload, record.fields[1] <= UInt64(blob.count)
+       else { throw Invalid.record }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 28462b06..4f5f44e1 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -560,6 +560,60 @@ def local_edit_autolink(args):
+     expect(consumer(), [])
+ 
+ 
++def published_overlay_autolink(args):
++    work = args.work
++    for name, text in [
++        ("module.modulemap", 'module Bridge { header "Bridge.h" export * }\n'
++                             'module Under { header "Under.h" export * }'),
++        ("Bridge.h", '#include "Under.h"'),
++        ("Under.h", "typedef int UnderValue;"),
++    ]:
++        p = work / name
++        p.write_text(text + "\n")
++        os.utime(p, (946684800, 946684800))
++    source(work, "Under", "overlay", "@_exported import Under\npublic struct Marker {}")
++    source(work, "Middle", "middle", "public import Bridge\npublic struct MiddleType {}")
++    source(work, "Client", "use", "import Middle\npublic func use(_: MiddleType) {}")
++    source(work, "Client", "other", "public func other() {}")
++    flags = ["-swift-version", "5"]
++    disabled = ["-Xfrontend", "-disable-all-autolinking"]
++    def overlay(name):
++        return build(args.producer, work, "Under", ["overlay"],
++                     [*flags, "-import-underlying-module", "-module-link-name", name])
++    def middle():
++        return build(args.driver, work, "Middle", ["middle"], [*flags, *disabled])
++    def client():
++        return build(args.driver, work, "Client", ["use", "other"], flags)
++    def options(name):
++        obj = work / "Client" / (name + ".o")
++        text = subprocess.check_output(["xcrun", "otool", "-l", obj], text=True)
++        return [line.strip() for line in text.splitlines() if "-lOverlayLibrary" in line]
++
++    overlay("OverlayLibraryOne")
++    expect(middle()[0], ["middle"])
++    expect(client()[0], ["use", "other"])
++    expect(middle()[0], [])
++    expect(client()[0], [])
++    before = options("other")
++    assert len(before) == 1 and before[0].endswith("-lOverlayLibraryOne"), before
++    overlay("OverlayLibraryTwo")
++    queued, remarks = middle()
++    expect(queued, [])
++    assert "Re-emitting module for changed imported autolink records" in remarks, remarks
++    expect(client()[0], ["use", "other"])
++    incremental = [options(name) for name in ("use", "other")]
++    assert all(len(row) == 1 and row[0].endswith("-lOverlayLibraryTwo")
++               for row in incremental), incremental
++    for module in ("Middle", "Client"):
++        for output in (work / module).iterdir():
++            if output.suffix != ".swift":
++                output.unlink()
++        (work / (module + ".swiftmodule")).unlink()
++    middle()
++    client()
++    assert incremental == [options(name) for name in ("use", "other")]
++
++
+ def published_autolink(args):
+     work = args.work
+     env = os.environ.copy()
+@@ -666,6 +720,7 @@ if __name__ == "__main__":
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
+               "overlapping-autolink": overlapping_autolink, "disabled-autolink": disabled_autolink, "published-autolink": published_autolink,
++              "published-overlay-autolink": published_overlay_autolink,
+               "edited-input-autolink": local_edit_autolink, "object-only-autolink": local_edit_autolink,
+               "no-graph": coarse_import, "scope": coarse_import, "unsupported": unreadable_graph,
+               "bad-digest": unreadable_graph, "added-source-autolink": added_source_autolink,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index ca62fd82..47e93a0e 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -258,6 +258,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("object-only-autolink")
+   }
+ 
++  func testFilteredProducerRepublishesAnOverlayBehindAClangImport() throws {
++    try check("published-overlay-autolink")
++  }
++
+   func testFilteredProducerPublishesAutolinkChangesForItsClients() throws {
+     try check("published-autolink")
+   }

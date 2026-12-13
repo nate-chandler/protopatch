@@ -1,0 +1,123 @@
+From 56108ccd40d4afce1d5d215d4eb64da187b72af9 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 07:07:12 -0800
+Subject: [PATCH 07/31] [Incremental] Fall back when an imported declaration
+ digest is malformed
+
+---
+ .../SourceFileDependencyGraph.swift           |  9 +++++++
+ .../Incremental/ImportedDeclarations/check.py | 27 ++++++++++++-------
+ .../IncrementalImportedDeclarationTests.swift |  4 +++
+ 3 files changed, 30 insertions(+), 10 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+index 55bcdbfb..e3de8e06 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+@@ -296,6 +296,15 @@ extension SourceFileDependencyGraph {
+           else {
+             throw ReadError.malformedFingerprintRecord
+           }
++          if extractFromSwiftModule {
++            // Fingerprint::getRawValue() encodes the 128-bit digest in hex.
++            guard fingerprintBlob.count == 32, fingerprintBlob.allSatisfy({ byte in
++              switch byte {
++              case 0x30...0x39, 0x41...0x46, 0x61...0x66: return true
++              default: return false
++              }
++            }) else { throw ReadError.malformedFingerprintRecord }
++          }
+           self.fingerprint = String(decoding: fingerprintBlob, as: UTF8.self)
+         case .dependsOnDefinitionNode:
+           guard key != nil,
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index d53298bc..5b44a31c 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -90,7 +90,7 @@ def replace_bits(data, start, width, value):
+         data[byte] = (data[byte] & ~(1 << bit)) | (((value >> i) & 1) << bit)
+ 
+ 
+-def unsupported_graph(args):
++def unreadable_graph(args):
+     work = args.work
+     source(work, "A", "api", "public func focus() {}")
+     source(work, "B", "caller", "import A\nfunc caller() { focus() }")
+@@ -103,15 +103,18 @@ def unsupported_graph(args):
+     # Change only the optional dependency metadata. The AST remains importable.
+     module = work / "A.swiftmodule"
+     data = bytearray(module.read_bytes())
+-    start, _ = metadata(data)
+-    replace_bits(data, start + 8, 16, 2)
+-    module.write_bytes(data)
++    if args.case == "unsupported":
++        start, _ = metadata(data)
++        replace_bits(data, start + 8, 16, 2)
++        module.write_bytes(data)
++    else:
++        edit_fingerprint(module, "focus", omit=False)
+     jobs, remarks = build(args.driver, work, "B", clients)
+     expect(jobs, clients)
+     assert "Could not read: Invalidating all nodes" in remarks, remarks
+ 
+ 
+-def omit_fingerprint(module, name):
++def edit_fingerprint(module, name, *, omit):
+     # Turn the named provider's fingerprint blobs into unused identifier blobs.
+     # The two records have exactly the same layout. Existing identifier indexes,
+     # other providers, the root and the importable AST are all preserved.
+@@ -159,7 +162,10 @@ def omit_fingerprint(module, name):
+                 identifiers.append(blob)
+             elif named:
+                 assert re.fullmatch(b"[0-9a-f]{32}", blob), blob
+-                replace_bits(data, record, 8, 8)
++                if omit:
++                    replace_bits(data, record, 8, 8)
++                else:
++                    data[byte] = ord("?")
+                 changed.append(aspect)
+         else:
+             raise ValueError(f"unexpected dependency record {code}")
+@@ -176,14 +182,14 @@ def missing_provider(args):
+     module = work / "A.swiftmodule"
+     expect(build(args.producer, work, "A", ["api"])[0], ["api"])
+     if args.case == "missing":
+-        omit_fingerprint(module, "focus")
++        edit_fingerprint(module, "focus", omit=True)
+     expect(build(args.driver, work, "B", clients)[0], clients)
+     if args.case == "lost":
+-        omit_fingerprint(module, "focus")
++        edit_fingerprint(module, "focus", omit=True)
+     else:
+         source(work, "A", "api", "public func focus(_ x: () = ()) {}\npublic func other() {}")
+         expect(build(args.producer, work, "A", ["api"])[0], ["api"])
+-        omit_fingerprint(module, "focus")
++        edit_fingerprint(module, "focus", omit=True)
+     jobs, remarks = build(args.driver, work, "B", clients)
+     expect(jobs, ["caller"])
+     assert any("Traced:" in line and "'focus'" in line and "in caller.swift" in line
+@@ -311,7 +317,8 @@ if __name__ == "__main__":
+     from orders import CASES
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
+-              "no-graph": coarse_import, "scope": coarse_import, "unsupported": unsupported_graph,
++              "no-graph": coarse_import, "scope": coarse_import, "unsupported": unreadable_graph,
++              "bad-digest": unreadable_graph,
+               "missing": missing_provider, "lost": missing_provider}
+     parser.add_argument("case", choices=checks)
+     parser.add_argument("work", type=Path)
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index deb90326..3718d242 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -37,6 +37,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("unsupported")
+   }
+ 
++  func testDamagedDeclarationDigestInvalidatesImporters() throws {
++    try check("bad-digest")
++  }
++
+   func testImportedDeclarationWithoutFingerprintUsesModuleRoot() throws {
+     try check("missing")
+   }

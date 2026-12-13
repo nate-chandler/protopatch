@@ -1,0 +1,137 @@
+From ad16862ba7a98d19033d1464227fa7b19a13e59b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 07:28:30 -0800
+Subject: [PATCH 08/31] [Tests] Omit optional fingerprint records in their
+ serialized layout
+
+---
+ .../Incremental/ImportedDeclarations/check.py | 86 +++++++++++++++----
+ 1 file changed, 68 insertions(+), 18 deletions(-)
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 5b44a31c..35f293d0 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -114,12 +114,46 @@ def unreadable_graph(args):
+     assert "Could not read: Invalidating all nodes" in remarks, remarks
+ 
+ 
++def read_vbr(data, pos, width):
++    value = shift = 0
++    more = 1 << (width - 1)
++    while True:
++        part = bits(data, pos, width)
++        pos += width
++        value |= (part & (more - 1)) << shift
++        if part < more:
++            return value, pos
++        shift += width - 1
++
++
++def find_subblock(data, pos, end, width, wanted):
++    # Swift's outer containers consist of LLVM subblocks. Their sized payloads
++    # let us skip all AST, SIL and index data without interpreting them.
++    while pos < end and bits(data, pos, width) == 1:  # ENTER_SUBBLOCK
++        kind, pos = read_vbr(data, pos + width, 8)
++        child_width, pos = read_vbr(data, pos, 4)
++        size_word = (pos + 31) // 32 * 4
++        begin = (size_word + 4) * 8
++        stop = begin + bits(data, size_word * 8, 32) * 32
++        assert begin < stop <= end
++        if kind == wanted:
++            return size_word, begin, stop, child_width
++        pos = stop
++    raise ValueError(f"missing LLVM subblock {wanted}")
++
++
+ def edit_fingerprint(module, name, *, omit):
+-    # Turn the named provider's fingerprint blobs into unused identifier blobs.
+-    # The two records have exactly the same layout. Existing identifier indexes,
+-    # other providers, the root and the importable AST are all preserved.
++    # Keep the actual AST, identifiers, node order and dependency arcs.
++    # Fingerprint records are optional. Removing them realigns later blobs
++    # and shortens the final dependency subblock and its parent module.
+     data = bytearray(module.read_bytes())
++    outer_size, outer, outer_end, outer_width = find_subblock(data, 32, len(data) * 8, 2, 8)
++    size, begin, end, width = find_subblock(data, outer, outer_end, outer_width, 196)
+     _, pos = metadata(data)
++    assert width == 8 and begin < pos < end and bits(data, end, outer_width) == 0
++    assert (end + outer_width + 31) // 32 * 32 == outer_end
++    first = pos
++    output = []
+     identifiers = [b""]
+     named = False
+     changed = []
+@@ -131,19 +165,22 @@ def edit_fingerprint(module, name, *, omit):
+         return value
+ 
+     def vbr(width):
+-        value = shift = 0
+-        more = 1 << (width - 1)
+-        while True:
+-            part = field(width)
+-            value |= (part & (more - 1)) << shift
+-            if part < more:
+-                return value
+-            shift += width - 1
++        nonlocal pos
++        value, pos = read_vbr(data, pos, width)
++        return value
+ 
+-    while True:
++    def copy(start, stop):
++        output.extend((data[i // 8] >> (i % 8)) & 1 for i in range(start, stop))
++
++    def align():
++        output.extend([0] * (-len(output) % 32))
++
++    while pos < end:
+         record = pos
+-        code = field(8)
++        code = field(width)
+         if code == 0:  # END_BLOCK
++            copy(record, pos)
++            align()
+             break
+         if code == 5:  # SOURCE_FILE_DEP_GRAPH_NODE
+             kind = field(3)
+@@ -155,6 +192,7 @@ def edit_fingerprint(module, name, *, omit):
+             vbr(16)
+         elif code in (6, 8):  # FINGERPRINT_NODE or IDENTIFIER_NODE
+             length = vbr(6)
++            header_end = pos
+             byte = (pos + 31) // 32 * 4
+             blob = data[byte:byte + length]
+             pos = (byte + length + 3) // 4 * 32
+@@ -162,14 +200,26 @@ def edit_fingerprint(module, name, *, omit):
+                 identifiers.append(blob)
+             elif named:
+                 assert re.fullmatch(b"[0-9a-f]{32}", blob), blob
+-                if omit:
+-                    replace_bits(data, record, 8, 8)
+-                else:
+-                    data[byte] = ord("?")
+                 changed.append(aspect)
++                if omit:
++                    continue
++                data[byte] = ord("?")
++            copy(record, header_end)
++            align()
++            copy(byte * 8, (byte + length) * 8)
++            align()
++            continue
+         else:
+             raise ValueError(f"unexpected dependency record {code}")
+-    assert sorted(changed) == [0, 1], changed
++        copy(record, pos)
++    assert sorted(changed) == [0, 1] and (pos + 31) // 32 * 32 == end
++    payload = bytes(sum(bit << j for j, bit in enumerate(output[i:i+8]))
++                    for i in range(0, len(output), 8))
++    removed_words = (end - first - len(output)) // 32
++    for size_word in (outer_size, size):
++        words = bits(data, size_word * 8, 32) - removed_words
++        data[size_word:size_word + 4] = words.to_bytes(4, "little")
++    data[first // 8:end // 8] = payload
+     module.write_bytes(data)
+ 
+ 

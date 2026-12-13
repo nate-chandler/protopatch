@@ -1,0 +1,55 @@
+From 776b7a3a76ffd61e82fc0df625bde7189190a589 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 22:26:01 -0800
+Subject: [PATCH 20/31] [Incremental] Track forwarded class references
+ independently of name lookup
+
+---
+ .../SwiftDriver/IncrementalCompilation/DependencyKey.swift   | 2 +-
+ .../ModuleDependencyGraphParts/NodeFinder.swift              | 5 +++--
+ .../IncrementalImportedDeclarationTests.swift                | 3 ++-
+ 3 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+index 29d51a42..272eeadc 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+@@ -347,7 +347,7 @@ public struct DependencyKey {
+   var supportsIndependentImplementation: Bool {
+     guard aspect == .implementation else { return false }
+     switch designator {
+-    case .nominal, .potentialMember: return true
++    case .nominal, .potentialMember, .topLevel: return true
+     default: return false
+     }
+   }
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+index cfb7b598..943c3890 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+@@ -52,8 +52,9 @@ extension ModuleDependencyGraph.NodeFinder {
+           let implementation = findNode((n.definitionLocation, key)) else {
+       return nil
+     }
+-    // A binary can fingerprint lowered types and already-resolved uses
+-    // independently of lookup. Older binaries pair the same digest.
++    // A binary can fingerprint lowered types, forwarded class references,
++    // and already-resolved uses independently of lookup. Older binaries
++    // pair the same digest.
+     if key.supportsIndependentImplementation, case .known(let source) = n.definitionLocation,
+        source.typedFile.type == .swiftModule, hasDistinctFingerprints(n, implementation) {
+       return nil
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 49b6eba6..eea92d81 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -62,7 +62,8 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+         return finder.uses(of: lookup).contains(impl)
+       }
+       let context = "1A7PayloadV".intern(in: table)
+-      for key in [DependencyKey.Designator.nominal(context: context), .potentialMember(context: context)] {
++      for key in [DependencyKey.Designator.nominal(context: context), .potentialMember(context: context),
++                  .topLevel(name: "Model".intern(in: table))] {
+         XCTAssertFalse(try tracesImplementation(key, .swiftModule, "lookup", "layout"))
+         XCTAssertTrue(try tracesImplementation(key, .swiftModule, "same", "same"))
+         XCTAssertTrue(try tracesImplementation(key, .swiftModule, nil, nil))

@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift-driver.git
+base: 053868d430deb3862c403a430c745bf5a0dd3f0c
+branch: top-level-decl-fingerprints-06.15-checkpoint
+head: 022b243988b0111e5bb984b34afd0f3051c003b2
+commits: 31
+exported: 2026-12-13T20:56:37Z

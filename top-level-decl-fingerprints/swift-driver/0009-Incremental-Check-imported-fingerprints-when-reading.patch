@@ -1,0 +1,87 @@
+From fe2426cd5810d256d74c93908361352c44280f87 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 07:34:22 -0800
+Subject: [PATCH 09/31] [Incremental] Check imported fingerprints when reading
+ a module for scheduling
+
+---
+ .../SourceFileDependencyGraph.swift           | 23 +++++++++++--------
+ .../IncrementalImportedDeclarationTests.swift | 16 +++++++++++++
+ 2 files changed, 30 insertions(+), 9 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+index e3de8e06..b2f5fe4a 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+@@ -170,6 +170,20 @@ extension SourceFileDependencyGraph {
+                   data: data,
+                   fromSwiftModule: typedFile.type == .swiftModule,
+                   pathReverser: pathReverser)
++    if typedFile.type == .swiftModule {
++      // Older compilers wrote a placeholder for the module fingerprint. The
++      // graph can be inspected, but only real digests can establish currency.
++      for node in allNodes {
++        guard let fingerprint = node.fingerprint else { continue }
++        let bytes = fingerprint.lookup(in: internedStringTable).utf8
++        guard bytes.count == 32, bytes.allSatisfy({ byte in
++          switch byte {
++          case 0x30...0x39, 0x61...0x66: return true
++          default: return false
++          }
++        }) else { throw ReadError.malformedFingerprintRecord }
++      }
++    }
+   }
+ 
+   /// Returns nil for a swiftmodule with no dependencies
+@@ -296,15 +310,6 @@ extension SourceFileDependencyGraph {
+           else {
+             throw ReadError.malformedFingerprintRecord
+           }
+-          if extractFromSwiftModule {
+-            // Fingerprint::getRawValue() encodes the 128-bit digest in hex.
+-            guard fingerprintBlob.count == 32, fingerprintBlob.allSatisfy({ byte in
+-              switch byte {
+-              case 0x30...0x39, 0x41...0x46, 0x61...0x66: return true
+-              default: return false
+-              }
+-            }) else { throw ReadError.malformedFingerprintRecord }
+-          }
+           self.fingerprint = String(decoding: fingerprintBlob, as: UTF8.self)
+         case .dependsOnDefinitionNode:
+           guard key != nil,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 3718d242..560fa1bf 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -14,7 +14,9 @@
+ 
+ #if os(macOS)
+ import Foundation
++@_spi(Testing) import SwiftDriver
+ import TSCBasic
++import TestUtilities
+ import XCTest
+ 
+ final class IncrementalImportedDeclarationTests: XCTestCase {
+@@ -41,6 +43,20 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("bad-digest")
+   }
+ 
++  func testLegacyModulePlaceholderIsReadableButCannotDriveAnIncrementalBuild() throws {
++    let path = try XCTUnwrap(Fixture.fixturePath(
++      at: RelativePath(validating: "Incremental"), for: "hello.swiftmodule"))
++    let data = try localFileSystem.readFileContents(path)
++    let module = TypedVirtualPath(file: VirtualPath.absolute(path).intern(), type: .swiftModule)
++    try MockIncrementalCompilationSynchronizer.withInternedStringTable { table in
++      let graph = try XCTUnwrap(try SourceFileDependencyGraph(
++        internedStringTable: table, data: data, fromSwiftModule: true))
++      XCTAssertEqual(graph.sourceFileNodePair.interface.fingerprint?.lookup(in: table), "0xBADBEEF")
++      XCTAssertThrowsError(try SourceFileDependencyGraph(
++        contentsOf: module, on: localFileSystem, internedStringTable: table))
++    }
++  }
++
+   func testImportedDeclarationWithoutFingerprintUsesModuleRoot() throws {
+     try check("missing")
+   }

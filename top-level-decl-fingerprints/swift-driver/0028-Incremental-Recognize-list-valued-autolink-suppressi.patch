@@ -1,0 +1,90 @@
+From 5fec97238896ddc5c6b4c9c71fc42e1aba5b60bc Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 01:48:57 -0800
+Subject: [PATCH 28/31] [Incremental] Recognize list-valued autolink
+ suppression
+
+Project ordered library directives through both spellings of the frontend option. The default invocation still compares its entire autolink fingerprint.
+---
+ .../IncrementalAutolink.swift                       |  8 ++++++--
+ Sources/SwiftOptions/Options.swift                  |  2 ++
+ .../IncrementalImportedDeclarationTests.swift       | 13 +++++++++++++
+ 3 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+index fd0364e2..e8518293 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+@@ -30,7 +30,9 @@ struct IncrementalAutolinkFilter {
+     let forwarded = options.arguments(for: .Xfrontend).map { $0.argument.asSingle }
+     let switches: Set<String> = [Option.disableAllAutolinking.spelling, Option.disableAutolinkFrameworks.spelling,
+                                  Option.disableAutolinkLibrary.spelling, Option.disableAutolinkFramework.spelling]
+-    guard explicit || forwarded.contains(where: switches.contains) else { return nil }
++    guard explicit || forwarded.contains(where: {
++      switches.contains($0) || $0.hasPrefix(Option.disableAutolinkLibrariesEQ.spelling)
++    }) else { return nil }
+     // A nested response file or unknown frontend option can change argument
+     // boundaries. Use the original fingerprint when the invocation is opaque.
+     guard !forwarded.contains(where: { $0.hasPrefix("@") }),
+@@ -38,7 +40,9 @@ struct IncrementalAutolinkFilter {
+     all = explicit || frontend.contains(.disableAllAutolinking)
+     allFrameworks = frontend.contains(.disableAutolinkFrameworks)
+     disableForceLoad = frontend.contains(.disableForceLoadSymbols)
+-    libraries = Set(frontend.arguments(for: .disableAutolinkLibrary).map { Array($0.argument.asSingle.utf8) })
++    let individual = frontend.arguments(for: .disableAutolinkLibrary).map { $0.argument.asSingle }
++    let listed = frontend.arguments(for: .disableAutolinkLibrariesEQ).flatMap { $0.argument.asMultiple }
++    libraries = Set((individual + listed).map { Array($0.utf8) })
+     frameworks = Set(frontend.arguments(for: .disableAutolinkFramework).map { Array($0.argument.asSingle.utf8) })
+     if !all && !allFrameworks && libraries.isEmpty && frameworks.isEmpty { return nil }
+   }
+diff --git a/Sources/SwiftOptions/Options.swift b/Sources/SwiftOptions/Options.swift
+index d74eb786..3fdad593 100644
+--- a/Sources/SwiftOptions/Options.swift
++++ b/Sources/SwiftOptions/Options.swift
+@@ -189,6 +189,7 @@ extension Option {
+   public static let disableAsyncFramePushPopMetadata: Option = Option("-disable-async-frame-push-pop-metadata", .flag, attributes: [.helpHidden, .frontend, .noDriver], helpText: "Disable async frame push pop metadata")
+   public static let disableAutolinkFrameworks: Option = Option("-disable-autolink-frameworks", .flag, attributes: [.helpHidden, .frontend, .noDriver], helpText: "Disable autolinking against all frameworks")
+   public static let disableAutolinkFramework: Option = Option("-disable-autolink-framework", .separate, attributes: [.helpHidden, .frontend, .noDriver], helpText: "Disable autolinking against the provided framework")
++  public static let disableAutolinkLibrariesEQ: Option = Option("-disable-autolink-libraries=", .commaJoined, attributes: [.helpHidden, .frontend, .noDriver], helpText: "Disable autolinking against the listed libraries")
+   public static let disableAutolinkLibrary: Option = Option("-disable-autolink-library", .separate, attributes: [.helpHidden, .frontend, .noDriver], helpText: "Disable autolinking against the provided library")
+   public static let disableAutolinkingRuntimeCompatibilityConcurrency: Option = Option("-disable-autolinking-runtime-compatibility-concurrency", .flag, attributes: [.frontend], helpText: "Do not use autolinking for the concurrency runtime compatibility library")
+   public static let disableAutolinkingRuntimeCompatibilityDynamicReplacements: Option = Option("-disable-autolinking-runtime-compatibility-dynamic-replacements", .flag, attributes: [.frontend], helpText: "Do not use autolinking for the dynamic replacement runtime compatibility library")
+@@ -1267,6 +1268,7 @@ extension Option {
+       Option.disableAsyncFramePushPopMetadata,
+       Option.disableAutolinkFrameworks,
+       Option.disableAutolinkFramework,
++      Option.disableAutolinkLibrariesEQ,
+       Option.disableAutolinkLibrary,
+       Option.disableAutolinkingRuntimeCompatibilityConcurrency,
+       Option.disableAutolinkingRuntimeCompatibilityDynamicReplacements,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 40942dec..10e4cfa7 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -15,6 +15,7 @@
+ #if os(macOS)
+ import Foundation
+ @_spi(Testing) @testable import SwiftDriver
++import SwiftOptions
+ import TSCBasic
+ import TestUtilities
+ import XCTest
+@@ -233,6 +234,18 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("disabled-autolink")
+   }
+ 
++  func testCommaSeparatedAutolinkLibrariesUseTheSameFilterAsIndividualOptions() throws {
++    func filter(_ forwarded: [String]) throws -> IncrementalAutolinkFilter? {
++      var options = try OptionTable().parse(forwarded.flatMap { ["-Xfrontend", $0] }, for: .batch)
++      return IncrementalAutolinkFilter(options: &options)
++    }
++    let libraries = try XCTUnwrap(filter(["-disable-autolink-libraries=One,Two",
++                                          "-disable-autolink-library", "Three",
++                                          "-disable-autolink-libraries=Two,Four"])).libraries
++    XCTAssertEqual(libraries, Set(["One", "Two", "Three", "Four"].map { Array($0.utf8) }))
++    XCTAssertNil(try filter([]))
++  }
++
+   func testOverlappingAutolinkLibrariesCompareTheEmittedObjectOptions() throws {
+     try check("overlapping-autolink")
+   }
