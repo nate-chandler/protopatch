@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Keep prototype branches of public repositories as patch series, so they
+can be shared without being one click from a pull request.
+
+  protopatch export PROTOTYPE CHECKOUT BRANCH --base COMMIT [--repo NAME]
+                    [--upstream URL]
+      Write BRANCH's commits since COMMIT, as `git format-patch` makes them,
+      to PROTOTYPE/NAME/ (NAME: the upstream repository's name), replacing
+      what was there, with a BASE file. Commit, tag PROTOTYPE/NAME/vN, push.
+  protopatch readme PROTOTYPE FILE [-m MESSAGE]
+      Make FILE PROTOTYPE's README.md. Commit, push.
+  protopatch apply PROTOTYPE CHECKOUT [--repo NAME] [--branch BRANCH]
+                   [--onto REV]
+      Check out a new branch at the series' base (or at REV) in CHECKOUT and
+      `git am` it.
+  protopatch list
+      Every prototype, its repositories and their latest versions.
+
+Only the public upstreams in PUBLIC_UPSTREAMS belong here; a prototype of any
+other repository stays on a branch in that repository. Export only reads
+CHECKOUT's objects; it never touches its working tree.
+
+Export and readme pull, commit and push under a lock on this clone, so that
+it can be shared: change it only through them.
+
+PROTOPATCH_DIR names this repository's clone (default: the one holding this
+script). Exit status: 0 done; 1 refused; 2 bad arguments; 3 a command failed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+# The public upstreams whose prototypes belong here, as (host, owner). Any
+# other repository's prototypes stay on branches in that repository.
+PUBLIC_UPSTREAMS = (
+    ("github.com", "swiftlang"),
+    ("github.com", "llvm"),
+    ("github.com", "kitware"),
+    ("gitlab.kitware.com", "cmake"),
+)
+
+
+class Refused(Exception):
+    pass
+
+
+class Failed(Exception):
+    pass
+
+
+def home() -> Path:
+    return Path(os.environ.get("PROTOPATCH_DIR", Path(__file__).resolve().parents[1]))
+
+
+def git(directory: Path, *args: str, check: bool = True) -> str:
+    result = subprocess.run(["git", "-C", str(directory), *args], capture_output=True, text=True)
+    if check and result.returncode != 0:
+        raise Failed(f"git {' '.join(args)} in {directory}: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def succeeds(directory: Path, *args: str) -> bool:
+    return subprocess.run(["git", "-C", str(directory), *args], capture_output=True).returncode == 0
+
+
+def has_remote(directory: Path) -> bool:
+    return bool(git(directory, "remote"))
+
+
+def host_owner_and_name(url: str) -> tuple[str, str, str]:
+    """HOST/OWNER/NAME(.git) in its https, ssh:// and scp-like forms."""
+    match = re.match(r"(?:[a-z+]+://)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/]([^/]+)/([^/]+?)(?:\.git)?/?$",
+                     url)
+    if not match:
+        raise Refused(f"can't read a host, owner and repository name from {url}")
+    return match.group(1), match.group(2), match.group(3)
+
+
+@contextlib.contextmanager
+def locked(directory: Path):
+    """One change at a time in this clone, which may be shared."""
+    with open(directory / ".git" / "protopatch.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def pull(directory: Path) -> None:
+    if git(directory, "status", "--porcelain"):
+        raise Refused(f"{directory} has uncommitted changes: someone changed it by hand")
+    if has_remote(directory):
+        git(directory, "pull", "--rebase", "--quiet")
+
+
+def push(directory: Path, tag: str | None = None) -> None:
+    """Push HEAD (and TAG, which names HEAD). A push which loses a race with
+    another clone is rebased and tried once more, with the tag moved along."""
+    if not has_remote(directory):
+        return
+    refs = ["HEAD"] + ([tag] if tag else [])
+    # Atomic, so that a tag is never pushed without the commit it names.
+    if succeeds(directory, "push", "--quiet", "--atomic", "origin", *refs):
+        return
+    git(directory, "pull", "--rebase", "--quiet")
+    if tag:
+        git(directory, "tag", "--force", tag)
+    git(directory, "push", "--quiet", "--atomic", "origin", *refs)
+
+
+def read_base(folder: Path) -> dict[str, str]:
+    fields = {}
+    for line in (folder / "BASE").read_text().splitlines():
+        key, _, value = line.partition(":")
+        fields[key.strip()] = value.strip()
+    return fields
+
+
+def versions(directory: Path, prototype: str, repo: str) -> list[int]:
+    tags = git(directory, "tag", "--list", f"{prototype}/{repo}/v*").split()
+    return sorted(int(t.rsplit("/v", 1)[1]) for t in tags if t.rsplit("/v", 1)[1].isdigit())
+
+
+README = """# {prototype}
+
+What it is and where its measurements are: (one or two sentences, and a link
+to its section in the build-time report).
+
+Repositories, in the order to apply them:
+
+{repos}
+
+Apply with `bin/protopatch apply {prototype} <checkout> --repo <name>`.
+"""
+
+
+def cmd_export(args) -> None:
+    directory = home()
+    checkout = Path(args.checkout).resolve()
+    if not args.upstream and not succeeds(checkout, "remote", "get-url", "origin"):
+        raise Refused(f"{checkout} has no origin remote: name the public upstream with "
+                      "--upstream")
+    upstream = args.upstream or git(checkout, "remote", "get-url", "origin")
+    host, owner, name = host_owner_and_name(upstream)
+    if (host.lower(), owner.lower()) not in PUBLIC_UPSTREAMS:
+        raise Refused(f"{host}/{owner}/{name} is not one of the public upstreams "
+                      "(PUBLIC_UPSTREAMS): push its prototype to a branch in that repository "
+                      "instead")
+    repo = args.repo or name
+    base = git(checkout, "rev-parse", "--verify", f"{args.base}^{{commit}}")
+    head = git(checkout, "rev-parse", "--verify", f"{args.branch}^{{commit}}")
+    if not succeeds(checkout, "merge-base", "--is-ancestor", base, head):
+        raise Refused(f"{args.base} is not an ancestor of {args.branch}")
+    if git(checkout, "rev-list", "--merges", f"{base}..{head}"):
+        raise Refused(f"{args.branch} has merge commits since {args.base}: rebase it first "
+                      "(format-patch leaves merges out)")
+    count = int(git(checkout, "rev-list", "--count", f"{base}..{head}"))
+    if count == 0:
+        raise Refused(f"{args.branch} has no commits since {args.base}")
+    with locked(directory):
+        pull(directory)
+        folder = directory / args.prototype / repo
+        with tempfile.TemporaryDirectory() as scratch:
+            git(checkout, "format-patch", "--quiet", "--binary", "--no-signature",
+                f"--base={base}", "-o", scratch, f"{base}..{head}")
+            if folder.exists():
+                shutil.rmtree(folder)
+            folder.mkdir(parents=True)
+            for patch in sorted(Path(scratch).iterdir()):
+                shutil.copy(patch, folder / patch.name)
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (folder / "BASE").write_text(
+            f"upstream: {upstream}\nbase: {base}\nbranch: {args.branch}\nhead: {head}\n"
+            f"commits: {count}\nexported: {stamp}\n")
+        readme = directory / args.prototype / "README.md"
+        if not readme.exists():
+            readme.write_text(README.format(prototype=args.prototype, repos=f"- {repo}"))
+        version = (versions(directory, args.prototype, repo) or [0])[-1] + 1
+        tag = f"{args.prototype}/{repo}/v{version}"
+        git(directory, "add", "--all", args.prototype)
+        git(directory, "commit", "--quiet", "-m",
+            f"{args.prototype}/{repo} v{version}: {args.branch} at {head[:12]}, "
+            f"{count} commits on {base[:12]}")
+        git(directory, "tag", tag)
+        push(directory, tag)
+    print(f"{tag}: {count} commits of {args.branch} on {base[:12]}")
+
+
+def cmd_readme(args) -> None:
+    directory = home()
+    text = Path(args.file).read_text()
+    with locked(directory):
+        pull(directory)
+        root = directory / args.prototype
+        if not root.is_dir():
+            raise Refused(f"no prototype {args.prototype}: export a series first")
+        readme = root / "README.md"
+        if readme.exists() and readme.read_text() == text:
+            print(f"{args.prototype}/README.md is already that")
+            return
+        readme.write_text(text)
+        git(directory, "add", str(readme))
+        git(directory, "commit", "--quiet", "-m", args.message or f"{args.prototype}: README")
+        push(directory)
+    print(f"{args.prototype}/README.md: {git(directory, 'rev-parse', '--short', 'HEAD')}")
+
+
+def cmd_apply(args) -> None:
+    directory = home()
+    checkout = Path(args.checkout).resolve()
+    root = directory / args.prototype
+    if not root.is_dir():
+        raise Refused(f"no prototype {args.prototype}")
+    repos = sorted(p for p in root.iterdir() if (p / "BASE").exists())
+    if args.repo:
+        repos = [p for p in repos if p.name == args.repo]
+    if len(repos) != 1:
+        raise Refused(f"{args.prototype} has {', '.join(p.name for p in repos) or 'no series'}"
+                      ": name one with --repo")
+    folder = repos[0]
+    # A series stacked on another names its author's local commit as its base;
+    # --onto applies it on the lower series as rebuilt here instead.
+    base = args.onto or read_base(folder)["base"]
+    if git(checkout, "status", "--porcelain"):
+        raise Refused(f"{checkout} has uncommitted changes")
+    if not succeeds(checkout, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"):
+        raise Refused(f"{checkout} doesn't have {base}: fetch it, or for a stacked series "
+                      "apply the lower one and pass --onto")
+    branch = args.branch or f"protopatch/{args.prototype}"
+    git(checkout, "switch", "--quiet", "-c", branch, base)
+    patches = sorted(str(p) for p in folder.glob("*.patch"))
+    git(checkout, "am", "--quiet", "--3way", *patches)
+    print(f"{branch}: {len(patches)} commits on {git(checkout, 'rev-parse', '--short=12', base)}")
+
+
+def cmd_list(args) -> None:
+    directory = home()
+    for root in sorted(p for p in directory.iterdir() if p.is_dir() and not p.name.startswith(".")
+                       and p.name not in ("bin", "test")):
+        for folder in sorted(p for p in root.iterdir() if (p / "BASE").exists()):
+            fields = read_base(folder)
+            latest = (versions(directory, root.name, folder.name) or [0])[-1]
+            print(f"{root.name}/{folder.name} v{latest}: {fields.get('commits')} commits of "
+                  f"{fields.get('branch')} on {fields.get('base', '')[:12]}")
+
+
+def main(argv: list[str]) -> int:
+    top = argparse.ArgumentParser(prog="protopatch", description=__doc__.split("\n")[0])
+    commands = top.add_subparsers(dest="command", required=True)
+    export = commands.add_parser("export", help="write a branch as a patch series")
+    export.add_argument("prototype")
+    export.add_argument("checkout")
+    export.add_argument("branch")
+    export.add_argument("--base", required=True)
+    export.add_argument("--repo", help="the series' folder name (default: upstream's name)")
+    export.add_argument("--upstream", help="the public upstream's URL (default: origin's)")
+    readme = commands.add_parser("readme", help="replace a prototype's README")
+    readme.add_argument("prototype")
+    readme.add_argument("file")
+    readme.add_argument("-m", "--message")
+    apply = commands.add_parser("apply", help="rebuild a branch from a series")
+    apply.add_argument("prototype")
+    apply.add_argument("checkout")
+    apply.add_argument("--repo")
+    apply.add_argument("--branch")
+    apply.add_argument("--onto", help="apply on REV instead of the series' base")
+    commands.add_parser("list", help="every series and its latest version")
+    args = top.parse_args(argv)
+    try:
+        {"export": cmd_export, "readme": cmd_readme, "apply": cmd_apply,
+         "list": cmd_list}[args.command](args)
+        return 0
+    except Refused as error:
+        print(f"protopatch: {error}", file=sys.stderr)
+        return 1
+    except Failed as error:
+        print(f"protopatch: {error}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
