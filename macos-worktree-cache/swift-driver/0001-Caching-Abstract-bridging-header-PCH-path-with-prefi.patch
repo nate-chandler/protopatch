@@ -1,0 +1,169 @@
+From 4f63be6c1bc3355eec8af2f027fed0ffafe24b23 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 10 Dec 2026 15:04:10 -0800
+Subject: [PATCH] [Caching] Abstract bridging header PCH path with prefix
+ mapping
+
+Enable the jobs of a module with a bridging header to be found in the
+compilation cache: by a build of the same sources in another directory,
+and by a second build in the same one.
+
+With compilation caching, the driver precompiles the bridging header and
+passes each compile and emit-module job of the module the PCH's cache
+key (-bridging-header-pch-key) and the PCH's path.  The frontend loads
+the PCH from the CAS by the key and uses the path only to name it.  But
+the path is one of the job's arguments, and so part of the job's own
+cache key.
+
+Previously, that path was where the driver had written the PCH: unless
+the build named a place for it, a temporary directory which is new in
+every build, under a name with the dependency scan's context hash, which
+differs between directories (the search paths are in it).
+
+    -import-objc-header \
+      /tmp/TemporaryDirectory.83JwL9/bridge-2S7SP8J6CZA5H.pch
+
+So no job of such a module was found in the cache, whatever the prefix
+map: not by a build in another directory, and not by the next build in
+the same one.
+
+Here, when prefix mapping is used, those jobs name the PCH by the
+bridging header's base name in the working directory, which the prefix
+map covers, as the explicit module map names the modules abstractly:
+
+    -import-objc-header /^work/build/bridge.pch
+
+(the working directory /work/build, with a prefix map of /work to
+/^work).
+
+Of note:
+- without prefix mapping nothing changes, as for the module paths
+  (877a1dd0).  Such a build still finds nothing in its own directory
+  unless it gives the PCH a fixed place (-pch-output-dir or the output
+  file map)
+- the PCH itself is written where it was; only the consuming jobs'
+  argument changes
+- debug info already names the PCH by its cache key, not by its path
+---
+ .../SwiftDriver/Jobs/FrontendJobHelpers.swift | 22 ++++++-
+ .../SwiftDriverTests/CachingBuildTests.swift  | 59 +++++++++++++++++++
+ 2 files changed, 79 insertions(+), 2 deletions(-)
+
+diff --git a/Sources/SwiftDriver/Jobs/FrontendJobHelpers.swift b/Sources/SwiftDriver/Jobs/FrontendJobHelpers.swift
+index 51cda4db..f0ddfda6 100644
+--- a/Sources/SwiftDriver/Jobs/FrontendJobHelpers.swift
++++ b/Sources/SwiftDriver/Jobs/FrontendJobHelpers.swift
+@@ -542,14 +542,14 @@ extension Driver {
+           // `-import-objc-header` option (or its internal variant).
+           if isFrontendArgSupported(.importPch), importedObjCHeader != originalObjCHeaderFile {
+             commandLine.appendFlag(importBridgingHeaderAsInternal ? .internalImportPch : .importPch)
+-            try addPathArgument(VirtualPath.lookup(pch), to:&commandLine, remap: jobNeedPathRemap)
++            try addPathArgument(bridgingPrecompiledHeaderArgument(pch, kind: kind), to:&commandLine, remap: jobNeedPathRemap)
+             if let originalHeader = originalObjCHeaderFile {
+               commandLine.appendFlag(importBridgingHeaderFlag)
+               try addPathArgument(VirtualPath.lookup(originalHeader), to:&commandLine, remap: jobNeedPathRemap)
+             }
+           } else {
+             commandLine.appendFlag(importBridgingHeaderFlag)
+-            try addPathArgument(VirtualPath.lookup(pch), to:&commandLine, remap: jobNeedPathRemap)
++            try addPathArgument(bridgingPrecompiledHeaderArgument(pch, kind: kind), to:&commandLine, remap: jobNeedPathRemap)
+           }
+         }
+       } else {
+@@ -710,6 +710,24 @@ extension Driver {
+     }
+   }
+ 
++  /// The path by which a frontend job of the given kind names the precompiled bridging header.
++  ///
++  /// With compilation caching, a job which is passed the PCH's cache key loads the PCH from
++  /// the CAS and uses its path only as a name, and that path is part of the job's own cache
++  /// key. When prefix mapping is used as well, give such a job a name which depends neither on
++  /// the directory the PCH is written to nor on the context hash in its file name, as the
++  /// explicit module map does for the modules. The name is relative: like any other path it
++  /// is resolved against the working directory and prefix-mapped.
++  mutating func bridgingPrecompiledHeaderArgument(_ pch: VirtualPath.Handle,
++                                                  kind: Job.Kind) throws -> VirtualPath {
++    guard isCachingEnabled, !prefixMapping.isEmpty,
++          kind == .compile || kind == .emitModule,
++          let header = originalObjCHeaderFile else {
++      return VirtualPath.lookup(pch)
++    }
++    return try VirtualPath(path: VirtualPath.lookup(header).basenameWithoutExt.appendingFileTypeExtension(.pch))
++  }
++
+   mutating func addBridgingHeaderPCHCacheKeyArguments(commandLine: inout [Job.ArgTemplate],
+                                                       pchCompileJob: Job?) throws {
+     guard let pchJob = pchCompileJob, isCachingEnabled else { return }
+diff --git a/Tests/SwiftDriverTests/CachingBuildTests.swift b/Tests/SwiftDriverTests/CachingBuildTests.swift
+index ccb838f9..20d42355 100644
+--- a/Tests/SwiftDriverTests/CachingBuildTests.swift
++++ b/Tests/SwiftDriverTests/CachingBuildTests.swift
+@@ -1044,6 +1044,65 @@ struct CachingBuildTests {
+     }
+   }
+ 
++  /// With prefix mapping, the jobs which are passed the cache key of the bridging header's PCH name
++  /// the PCH by a path which does not depend on where it is written: that path is part of their
++  /// own cache keys.
++  @Test(
++    .skipHostOS(.win32, comment: "Skipping due to improper path mapping handling."),
++    .requireFrontendArgSupport(.scannerPrefixMapPaths)
++  )
++  func bridgingHeaderPCHPathWithPrefixMap() async throws {
++    func pchArguments(in path: AbsolutePath) async throws -> [String] {
++      let main = path.appending(component: "main.swift")
++      try localFileSystem.writeFileContents(main) {
++        $0.send("public func foo() -> Int32 { return bridged() }")
++      }
++      let header = path.appending(component: "Bridging.h")
++      try localFileSystem.writeFileContents(header) {
++        $0.send("static inline int bridged(void) { return 3; }")
++      }
++      let casPath = path.appending(component: "cas")
++      let sdkArgumentsForTesting = (try? Driver.sdkArgumentsForTesting()) ?? []
++      let dependencyOracle = InterModuleDependencyOracle()
++      var driver = try TestDriver(
++        args: [
++          "swiftc",
++          "-explicit-module-build", "-module-name", "Foo",
++          "-cache-compile-job", "-cas-path", casPath.nativePathString(escaped: false),
++          "-working-directory", path.nativePathString(escaped: false),
++          "-scanner-prefix-map", path.description + "=/^tmp",
++          "-import-objc-header", header.nativePathString(escaped: false),
++          main.nativePathString(escaped: false),
++        ] + sdkArgumentsForTesting,
++        interModuleDependencyOracle: dependencyOracle
++      )
++      let scanLibPath = try #require(try driver.getSwiftScanLibPath())
++      try dependencyOracle.verifyOrCreateScannerInstance(swiftScanLibPath: scanLibPath)
++      let resolver = try ArgsResolver(fileSystem: localFileSystem)
++      let jobs = try await driver.planBuild()
++      var arguments: [String] = []
++      for job in jobs where job.kind == .compile || job.kind == .emitModule {
++        let command = try job.commandLine.map { try resolver.resolve($0) }
++        #expect(command.contains("-bridging-header-pch-key"))
++        let pch = command.filter { $0.hasSuffix(".pch") }
++        #expect(!pch.isEmpty)
++        // Neither the directory the PCH is written to nor the context hash in its file name.
++        #expect(!pch.contains { $0.starts(with: path.description) })
++        arguments += pch
++      }
++      try await driver.run(jobs: jobs)
++      #expect(!driver.diagnosticEngine.hasErrors)
++      return arguments
++    }
++
++    // The same sources in two directories, as in two checkouts.
++    let first = try await withTemporaryDirectory { try await pchArguments(in: $0) }
++    let second = try await withTemporaryDirectory { try await pchArguments(in: $0) }
++    #expect(!first.isEmpty)
++    #expect(first == second)
++    #expect(first.allSatisfy { $0.hasSuffix("Bridging.pch") })
++  }
++
+   @Test(
+     .skipHostOS(.win32, comment: "Skipping due to improper path mapping handling."),
+     .requireFrontendArgSupport(.scannerPrefixMapPaths)
+
+base-commit: 680a1c2f45c7055e770ce03fde69ba7f0157e2d1

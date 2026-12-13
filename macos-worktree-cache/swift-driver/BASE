@@ -1,0 +1,6 @@
+upstream: git@github.com:swiftlang/swift-driver.git
+base: 680a1c2f45c7055e770ce03fde69ba7f0157e2d1
+branch: build-time/20261210/pch-abstract-path
+head: 4f63be6c1bc3355eec8af2f027fed0ffafe24b23
+commits: 1
+exported: 2026-12-13T20:49:43Z
