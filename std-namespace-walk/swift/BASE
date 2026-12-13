@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift.git
+base: 88da3d3876b42339ee8f0505bbb79ebf4e7af609
+branch: cxx_interop_import_cost~1
+head: 274d5349c5d8baf8e97860bfac62cd599b4380ec
+commits: 1
+exported: 2026-12-13T19:59:37Z

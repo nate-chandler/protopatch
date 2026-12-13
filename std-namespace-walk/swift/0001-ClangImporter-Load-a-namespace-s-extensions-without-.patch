@@ -1,0 +1,431 @@
+From 274d5349c5d8baf8e97860bfac62cd599b4380ec Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 21:44:22 -0800
+Subject: [PATCH] [ClangImporter] Load a namespace's extensions without
+ deserializing its members
+
+A top-level C declaration can be made a member of a type with swift_name.
+To find such declarations, loadExtensions asks the lookup table of every
+loaded module for the globals-as-members of the type's context and imports
+the context of each one, which creates the extension that holds it.
+
+A C++ namespace is the context of every declaration in it, so those tables
+list all of a namespace's members. The first lookup of a member of a
+namespace therefore deserialized every member of that namespace in every
+module, to do nothing with them: an extension is created only for a
+declaration at the top level of the translation unit. The namespace of the
+C++ standard library is the costly one, with libc++ as with Microsoft's
+library.
+
+Record in the globals-as-members index, for each context, whether any of
+its entries is a top-level declaration, and skip a table's context in
+loadExtensions when none is. The tables' entries are unchanged, so the
+other readers see what they saw. This changes the format of the lookup
+table, so raise its version.
+
+Compiling a file which calls one function of a namespace with 2,048
+members, 12 Clang declarations are materialized instead of 3,084. A file
+which imports CxxStdlib and compares two integers materializes 13,411
+instead of 33,354 on macOS and executes 30% fewer instructions. A file
+which imports Foundation and compares two integers materializes 14,842
+instead of 37,406 on Windows. In a Windows build of a project of four
+million lines, type checking takes 10% less CPU time in a debug build and
+9% less in a release build, and the frontend as a whole 2.6% and 1.3%
+less.
+
+The walk had two other effects, which go with it.
+
+Clang reports that two modules define an entity differently when it has
+deserialized both definitions. Because the walk deserialized every member
+of the namespace, such a mismatch in a member that the Swift code does not
+use was an error whenever the Swift code looked up another member of the
+same namespace. Now it is an error when the Swift code uses the entity,
+which is how a declaration outside any namespace, or in a namespace other
+than the one looked into, already behaved.
+
+For an operator or a friend function, importing the context asks for the
+declaration's module, which could create the wrapper of a module that
+nothing else in the job refers to and so add that module's cross-import
+overlay files to the job's dependencies. Such a module is not one the
+Swift file imports, so its overlays cannot apply to the file.
+
+The object files of that Windows build are the same with and without this
+change, apart from the module signatures in their debug information.
+---
+ lib/ClangImporter/ClangImporter.cpp           |   7 ++
+ lib/ClangImporter/SwiftLookupTable.cpp        |  70 +++++++++++-
+ lib/ClangImporter/SwiftLookupTable.h          |  11 +-
+ ...-lookup-does-not-deserialize-members.swift |  74 +++++++++++++
+ ...atched-definitions-of-unused-members.swift | 101 ++++++++++++++++++
+ 5 files changed, 258 insertions(+), 5 deletions(-)
+ create mode 100644 test/Interop/Cxx/namespace/member-lookup-does-not-deserialize-members.swift
+ create mode 100644 test/Interop/Cxx/namespace/mismatched-definitions-of-unused-members.swift
+
+diff --git a/lib/ClangImporter/ClangImporter.cpp b/lib/ClangImporter/ClangImporter.cpp
+index a78c124fe89..6d31b79de5b 100644
+--- a/lib/ClangImporter/ClangImporter.cpp
++++ b/lib/ClangImporter/ClangImporter.cpp
+@@ -4501,6 +4501,13 @@ void ClangImporter::loadExtensions(NominalTypeDecl *nominal,
+       // FIXME: If we already looked at this for this generation,
+       // skip.
+ 
++      // Only a top-level declaration can need an extension to become a
++      // member: importDeclContextOf() creates none for any other. A C++
++      // namespace is the context of every declaration in it, so don't
++      // deserialize them all to find nothing to do.
++      if (!table.hasTopLevelGlobalsAsMembersInContext(effectiveClangContext))
++        return false;
++
+       for (auto entry : table.allGlobalsAsMembersInContext(effectiveClangContext)) {
+         // If the entry is not visible, skip it.
+         if (!Impl.isVisibleClangEntry(entry)) continue;
+diff --git a/lib/ClangImporter/SwiftLookupTable.cpp b/lib/ClangImporter/SwiftLookupTable.cpp
+index a467bbdbd4b..56700959b14 100644
+--- a/lib/ClangImporter/SwiftLookupTable.cpp
++++ b/lib/ClangImporter/SwiftLookupTable.cpp
+@@ -206,6 +206,12 @@ public:
+       SwiftLookupTable::StoredContext context,
+       SmallVectorImpl<StoredSingleEntry> &entries);
+ 
++  /// Determine whether any of the global declarations that are going to be
++  /// imported as members into the given context is a top-level declaration,
++  /// without reading the declarations.
++  bool hasTopLevelGlobalsAsMembersInContext(
++      SwiftLookupTable::StoredContext context);
++
+   /// Retrieve the set of global declarations that are going to be imported as members under the given
+   /// Swift base name.
+   ///
+@@ -467,6 +473,17 @@ bool SwiftLookupTable::resolveUnresolvedEntries(
+   }
+ }
+ 
++/// Determine whether the entry is a top-level declaration: one whose
++/// redeclaration context is the translation unit, rather than a C++ namespace
++/// or record.
++static bool isTopLevelEntry(SwiftLookupTable::SingleEntry entry) {
++  auto *decl = entry.dyn_cast<clang::NamedDecl *>();
++  if (!decl)
++    return true;
++
++  return decl->getDeclContext()->getRedeclContext()->isTranslationUnit();
++}
++
+ /// Determine whether the entry is a global declaration that is being
+ /// mapped as a member of a particular type or extension thereof.
+ ///
+@@ -805,6 +822,24 @@ SwiftLookupTable::allGlobalsAsMembersInContext(EffectiveClangContext context) {
+   return allGlobalsAsMembersInContext(*storedContext);
+ }
+ 
++bool SwiftLookupTable::hasTopLevelGlobalsAsMembersInContext(
++    EffectiveClangContext context) {
++  if (!context) return false;
++
++  std::optional<StoredContext> storedContext = translateContext(context);
++  if (!storedContext) return false;
++
++  // Entries that are in memory have been resolved already.
++  auto known = GlobalsAsMembersIndex.find(*storedContext);
++  if (known != GlobalsAsMembersIndex.end()) {
++    return llvm::any_of(known->second, [&](StoredSingleEntry &entry) {
++      return isTopLevelEntry(mapStored(entry));
++    });
++  }
++
++  return Reader && Reader->hasTopLevelGlobalsAsMembersInContext(*storedContext);
++}
++
+ SmallVector<SwiftLookupTable::SingleEntry, 4>
+ SwiftLookupTable::allGlobalsAsMembers() {
+   // If we have a reader, deserialize all of the globals-as-members data.
+@@ -1335,9 +1370,9 @@ namespace {
+         keyLength += key.second.size();
+       assert(keyLength == static_cast<uint16_t>(keyLength));
+ 
+-      // # of entries
+-      uint32_t dataLength =
+-        sizeof(uint16_t) + SizeOfEmittedStoredSingleEntry * data.size();
++      // Whether any entry is top-level, # of entries
++      uint32_t dataLength = sizeof(uint8_t) + sizeof(uint16_t) +
++                            SizeOfEmittedStoredSingleEntry * data.size();
+       assert(dataLength == static_cast<uint32_t>(dataLength));
+ 
+       endian::Writer writer(out, llvm::endianness::little);
+@@ -1356,12 +1391,18 @@ namespace {
+     void EmitData(raw_ostream &out, key_type_ref key, data_type_ref data,
+                   unsigned len) {
+       endian::Writer writer(out, llvm::endianness::little);
++      bool isModule = Writer.getLangOpts().isCompilingModule();
++
++      // Whether any entry is a top-level declaration. This comes first so
++      // that it can be read without reading the entries.
++      writer.write<uint8_t>(llvm::any_of(data, [&](StoredSingleEntry &entry) {
++        return isTopLevelEntry(Table.mapStored(entry, isModule));
++      }));
+ 
+       // # of entries
+       writer.write<uint16_t>(data.size());
+ 
+       // Actual entries.
+-      bool isModule = Writer.getLangOpts().isCompilingModule();
+       for (auto &entry : data) {
+         auto mappedEntry = Table.mapStored(entry, isModule);
+         emitStoredSingleEntry(mappedEntry, Writer, writer);
+@@ -1620,10 +1661,19 @@ namespace {
+                StringRef((const char *)data + 1, length - 1));
+     }
+ 
++    /// Read whether any entry is a top-level declaration, which precedes the
++    /// entries.
++    static bool ReadHasTopLevelEntries(const uint8_t *data) {
++      return readNext<uint8_t>(data);
++    }
++
+     static data_type ReadData(internal_key_type key, const uint8_t *data,
+                               unsigned length) {
+       data_type result;
+ 
++      // Whether any entry is top-level.
++      (void)readNext<uint8_t>(data);
++
+       // # of entries.
+       unsigned numEntries = readNext<uint16_t>(data);
+       result.reserve(numEntries);
+@@ -1903,6 +1953,18 @@ bool SwiftLookupTableReader::lookupGlobalsAsMembersInContext(
+   return true;
+ }
+ 
++bool SwiftLookupTableReader::hasTopLevelGlobalsAsMembersInContext(
++    SwiftLookupTable::StoredContext context) {
++  if (!GlobalsAsMembersIndex) return false;
++
++  // Look for an entry with this context name.
++  auto known = GlobalsAsMembersIndex->find(context);
++  if (known == GlobalsAsMembersIndex->end()) return false;
++
++  return GlobalsAsMembersTableReaderInfo::ReadHasTopLevelEntries(
++      known.getDataPtr());
++}
++
+ SmallVector<SerializedSwiftName, 4>
+ SwiftLookupTableReader::getGlobalsAsMembersBaseNames() {
+   SmallVector<SerializedSwiftName, 4> results;
+diff --git a/lib/ClangImporter/SwiftLookupTable.h b/lib/ClangImporter/SwiftLookupTable.h
+index 7fea28088cc..b1920756155 100644
+--- a/lib/ClangImporter/SwiftLookupTable.h
++++ b/lib/ClangImporter/SwiftLookupTable.h
+@@ -272,7 +272,7 @@ const uint16_t SWIFT_LOOKUP_TABLE_VERSION_MAJOR = 1;
+ /// Lookup table minor version number.
+ ///
+ /// When the format changes IN ANY WAY, this number should be incremented.
+-const uint16_t SWIFT_LOOKUP_TABLE_VERSION_MINOR = 27; // swift_name on function templates
++const uint16_t SWIFT_LOOKUP_TABLE_VERSION_MINOR = 28; // top-level flag in the globals-as-members index
+ 
+ /// A lookup table that maps Swift names to the set of Clang
+ /// declarations with that particular name.
+@@ -639,6 +639,15 @@ public:
+   SmallVector<SingleEntry, 4>
+   allGlobalsAsMembersInContext(EffectiveClangContext context);
+ 
++  /// Determine whether any of the global declarations that are going to be
++  /// imported as members into the given context is a top-level declaration:
++  /// one whose redeclaration context is the translation unit, rather than a
++  /// C++ namespace or record.
++  ///
++  /// A C++ namespace is the context of every declaration in it, none of
++  /// which is top-level. This does not deserialize the declarations.
++  bool hasTopLevelGlobalsAsMembersInContext(EffectiveClangContext context);
++
+   /// Retrieve the set of global declarations that are going to be
+   /// imported as members.
+   SmallVector<SingleEntry, 4> allGlobalsAsMembers();
+diff --git a/test/Interop/Cxx/namespace/member-lookup-does-not-deserialize-members.swift b/test/Interop/Cxx/namespace/member-lookup-does-not-deserialize-members.swift
+new file mode 100644
+index 00000000000..3c965f79ae3
+--- /dev/null
++++ b/test/Interop/Cxx/namespace/member-lookup-does-not-deserialize-members.swift
+@@ -0,0 +1,74 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++
++// Looking up a member of a C++ namespace does not deserialize the namespace's
++// other members. The lookup table records each of them as a global imported
++// as a member of the namespace, but none of them needs an extension of the
++// namespace's enum, so loading its extensions does not walk them. A global
++// that swift_name makes a member of a namespace, or of a type in one, is
++// still found.
++
++// Build the PCM first so that the second invocation only reads it.
++// RUN: %target-swift-frontend -typecheck -verify -I %t/Inputs %t/main.swift \
++// RUN:   -cxx-interoperability-mode=default -module-cache-path %t/cache
++
++// RUN: %empty-directory(%t/stats)
++// RUN: %target-swift-frontend -typecheck -verify -I %t/Inputs %t/main.swift \
++// RUN:   -cxx-interoperability-mode=default -module-cache-path %t/cache \
++// RUN:   -stats-output-dir %t/stats
++// RUN: %{python} %utils/process-stats-dir.py --evaluate 'NumMaterializedClangDecls < 512' %t/stats
++
++//--- Inputs/module.modulemap
++module Haystack {
++  header "haystack.h"
++  requires cplusplus
++}
++
++//--- Inputs/haystack.h
++#define SWIFT_NAME(name) __attribute__((swift_name(name)))
++
++// 2048 declarations in a namespace around one function.
++#define DECLS(n) struct S##n { int x; }; inline int f##n(S##n s) { return s.x; }
++#define DECLS4(n) DECLS(n##0) DECLS(n##1) DECLS(n##2) DECLS(n##3)
++#define DECLS16(n) DECLS4(n##0) DECLS4(n##1) DECLS4(n##2) DECLS4(n##3)
++#define DECLS64(n) DECLS16(n##0) DECLS16(n##1) DECLS16(n##2) DECLS16(n##3)
++#define DECLS256(n) DECLS64(n##0) DECLS64(n##1) DECLS64(n##2) DECLS64(n##3)
++#define DECLS512(n) DECLS256(n##0) DECLS256(n##1)
++namespace haystack {
++DECLS512(a)
++inline int needle() { return 1; }
++DECLS512(b)
++
++struct Straw {
++  int value = 2;
++};
++
++// A member of the namespace that swift_name moves into a type.
++inline int straw_length(Straw s) SWIFT_NAME("haystack.Straw.length(self:)") {
++  return s.value;
++}
++} // namespace haystack
++
++// A global that swift_name moves into a type in the namespace.
++inline int straw_width(haystack::Straw s) SWIFT_NAME("haystack.Straw.width(self:)") {
++  return s.value + 2;
++}
++
++// A namespace with a member of its own and a global that swift_name moves
++// into it.
++namespace pin {
++inline int point() { return 5; }
++} // namespace pin
++
++inline int pin_head() SWIFT_NAME("pin.head()") { return 6; }
++
++//--- main.swift
++import Haystack
++
++func use() {
++  let _: CInt = haystack.needle()
++  let _: CInt = haystack.Straw().length()
++  let _: CInt = haystack.Straw().width()
++  let _: CInt = pin.point()
++  let _: CInt = pin.head()
++}
+diff --git a/test/Interop/Cxx/namespace/mismatched-definitions-of-unused-members.swift b/test/Interop/Cxx/namespace/mismatched-definitions-of-unused-members.swift
+new file mode 100644
+index 00000000000..c1f738c05b1
+--- /dev/null
++++ b/test/Interop/Cxx/namespace/mismatched-definitions-of-unused-members.swift
+@@ -0,0 +1,101 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++
++// Two modules define the same C++ entities differently. Clang reports such a
++// mismatch when it has deserialized both definitions. Looking up a member of
++// a namespace does not deserialize the namespace's other members, so a
++// mismatch in a declaration that the Swift code does not use is not reported,
++// whether the declaration is in the namespace that was looked into, in a
++// nested or inline namespace, or outside any namespace. A mismatch in a
++// declaration that is used is still an error.
++
++// RUN: %target-swift-frontend -typecheck -verify -I %t/Inputs %t/unused.swift \
++// RUN:   -cxx-interoperability-mode=default -module-cache-path %t/cache
++
++// RUN: not %target-swift-frontend -typecheck -I %t/Inputs %t/used-struct.swift \
++// RUN:   -cxx-interoperability-mode=default -module-cache-path %t/cache 2>&1 \
++// RUN:   | %FileCheck %s --check-prefix=STRUCT
++
++// RUN: not %target-swift-frontend -typecheck -I %t/Inputs %t/used-function.swift \
++// RUN:   -cxx-interoperability-mode=default -module-cache-path %t/cache 2>&1 \
++// RUN:   | %FileCheck %s --check-prefix=FUNCTION
++
++// STRUCT: error: 'ns::Mismatched::{{[xy]}}' from module '{{[AB]}}' is not present in definition of 'ns::Mismatched' in module '{{[AB]}}'
++// FUNCTION: error: 'ns::mismatched' has different definitions in different modules
++
++//--- Inputs/module.modulemap
++module A {
++  header "a.h"
++  requires cplusplus
++}
++module B {
++  header "b.h"
++  requires cplusplus
++}
++
++//--- Inputs/a.h
++namespace ns {
++struct Mismatched { int x; };
++inline int mismatched(int x) { return x + x; }
++inline int fromA() { return 1; }
++
++namespace nested {
++struct MismatchedNested { int x; };
++inline int fromNestedA() { return 3; }
++} // namespace nested
++
++inline namespace v1 {
++struct MismatchedInline { int x; };
++inline int fromInlineA() { return 5; }
++} // namespace v1
++} // namespace ns
++
++struct MismatchedTopLevel { int x; };
++
++//--- Inputs/b.h
++namespace ns {
++struct Mismatched { long x; int y; };
++inline int mismatched(int x) { return 2 * x + 1; }
++inline int fromB() { return 2; }
++
++namespace nested {
++struct MismatchedNested { long x; int y; };
++inline int fromNestedB() { return 4; }
++} // namespace nested
++
++inline namespace v1 {
++struct MismatchedInline { long x; int y; };
++inline int fromInlineB() { return 6; }
++} // namespace v1
++} // namespace ns
++
++struct MismatchedTopLevel { long x; int y; };
++
++//--- unused.swift
++import A
++import B
++
++func use() {
++  let _: CInt = ns.fromA()
++  let _: CInt = ns.fromB()
++  let _: CInt = ns.nested.fromNestedA()
++  let _: CInt = ns.nested.fromNestedB()
++  let _: CInt = ns.fromInlineA()
++  let _: CInt = ns.fromInlineB()
++}
++
++//--- used-struct.swift
++import A
++import B
++
++func use() {
++  let _ = ns.Mismatched()
++}
++
++//--- used-function.swift
++import A
++import B
++
++func use() {
++  let _: CInt = ns.mismatched(1)
++}
+
+base-commit: 88da3d3876b42339ee8f0505bbb79ebf4e7af609
