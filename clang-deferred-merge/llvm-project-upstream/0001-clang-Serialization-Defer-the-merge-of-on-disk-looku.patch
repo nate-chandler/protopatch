@@ -1,0 +1,585 @@
+From 2337126d858d17159302eb5aa6dc526fcac860c4 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Fri, 11 Dec 2026 10:57:36 -0800
+Subject: [PATCH] [clang][Serialization] Defer the merge of on-disk lookup
+ tables
+
+A declaration context has one on-disk lookup table for each module file
+which declares something in it. MultiOnDiskHashTable::find searches them
+one after the other, and when there are more than MaxTables of them
+(four) it first merges them all into one table in memory. The merge
+reads every entry of every table, and for a table of names creates an
+IdentifierInfo for each name; a lookup searches each table for one key.
+
+Merging is for a reader which looks many names up. A reader which looks
+up a few names in large tables pays for a merge it has no use for. A
+Swift frontend job with C++ interoperability is one: type checking a
+file which imports Foundation on macOS does 51 lookups in the
+translation unit, and the first of them reads the 39,261 entries of 8
+tables, which is 12% of the instructions the job executes.
+
+Where the tables were merged, only mark them to be merged. They are read
+in once lookups have searched as many on-disk tables as the marked
+tables have entries, when the searching has cost at most a constant
+factor of the merge which was put off. Until then the marked tables are
+searched like the others, in the order in which they would have been
+merged, so a lookup returns what it returned before. In every other
+respect they are already part of the merged table: together they count
+as one table against MaxTables, and a module file loaded later no longer
+overrides them.
+
+A module file contains the merged form of the tables of each context it
+declares into and lists the files whose tables that replaces, which is
+what lets its readers skip its imports' tables. To keep that,
+ASTReader::finalizeForWriting, which the writer calls before it writes
+anything, reads in every marked table, of names and of template
+specializations, and from then on tables are read in as soon as they
+are marked. It cannot wait until a table is written: reading a table in
+tells the writer which identifiers the loaded files already have, and by
+then it has given some names numbers of the new file's own.
+
+Module files do not change. Of the 120 which a Swift job builds on macOS
+for Foundation and the C++ standard library, each has the same records
+with and without this change.
+
+The Swift job above executes 12% fewer instructions (1,210 M to 1,061
+M). On Windows, building one Swift module of 214 lines of a project of
+four million lines takes 21% less frontend CPU time, the mean of 20
+builds with each compiler, and each of its two jobs peaks 36 MB lower in
+memory. A file which imports only the C++ standard library does not
+change measurably: libc++ declares its names in a namespace, and the
+translation unit's tables have 2,528 entries.
+
+The new test imports eight modules which each declare 256 names at file
+scope and 256 in a namespace. It checks that a translation unit which
+looks up a handful of names reads none of the tables in; that one which
+looks up more names than the tables have entries reads them in, and the
+tables added after that in their turn; that a lookup returns the same
+declarations in the same order in each case; and that a module file
+written after two lookups has the merged tables.
+---
+ clang/lib/Serialization/ASTReader.cpp         |  14 +-
+ clang/lib/Serialization/ASTReaderInternals.h  |   6 +-
+ .../lib/Serialization/MultiOnDiskHashTable.h  | 100 +++++-
+ .../Modules/lookup-tables-deferred-merge.cpp  | 286 ++++++++++++++++++
+ 4 files changed, 394 insertions(+), 12 deletions(-)
+ create mode 100644 clang/test/Modules/lookup-tables-deferred-merge.cpp
+
+diff --git a/clang/lib/Serialization/ASTReader.cpp b/clang/lib/Serialization/ASTReader.cpp
+index 7fcfad99d712..5ef44a7e6183 100644
+--- a/clang/lib/Serialization/ASTReader.cpp
++++ b/clang/lib/Serialization/ASTReader.cpp
+@@ -5922,7 +5922,19 @@ void ASTReader::InitializeContext() {
+ }
+ 
+ void ASTReader::finalizeForWriting() {
+-  // Nothing to do for now.
++  // The writer emits the merged form of each context's lookup tables, and
++  // has to know of the names in it before it writes any name, so read in the
++  // tables whose merging was put off.
++  for (auto &Entry : Lookups)
++    Entry.second.Table.finishMerging();
++  for (auto &Entry : ModuleLocalLookups)
++    Entry.second.Table.finishMerging();
++  for (auto &Entry : TULocalLookups)
++    Entry.second.Table.finishMerging();
++  for (auto &Entry : SpecializationsLookups)
++    Entry.second.Table.finishMerging();
++  for (auto &Entry : PartialSpecializationsLookups)
++    Entry.second.Table.finishMerging();
+ }
+ 
+ /// Reads and return the signature record from \p PCH's control block, or
+diff --git a/clang/lib/Serialization/ASTReaderInternals.h b/clang/lib/Serialization/ASTReaderInternals.h
+index a132d01a2112..7e6c3ef574de 100644
+--- a/clang/lib/Serialization/ASTReaderInternals.h
++++ b/clang/lib/Serialization/ASTReaderInternals.h
+@@ -45,7 +45,8 @@ protected:
+   ModuleFile &F;
+ 
+ public:
+-  // Maximum number of lookup tables we allow before condensing the tables.
++  // Maximum number of lookup tables we allow before the tables are to be
++  // condensed.
+   static const int MaxTables = 4;
+ 
+   /// The lookup result is a list of global declaration IDs.
+@@ -167,7 +168,8 @@ class LazySpecializationInfoLookupTrait {
+   ModuleFile &F;
+ 
+ public:
+-  // Maximum number of lookup tables we allow before condensing the tables.
++  // Maximum number of lookup tables we allow before the tables are to be
++  // condensed.
+   static const int MaxTables = 4;
+ 
+   /// The lookup result is a list of global declaration IDs.
+diff --git a/clang/lib/Serialization/MultiOnDiskHashTable.h b/clang/lib/Serialization/MultiOnDiskHashTable.h
+index 93193bb92246..63e260c7d41c 100644
+--- a/clang/lib/Serialization/MultiOnDiskHashTable.h
++++ b/clang/lib/Serialization/MultiOnDiskHashTable.h
+@@ -89,6 +89,28 @@ private:
+   /// discarded.
+   llvm::TinyPtrVector<file_type> PendingOverrides;
+ 
++  /// The number of on-disk tables, the first ones, that are to be merged but
++  /// have not been read into the merged table yet.
++  ///
++  /// Merging reads every entry of every table, whereas a lookup searches each
++  /// table for a single key, so a reader that looks up only a few names in
++  /// tables that are large is better off searching them. Once there are too
++  /// many tables, they are therefore only marked to be merged, and are read
++  /// when lookups have searched as many tables as there are entries to read
++  /// (the searching has then cost at most a constant factor of the merge it
++  /// put off), or when the tables are about to be written out. Until then
++  /// these tables are searched like any other, but in every other respect
++  /// they are part of the merged table.
++  unsigned NumTablesToMerge = 0;
++
++  /// Whether tables are read into the merged table as soon as they are to be
++  /// merged: the case once the tables are about to be written out.
++  bool MergeEagerly = false;
++
++  /// The number of on-disk tables that lookups have searched since tables
++  /// were last read into the merged table.
++  uint64_t NumOnDiskTablesSearched = 0;
++
+   struct AsOnDiskTable {
+     using result_type = OnDiskTable *;
+ 
+@@ -122,6 +144,7 @@ private:
+     if (auto *M = getMergedTable())
+       delete M;
+     Tables.clear();
++    NumTablesToMerge = 0;
+   }
+ 
+   void removeOverriddenTables() {
+@@ -135,20 +158,56 @@ private:
+         delete ODT;
+       return Remove;
+     };
+-    Tables.erase(std::remove_if(tables().begin().getCurrent(), Tables.end(),
+-                                ShouldRemove),
+-                 Tables.end());
++    // The tables that are to be merged are no longer subject to overrides,
++    // just as their entries are not once they are in the merged table.
++    Tables.erase(
++        std::remove_if(tables().begin().getCurrent() + NumTablesToMerge,
++                       Tables.end(), ShouldRemove),
++        Tables.end());
+     PendingOverrides.clear();
+   }
+ 
++  /// Mark the on-disk tables to be merged if there are too many of them.
++  void markTablesToMerge() {
++    bool HasMerged = getMergedTable() != nullptr;
++    unsigned NumOnDisk = Tables.size() - (HasMerged ? 1 : 0);
++    // Count the merged table and the tables that are to be merged as one.
++    unsigned NumTables = (HasMerged || NumTablesToMerge ? 1 : 0) +
++                         (NumOnDisk - NumTablesToMerge);
++    if (NumTables > static_cast<unsigned>(Info::MaxTables))
++      NumTablesToMerge = NumOnDisk;
++  }
++
++  /// Whether reading the tables that are to be merged is likely to pay for
++  /// itself by now.
++  bool shouldCondense() {
++    if (!NumTablesToMerge)
++      return false;
++    if (MergeEagerly)
++      return true;
++
++    uint64_t NumEntries = 0;
++    for (auto *ODT : llvm::make_range(tables().begin(),
++                                      tables().begin() + NumTablesToMerge))
++      NumEntries += ODT->Table.getNumEntries();
++    return NumOnDiskTablesSearched >= NumEntries;
++  }
++
++  /// Read the tables that are to be merged into the merged table.
+   void condense() {
++    if (!NumTablesToMerge)
++      return;
++
+     MergedTable *Merged = getMergedTable();
++    bool HadMerged = Merged != nullptr;
+     if (!Merged)
+       Merged = new MergedTable;
+ 
+-    // Read in all the tables and merge them together.
++    // Read in the tables and merge them together.
+     // FIXME: Be smarter about which tables we merge.
+-    for (auto *ODT : tables()) {
++    auto ToMergeBegin = tables().begin();
++    auto ToMergeEnd = ToMergeBegin + NumTablesToMerge;
++    for (auto *ODT : llvm::make_range(ToMergeBegin, ToMergeEnd)) {
+       auto &HT = ODT->Table;
+       Info &InfoObj = HT.getInfoObj();
+ 
+@@ -167,8 +226,11 @@ private:
+       delete ODT;
+     }
+ 
+-    Tables.clear();
+-    Tables.push_back(Table(Merged).getOpaqueValue());
++    Tables.erase(ToMergeBegin.getCurrent(), ToMergeEnd.getCurrent());
++    if (!HadMerged)
++      Tables.insert(Tables.begin(), Table(Merged).getOpaqueValue());
++    NumTablesToMerge = 0;
++    NumOnDiskTablesSearched = 0;
+   }
+ 
+ public:
+@@ -176,8 +238,11 @@ public:
+ 
+   MultiOnDiskHashTable(MultiOnDiskHashTable &&O)
+       : Tables(std::move(O.Tables)),
+-        PendingOverrides(std::move(O.PendingOverrides)) {
++        PendingOverrides(std::move(O.PendingOverrides)),
++        NumTablesToMerge(O.NumTablesToMerge), MergeEagerly(O.MergeEagerly),
++        NumOnDiskTablesSearched(O.NumOnDiskTablesSearched) {
+     O.Tables.clear();
++    O.NumTablesToMerge = 0;
+   }
+ 
+   MultiOnDiskHashTable &operator=(MultiOnDiskHashTable &&O) {
+@@ -187,6 +252,10 @@ public:
+     Tables = std::move(O.Tables);
+     O.Tables.clear();
+     PendingOverrides = std::move(O.PendingOverrides);
++    NumTablesToMerge = O.NumTablesToMerge;
++    O.NumTablesToMerge = 0;
++    MergeEagerly = O.MergeEagerly;
++    NumOnDiskTablesSearched = O.NumOnDiskTablesSearched;
+     return *this;
+   }
+ 
+@@ -231,7 +300,8 @@ public:
+     if (!PendingOverrides.empty())
+       removeOverriddenTables();
+ 
+-    if (Tables.size() > static_cast<unsigned>(Info::MaxTables))
++    markTablesToMerge();
++    if (shouldCondense())
+       condense();
+ 
+     internal_key_type Key = Info::GetInternalKey(EKey);
+@@ -251,11 +321,23 @@ public:
+       if (It != HT.end())
+         HT.getInfoObj().ReadDataInto(Key, It.getDataPtr(), It.getDataLen(),
+                                      ResultBuilder);
++      ++NumOnDiskTablesSearched;
+     }
+ 
+     return Result;
+   }
+ 
++  /// Read the tables that are to be merged into the merged table now, and
++  /// from now on as soon as they are to be merged.
++  ///
++  /// The tables are about to be written out, which writes the merged table,
++  /// and reading a table into it tells the writer which of the names it is
++  /// going to write the files read so far already have.
++  void finishMerging() {
++    MergeEagerly = true;
++    condense();
++  }
++
+   /// Read all the lookup results into a single value. This only makes
+   /// sense if merging values across keys is meaningful.
+   data_type findAll() {
+diff --git a/clang/test/Modules/lookup-tables-deferred-merge.cpp b/clang/test/Modules/lookup-tables-deferred-merge.cpp
+new file mode 100644
+index 000000000000..2dea6c738f9a
+--- /dev/null
++++ b/clang/test/Modules/lookup-tables-deferred-merge.cpp
+@@ -0,0 +1,286 @@
++// A declaration context has one on-disk lookup table for each module file
++// that declares something in it. Once there are more than four of them they
++// are merged into one in-memory table, but not before lookups have searched
++// them often enough to have paid for reading every entry, or a module file
++// is about to be written. Check that a reader which looks up a few names
++// does not read the tables in, that one which looks up many does, that a
++// lookup finds the same declarations in the same order whenever the tables
++// are read in, and that a module file is still written with the merged
++// tables.
++//
++// RUN: rm -rf %t
++// RUN: split-file %s %t
++//
++// The target is fixed because each table at file scope also has an entry for
++// each of the target's builtin types, and the numbers below depend on how
++// many entries the tables have.
++// DEFINE: %{flags} = -triple x86_64-unknown-linux-gnu -x c++ -std=c++20 \
++// DEFINE:   -fmodules -fno-implicit-modules
++// DEFINE: %{build} = %clang_cc1 %{flags} -emit-module %t/module.modulemap
++// DEFINE: %{use} = %clang_cc1 %{flags} \
++// DEFINE:   -fmodule-map-file=%t/module.modulemap \
++// DEFINE:   -fmodule-file=m1=%t/m1.pcm -fmodule-file=m2=%t/m2.pcm \
++// DEFINE:   -fmodule-file=m3=%t/m3.pcm -fmodule-file=m4=%t/m4.pcm \
++// DEFINE:   -fmodule-file=m5=%t/m5.pcm -fmodule-file=m6=%t/m6.pcm \
++// DEFINE:   -fmodule-file=m7=%t/m7.pcm -fmodule-file=m8=%t/m8.pcm \
++// DEFINE:   -fmodule-file=all=%t/all.pcm %t/use.cpp
++//
++// RUN: %{build} -fmodule-name=m1 -o %t/m1.pcm
++// RUN: %{build} -fmodule-name=m2 -o %t/m2.pcm
++// RUN: %{build} -fmodule-name=m3 -o %t/m3.pcm
++// RUN: %{build} -fmodule-name=m4 -o %t/m4.pcm
++// RUN: %{build} -fmodule-name=m5 -o %t/m5.pcm
++// RUN: %{build} -fmodule-name=m6 -o %t/m6.pcm
++// RUN: %{build} -fmodule-name=m7 -o %t/m7.pcm
++// RUN: %{build} -fmodule-name=m8 -o %t/m8.pcm
++// RUN: %{build} -fmodule-name=all -o %t/all.pcm \
++// RUN:   -fmodule-file=m1=%t/m1.pcm -fmodule-file=m2=%t/m2.pcm \
++// RUN:   -fmodule-file=m3=%t/m3.pcm -fmodule-file=m4=%t/m4.pcm \
++// RUN:   -fmodule-file=m5=%t/m5.pcm
++
++// Each of m1 to m8 declares 256 names at file scope and 256 in N. Reading a
++// table in reads every name in it. use.cpp looks up a handful of names: the
++// tables are not read in, and fewer than 1,000 names are read.
++//
++// RUN: %{use} -fsyntax-only -verify -print-stats 2>&1 \
++// RUN:   | FileCheck %s --check-prefix=DEFERRED
++//
++// DEFERRED: {{^ +[0-9]?[0-9]?[0-9]/[0-9]+ identifiers read}}
++
++// With 1,024 more lookups in each context, which is more than the tables to
++// be merged have entries, they are read in: the tables of m1 to m5 when they
++// are the only ones (EARLY) and when those of m6 and all have been added
++// after them (MIDDLE). The tables added later are merged in the same way
++// into the table which exists by then: after EARLY alone those of m6, m7, m8
++// and all are still searched on disk, and fewer than 4,000 names have been
++// read; with as many lookups again (LATE), all 4,096 of m1 to m8 have.
++//
++// RUN: %{use} -fsyntax-only -verify -print-stats -DEARLY 2>&1 \
++// RUN:   | FileCheck %s --check-prefix=MERGED-ONCE
++// RUN: %{use} -fsyntax-only -verify -print-stats -DMIDDLE 2>&1 \
++// RUN:   | FileCheck %s --check-prefix=MERGED
++// RUN: %{use} -fsyntax-only -verify -print-stats -DEARLY -DLATE 2>&1 \
++// RUN:   | FileCheck %s --check-prefix=MERGED-TWICE
++//
++// MERGED: {{^ +[0-9][0-9][0-9][0-9]+/[0-9]+ identifiers read}}
++// MERGED-ONCE: {{^ +[1-3][0-9][0-9][0-9]/[0-9]+ identifiers read}}
++// MERGED-TWICE: {{^ +[4-9][0-9][0-9][0-9]/[0-9]+ identifiers read}}
++
++// Whichever tables have been read in by then, and whichever are still
++// searched on disk, the last lookups in use.cpp find the declarations in the
++// same order: that of the tables. The table of all contains the entries of m1
++// to m5 once more. (The tables of a namespace are added as its declarations
++// are loaded, which for N is m5's first.)
++//
++// RUN: %{use} -ast-dump-lookups | FileCheck %s --check-prefix=FILE-SCOPE
++// RUN: %{use} -ast-dump-lookups -DEARLY \
++// RUN:   | FileCheck %s --check-prefix=FILE-SCOPE
++// RUN: %{use} -ast-dump-lookups -DMIDDLE \
++// RUN:   | FileCheck %s --check-prefix=FILE-SCOPE
++// RUN: %{use} -ast-dump-lookups -DEARLY -DLATE \
++// RUN:   | FileCheck %s --check-prefix=FILE-SCOPE
++//
++// FILE-SCOPE:      DeclarationName 'f'
++// FILE-SCOPE-NEXT: |-Function {{.*}} 'f' 'void (T1)'
++// FILE-SCOPE-NEXT: |-Function {{.*}} 'f' 'void (T2)'
++// FILE-SCOPE-NEXT: |-Function {{.*}} 'f' 'void (T3)'
++// FILE-SCOPE-NEXT: |-Function {{.*}} 'f' 'void (T4)'
++// FILE-SCOPE-NEXT: |-Function {{.*}} 'f' 'void (T5)'
++// FILE-SCOPE-NEXT: |-Function {{.*}} 'f' 'void (T6)'
++// FILE-SCOPE-NEXT: |-Function {{.*}} 'f' 'void (TAll)'
++// FILE-SCOPE-NEXT: |-Function {{.*}} 'f' 'void (T7)'
++// FILE-SCOPE-NEXT: `-Function {{.*}} 'f' 'void (T8)'
++//
++// RUN: %{use} -ast-dump-lookups -ast-dump-filter N \
++// RUN:   | FileCheck %s --check-prefix=NAMESPACE
++// RUN: %{use} -ast-dump-lookups -ast-dump-filter N -DEARLY \
++// RUN:   | FileCheck %s --check-prefix=NAMESPACE
++// RUN: %{use} -ast-dump-lookups -ast-dump-filter N -DMIDDLE \
++// RUN:   | FileCheck %s --check-prefix=NAMESPACE
++// RUN: %{use} -ast-dump-lookups -ast-dump-filter N -DEARLY -DLATE \
++// RUN:   | FileCheck %s --check-prefix=NAMESPACE
++//
++// NAMESPACE:      DeclarationName 'g'
++// NAMESPACE-NEXT: |-Function {{.*}} 'g' 'void (T5)'
++// NAMESPACE-NEXT: |-Function {{.*}} 'g' 'void (T4)'
++// NAMESPACE-NEXT: |-Function {{.*}} 'g' 'void (T3)'
++// NAMESPACE-NEXT: |-Function {{.*}} 'g' 'void (T2)'
++// NAMESPACE-NEXT: |-Function {{.*}} 'g' 'void (T1)'
++// NAMESPACE-NEXT: |-Function {{.*}} 'g' 'void (T6)'
++// NAMESPACE-NEXT: |-Function {{.*}} 'g' 'void (TAll)'
++// NAMESPACE-NEXT: |-Function {{.*}} 'g' 'void (T7)'
++// NAMESPACE-NEXT: `-Function {{.*}} 'g' 'void (T8)'
++
++// all imports m1 to m5 and looks up one name at file scope and one in N,
++// which is too little for the tables to be read in before it is written.
++// Its file has the merged tables all the same: in each context the 1,280
++// entries of m1 to m5 as well as its own few, tens of thousands of bytes.
++//
++// RUN: llvm-bcanalyzer --dump --disable-histogram %t/all.pcm \
++// RUN:   | FileCheck %s --check-prefix=WRITTEN
++//
++// WRITTEN-DAG: <UPDATE_VISIBLE {{.*}}op0=1/> blob data = unprintable, {{[0-9][0-9][0-9][0-9][0-9]+}} bytes.
++// WRITTEN-DAG: <UPDATE_VISIBLE {{.*}}op0={{[0-9][0-9]+}}/> blob data = unprintable, {{[0-9][0-9][0-9][0-9][0-9]+}} bytes.
++
++//--- names.h
++#define NAMES_4(p) extern int p##0, p##1, p##2, p##3;
++#define NAMES_16(p) NAMES_4(p##0) NAMES_4(p##1) NAMES_4(p##2) NAMES_4(p##3)
++#define NAMES_64(p) NAMES_16(p##0) NAMES_16(p##1) NAMES_16(p##2) NAMES_16(p##3)
++#define NAMES_256(p) NAMES_64(p##0) NAMES_64(p##1) NAMES_64(p##2) NAMES_64(p##3)
++
++//--- m1.h
++#include "names.h"
++NAMES_256(m1_)
++struct T1 {};
++void f(T1);
++namespace N {
++NAMES_256(n1_)
++void g(T1);
++}
++
++//--- m2.h
++#include "names.h"
++NAMES_256(m2_)
++struct T2 {};
++void f(T2);
++namespace N {
++NAMES_256(n2_)
++void g(T2);
++}
++
++//--- m3.h
++#include "names.h"
++NAMES_256(m3_)
++struct T3 {};
++void f(T3);
++namespace N {
++NAMES_256(n3_)
++void g(T3);
++}
++
++//--- m4.h
++#include "names.h"
++NAMES_256(m4_)
++struct T4 {};
++void f(T4);
++namespace N {
++NAMES_256(n4_)
++void g(T4);
++}
++
++//--- m5.h
++#include "names.h"
++NAMES_256(m5_)
++struct T5 {};
++void f(T5);
++namespace N {
++NAMES_256(n5_)
++void g(T5);
++}
++
++//--- m6.h
++#include "names.h"
++NAMES_256(m6_)
++struct T6 {};
++void f(T6);
++namespace N {
++NAMES_256(n6_)
++void g(T6);
++}
++
++//--- m7.h
++#include "names.h"
++NAMES_256(m7_)
++struct T7 {};
++void f(T7);
++namespace N {
++NAMES_256(n7_)
++void g(T7);
++}
++
++//--- m8.h
++#include "names.h"
++NAMES_256(m8_)
++struct T8 {};
++void f(T8);
++namespace N {
++NAMES_256(n8_)
++void g(T8);
++}
++
++//--- all.h
++#include "m1.h"
++#include "m2.h"
++#include "m3.h"
++#include "m4.h"
++#include "m5.h"
++struct TAll {};
++void f(TAll);
++namespace N {
++void g(TAll);
++}
++inline int all() { return m1_0000 + N::n1_0000; }
++
++//--- module.modulemap
++module m1 { header "m1.h" }
++module m2 { header "m2.h" }
++module m3 { header "m3.h" }
++module m4 { header "m4.h" }
++module m5 { header "m5.h" }
++module m6 { header "m6.h" }
++module m7 { header "m7.h" }
++module m8 { header "m8.h" }
++module all { header "all.h" }
++
++//--- use.cpp
++// expected-no-diagnostics
++#include "names.h"
++// A declaration looks its name up in its context, and each of these lookups
++// searches every table which has not been read in.
++#define LOOKUPS_1024(p)                                                        \
++  NAMES_256(p##0) NAMES_256(p##1) NAMES_256(p##2) NAMES_256(p##3)              \
++  namespace N {                                                                \
++  NAMES_256(p##0) NAMES_256(p##1) NAMES_256(p##2) NAMES_256(p##3)              \
++  }
++
++// Five tables in each context: one too many, so they are to be merged.
++#include "m1.h"
++#include "m2.h"
++#include "m3.h"
++#include "m4.h"
++#include "m5.h"
++inline int first() { return m1_0000; }
++namespace N {
++inline int first() { return n1_0000; }
++}
++#ifdef EARLY
++LOOKUPS_1024(early_)
++#endif
++
++// Two more tables, the second of which contains the entries of the first
++// five and takes the place of those which have not been read in.
++#include "m6.h"
++#include "all.h"
++inline int second() { return m6_0000; }
++namespace N {
++inline int second() { return n6_0000; }
++}
++#ifdef MIDDLE
++LOOKUPS_1024(middle_)
++#endif
++
++// Two more, which is too many again.
++#include "m7.h"
++#include "m8.h"
++inline int third() { return m7_0000; }
++namespace N {
++inline int third() { return n7_0000; }
++}
++#ifdef LATE
++LOOKUPS_1024(late_)
++#endif
++
++void last() {
++  f(T1());
++  N::g(T1());
++}
+
+base-commit: a4384646d4734253397b12b303113cbfe850414f

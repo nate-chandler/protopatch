@@ -1,0 +1,6 @@
+upstream: https://github.com/llvm/llvm-project.git
+base: a4384646d4734253397b12b303113cbfe850414f
+branch: clang-deferred-lookup-table-merge
+head: 2337126d858d17159302eb5aa6dc526fcac860c4
+commits: 1
+exported: 2026-12-13T19:59:50Z
