@@ -1,0 +1,283 @@
+From 772feb8bbc709bf1336eee708ca2f15f22a76313 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Fri, 4 Dec 2026 20:58:26 -0800
+Subject: [PATCH] [clang][Serialization] Defer the merge of on-disk lookup
+ tables
+
+A declaration context has one on-disk lookup table for each module file
+which declares something in it. MultiOnDiskHashTable::find searches them
+one after the other, and when there are more than MaxTables of them
+(four) it first merges them all into one table in memory. The merge
+reads every entry of every table, and for a table of names creates an
+IdentifierInfo for each name; a lookup searches each table for one key.
+
+Merging is for a reader which looks many names up. A reader which looks
+up a few names in large tables pays for a merge it has no use for. A
+Swift frontend job with C++ interoperability is one: type checking a
+file which imports Foundation on macOS does 51 lookups in the
+translation unit, and the first of them reads the 39,261 entries of 8
+tables, which is 12% of the instructions the job executes.
+
+Where the tables were merged, only mark them to be merged. They are read
+in once lookups have searched as many on-disk tables as the marked
+tables have entries, when the searching has cost at most a constant
+factor of the merge which was put off. Until then the marked tables are
+searched like the others, in the order in which they would have been
+merged, so a lookup returns what it returned before. In every other
+respect they are already part of the merged table: together they count
+as one table against MaxTables, and a module file loaded later no longer
+overrides them.
+
+A module file contains the merged form of the tables of each context it
+declares into and lists the files whose tables that replaces, which is
+what lets its readers skip its imports' tables. To keep that,
+ASTReader::finalizeForWriting, which the writer calls before it writes
+anything, reads in every marked table, of names and of template
+specializations, and from then on tables are read in as soon as they
+are marked. It cannot wait until a table is written: reading a table in
+tells the writer which identifiers the loaded files already have, and by
+then it has given some names numbers of the new file's own.
+
+Module files do not change. Of the 120 which a Swift job builds on macOS
+for Foundation and the C++ standard library, each has the same records
+with and without this change.
+
+The Swift job above executes 12% fewer instructions (1,210 M to 1,061
+M). On Windows, building one Swift module of 214 lines of a project of
+four million lines takes 21% less frontend CPU time, the mean of 20
+builds with each compiler, and each of its two jobs peaks 36 MB lower in
+memory. A file which imports only the C++ standard library does not
+change measurably: libc++ declares its names in a namespace, and the
+translation unit's tables have 2,528 entries.
+---
+ clang/lib/Serialization/ASTReader.cpp         |  14 ++-
+ clang/lib/Serialization/ASTReaderInternals.h  |   6 +-
+ .../lib/Serialization/MultiOnDiskHashTable.h  | 100 ++++++++++++++++--
+ 3 files changed, 108 insertions(+), 12 deletions(-)
+
+diff --git a/clang/lib/Serialization/ASTReader.cpp b/clang/lib/Serialization/ASTReader.cpp
+index ecabb498fbdf..745faca8f815 100644
+--- a/clang/lib/Serialization/ASTReader.cpp
++++ b/clang/lib/Serialization/ASTReader.cpp
+@@ -6029,7 +6029,19 @@ void ASTReader::InitializeContext() {
+ }
+ 
+ void ASTReader::finalizeForWriting() {
+-  // Nothing to do for now.
++  // The writer emits the merged form of each context's lookup tables, and
++  // has to know of the names in it before it writes any name, so read in the
++  // tables whose merging was put off.
++  for (auto &Entry : Lookups)
++    Entry.second.Table.finishMerging();
++  for (auto &Entry : ModuleLocalLookups)
++    Entry.second.Table.finishMerging();
++  for (auto &Entry : TULocalLookups)
++    Entry.second.Table.finishMerging();
++  for (auto &Entry : SpecializationsLookups)
++    Entry.second.Table.finishMerging();
++  for (auto &Entry : PartialSpecializationsLookups)
++    Entry.second.Table.finishMerging();
+ }
+ 
+ /// Reads and return the signature record from \p PCH's control block, or
+diff --git a/clang/lib/Serialization/ASTReaderInternals.h b/clang/lib/Serialization/ASTReaderInternals.h
+index 931396604919..1b2859ca1da1 100644
+--- a/clang/lib/Serialization/ASTReaderInternals.h
++++ b/clang/lib/Serialization/ASTReaderInternals.h
+@@ -45,7 +45,8 @@ protected:
+   ModuleFile &F;
+ 
+ public:
+-  // Maximum number of lookup tables we allow before condensing the tables.
++  // Maximum number of lookup tables we allow before the tables are to be
++  // condensed.
+   static const int MaxTables = 4;
+ 
+   /// The lookup result is a list of global declaration IDs.
+@@ -167,7 +168,8 @@ class LazySpecializationInfoLookupTrait {
+   ModuleFile &F;
+ 
+ public:
+-  // Maximum number of lookup tables we allow before condensing the tables.
++  // Maximum number of lookup tables we allow before the tables are to be
++  // condensed.
+   static const int MaxTables = 4;
+ 
+   /// The lookup result is a list of global declaration IDs.
+diff --git a/clang/lib/Serialization/MultiOnDiskHashTable.h b/clang/lib/Serialization/MultiOnDiskHashTable.h
+index a179016d4741..4ebd12e356dd 100644
+--- a/clang/lib/Serialization/MultiOnDiskHashTable.h
++++ b/clang/lib/Serialization/MultiOnDiskHashTable.h
+@@ -89,6 +89,28 @@ private:
+   /// discarded.
+   llvm::TinyPtrVector<file_type> PendingOverrides;
+ 
++  /// The number of on-disk tables, the first ones, that are to be merged but
++  /// have not been read into the merged table yet.
++  ///
++  /// Merging reads every entry of every table, whereas a lookup searches each
++  /// table for a single key, so a reader that looks up only a few names in
++  /// tables that are large is better off searching them. Once there are too
++  /// many tables, they are therefore only marked to be merged, and are read
++  /// when lookups have searched as many tables as there are entries to read
++  /// (the searching has then cost at most a constant factor of the merge it
++  /// put off), or when the tables are about to be written out. Until then
++  /// these tables are searched like any other, but in every other respect
++  /// they are part of the merged table.
++  unsigned NumTablesToMerge = 0;
++
++  /// Whether tables are read into the merged table as soon as they are to be
++  /// merged: the case once the tables are about to be written out.
++  bool MergeEagerly = false;
++
++  /// The number of on-disk tables that lookups have searched since tables
++  /// were last read into the merged table.
++  uint64_t NumOnDiskTablesSearched = 0;
++
+   struct AsOnDiskTable {
+     using result_type = OnDiskTable *;
+ 
+@@ -121,6 +143,7 @@ private:
+     if (auto *M = getMergedTable())
+       delete M;
+     Tables.clear();
++    NumTablesToMerge = 0;
+   }
+ 
+   void removeOverriddenTables() {
+@@ -134,20 +157,56 @@ private:
+         delete ODT;
+       return Remove;
+     };
+-    Tables.erase(std::remove_if(tables().begin().getCurrent(), Tables.end(),
+-                                ShouldRemove),
+-                 Tables.end());
++    // The tables that are to be merged are no longer subject to overrides,
++    // just as their entries are not once they are in the merged table.
++    Tables.erase(
++        std::remove_if(tables().begin().getCurrent() + NumTablesToMerge,
++                       Tables.end(), ShouldRemove),
++        Tables.end());
+     PendingOverrides.clear();
+   }
+ 
++  /// Mark the on-disk tables to be merged if there are too many of them.
++  void markTablesToMerge() {
++    bool HasMerged = getMergedTable() != nullptr;
++    unsigned NumOnDisk = Tables.size() - (HasMerged ? 1 : 0);
++    // Count the merged table and the tables that are to be merged as one.
++    unsigned NumTables = (HasMerged || NumTablesToMerge ? 1 : 0) +
++                         (NumOnDisk - NumTablesToMerge);
++    if (NumTables > static_cast<unsigned>(Info::MaxTables))
++      NumTablesToMerge = NumOnDisk;
++  }
++
++  /// Whether reading the tables that are to be merged is likely to pay for
++  /// itself by now.
++  bool shouldCondense() {
++    if (!NumTablesToMerge)
++      return false;
++    if (MergeEagerly)
++      return true;
++
++    uint64_t NumEntries = 0;
++    for (auto *ODT : llvm::make_range(tables().begin(),
++                                      tables().begin() + NumTablesToMerge))
++      NumEntries += ODT->Table.getNumEntries();
++    return NumOnDiskTablesSearched >= NumEntries;
++  }
++
++  /// Read the tables that are to be merged into the merged table.
+   void condense() {
++    if (!NumTablesToMerge)
++      return;
++
+     MergedTable *Merged = getMergedTable();
++    bool HadMerged = Merged != nullptr;
+     if (!Merged)
+       Merged = new MergedTable;
+ 
+-    // Read in all the tables and merge them together.
++    // Read in the tables and merge them together.
+     // FIXME: Be smarter about which tables we merge.
+-    for (auto *ODT : tables()) {
++    auto ToMergeBegin = tables().begin();
++    auto ToMergeEnd = ToMergeBegin + NumTablesToMerge;
++    for (auto *ODT : llvm::make_range(ToMergeBegin, ToMergeEnd)) {
+       auto &HT = ODT->Table;
+       Info &InfoObj = HT.getInfoObj();
+ 
+@@ -166,8 +225,11 @@ private:
+       delete ODT;
+     }
+ 
+-    Tables.clear();
+-    Tables.push_back(Table(Merged).getOpaqueValue());
++    Tables.erase(ToMergeBegin.getCurrent(), ToMergeEnd.getCurrent());
++    if (!HadMerged)
++      Tables.insert(Tables.begin(), Table(Merged).getOpaqueValue());
++    NumTablesToMerge = 0;
++    NumOnDiskTablesSearched = 0;
+   }
+ 
+ public:
+@@ -175,8 +237,11 @@ public:
+ 
+   MultiOnDiskHashTable(MultiOnDiskHashTable &&O)
+       : Tables(std::move(O.Tables)),
+-        PendingOverrides(std::move(O.PendingOverrides)) {
++        PendingOverrides(std::move(O.PendingOverrides)),
++        NumTablesToMerge(O.NumTablesToMerge), MergeEagerly(O.MergeEagerly),
++        NumOnDiskTablesSearched(O.NumOnDiskTablesSearched) {
+     O.Tables.clear();
++    O.NumTablesToMerge = 0;
+   }
+ 
+   MultiOnDiskHashTable &operator=(MultiOnDiskHashTable &&O) {
+@@ -186,6 +251,10 @@ public:
+     Tables = std::move(O.Tables);
+     O.Tables.clear();
+     PendingOverrides = std::move(O.PendingOverrides);
++    NumTablesToMerge = O.NumTablesToMerge;
++    O.NumTablesToMerge = 0;
++    MergeEagerly = O.MergeEagerly;
++    NumOnDiskTablesSearched = O.NumOnDiskTablesSearched;
+     return *this;
+   }
+ 
+@@ -230,7 +299,8 @@ public:
+     if (!PendingOverrides.empty())
+       removeOverriddenTables();
+ 
+-    if (Tables.size() > static_cast<unsigned>(Info::MaxTables))
++    markTablesToMerge();
++    if (shouldCondense())
+       condense();
+ 
+     internal_key_type Key = Info::GetInternalKey(EKey);
+@@ -250,11 +320,23 @@ public:
+       if (It != HT.end())
+         HT.getInfoObj().ReadDataInto(Key, It.getDataPtr(), It.getDataLen(),
+                                      ResultBuilder);
++      ++NumOnDiskTablesSearched;
+     }
+ 
+     return Result;
+   }
+ 
++  /// Read the tables that are to be merged into the merged table now, and
++  /// from now on as soon as they are to be merged.
++  ///
++  /// The tables are about to be written out, which writes the merged table,
++  /// and reading a table into it tells the writer which of the names it is
++  /// going to write the files read so far already have.
++  void finishMerging() {
++    MergeEagerly = true;
++    condense();
++  }
++
+   /// Read all the lookup results into a single value. This only makes
+   /// sense if merging values across keys is meaningful.
+   data_type findAll() {
+
+base-commit: d97deca7feb43239347efd6790d06ddbc518fb1c

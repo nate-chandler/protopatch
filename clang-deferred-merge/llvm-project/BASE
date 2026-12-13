@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/llvm-project.git
+base: d97deca7feb43239347efd6790d06ddbc518fb1c
+branch: cxx_interop_import_cost
+head: 772feb8bbc709bf1336eee708ca2f15f22a76313
+commits: 1
+exported: 2026-12-13T19:59:48Z
