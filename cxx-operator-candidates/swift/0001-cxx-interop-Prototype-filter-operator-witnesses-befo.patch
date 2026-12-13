@@ -1,0 +1,647 @@
+From 41ddcb1875b376857ec33d54befd24b7d1d9438f Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 5 Dec 2026 10:23:29 -0800
+Subject: [PATCH] [cxx-interop] Prototype: filter operator witnesses before
+ importing them
+
+A prototype, kept on a branch of its own for later; not meant for review
+as it is.
+
+When a conformance is checked, lookupValueWitnesses looks the name of an
+operator requirement up without qualification and filters what comes
+back: only protocol members and functions for which isMemberOperator
+holds for the conforming type are kept. By then the Clang importer has
+imported every C++ operator of that name, with the records its
+parameters name, and the module file reader has deserialized every Swift
+one.
+
+With the environment variable CXXIC_PROTO set, the two answer the filter
+before they do that work. Its value is read letter by letter:
+
+  a  ClangImporter::Implementation::lookupValue does not import a C++
+     operator which is a function, not a template and without enable_if,
+     all of whose parameters are C++ class types, when the conforming
+     type is not one the importer made. Such a parameter is imported as
+     the class's own Swift type or not at all, so the filter would drop
+     the operator.
+  b  ModuleFile::lookupValue does not deserialize an operator function
+     whose record has no generic signature, when the conforming type is
+     declared in a source file.
+  v  Nothing is left out; what a and b would leave out is checked
+     against a copy of the filter, and the compiler aborts if the filter
+     keeps it.
+  l  Logs what is left out.
+
+Without the variable the compiler does what it did before.
+
+Shortcuts of the prototype: the conforming type reaches the two places
+through a global (swift/AST/CxxicPrototype.h) which
+TypeChecker::lookupUnqualified sets for the duration of its request,
+where a real change would pass it through the lookup's arguments. a
+judges class-typed parameters only, not templates, enums, builtin types
+or pointers. There is no test.
+
+Measured on 2026-12-05. On macOS a file which imports CxxStdlib and
+whose only declaration is a Codable struct executes 36% fewer
+instructions with ab. A file with == in a function body is unchanged:
+the expression's lookup has no such filter and imports every candidate.
+In the Windows debug build of a project of four million lines which
+uses C++ interoperability throughout, emit-module jobs take 2.3% less
+frontend CPU time with ab, and the frontend jobs as a whole change by
+less than two builds with one compiler differ by (1.3%). That build in
+verify mode did not abort in any of its 5,450 jobs, and the code, the
+data and the linker directives of its 10,185 objects are the same with
+ab.
+
+Known problem: with a, the debug info of 22 of those objects and one
+serialized type differ. importDeclAndCacheImpl makes the Swift
+declaration of a redeclared typedef from whichever redeclaration it is
+handed first, and importing fewer declarations changes which one that
+is: ULONG, which several Windows SDK headers declare, is then described
+as a member of another submodule.
+---
+ include/swift/AST/CxxicPrototype.h    |  55 ++++++++++
+ lib/AST/NameLookup.cpp                |  57 ++++++++++
+ lib/ClangImporter/ClangImporter.cpp   | 148 +++++++++++++++++++++++++-
+ lib/Sema/TypeCheckNameLookup.cpp      |  17 ++-
+ lib/Sema/TypeCheckProtocol.cpp        |   5 +
+ lib/Serialization/Deserialization.cpp |  71 ++++++++++++
+ lib/Serialization/ModuleFile.cpp      |  40 +++++++
+ lib/Serialization/ModuleFile.h        |   5 +
+ 8 files changed, 393 insertions(+), 5 deletions(-)
+ create mode 100644 include/swift/AST/CxxicPrototype.h
+
+diff --git a/include/swift/AST/CxxicPrototype.h b/include/swift/AST/CxxicPrototype.h
+new file mode 100644
+index 00000000000..0521850128d
+--- /dev/null
++++ b/include/swift/AST/CxxicPrototype.h
+@@ -0,0 +1,55 @@
++//===--- CxxicPrototype.h - PROTOTYPE, not for upstream ---------*- C++ -*-===//
++//
++// cxx-interop-import-cost, experiments/operator-candidates.
++//
++// To find the witnesses of an operator requirement, lookupValueWitnesses()
++// looks the operator up in every imported module and then keeps the few
++// declarations which can witness it for the conforming type. These
++// prototypes tell the file units of the imported modules which type the
++// lookup is for, so that they leave out what the filter is going to drop
++// before paying for it:
++//   A: the Clang importer does not import a C++ operator function whose
++//      parameters are all C++ class types;
++//   B: a serialized module does not deserialize an operator function which
++//      has no generic signature.
++// Switched on by the environment variable CXXIC_PROTO, a string of letters:
++// a, b, v (verify: import or deserialize anyway, and abort if the filter
++// would have kept the declaration), l (log to stderr).
++//
++// The conforming type travels in a global instead of through the lookup's
++// arguments, which a change for upstream would have to do.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef SWIFT_AST_CXXICPROTOTYPE_H
++#define SWIFT_AST_CXXICPROTOTYPE_H
++
++namespace swift {
++class NominalTypeDecl;
++class ValueDecl;
++
++enum : unsigned {
++  CxxicProtoA = 1,
++  CxxicProtoB = 2,
++  CxxicProtoVerify = 4,
++  CxxicProtoLog = 8,
++};
++
++/// The switches of CXXIC_PROTO.
++unsigned cxxicPrototypeFlags();
++
++/// Set by lookupValueWitnesses() for the unqualified lookup it is about to
++/// do, which takes it.
++extern NominalTypeDecl *CxxicPendingOperatorWitnessSelf;
++
++/// The conforming type of the operator witness lookup in progress, if any.
++extern NominalTypeDecl *CxxicOperatorWitnessSelf;
++
++/// What the filter of lookupValueWitnesses() answers for a declaration when
++/// the conforming type is the given nominal type.
++bool cxxicPassesOperatorWitnessFilter(ValueDecl *decl,
++                                      NominalTypeDecl *selfNominal);
++
++} // end namespace swift
++
++#endif
+diff --git a/lib/AST/NameLookup.cpp b/lib/AST/NameLookup.cpp
+index bc8a5297d1a..3af7acdce8f 100644
+--- a/lib/AST/NameLookup.cpp
++++ b/lib/AST/NameLookup.cpp
+@@ -4616,3 +4616,60 @@ void swift::simple_display(llvm::raw_ostream &out, NLOptions options) {
+       [&] { out << ", "; });
+   out << " }";
+ }
++
++//----------------------------------------------------------------------------//
++// PROTOTYPE, not for upstream: see swift/AST/CxxicPrototype.h.
++//----------------------------------------------------------------------------//
++
++#include "swift/AST/CxxicPrototype.h"
++#include <cstdlib>
++
++NominalTypeDecl *swift::CxxicPendingOperatorWitnessSelf = nullptr;
++NominalTypeDecl *swift::CxxicOperatorWitnessSelf = nullptr;
++
++unsigned swift::cxxicPrototypeFlags() {
++  static const unsigned flags = [] {
++    unsigned result = 0;
++    if (const char *letters = std::getenv("CXXIC_PROTO"))
++      for (; *letters; ++letters)
++        switch (*letters) {
++        case 'a': result |= CxxicProtoA; break;
++        case 'b': result |= CxxicProtoB; break;
++        case 'v': result |= CxxicProtoVerify; break;
++        case 'l': result |= CxxicProtoLog; break;
++        }
++    return result;
++  }();
++  return flags;
++}
++
++// The filter which lookupValueWitnesses() passes to lookupUnqualified(), and
++// isMemberOperator() for a conforming type, which it calls.
++bool swift::cxxicPassesOperatorWitnessFilter(ValueDecl *decl,
++                                             NominalTypeDecl *selfNominal) {
++  if (isa<ProtocolDecl>(decl->getDeclContext()))
++    return true;
++  auto *func = dyn_cast<FuncDecl>(decl);
++  if (!func)
++    return false;
++  if (func->isInvalid())
++    return true;
++
++  auto *dc = func->getDeclContext();
++  auto *contextNominal = dc->getSelfNominalTypeDecl();
++  bool isProtocol = isa_and_nonnull<ProtocolDecl>(contextNominal);
++  bool isTuple = isa_and_nonnull<BuiltinTupleDecl>(contextNominal);
++  for (auto param : *func->getParameters()) {
++    auto paramType = param->getInterfaceType()->getMetatypeInstanceType();
++    if (isProtocol || isTuple) {
++      if (paramType->isEqual(dc->getSelfInterfaceType()))
++        return true;
++      continue;
++    }
++    if (paramType->getAnyNominal() == selfNominal)
++      return true;
++    if (paramType->is<GenericTypeParamType>())
++      return true;
++  }
++  return false;
++}
+diff --git a/lib/ClangImporter/ClangImporter.cpp b/lib/ClangImporter/ClangImporter.cpp
+index 74ef0143362..5b28a3ba831 100644
+--- a/lib/ClangImporter/ClangImporter.cpp
++++ b/lib/ClangImporter/ClangImporter.cpp
+@@ -18,6 +18,7 @@
+ #include "ClangDiagnosticConsumer.h"
+ #include "ClangIncludePaths.h"
+ #include "ImporterImpl.h"
++#include "swift/AST/CxxicPrototype.h"
+ #include "SwiftDeclSynthesizer.h"
+ #include "swift/AST/ASTContext.h"
+ #include "swift/AST/ASTWalker.h"
+@@ -5937,18 +5938,154 @@ bool ClangImporter::Implementation::forEachLookupTable(
+   return false;
+ }
+ 
+-bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
+-                                                DeclName name,
+-                                                VisibleDeclConsumer &consumer) {
++//----------------------------------------------------------------------------//
++// PROTOTYPE, not for upstream: see swift/AST/CxxicPrototype.h.
++//----------------------------------------------------------------------------//
++
++/// Whether a typedef is imported as what it names: it has no attribute (such
++/// as swift_newtype, or a name from API notes) and its name is not one of
++/// those which are mapped to a type of a Swift module.
++static bool cxxicIsTransparentTypedef(const clang::TypedefNameDecl *decl) {
++  if (decl->hasAttrs() || isa<clang::ObjCTypeParamDecl>(decl))
++    return false;
++  auto *dc = decl->getDeclContext()->getRedeclContext();
++  if (dc->isTranslationUnit() || dc->isStdNamespace()) {
++    if (!decl->getIdentifier())
++      return false;
++    StringRef name = decl->getName();
++    if (name == "BOOL")
++      return false;
++#define MAP_TYPE(C_TYPE_NAME, C_TYPE_KIND, C_TYPE_BITWIDTH,                   \
++                 SWIFT_MODULE_NAME, SWIFT_TYPE_NAME,                           \
++                 CAN_BE_MISSING, C_NAME_MAPPING)                               \
++    if (name == C_TYPE_NAME)                                                   \
++      return false;
++#include "MappedTypes.def"
++  }
++  return true;
++}
++
++/// Whether a parameter of this type is certain to be imported with the type
++/// of an imported C++ class (or not at all): it is a C++ class type, or a
++/// reference to one, behind nothing but sugar which the importer looks
++/// through.
++static bool cxxicIsCxxClassParameterType(clang::QualType type) {
++  type = type.getNonReferenceType();
++  while (true) {
++    const clang::Type *ty = type.getTypePtr();
++    if (auto *typedefType = dyn_cast<clang::TypedefType>(ty)) {
++      if (!cxxicIsTransparentTypedef(typedefType->getDecl()))
++        return false;
++      type = typedefType->desugar();
++      continue;
++    }
++    // An array which decayed to a pointer, va_list among them.
++    if (isa<clang::AdjustedType>(ty))
++      return false;
++    clang::QualType next = ty->getLocallyUnqualifiedSingleStepDesugaredType();
++    if (next.getTypePtr() == ty)
++      break;
++    type = next;
++  }
++  auto *recordType = dyn_cast<clang::RecordType>(type.getTypePtr());
++  return recordType && isa<clang::CXXRecordDecl>(recordType->getDecl());
++}
++
++/// Whether the operator witness filter is certain to drop what this entry of
++/// the lookup table is imported as, when the conforming type is not a type
++/// which the importer made: a function, not a template, whose parameters all
++/// have C++ class types. (The operator made for a member function takes the
++/// class as well.)
++static bool cxxicCannotWitnessOperator(const clang::NamedDecl *decl) {
++  auto *function = dyn_cast<clang::FunctionDecl>(decl);
++  if (!function)
++    return false;
++  auto kind = function->getTemplatedKind();
++  if (kind != clang::FunctionDecl::TK_NonTemplate &&
++      kind != clang::FunctionDecl::TK_MemberSpecialization)
++    return false;
++  if (function->isTemplated())
++    return false;
++  // A declaration with enable_if makes module lookup drop the others
++  // (_LIBCPP_PREFERRED_OVERLOAD), so it has to be found.
++  if (function->hasAttr<clang::EnableIfAttr>())
++    return false;
++  bool isMember = isa<clang::CXXMethodDecl>(function);
++  if (!isMember && function->param_empty())
++    return false;
++  for (auto *param : function->parameters())
++    if (!cxxicIsCxxClassParameterType(param->getType()))
++      return false;
++  return true;
++}
++
++namespace {
++/// Hands declarations on to another consumer; for an entry which the
++/// prototype would have left out, checks first that the filter drops it.
++class CxxicVerifyingConsumer : public VisibleDeclConsumer {
++  VisibleDeclConsumer &Inner;
++
++public:
++  NominalTypeDecl *WitnessSelf = nullptr;
++  bool WouldSkip = false;
++
++  explicit CxxicVerifyingConsumer(VisibleDeclConsumer &inner) : Inner(inner) {}
++
++  void foundDecl(ValueDecl *decl, DeclVisibilityKind reason,
++                 DynamicLookupInfo dynamicLookupInfo = {}) override {
++    if (WouldSkip && cxxicPassesOperatorWitnessFilter(decl, WitnessSelf)) {
++      llvm::errs() << "CXXIC A violation: the filter keeps ";
++      decl->dumpRef(llvm::errs());
++      llvm::errs() << " for " << WitnessSelf->getName() << "\n";
++      abort();
++    }
++    Inner.foundDecl(decl, reason, dynamicLookupInfo);
++  }
++};
++} // end anonymous namespace
++
++bool ClangImporter::Implementation::lookupValue(
++    SwiftLookupTable &table, DeclName name,
++    VisibleDeclConsumer &originalConsumer) {
+ 
+   auto &clangCtx = getClangASTContext();
+   auto clangTU = clangCtx.getTranslationUnitDecl();
+ 
+   bool declFound = false;
+ 
++  // PROTOTYPE A: in an operator witness lookup for a type which the importer
++  // did not make, leave out the C++ operators which the lookup's filter is
++  // certain to drop.
++  CxxicVerifyingConsumer consumer(originalConsumer);
++  const unsigned protoFlags = name.isOperator() ? cxxicPrototypeFlags() : 0;
++  if (protoFlags & CxxicProtoA)
++    if (auto *self = CxxicOperatorWitnessSelf)
++      if (!self->hasClangNode() && !isa<ProtocolDecl>(self) &&
++          !isa<ClangModuleUnit>(self->getModuleScopeContext()))
++        consumer.WitnessSelf = self;
++  auto leaveOut = [&](const clang::NamedDecl *decl) {
++    consumer.WouldSkip = false;
++    if (!consumer.WitnessSelf || !cxxicCannotWitnessOperator(decl)) {
++      if (consumer.WitnessSelf && (protoFlags & CxxicProtoLog))
++        llvm::errs() << "CXXIC A keep " << decl->getQualifiedNameAsString()
++                     << "\n";
++      return false;
++    }
++    if (protoFlags & CxxicProtoLog)
++      llvm::errs() << "CXXIC A skip " << decl->getQualifiedNameAsString()
++                   << "\n";
++    if (protoFlags & CxxicProtoVerify) {
++      consumer.WouldSkip = true;
++      return false;
++    }
++    return true;
++  };
++
+   if (name.isOperator()) {
+     for (auto entry : table.lookupMemberOperators(name.getBaseName())) {
+       if (isVisibleClangEntry(entry)) {
++        if (leaveOut(entry))
++          continue;
+         if (auto decl = dyn_cast_or_null<ValueDecl>(
+                 importDeclReal(entry->getMostRecentDecl(), CurrentVersion))) {
+           consumer.foundDecl(decl, DeclVisibilityKind::VisibleAtTopLevel);
+@@ -5964,6 +6101,8 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
+           getOperatorName(SwiftContext, name.getBaseName().getIdentifier()));
+       for (auto entry : table.lookupMemberOperators(funcBaseName)) {
+         if (isVisibleClangEntry(entry)) {
++          if (leaveOut(entry))
++            continue;
+           if (auto func = dyn_cast_or_null<FuncDecl>(
+                   importDeclReal(entry->getMostRecentDecl(), CurrentVersion))) {
+             if (auto synthesizedOperator =
+@@ -5994,8 +6133,11 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
+     if (!isVisibleClangEntry(entry)) continue;
+ 
+     ValueDecl *decl = nullptr;
++    consumer.WouldSkip = false;
+     // If it's a Clang declaration, try to import it.
+     if (auto clangDecl = entry.dyn_cast<clang::NamedDecl *>()) {
++      if (name.isOperator() && leaveOut(clangDecl))
++        continue;
+       bool isNamespace = isa<clang::NamespaceDecl>(clangDecl);
+       Decl *realDecl =
+           importDeclReal(clangDecl->getMostRecentDecl(), CurrentVersion,
+diff --git a/lib/Sema/TypeCheckNameLookup.cpp b/lib/Sema/TypeCheckNameLookup.cpp
+index 64b178fc404..9f1ef76fbd9 100644
+--- a/lib/Sema/TypeCheckNameLookup.cpp
++++ b/lib/Sema/TypeCheckNameLookup.cpp
+@@ -20,6 +20,7 @@
+ #include "TypeChecker.h"
+ #include "TypoCorrection.h"
+ #include "swift/AST/ConformanceLookup.h"
++#include "swift/AST/CxxicPrototype.h"
+ #include "swift/AST/ExistentialLayout.h"
+ #include "swift/AST/ImportCache.h"
+ #include "swift/AST/LookupKinds.h"
+@@ -29,7 +30,9 @@
+ #include "swift/AST/TypeCheckRequests.h"
+ #include "swift/Basic/Assertions.h"
+ #include "swift/Basic/TopCollection.h"
++#include "llvm/Support/SaveAndRestore.h"
+ #include <algorithm>
++#include <utility>
+ 
+ using namespace swift;
+ 
+@@ -267,13 +270,23 @@ TypeChecker::lookupUnqualified(DeclContext *dc, DeclNameRef name, SourceLoc loc,
+                                llvm::function_ref<bool(ValueDecl *)> filter) {
+   auto &ctx = dc->getASTContext();
+ 
++  // PROTOTYPE, not for upstream (swift/AST/CxxicPrototype.h): the conforming
++  // type of an operator witness lookup holds for this lookup's request and
++  // for nothing which is looked up on the way.
++  auto *witnessSelf = std::exchange(CxxicPendingOperatorWitnessSelf, nullptr);
++
+   // HACK: Synthesize CodingKeys if needed.
+   synthesizeCodingKeysIfNeededForUnqualifiedLookup(ctx, dc, name);
+ 
+   auto ulOptions = convertToUnqualifiedLookupOptions(options);
+   auto descriptor = UnqualifiedLookupDescriptor(name, dc, loc, ulOptions);
+-  auto lookup = evaluateOrDefault(ctx.evaluator,
+-                                  UnqualifiedLookupRequest{descriptor}, {});
++  UnqualifiedLookupRequest::OutputType lookup;
++  {
++    llvm::SaveAndRestore<NominalTypeDecl *> activeWitnessSelf(
++        CxxicOperatorWitnessSelf, witnessSelf);
++    lookup = evaluateOrDefault(ctx.evaluator,
++                               UnqualifiedLookupRequest{descriptor}, {});
++  }
+ 
+   LookupResult result;
+   // Disable module selector filtering--UnqualifiedLookupRequest should have
+diff --git a/lib/Sema/TypeCheckProtocol.cpp b/lib/Sema/TypeCheckProtocol.cpp
+index 2d6ba15a69c..0bde4faeeb9 100644
+--- a/lib/Sema/TypeCheckProtocol.cpp
++++ b/lib/Sema/TypeCheckProtocol.cpp
+@@ -61,6 +61,7 @@
+ #include "swift/Basic/Assertions.h"
+ #include "swift/Basic/Defer.h"
+ #include "swift/Basic/SourceManager.h"
++#include "swift/AST/CxxicPrototype.h"
+ #include "swift/Basic/Statistic.h"
+ #include "swift/Basic/StringExtras.h"
+ #include "swift/ClangImporter/ClangModule.h"
+@@ -1718,6 +1719,10 @@ swift::lookupValueWitnesses(DeclContext *DC, ValueDecl *req, bool *ignoringNames
+     // witnesses, but they can shadow other candidates, so they are only
+     // dropped after lookup.
+     auto selfTy = DC->getSelfInterfaceType();
++    // PROTOTYPE, not for upstream: tell the imported modules' file units
++    // which type the lookup is for (swift/AST/CxxicPrototype.h).
++    if (cxxicPrototypeFlags())
++      CxxicPendingOperatorWitnessSelf = selfTy->getAnyNominal();
+     auto lookup = TypeChecker::lookupUnqualified(
+         DC->getModuleScopeContext(), reqBaseName, SourceLoc(),
+         defaultUnqualifiedLookupOptions, [selfTy](ValueDecl *decl) {
+diff --git a/lib/Serialization/Deserialization.cpp b/lib/Serialization/Deserialization.cpp
+index 75a7a977d61..b0fc9177709 100644
+--- a/lib/Serialization/Deserialization.cpp
++++ b/lib/Serialization/Deserialization.cpp
+@@ -5921,6 +5921,77 @@ public:
+ };
+ }
+ 
++// PROTOTYPE, not for upstream (swift/AST/CxxicPrototype.h): reads the
++// declaration's records without deserializing anything they refer to.
++bool ModuleFile::isUndeserializedNonGenericFunc(DeclID DID) {
++  using namespace decls_block;
++  if (DID == 0 || DID > Decls.size())
++    return false;
++  auto &declOrOffset = Decls[DID-1];
++  if (declOrOffset.isComplete())
++    return false;
++
++  BCOffsetRAII restoreOffset(DeclTypeCursor);
++  if (auto error = DeclTypeCursor.JumpToBit(declOrOffset)) {
++    consumeError(std::move(error));
++    return false;
++  }
++
++  SmallVector<uint64_t, 64> scratch;
++  StringRef blobData;
++  while (true) {
++    Expected<llvm::BitstreamEntry> entry = DeclTypeCursor.advance();
++    if (!entry) {
++      consumeError(entry.takeError());
++      return false;
++    }
++    if (entry->Kind != llvm::BitstreamEntry::Record)
++      return false;
++
++    scratch.clear();
++    Expected<unsigned> recordID =
++        DeclTypeCursor.readRecord(entry->ID, scratch, &blobData);
++    if (!recordID) {
++      consumeError(recordID.takeError());
++      return false;
++    }
++
++    // What deserializeDeclCommon() reads before the declaration's own record.
++    // A declaration with the error flag is invalid, and the filter keeps an
++    // invalid declaration.
++    if (isDeclAttrRecord(*recordID) || *recordID == ABI_ONLY_COUNTERPART ||
++        *recordID == PRIVATE_DISCRIMINATOR ||
++        *recordID == LOCAL_DISCRIMINATOR ||
++        *recordID == FILENAME_FOR_PRIVATE ||
++        *recordID == DESERIALIZATION_SAFETY)
++      continue;
++    if (*recordID != FUNC_DECL)
++      return false;
++
++    DeclContextID contextID;
++    bool isImplicit, isStatic, isObjC, hasForcedStaticDispatch, async, throws;
++    uint8_t rawStaticSpelling, rawAccessLevel, rawMutModifier;
++    TypeID thrownTypeID, resultInterfaceTypeID;
++    unsigned numNameComponentsBiased;
++    GenericSignatureID genericSigID;
++    bool isIUO, overriddenAffectsABI, needsNewTableEntry, isUserAccessible;
++    bool isDistributedThunk, hasSendingResult;
++    DeclID associatedDeclID, overriddenID, opaqueReturnTypeID;
++    ArrayRef<uint64_t> nameAndDependencyIDs;
++    FuncLayout::readRecord(scratch, contextID, isImplicit, isStatic,
++                           rawStaticSpelling, isObjC, rawMutModifier,
++                           hasForcedStaticDispatch, async, throws,
++                           thrownTypeID, genericSigID, resultInterfaceTypeID,
++                           isIUO, associatedDeclID, overriddenID,
++                           overriddenAffectsABI, numNameComponentsBiased,
++                           rawAccessLevel, needsNewTableEntry,
++                           opaqueReturnTypeID, isUserAccessible,
++                           isDistributedThunk, hasSendingResult,
++                           nameAndDependencyIDs);
++    return genericSigID == 0;
++  }
++}
++
+ Expected<Decl *>
+ ModuleFile::getDeclChecked(
+     DeclID DID,
+diff --git a/lib/Serialization/ModuleFile.cpp b/lib/Serialization/ModuleFile.cpp
+index ce9e968cdb5..4a227d595e0 100644
+--- a/lib/Serialization/ModuleFile.cpp
++++ b/lib/Serialization/ModuleFile.cpp
+@@ -11,6 +11,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "ModuleFile.h"
++#include "swift/AST/CxxicPrototype.h"
+ #include "swift/AST/AbstractLayout.h"
+ #include "BCReadingExtras.h"
+ #include "DeserializationErrors.h"
+@@ -357,6 +358,39 @@ void ModuleFile::lookupValue(DeclName name,
+                              SmallVectorImpl<ValueDecl*> &results) {
+   PrettyStackTraceModuleFile stackEntry(*this);
+ 
++  // PROTOTYPE B, not for upstream (swift/AST/CxxicPrototype.h): in an
++  // operator witness lookup for a type of the module being compiled, do not
++  // deserialize an operator function which has no generic signature. Its
++  // parameters have concrete types of this module or of its imports, none of
++  // which is the conforming type, so the lookup's filter drops it.
++  NominalTypeDecl *witnessSelf = nullptr;
++  const unsigned protoFlags = name.isOperator() ? cxxicPrototypeFlags() : 0;
++  if (protoFlags & CxxicProtoB)
++    if (auto *self = CxxicOperatorWitnessSelf)
++      if (self->getParentSourceFile() && !isa<ProtocolDecl>(self))
++        witnessSelf = self;
++  // Whether to leave the declaration out; sets \c verify if it is to be
++  // deserialized all the same and checked against the filter.
++  bool verify = false;
++  auto leaveOut = [&](DeclID declID) {
++    verify = false;
++    if (!witnessSelf || !isUndeserializedNonGenericFunc(declID))
++      return false;
++    if (protoFlags & CxxicProtoLog)
++      llvm::errs() << "CXXIC B skip " << declID << " of " << getName()
++                   << "\n";
++    verify = protoFlags & CxxicProtoVerify;
++    return !verify;
++  };
++  auto check = [&](ValueDecl *decl) {
++    if (!verify || !cxxicPassesOperatorWitnessFilter(decl, witnessSelf))
++      return;
++    llvm::errs() << "CXXIC B violation: the filter keeps ";
++    decl->dumpRef(llvm::errs());
++    llvm::errs() << " for " << witnessSelf->getName() << "\n";
++    abort();
++  };
++
+   if (Core->TopLevelDecls) {
+     // Find top-level declarations with the given name.
+     // FIXME: As a bit of a hack, do lookup by the simple name, then filter
+@@ -365,6 +399,8 @@ void ModuleFile::lookupValue(DeclName name,
+     auto iter = Core->TopLevelDecls->find(name.getBaseName());
+     if (iter != Core->TopLevelDecls->end()) {
+       for (auto item : *iter) {
++        if (leaveOut(item.second))
++          continue;
+         Expected<Decl *> declOrError = getDeclChecked(item.second);
+         if (!declOrError) {
+           if (!getContext().LangOpts.EnableDeserializationRecovery)
+@@ -373,6 +409,7 @@ void ModuleFile::lookupValue(DeclName name,
+           continue;
+         }
+         auto VD = cast<ValueDecl>(declOrError.get());
++        check(VD);
+         if (name.isSimpleName() || VD->getName().matchesRef(name))
+           if (ABIRoleInfo(VD).matchesOptions(flags))
+             results.push_back(VD);
+@@ -385,6 +422,8 @@ void ModuleFile::lookupValue(DeclName name,
+     auto iter = Core->OperatorMethodDecls->find(name.getBaseName());
+     if (iter != Core->OperatorMethodDecls->end()) {
+       for (auto item : *iter) {
++        if (leaveOut(item.second))
++          continue;
+         Expected<Decl *> declOrError = getDeclChecked(item.second);
+         if (!declOrError) {
+           if (!getContext().LangOpts.EnableDeserializationRecovery)
+@@ -393,6 +432,7 @@ void ModuleFile::lookupValue(DeclName name,
+           continue;
+         }
+         auto VD = cast<ValueDecl>(declOrError.get());
++        check(VD);
+         if (ABIRoleInfo(VD).matchesOptions(flags))
+           results.push_back(VD);
+       }
+diff --git a/lib/Serialization/ModuleFile.h b/lib/Serialization/ModuleFile.h
+index c9cfb29f748..a3c27a02184 100644
+--- a/lib/Serialization/ModuleFile.h
++++ b/lib/Serialization/ModuleFile.h
+@@ -1077,6 +1077,11 @@ public:
+     serialization::DeclID DID,
+     llvm::function_ref<bool(DeclAttributes)> matchAttributes = nullptr);
+ 
++  /// PROTOTYPE, not for upstream (swift/AST/CxxicPrototype.h): whether the
++  /// declaration with the given ID has not been deserialized and is a
++  /// function without a generic signature.
++  bool isUndeserializedNonGenericFunc(serialization::DeclID DID);
++
+   llvm::Expected<HiddenTypeLayoutInfoDecl *>
+   getHiddenTypeLayoutInfoDecl(serialization::DeclID DID);
+ 
+
+base-commit: e98a34ab25a1c56b06d2b71e980441eb00d576f2
