@@ -1,0 +1,42 @@
+From 9a7700b81546c759d86c32ef5edac777a1ce881e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 12:52:09 -0800
+Subject: [PATCH 2/4] [IRGen] Hidden option -swift-call-graph-profile
+
+With a profile in use, record in the object file which functions call
+which how often, for the linker to lay the code out by, as Clang does
+whenever it compiles with a profile.
+
+Measured with a PGO-built toolchain: no benefit. Shelved; not for landing.
+---
+ lib/IRGen/IRGen.cpp | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/lib/IRGen/IRGen.cpp b/lib/IRGen/IRGen.cpp
+index 5332eebd396..69c5245c639 100644
+--- a/lib/IRGen/IRGen.cpp
++++ b/lib/IRGen/IRGen.cpp
+@@ -133,6 +133,14 @@ static cl::opt<std::string> SaveIR(
+     "save-ir", cl::Hidden,
+     cl::desc("Save LLVM-IR to a file after LLVM optimizations"));
+ 
++// With a profile in use, record which functions call which how often in the
++// object file (ELF and COFF), for the linker to lay the code out by. Clang
++// does this whenever it compiles with a profile.
++static cl::opt<bool> EnableCallGraphProfile(
++    "swift-call-graph-profile", cl::Hidden,
++    cl::desc("Emit the call graph profile for the linker when compiling "
++             "with a profile"));
++
+ std::tuple<llvm::TargetOptions, std::string, std::vector<std::string>,
+            std::string>
+ swift::getIRTargetOptions(const IRGenOptions &Opts, ASTContext &Ctx,
+@@ -391,7 +399,7 @@ void swift::performLLVMOptimizations(
+       !Opts.DisableSwiftSpecificLLVMOptzns && !Opts.DisableLLVMOptzns;
+ 
+   bool DoHotColdSplit = false;
+-  PTO.CallGraphProfile = false;
++  PTO.CallGraphProfile = EnableCallGraphProfile;
+ 
+   llvm::OptimizationLevel level = llvm::OptimizationLevel::O0;
+   if (Opts.shouldOptimize() && !Opts.DisableLLVMOptzns) {

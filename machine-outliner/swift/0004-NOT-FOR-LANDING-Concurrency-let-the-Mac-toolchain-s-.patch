@@ -1,0 +1,50 @@
+From 075f678d356610128780977d82d0c00cf2535f3d Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 12:52:10 -0800
+Subject: [PATCH 4/4] [NOT FOR LANDING] Concurrency: let the Mac toolchain's
+ programs start
+
+Use SwiftStdlib 6.4 instead of StdlibDeploymentTarget 6.4 in the
+availability checks around swift_task_isCancelledWithFlags, a local
+workaround so programs built by the Mac toolchain start. Included only so
+the measured toolchains can be rebuilt as they were.
+---
+ stdlib/public/Concurrency/Task.swift             | 4 ++--
+ stdlib/public/Concurrency/TaskCancellation.swift | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/stdlib/public/Concurrency/Task.swift b/stdlib/public/Concurrency/Task.swift
+index 56b7c2892ef..8bd968afae8 100644
+--- a/stdlib/public/Concurrency/Task.swift
++++ b/stdlib/public/Concurrency/Task.swift
+@@ -1027,7 +1027,7 @@ public struct UnsafeCurrentTask {
+     // This getter is part of the stdlib, so `swift_task_isCancelledWithFlags` is
+     // available whenever the stdlib is deployed with it, even on an older OS.
+     // `swift_task_isCancelled` would take shields and scopes into account.
+-    if #available(StdlibDeploymentTarget 6.4, *) {
++    if #available(SwiftStdlib 6.4, *) {
+       let taskOnly: UInt64 = 0x1
+       return unsafe _taskIsCancelledWithFlags(_rawTask, flags: taskOnly)
+     } else {
+@@ -1346,7 +1346,7 @@ internal func _taskGetIsCancelledWithReasonWithFlags(
+ @usableFromInline
+ internal func _taskIsCancelled(_ task: _AsyncTask) -> Bool
+ 
+-@available(StdlibDeploymentTarget 6.4, *)
++@available(SwiftStdlib 6.4, *)
+ @_silgen_name("swift_task_isCancelledWithFlags")
+ @usableFromInline
+ internal func _taskIsCancelledWithFlags(_ task: _AsyncTask, flags: UInt64) -> Bool
+diff --git a/stdlib/public/Concurrency/TaskCancellation.swift b/stdlib/public/Concurrency/TaskCancellation.swift
+index aa8d574c9d0..a6548d29f51 100644
+--- a/stdlib/public/Concurrency/TaskCancellation.swift
++++ b/stdlib/public/Concurrency/TaskCancellation.swift
+@@ -357,7 +357,7 @@ extension Task where Success == Never, Failure == Never {
+       guard let task = unsafe task else { return false }
+       // This getter is part of the stdlib, so `swift_task_isCancelledWithFlags`
+       // is available whenever the stdlib is deployed with it, even on an older OS.
+-      if #available(StdlibDeploymentTarget 6.4, *) {
++      if #available(SwiftStdlib 6.4, *) {
+         return unsafe _taskIsCancelledWithFlags(task._rawTask, flags: 0x0)
+       } else {
+         return unsafe _taskIsCancelled(task._rawTask)

@@ -1,0 +1,373 @@
+From 12fc6bceffe04e8db6d87353661edfa3ef8b8923 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 12:52:08 -0800
+Subject: [PATCH 1/4] [build.ps1] Options for code size and profile-guided
+ optimization
+
+-OptimizeForSize, -MachineOutliner and -SwiftFunctionSections apply to
+everything the just-built compilers build. -PGOInstrument and -PGOProfile
+build the shipped Stage2 compilers and the Swift driver instrumented or
+with a profile; -SwiftCallGraphProfile passes -swift-call-graph-profile
+with the profile. -TestNoAsserts tests the compilers without assertions.
+
+For landing, if at all, in parts: -MachineOutliner and, if wanted,
+-SwiftFunctionSections and -TestNoAsserts; the PGO options go with the
+PGO-built toolchain's work; -SwiftCallGraphProfile is to be dropped;
+-OptimizeForSize only if a size-optimized toolchain is wanted.
+---
+ utils/build.ps1 | 235 ++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 230 insertions(+), 5 deletions(-)
+
+diff --git a/utils/build.ps1 b/utils/build.ps1
+index 2600558adb8..7e6e5c59efa 100644
+--- a/utils/build.ps1
++++ b/utils/build.ps1
+@@ -136,6 +136,46 @@ This component is currently only supported in Android builds.
+ .PARAMETER IncludeNoAsserts
+ Build and include the no-assert toolchain variant in the output.
+ 
++.PARAMETER OptimizeForSize
++Optimize everything built by the just-built compilers (the SDKs, the Stage2
++compilers and the tools) for minimum size rather than for speed. LLVM's
++machine outliner runs on code which is optimized for minimum size.
++
++.PARAMETER MachineOutliner
++Override when the just-built compilers run LLVM's machine outliner: "always"
++outlines from every function, "never" disables outlining. "conservative-pgo"
++and "optimistic-pgo" outline from the code which a profile (see -PGOProfile)
++shows to be cold; they differ in the code which has no profile, where the
++former does not outline and the latter does what "default" does.
++Default: "default" (outline from functions optimized for minimum size)
++
++.PARAMETER SwiftFunctionSections
++Have the just-built Swift compiler put each function in a section of its own,
++so that the linker can discard the ones which are not referenced. The C and
++C++ compilers already do.
++
++.PARAMETER PGOInstrument
++Build the Stage2 compilers without assertions (see -IncludeNoAsserts) and the
++Swift driver with instrumentation, so that running them records an execution
++profile. Set LLVM_PROFILE_FILE when running them (for example to
++<directory>\%4m.profraw) and merge what they write with llvm-profdata. Without
++it they write to the "profiles" directory of the BinaryCache, or to the
++current directory if the binary is all Swift.
++
++.PARAMETER PGOProfile
++Path to a merged profile (.profdata) recorded with -PGOInstrument. The Stage2
++compilers without assertions and the Swift driver are optimized with it.
++
++.PARAMETER SwiftCallGraphProfile
++With -PGOProfile, have the Swift compiler record the call graph profile in
++the objects of the Stage2 compilers, as the C and C++ compilers do, so that
++the linker orders their code by it.
++
++.PARAMETER TestNoAsserts
++Run the compiler test suites (-Test llvm, clang, lld, swift) on the Stage2
++compilers built without assertions (see -IncludeNoAsserts) rather than on the
++ones with. These are the compilers which -PGOProfile optimizes.
++
+ .PARAMETER Summary
+ Display a build time summary at the end of the build. Helpful for performance analysis.
+ 
+@@ -242,6 +282,18 @@ param
+   [ValidateSet("debug", "release")]
+   [string] $FoundationTestConfiguration = "debug",
+ 
++  # Code Size
++  [switch] $OptimizeForSize = $false,
++  [ValidateSet("default", "always", "never", "conservative-pgo", "optimistic-pgo")]
++  [string] $MachineOutliner = "default",
++  [switch] $SwiftFunctionSections = $false,
++
++  # Profile-Guided Optimization
++  [switch] $PGOInstrument = $false,
++  [string] $PGOProfile = "",
++  [switch] $SwiftCallGraphProfile = $false,
++  [switch] $TestNoAsserts = $false,
++
+   [switch] $Summary,
+   [switch] $Trace
+ )
+@@ -1146,6 +1198,7 @@ enum Project {
+   BootstrapDispatch
+   BootstrapFoundation
+   Stage1Compilers
++  Stage1ProfileRuntime
+ 
+   CDispatch
+   Stage2Compilers
+@@ -2302,6 +2355,84 @@ $Compilers = @{
+   }
+ }
+ 
++# Code size options apply to everything built by the just-built compilers.
++$CodeSizeFlags = @{ ClangCL = @(); GNU = @(); Swift = @() }
++if ($OptimizeForSize) {
++  # The build type's optimization level comes later on the command line. Pass
++  # these so that they are processed after it: clang-cl handles `/clang:`
++  # options last and the Swift frontend's own options follow the ones which
++  # the driver derives. The GNU drivers have no such option, so for them the
++  # build type's flags are replaced instead (see ReleaseFlags below).
++  $CodeSizeFlags.ClangCL += @("/clang:-Oz")
++  $CodeSizeFlags.Swift += @("-Xfrontend", "-Osize")
++}
++switch ($MachineOutliner) {
++  "always" {
++    $CodeSizeFlags.ClangCL += @("/clang:-moutline")
++    $CodeSizeFlags.GNU += @("-moutline")
++    $CodeSizeFlags.Swift += @("-Xllvm", "-enable-machine-outliner")
++  }
++  "never" {
++    $CodeSizeFlags.ClangCL += @("/clang:-mno-outline")
++    $CodeSizeFlags.GNU += @("-mno-outline")
++    $CodeSizeFlags.Swift += @("-Xllvm", "-enable-machine-outliner=never")
++  }
++  { $_ -in @("conservative-pgo", "optimistic-pgo") } {
++    # The drivers have no option for these.
++    $CodeSizeFlags.ClangCL += @("-Xclang", "-mllvm", "-Xclang", "-enable-machine-outliner=$MachineOutliner")
++    $CodeSizeFlags.GNU += @("-mllvm", "-enable-machine-outliner=$MachineOutliner")
++    $CodeSizeFlags.Swift += @("-Xllvm", "-enable-machine-outliner=$MachineOutliner")
++  }
++}
++if ($SwiftFunctionSections) {
++  $CodeSizeFlags.Swift += @("-Xfrontend", "-function-sections")
++}
++foreach ($Compiler in $Compilers.Stage1.Values) {
++  $Compiler.Flags += $CodeSizeFlags[$Compiler.DriverStyle.ToString()]
++  if ($OptimizeForSize -and $Compiler.DriverStyle -eq [DriverStyle]::GNU) {
++    $Compiler.ReleaseFlags = "-Oz -DNDEBUG"
++  }
++}
++
++# Profile-guided optimization applies to the compilers themselves: the Stage2
++# compilers which get shipped (the ones without assertions, since a profile
++# only matches the code which recorded it) and the Swift driver. C, C++ and
++# Swift code all use IR-level instrumentation, so that a binary which mixes
++# them writes one profile.
++if ($PGOInstrument -and $PGOProfile) {
++  throw "-PGOInstrument and -PGOProfile are mutually exclusive"
++}
++if (($PGOInstrument -or $PGOProfile) -and -not $IncludeNoAsserts) {
++  throw "-PGOInstrument and -PGOProfile require -IncludeNoAsserts"
++}
++if ($TestNoAsserts -and -not $IncludeNoAsserts) {
++  throw "-TestNoAsserts requires -IncludeNoAsserts"
++}
++if ($SwiftCallGraphProfile -and -not $PGOProfile) {
++  throw "-SwiftCallGraphProfile requires -PGOProfile"
++}
++if ($PGOProfile -and -not (Test-Path $PGOProfile -PathType Leaf)) {
++  throw "-PGOProfile: '$PGOProfile' does not exist"
++}
++$PGOFlags = @{ ClangCL = @(); Swift = @() }
++if ($PGOInstrument) {
++  $PGOProfileDir = "$BinaryCache\profiles"
++  # The second option is what LLVM's own instrumented build passes when LLVM
++  # is a shared library, so as not to run out of value profile nodes.
++  $PGOFlags.ClangCL = @("-fprofile-generate=$PGOProfileDir",
++                        "-Xclang", "-mllvm", "-Xclang", "-vp-counters-per-site=1.5")
++  # The Swift option's value is a file name pattern, not a directory. Its
++  # default pattern is the one wanted, in the current directory.
++  $PGOFlags.Swift = @("-ir-profile-generate")
++} elseif ($PGOProfile) {
++  $PGOProfile = (Resolve-Path $PGOProfile).Path
++  $PGOFlags.ClangCL = @("-fprofile-use=$PGOProfile")
++  $PGOFlags.Swift = @("-ir-profile-use=$PGOProfile")
++  if ($SwiftCallGraphProfile) {
++    $PGOFlags.Swift += @("-Xllvm", "-swift-call-graph-profile")
++  }
++}
++
+ $Compilers.Host = @{
+   C = if ($UseHostToolchain) { $Compilers.MSVC.C } else { $Compilers.Pinned.C }
+   CXX = if ($UseHostToolchain) { $Compilers.MSVC.CXX } else { $Compilers.Pinned.CXX }
+@@ -2421,6 +2552,12 @@ function Build-CMakeProject {
+     Add-KeyValueIfNew $Defines CMAKE_POLICY_DEFAULT_CMP0214 NEW
+ 
+     Add-KeyValueIfNew $Defines CMAKE_BUILD_TYPE Release
++    if ($UseC -and $CCompiler.ContainsKey("ReleaseFlags")) {
++      Add-KeyValueIfNew $Defines CMAKE_C_FLAGS_RELEASE $CCompiler.ReleaseFlags
++    }
++    if ($UseCXX -and $CXXCompiler.ContainsKey("ReleaseFlags")) {
++      Add-KeyValueIfNew $Defines CMAKE_CXX_FLAGS_RELEASE $CXXCompiler.ReleaseFlags
++    }
+ 
+     # Avoid specifying `CMAKE_SYSTEM_NAME` and `CMAKE_SYSTEM_PROCESSOR` on
+     # Windows and in the case that we are not cross-compiling.
+@@ -3237,6 +3374,44 @@ function Get-CompilersDefines([Hashtable] $Platform,
+   }
+ }
+ 
++# What the compilers built by the just-built compilers are configured with on
++# top of Get-CompilersDefines, when they are built and when they are tested:
++# a different set of flags would compile them again.
++function Add-Stage2CompilersDefines([hashtable] $Defines, [Hashtable] $Platform, [string] $Variant) {
++  # The compiler's own Swift modules are compiled by a custom command which
++  # does not use CMAKE_Swift_FLAGS. This is the list of flags it does take.
++  $SourcesFlags = @($CodeSizeFlags.Swift)
++  if ($PGOFlags.Swift.Count -gt 0) {
++    # The variants share a build directory, and the Swift compiler leaves an
++    # object file alone if it was made from the same LLVM IR, which the
++    # profile options are not part of: without this the modules which are
++    # the same in both variants would keep the other variant's code.
++    $AlwaysCompile = @("-Xfrontend", "-disable-incremental-llvm-codegen")
++    $SourcesFlags += $AlwaysCompile
++    Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $AlwaysCompile
++  }
++  if ($Variant -eq "NoAsserts") {
++    # The flags are passed here rather than with LLVM_BUILD_INSTRUMENTED and
++    # LLVM_PROFDATA_FILE: those do not cover the Swift code, and LLVM's
++    # linker flags for them are not in a form the Swift driver accepts.
++    $SourcesFlags += @($PGOFlags.Swift)
++    Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $PGOFlags.Swift
++    Add-FlagsDefine $Defines CMAKE_C_FLAGS $PGOFlags.ClangCL
++    Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $PGOFlags.ClangCL
++    if ($PGOInstrument -and $Platform.OS -eq [OS]::Windows) {
++      # Instrumented objects name the profile runtime; CMake runs the linker
++      # itself, so the linker has to be told where it is.
++      $RuntimeDir = "$(Get-Stage1ClangResourceDir)\lib\$($Platform.Triple)"
++      foreach ($Kind in @("EXE", "SHARED", "MODULE")) {
++        Add-FlagsDefine $Defines "CMAKE_${Kind}_LINKER_FLAGS" @("LINKER:/libpath:$RuntimeDir")
++      }
++    }
++  }
++  if ($SourcesFlags.Count -gt 0) {
++    $Defines.SWIFT_COMPILER_SOURCES_SDK_FLAGS = $SourcesFlags -join ";"
++  }
++}
++
+ function Build-Compilers([Hashtable] $Platform,
+                          [string]    $Variant,
+                          [Project]   $Project          = [Project]::Compilers,
+@@ -3251,6 +3426,11 @@ function Build-Compilers([Hashtable] $Platform,
+                          [string]    $CacheScript      = "$SourceCache\swift\cmake\caches\Windows-$($Platform.Architecture.LLVMName).cmake") {
+   New-Item -ItemType Directory -Path $BinaryCache\$($HostPlatform.Triple) -ErrorAction Ignore | Out-Null
+ 
++  $Defines = Get-CompilersDefines $Platform $Variant -SwiftSDK $SwiftSDK -DispatchPackage $DispatchPackage
++  if ([object]::ReferenceEquals($SwiftCompiler, $Compilers.Stage1.Swift)) {
++    Add-Stage2CompilersDefines $Defines $Platform $Variant
++  }
++
+   Build-CMakeProject `
+     -Src $SourceCache\llvm-project\llvm `
+     -Bin (Get-ProjectBinaryCache $Platform $Project) `
+@@ -3263,7 +3443,7 @@ function Build-Compilers([Hashtable] $Platform,
+     -SwiftSDK $SwiftSDK `
+     -BuildTargets @("install-distribution") `
+     -CacheScript $CacheScript `
+-    -Defines (Get-CompilersDefines $Platform $Variant -SwiftSDK $SwiftSDK -DispatchPackage $DispatchPackage)
++    -Defines $Defines
+ 
+   Copy-CMarkRuntimeToToolchain $Platform $ToolchainRoot
+   if ($RuntimeLocation) {
+@@ -3618,6 +3798,7 @@ function Test-Compilers([Hashtable] $Platform, [string] $Variant, [switch] $Test
+     $env:Path = "$SwiftRuntime;$Stage2BinDir;$CDispatchBinaryCache;$CDispatchBinaryCache\bin;$(Get-CMarkBinaryCache $Platform)\src;$env:Path;$VSInstallRoot\DIA SDK\bin\$($HostPlatform.Architecture.VSName);$UnixToolsBinDir"
+     $env:PYTHONUTF8 = "1"
+     $TestingDefines = Get-CompilersDefines $Platform $Variant -Test -SwiftSDK $SwiftSDK
++    Add-Stage2CompilersDefines $TestingDefines $Platform $Variant
+     # Stage2 tests must use the freshly-built native tools, not Stage1.
+     $TestingDefines["SWIFT_NATIVE_SWIFT_TOOLS_PATH"] = $Stage2BinDir
+     # check-swift depends on swift-backtrace-${SDK}; build the libexec helpers
+@@ -3694,7 +3875,7 @@ function Test-Compilers([Hashtable] $Platform, [string] $Variant, [switch] $Test
+     $BuildCMakeArgs = @{
+       Src           = [IO.Path]::Combine($SourceCache, "llvm-project", "llvm")
+       Bin           = (Get-ProjectBinaryCache $Platform Stage2Compilers)
+-      InstallTo     = "$($Platform.ToolchainInstallRoot)\usr"
++      InstallTo     = "$(if ($Variant -eq "NoAsserts") { $Platform.NoAssertsToolchainInstallRoot } else { $Platform.ToolchainInstallRoot })\usr"
+       Platform      = $Platform
+       CCompiler     = $Compilers.Stage1.C
+       CXXCompiler   = $Compilers.Stage1.CXX
+@@ -3912,6 +4093,45 @@ function Patch-mimalloc() {
+   }
+ }
+ 
++# Builds the runtime which instrumented code records its profile with, for the
++# code which the Stage1 compilers build, and installs it where they look for
++# it. The toolchain's own copy is built after the Stage2 compilers, which is
++# too late for building those with instrumentation.
++function Get-Stage1ClangResourceDir() {
++  $LLVMVersionMajor = Get-LLVMVersionMajor (Get-ProjectBinaryCache $BuildPlatform Stage1Compilers)
++  return "$(Get-ProjectToolchainRoot $BuildPlatform Stage1Compilers)\usr\lib\clang\$LLVMVersionMajor"
++}
++
++function Build-Stage1ProfileRuntime([Hashtable] $Platform) {
++  $LLVMBinaryCache = Get-ProjectBinaryCache $BuildPlatform Stage1Compilers
++
++  Build-CMakeProject `
++    -Src $SourceCache\llvm-project\compiler-rt `
++    -Bin (Get-ProjectBinaryCache $Platform Stage1ProfileRuntime) `
++    -InstallTo (Get-Stage1ClangResourceDir) `
++    -Platform $Platform `
++    -Assembler $Assemblers.Stage1 `
++    -CCompiler $Compilers.Stage1.C `
++    -CXXCompiler $Compilers.Stage1.CXX `
++    -BuildTargets "install-compiler-rt" `
++    -Defines @{
++      LLVM_DIR = "$LLVMBinaryCache\lib\cmake\llvm";
++      LLVM_ENABLE_PER_TARGET_RUNTIME_DIR = "YES";
++      COMPILER_RT_DEFAULT_TARGET_ONLY = "YES";
++      COMPILER_RT_BUILD_BUILTINS = "NO";
++      COMPILER_RT_BUILD_CRT = "NO";
++      COMPILER_RT_BUILD_CTX_PROFILE = "NO";
++      COMPILER_RT_BUILD_GWP_ASAN = "NO";
++      COMPILER_RT_BUILD_LIBFUZZER = "NO";
++      COMPILER_RT_BUILD_MEMPROF = "NO";
++      COMPILER_RT_BUILD_ORC = "NO";
++      COMPILER_RT_BUILD_XRAY = "NO";
++      COMPILER_RT_BUILD_PROFILE = "YES";
++      COMPILER_RT_BUILD_SANITIZERS = "NO";
++      Python3_EXECUTABLE = (Get-PythonExecutable);
++    }
++}
++
+ function Build-CompilerRuntime([Hashtable] $Platform,
+                                [Hashtable] $Assembler,
+                                [Hashtable] $Compilers) {
+@@ -5296,6 +5516,8 @@ function Build-Driver([Hashtable] $Platform,
+                       [string]    $LLVM_DIR,
+                       [string]    $Clang_DIR,
+                       [string]    $Swift_DIR) {
++  $PGODefines = if ($PGOFlags.Swift.Count -gt 0) { @{ CMAKE_Swift_FLAGS = @($PGOFlags.Swift) } } else { @{} }
++
+   Build-CMakeProject `
+     -Src $SourceCache\swift-driver `
+     -Bin (Get-ProjectBinaryCache $Platform Driver) `
+@@ -5305,7 +5527,7 @@ function Build-Driver([Hashtable] $Platform,
+     -CXXCompiler $Compilers.CXX `
+     -SwiftCompiler $Compilers.Swift `
+     -SwiftSDK $SwiftSDK `
+-    -Defines @{
++    -Defines ($PGODefines + @{
+       BUILD_SHARED_LIBS = "YES";
+       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
+       TSC_DIR = (Get-ProjectCMakeModules $Platform ToolsSupportCore);
+@@ -5321,7 +5543,7 @@ function Build-Driver([Hashtable] $Platform,
+       LLVM_DIR = $LLVM_DIR;
+       Clang_DIR = $Clang_DIR;
+       Swift_DIR = $Swift_DIR;
+-    }
++    })
+ }
+ 
+ function Build-Crypto([Hashtable] $Platform,
+@@ -6248,6 +6470,9 @@ if ($Toolchain) {
+   }
+ 
+   # ── Stage2 Compiler ───────────────────────────────────────────────────────
++  if ($PGOInstrument) {
++    Invoke-BuildStep Build-Stage1ProfileRuntime $HostPlatform
++  }
+   Invoke-BuildStep Build-CMark $HostPlatform
+   Invoke-BuildStep Build-XML2 $HostPlatform -CCompiler $Compilers.Stage1.C -CXXCompiler $Compilers.Stage1.CXX -Phase "Compiler" -SummaryVariant "Compiler"
+   Invoke-BuildStep Build-Compilers $HostPlatform -Variant "Asserts" -Project Stage2Compilers -SummaryVariant "Stage2/Asserts" @{
+@@ -6594,7 +6819,7 @@ if (-not $IsCrossCompiling) {
+       "-TestSwift" = $Test -contains "swift";
+       "-PrepareSwift" = $Test -contains "swift-prepare";
+     }
+-    Invoke-BuildStep Test-Compilers $HostPlatform -Variant "Asserts" $Tests
++    Invoke-BuildStep Test-Compilers $HostPlatform -Variant $(if ($TestNoAsserts) { "NoAsserts" } else { "Asserts" }) $Tests
+   }
+ 
+   # FIXME(jeffdav): Invoke-BuildStep needs a platform dictionary, even though the Test-
+
+base-commit: 6bbbba45b8b4b40caa76cda0dea8d85b8b96e0d9

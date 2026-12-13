@@ -1,0 +1,159 @@
+From a2fc65889f9189bdd273130027bdee7531c25db5 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 12:52:09 -0800
+Subject: [PATCH 3/4] [NOT FOR LANDING] Measurement patch: SWIFT_MEASURE_DIR
+
+Local tooling for the build-time study. With SWIFT_MEASURE_DIR set, LLVM's
+time-trace profiler runs for the whole frontend job and its trace is
+written to that directory when the job ends, with timings of the SIL
+passes. Included only so the measured toolchains can be rebuilt as they
+were.
+---
+ lib/FrontendTool/FrontendTool.cpp            | 42 +++++++++++++++
+ lib/SILOptimizer/PassManager/PassManager.cpp | 55 ++++++++++++++++++++
+ 2 files changed, 97 insertions(+)
+
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index b3601e4f720..5a17a9e780e 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -103,6 +103,7 @@
+ #include "llvm/Support/LineIterator.h"
+ #include "llvm/Support/Path.h"
+ #include "llvm/Support/Process.h"
++#include "llvm/Support/TimeProfiler.h"
+ #include "llvm/Support/VirtualOutputBackend.h"
+ #include "llvm/Support/VirtualOutputBackends.h"
+ #include "llvm/Support/raw_ostream.h"
+@@ -113,6 +114,7 @@
+ #include <process.h>
+ #endif
+ #include <algorithm>
++#include <chrono>
+ #include <memory>
+ #include <unordered_set>
+ #include <utility>
+@@ -3118,6 +3120,46 @@ int swift::performFrontend(ArrayRef<const char *> Args,
+     return finishDiagProcessing(1, /*verifierEnabled*/ false);
+   }
+ 
++  // Measurement for the machine-outliner project's build-time study; not for
++  // upstream. With SWIFT_MEASURE_DIR set, LLVM's time-trace profiler runs for
++  // the whole job (its passes and code generation per function, Clang's code
++  // generation) and is written when the job ends, to
++  // <dir>/llvm-trace-<pid>-<ms since 1970>.json (Windows reuses process ids
++  // within a build). SWIFT_MEASURE_GRANULARITY_US is the shortest
++  // event kept, in microseconds (500 if unset); the totals per kind of event
++  // are complete whatever it is.
++  struct LLVMTimeTrace {
++    std::string Path;
++    ~LLVMTimeTrace() {
++      if (Path.empty())
++        return;
++      std::error_code EC;
++      llvm::raw_fd_ostream OS(Path, EC);
++      if (!EC)
++        llvm::timeTraceProfilerWrite(OS);
++      llvm::timeTraceProfilerCleanup();
++    }
++  } MeasureTimeTrace;
++  if (const char *MeasureDir = getenv("SWIFT_MEASURE_DIR")) {
++    unsigned Granularity = 500;
++    if (const char *G = getenv("SWIFT_MEASURE_GRANULARITY_US"))
++      Granularity = (unsigned)atoi(G);
++    const auto &IO = Invocation.getFrontendOptions().InputsAndOutputs;
++    std::string Name = Invocation.getModuleName().str();
++    Name += " ";
++    Name += IO.hasPrimaryInputs()
++                ? llvm::sys::path::filename(IO.firstPrimaryInput().getFileName()).str()
++                : std::string("all");
++    llvm::timeTraceProfilerInitialize(Granularity, Name);
++    MeasureTimeTrace.Path =
++        std::string(MeasureDir) + "/llvm-trace-" +
++        std::to_string(llvm::sys::Process::getProcessId()) + "-" +
++        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
++                           std::chrono::system_clock::now().time_since_epoch())
++                           .count()) +
++        ".json";
++  }
++
+   // The compiler instance has been configured; notify our observer.
+   if (observer) {
+     observer->configuredCompiler(*Instance);
+diff --git a/lib/SILOptimizer/PassManager/PassManager.cpp b/lib/SILOptimizer/PassManager/PassManager.cpp
+index 2d5f9486a15..23c91821713 100644
+--- a/lib/SILOptimizer/PassManager/PassManager.cpp
++++ b/lib/SILOptimizer/PassManager/PassManager.cpp
+@@ -41,7 +41,9 @@
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/FileSystem.h"
+ #include "llvm/Support/GraphWriter.h"
++#include "llvm/ADT/StringMap.h"
+ #include "llvm/Support/ManagedStatic.h"
++#include "llvm/Support/Process.h"
+ #include "llvm/Support/SaveAndRestore.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include <fstream>
+@@ -742,9 +744,62 @@ void SILPassManager::verifyFunction(SILFunction *F, bool allAnalyses) {
+     verifyAnalyses(F);
+ }
+ 
++// Measurement for the machine-outliner project's build-time study; not for
++// upstream. With SWIFT_MEASURE_DIR set, the number of runs and the time of
++// every SIL pass are summed over the process and written when it ends, to
++// <dir>/sil-passes-<pid>-<ms since 1970>.tsv (Windows reuses process ids
++// within a build): a first line with the module's name, then
++// "<pass>\t<runs>\t<nanoseconds>" per pass.
++namespace {
++struct SILPassTotals {
++  std::string Dir;
++  std::string ModuleName;
++  llvm::StringMap<std::pair<uint64_t, uint64_t>> Totals;
++  SILPassTotals() {
++    if (const char *D = getenv("SWIFT_MEASURE_DIR"))
++      Dir = D;
++  }
++  ~SILPassTotals() {
++    if (Dir.empty() || Totals.empty())
++      return;
++    std::error_code EC;
++    llvm::raw_fd_ostream OS(Dir + "/sil-passes-" +
++                                std::to_string(llvm::sys::Process::getProcessId()) +
++                                "-" +
++                                std::to_string(
++                                    std::chrono::duration_cast<
++                                        std::chrono::milliseconds>(
++                                        std::chrono::system_clock::now()
++                                            .time_since_epoch())
++                                        .count()) +
++                                ".tsv",
++                            EC);
++    if (EC)
++      return;
++    OS << "module\t" << ModuleName << "\n";
++    for (auto &Entry : Totals)
++      OS << Entry.getKey() << "\t" << Entry.getValue().first << "\t"
++         << Entry.getValue().second << "\n";
++  }
++};
++} // end anonymous namespace
++
++static SILPassTotals &getSILPassTotals() {
++  static SILPassTotals Totals;
++  return Totals;
++}
++
+ void SILPassManager::printPassTime(SILTransform *T,
+                                    std::chrono::nanoseconds duration,
+                                    SILFunction *F) {
++  SILPassTotals &Totals = getSILPassTotals();
++  if (!Totals.Dir.empty()) {
++    if (Totals.ModuleName.empty())
++      Totals.ModuleName = Mod->getSwiftModule()->getName().str().str();
++    auto &Entry = Totals.Totals[T->getTag()];
++    Entry.first += 1;
++    Entry.second += duration.count();
++  }
+   if (!SILPrintPassTime)
+     return;
+   double milliSecs = (double)duration.count() / 1000000.;

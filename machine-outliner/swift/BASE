@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift.git
+base: 6bbbba45b8b4b40caa76cda0dea8d85b8b96e0d9
+branch: machine-outliner
+head: 075f678d356610128780977d82d0c00cf2535f3d
+commits: 4
+exported: 2026-12-13T20:52:33Z
