@@ -1,0 +1,167 @@
+From f8267a2d89877492f7b0aa354e9df4bf43f6f01e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 5 Dec 2026 10:23:29 -0800
+Subject: [PATCH 2/2] [cxx-interop] Prototype: import operators and conversions
+ lazily
+
+A prototype, kept on a branch of its own for later; not meant for review
+as it is. It adds two letters to the environment variable CXXIC_PROTO of
+"Prototype: filter operator witnesses before importing them":
+
+  c  shouldEagerlyImportClangRecordMember answers no for operators and
+     conversion functions, as the previous commit makes it answer for
+     constructors. pointee, successor, subscripts and __convertToBool
+     are already found when they are looked up (lookupAndImport... in
+     ClangLookup.cpp) and added when all members are loaded; the
+     operators themselves are found through the lookup table.
+     ClangRecordMemberLoader::load skips every subscript when c is on;
+     lookupAndImportSubscripts adds them.
+  f  A named record's fields are not imported with it but when its
+     storage is loaded or one of them is looked up. This is a ceiling
+     for measuring, not a correct compiler: the import concludes
+     "unreferenceable storage" and "no memberwise initializer" from a
+     field which cannot be imported, and with f it does not find out.
+     An exact version needs hasUnreferenceableStorage() to be computed
+     on demand.
+
+CXXIC_PROTO_DEFAULT in NameLookup.cpp is the value used when the
+variable is not set (empty here), so that a test suite can be run with
+the switches on. Because the value is read letter by letter the word
+"off" turns f on: off is unset, empty or 0.
+
+Measured on 2026-12-05. macOS, a file which imports CxxStdlib and has
+== in a function body, millions of instructions: 874.8 without the
+previous commit, 857.0 with it, 828.1 with c, 804.4 with cf. In the
+Windows debug build of a project of four million lines which uses C++
+interoperability throughout, c materializes 9.1% fewer Clang
+declarations in the jobs of the modules with C++ interoperability and
+their type checking time is the same (1,597.9 and 1,597.6 CPU seconds);
+with abc 13.7% fewer and 4.9% less type checking time. In neither case
+does the frontend CPU time of the build change by more than two builds
+with one compiler differ by. The code, the data and the linker
+directives of the build's 10,185 objects are the same with abc as with
+the switches off; what differs is what a alone changes (see that
+commit).
+
+check-swift on macOS with abc as the default: 15,700 tests, and the two
+failures are the two of the unchanged compiler. A compiler with
+assertions imports every member in the AST verifier, so that run shows
+that nothing breaks, not that anything is lazy.
+---
+ include/swift/AST/CxxicPrototype.h | 10 ++++++++++
+ lib/AST/NameLookup.cpp             | 14 +++++++++++++-
+ lib/ClangImporter/ImportDecl.cpp   | 16 ++++++++++++++--
+ 3 files changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/include/swift/AST/CxxicPrototype.h b/include/swift/AST/CxxicPrototype.h
+index 0521850128d..7cbf350c08c 100644
+--- a/include/swift/AST/CxxicPrototype.h
++++ b/include/swift/AST/CxxicPrototype.h
+@@ -16,6 +16,14 @@
+ // a, b, v (verify: import or deserialize anyway, and abort if the filter
+ // would have kept the declaration), l (log to stderr).
+ //
++// On top of upstream's lazy constructors (swiftlang/swift #93718 to #95043),
++// for what importing a C++ record brings in with it:
++//   c: its operators and conversion functions are not imported with the
++//      record, but when they are looked up, as its constructors are;
++//   f: its fields neither. A CEILING ONLY, not a correct compiler: what the
++//      record's import concludes from a field which cannot be imported
++//      (unreferenceable storage, no memberwise initializer) is not concluded.
++//
+ // The conforming type travels in a global instead of through the lookup's
+ // arguments, which a change for upstream would have to do.
+ //
+@@ -33,6 +41,8 @@ enum : unsigned {
+   CxxicProtoB = 2,
+   CxxicProtoVerify = 4,
+   CxxicProtoLog = 8,
++  CxxicProtoC = 16,
++  CxxicProtoF = 32,
+ };
+ 
+ /// The switches of CXXIC_PROTO.
+diff --git a/lib/AST/NameLookup.cpp b/lib/AST/NameLookup.cpp
+index 3af7acdce8f..93e1adb5389 100644
+--- a/lib/AST/NameLookup.cpp
++++ b/lib/AST/NameLookup.cpp
+@@ -4627,17 +4627,29 @@ void swift::simple_display(llvm::raw_ostream &out, NLOptions options) {
+ NominalTypeDecl *swift::CxxicPendingOperatorWitnessSelf = nullptr;
+ NominalTypeDecl *swift::CxxicOperatorWitnessSelf = nullptr;
+ 
++// The switches of a compiler which runs without CXXIC_PROTO in its
++// environment (a test suite's, say).
++#ifndef CXXIC_PROTO_DEFAULT
++#define CXXIC_PROTO_DEFAULT ""
++#endif
++
+ unsigned swift::cxxicPrototypeFlags() {
+   static const unsigned flags = [] {
+     unsigned result = 0;
+-    if (const char *letters = std::getenv("CXXIC_PROTO"))
++    const char *letters = std::getenv("CXXIC_PROTO");
++    if (!letters)
++      letters = CXXIC_PROTO_DEFAULT;
++    {
+       for (; *letters; ++letters)
+         switch (*letters) {
+         case 'a': result |= CxxicProtoA; break;
+         case 'b': result |= CxxicProtoB; break;
+         case 'v': result |= CxxicProtoVerify; break;
+         case 'l': result |= CxxicProtoLog; break;
++        case 'c': result |= CxxicProtoC; break;
++        case 'f': result |= CxxicProtoF; break;
+         }
++    }
+     return result;
+   }();
+   return flags;
+diff --git a/lib/ClangImporter/ImportDecl.cpp b/lib/ClangImporter/ImportDecl.cpp
+index 84e51ec947d..74c9891614f 100644
+--- a/lib/ClangImporter/ImportDecl.cpp
++++ b/lib/ClangImporter/ImportDecl.cpp
+@@ -18,6 +18,7 @@
+ #include "CXXMethodBridging.h"
+ #include "ClangDerivedConformances.h"
+ #include "ImporterImpl.h"
++#include "swift/AST/CxxicPrototype.h"
+ #include "SwiftDeclSynthesizer.h"
+ #include "swift/AST/ASTContext.h"
+ #include "swift/AST/Attr.h"
+@@ -1060,7 +1061,8 @@ static bool shouldEagerlyImportClangRecordMember(const clang::NamedDecl *decl,
+       // Some of these are handled in special ways that require them to
+       // be eagerly available, e.g., in VisitCXXRecordDecl() and
+       // conformToCxxConvertibleToBoolIfNeeded().
+-      return true;
++      // PROTOTYPE C, not for upstream (swift/AST/CxxicPrototype.h): or not.
++      return !(cxxicPrototypeFlags() & CxxicProtoC);
+ 
+     case clang::DeclarationName::Identifier:
+       if (auto *md = dyn_cast<clang::CXXMethodDecl>(fn)) {
+@@ -3199,6 +3201,13 @@ namespace {
+                                                   Impl.SwiftContext.LangOpts))
+           continue;
+ 
++        // PROTOTYPE, a ceiling only (swift/AST/CxxicPrototype.h): leave a
++        // named record's fields to be imported when its storage is loaded
++        // or one is looked up.
++        if ((cxxicPrototypeFlags() & CxxicProtoF) && decl->hasNameForLinkage() &&
++            isa<clang::FieldDecl, clang::IndirectFieldDecl>(nd))
++          continue;
++
+         Decl *member = Impl.importDecl(nd, getActiveSwiftVersion());
+ 
+         if (auto *field = dyn_cast<clang::FieldDecl>(nd))
+@@ -11992,8 +12001,11 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
+     //        avoid double-adding the same member.
+     if (isa<SubscriptDecl>(member)) {
+       const auto &LangOpts = Impl.SwiftContext.LangOpts;
++      // PROTOTYPE C: they are added by lookupAndImportSubscripts() whether or
++      // not the operators were imported with the record.
+       if (auto *nd = dyn_cast_or_null<clang::NamedDecl>(member->getClangDecl());
+-          nd && shouldEagerlyImportClangRecordMember(nd, LangOpts))
++          nd && (shouldEagerlyImportClangRecordMember(nd, LangOpts) ||
++                 (cxxicPrototypeFlags() & CxxicProtoC)))
+         continue;
+     }
+ 

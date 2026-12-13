@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift.git
+base: 41ddcb1875b376857ec33d54befd24b7d1d9438f
+branch: cxx_interop_import_cost_proto/lazy-operators
+head: f8267a2d89877492f7b0aa354e9df4bf43f6f01e
+commits: 2
+exported: 2026-12-13T19:59:45Z
