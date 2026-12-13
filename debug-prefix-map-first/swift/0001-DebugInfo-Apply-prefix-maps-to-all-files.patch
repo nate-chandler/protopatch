@@ -1,0 +1,256 @@
+From 92332b04eaf806702dde5212eb7f49f888861325 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 11:37:17 -0800
+Subject: [PATCH 1/2] [DebugInfo] Apply prefix maps to all files
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Enable -debug-prefix-map to take a source directory's path out of the
+debug info even when that directory is not within the compilation
+directory.
+
+Debug info names each file as a directory and a name.  Consider the file
+/work/src/a.swift and the compilation directory /work/build.  The
+directory is the prefix which the two paths have in common (/work), and
+the name is the rest of the file's path (src/a.swift).†
+
+    file path: /work/src/a.swift
+    compilation directory: /work/build
+    common prefix: /work
+    ---
+    file directory: /work
+    file name: src/a.swift
+
+Each -debug-prefix-map option LHS=RHS is then applied to the directory
+and to the name: where one of them begins with LHS, that beginning is
+replaced with RHS.
+
+For example, given -debug-prefix-map /work=/W, the directory begins
+with LHS and the name does not:
+
+    LHS: /work
+    RHS: /W
+    file path: /work/src/a.swift
+    matches:   ^----
+    file directory: /work
+    matches:        ^----
+    file name: src/a.swift
+    matches:   (no match)
+
+So /work is replaced with /W in the directory, and the debug info
+record for the file is:
+
+    !DIFile(filename: "src/a.swift", directory: "/W")
+
+Previously, if LHS named a directory below the common prefix, no
+replacement happened.  Why?  Because even though the file path begins
+with LHS, neither the file directory nor the file name begins with LHS
+(each holds only a part of it).
+
+Continuing the example, given -debug-prefix-map /work/src=/SRC for the
+same file, the file path begins with LHS, but neither the directory nor
+the name does:
+
+    LHS: /work/src
+    RHS: /SRC
+    file path: /work/src/a.swift
+    matches:   ^--------
+    file directory: /work
+    matches:        (no match)
+    file name: src/a.swift
+    matches:   (no match)
+
+So nothing was replaced, and the debug info record kept the path:
+
+    !DIFile(filename: "src/a.swift", directory: "/work")
+
+Here, when no option applies to the file directory but one applies to
+the file path, we ignore the common prefix and instead keep the full
+file path as the file name and define the file directory to be "",
+enabling the substitution to apply to it.
+
+For the same file and option:
+
+    file directory: (none)
+    file name: /work/src/a.swift
+    matches:   ^--------
+
+    !DIFile(filename: "/SRC/a.swift", directory: "")
+
+Of note:
+- Clang applies the options to the file path and to the compilation
+  directory first, and takes the common prefix of the results
+  (CGDebugInfo::createFile, which this function otherwise follows), so
+  it has given the record above all along.  Doing the same here would
+  also change the record of a file whose path an option makes relative.
+  Given -debug-prefix-map /work=. for the same file, the record is
+
+      !DIFile(filename: "src/a.swift", directory: ".")
+
+  and would become, as Clang's is,
+
+      !DIFile(filename: "./src/a.swift", directory: "")
+
+  (test/DebugInfo/debug_prefix_map_abs_rel.swift).  So only the case
+  in which no replacement happened changes here
+- when the common prefix is only the root (/), the full file path is
+  already kept as the file name, with the file directory "".  On
+  Windows that check misses: the root C:\ is two path components, and
+  the check is for one.  So there the file directory is C:\, and an
+  LHS for a directory on that drive matched neither it nor the file
+  name; with this change the option applies in that case as well
+
+† Except in the compile unit's own entry for the file being compiled
+(the "main file"), which has the whole path as its name and the
+compilation directory as its directory.
+---
+ lib/IRGen/IRGenDebugInfo.cpp                  |  9 ++++
+ ...ebug_prefix_map_beyond_common_prefix.swift | 54 +++++++++++++++++++
+ ...fix_map_beyond_common_prefix_windows.swift | 54 +++++++++++++++++++
+ 3 files changed, 117 insertions(+)
+ create mode 100644 test/DebugInfo/debug_prefix_map_beyond_common_prefix.swift
+ create mode 100644 test/DebugInfo/debug_prefix_map_beyond_common_prefix_windows.swift
+
+diff --git a/lib/IRGen/IRGenDebugInfo.cpp b/lib/IRGen/IRGenDebugInfo.cpp
+index 0756aa47bf0..6e082256527 100644
+--- a/lib/IRGen/IRGenDebugInfo.cpp
++++ b/lib/IRGen/IRGenDebugInfo.cpp
+@@ -688,6 +688,15 @@ private:
+           llvm::sys::path::append(FileBuf, *FileIt);
+         Dir = DirBuf;
+         File = FileBuf;
++        // A prefix map which names more of the file's path than the path
++        // shares with the current directory matches neither part. Keep the
++        // path whole then.
++        if (DebugPrefixMap.remapPath(Dir) == Dir &&
++            DebugPrefixMap.remapPath(NormalizedFile) !=
++                StringRef(NormalizedFile)) {
++          Dir = {};
++          File = NormalizedFile;
++        }
+       }
+     } else {
+       File = NormalizedFile;
+diff --git a/test/DebugInfo/debug_prefix_map_beyond_common_prefix.swift b/test/DebugInfo/debug_prefix_map_beyond_common_prefix.swift
+new file mode 100644
+index 00000000000..5f50bf25bdd
+--- /dev/null
++++ b/test/DebugInfo/debug_prefix_map_beyond_common_prefix.swift
+@@ -0,0 +1,54 @@
++// UNSUPPORTED: OS=windows-msvc
++
++// A prefix map for the prefix which a file's path has in common with the
++// compilation directory applies to the file's directory.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir /work/build \
++// RUN:   -debug-prefix-map /work=/W \
++// RUN:   | %FileCheck %s --check-prefix=COMMON
++
++// The same when the map makes that directory relative.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir /work/build \
++// RUN:   -debug-prefix-map /work=. \
++// RUN:   | %FileCheck %s --check-prefix=RELATIVE
++
++// A prefix map for a directory below that common prefix applies to the file's
++// path.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir /work/build \
++// RUN:   -debug-prefix-map /work/src=/SRC \
++// RUN:   | %FileCheck %s --check-prefix=BELOW
++
++// The same when only the root is in common.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir /elsewhere/build \
++// RUN:   -debug-prefix-map /work/src=/SRC \
++// RUN:   | %FileCheck %s --check-prefix=BELOW
++
++// The same for files on disk, the file being compiled among them.
++// RUN: %empty-directory(%t)
++// RUN: mkdir -p %t/src %t/build
++// RUN: echo 'public func main() {}' > %t/src/main.swift
++// RUN: echo 'public func other() {}' > %t/src/other.swift
++// RUN: %target-swift-frontend -emit-ir -g -module-name main \
++// RUN:   -file-compilation-dir %t/build \
++// RUN:   -debug-prefix-map %t/src=/SRC -debug-prefix-map %t/build=/BUILD \
++// RUN:   %t/src/main.swift %t/src/other.swift -o - \
++// RUN:   | %FileCheck %s --check-prefix=DISK -implicit-check-not='filename: "src/'
++
++#sourceLocation(file: "/work/src/a.swift", line: 1)
++public func a() {}
++#sourceLocation()
++
++// COMMON: !DIFile(filename: "src/a.swift", directory: "/W")
++
++// RELATIVE: !DIFile(filename: "src/a.swift", directory: ".")
++
++// BELOW-NOT: src/a.swift
++// BELOW: !DIFile(filename: "/SRC/a.swift", directory: "")
++// BELOW-NOT: src/a.swift
++
++// DISK-DAG: !DIFile(filename: "/SRC/main.swift", directory: "/BUILD")
++// DISK-DAG: !DIFile(filename: "/SRC/main.swift", directory: "")
++// DISK-DAG: !DIFile(filename: "/SRC/other.swift", directory: "")
+diff --git a/test/DebugInfo/debug_prefix_map_beyond_common_prefix_windows.swift b/test/DebugInfo/debug_prefix_map_beyond_common_prefix_windows.swift
+new file mode 100644
+index 00000000000..06ad19117f8
+--- /dev/null
++++ b/test/DebugInfo/debug_prefix_map_beyond_common_prefix_windows.swift
+@@ -0,0 +1,54 @@
++// REQUIRES: OS=windows-msvc
++
++// A prefix map for the prefix which a file's path has in common with the
++// compilation directory applies to the file's directory.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir C:\work\build \
++// RUN:   -debug-prefix-map C:\work=C:\W \
++// RUN:   | %FileCheck %s --check-prefix=COMMON
++
++// The same when the map makes that directory relative.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir C:\work\build \
++// RUN:   -debug-prefix-map C:\work=. \
++// RUN:   | %FileCheck %s --check-prefix=RELATIVE
++
++// A prefix map for a directory below that common prefix applies to the file's
++// path.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir C:\work\build \
++// RUN:   -debug-prefix-map C:\work\src=C:\SRC \
++// RUN:   | %FileCheck %s --check-prefix=BELOW
++
++// The same when only the drive's root is in common.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir C:\elsewhere\build \
++// RUN:   -debug-prefix-map C:\work\src=C:\SRC \
++// RUN:   | %FileCheck %s --check-prefix=BELOW
++
++// The same for files on disk, the file being compiled among them.
++// RUN: %empty-directory(%t)
++// RUN: mkdir -p %t/src %t/build
++// RUN: echo 'public func main() {}' > %t/src/main.swift
++// RUN: echo 'public func other() {}' > %t/src/other.swift
++// RUN: %target-swift-frontend -emit-ir -g -module-name main \
++// RUN:   -file-compilation-dir %t\build \
++// RUN:   -debug-prefix-map %t\src=C:\SRC -debug-prefix-map %t\build=C:\BUILD \
++// RUN:   %t\src\main.swift %t\src\other.swift -o - \
++// RUN:   | %FileCheck %s --check-prefix=DISK -implicit-check-not='filename: "src\\'
++
++#sourceLocation(file: "C:\\work\\src\\a.swift", line: 1)
++public func a() {}
++#sourceLocation()
++
++// COMMON: !DIFile(filename: "src\\a.swift", directory: "C:\\W")
++
++// RELATIVE: !DIFile(filename: "src\\a.swift", directory: ".")
++
++// BELOW-NOT: src\\a.swift
++// BELOW: !DIFile(filename: "C:\\SRC\\a.swift", directory: "")
++// BELOW-NOT: src\\a.swift
++
++// DISK-DAG: !DIFile(filename: "C:\\SRC\\main.swift", directory: "C:\\BUILD")
++// DISK-DAG: !DIFile(filename: "C:\\SRC\\main.swift", directory: "")
++// DISK-DAG: !DIFile(filename: "C:\\SRC\\other.swift", directory: "")
+
+base-commit: fa7623ad4e94d5a5c2e2db8e15a9acac99695867

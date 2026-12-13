@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift.git
+base: fa7623ad4e94d5a5c2e2db8e15a9acac99695867
+branch: build-time/20261209/prefixmap-map-first
+head: 3bd79977f7159db49f13d85b0a496a36d58eee25
+commits: 2
+exported: 2026-12-13T20:49:57Z

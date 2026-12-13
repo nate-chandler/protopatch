@@ -1,0 +1,286 @@
+From 3bd79977f7159db49f13d85b0a496a36d58eee25 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 10 Dec 2026 06:36:28 -0800
+Subject: [PATCH 2/2] [DebugInfo] Apply prefix maps before splitting paths
+
+Enable each -debug-prefix-map option to apply to every path which
+begins with its LHS, however the debug info divides a file's path into
+a directory and a name.
+
+Debug info names each file as a directory and a name.  The directory is
+the prefix which the file's path has in common with the compilation
+directory, and the name is the rest of the file's path.
+
+Previously, the file's path was divided first, and each option LHS=RHS
+was then applied to the directory and to the name.  An LHS which named
+a directory below the common prefix matched neither, so the previous
+commit kept the full file path as the file name in that one case.
+
+Here, each option is applied to the full file path and to the
+compilation directory, and the common prefix is taken of the results,
+as Clang does (CGDebugInfo::createFile).  The special case goes.
+
+For example, given the file /work/src/a.swift, the compilation
+directory /work/build and -debug-prefix-map /work/src=/SRC:
+
+    file path: /work/src/a.swift
+    replaced:  /SRC/a.swift
+    compilation directory: /work/build
+    replaced:              (no match)
+    common prefix: /
+    ---
+    file directory: (none)
+    file name: /SRC/a.swift
+
+    !DIFile(filename: "/SRC/a.swift", directory: "")
+
+That record is the previous commit's.  For the same file and
+compilation directory, these records change:
+
+- options which make both paths relative,
+  -debug-prefix-map /work/build=./build -debug-prefix-map /work/src=.
+
+      previously: !DIFile(filename: "./a.swift", directory: "")
+      here:       !DIFile(filename: "a.swift", directory: ".")
+
+  The same two options written for a compilation directory within the
+  source directory (/work/src/build) have given the second record all
+  along, so the record no longer depends on where the compilation
+  directory is
+- an option for the common prefix after one for a directory below it,
+  -debug-prefix-map /work/src=/SRC -debug-prefix-map /work=/W.  The
+  second matched the file directory, and the first then had nothing
+  left to match
+
+      previously: !DIFile(filename: "src/a.swift", directory: "/W")
+      here:       !DIFile(filename: "/SRC/a.swift", directory: "")
+
+- an option for the compilation directory alone,
+  -debug-prefix-map /work/build=/BUILD.  The same path, undivided
+  because the two results have only the root in common
+
+      previously: !DIFile(filename: "src/a.swift", directory: "/work")
+      here:       !DIFile(filename: "/work/src/a.swift", directory: "")
+
+- an option with an empty RHS, -debug-prefix-map /work=.  The first
+  record's name is relative and has no directory to be relative to
+
+      previously: !DIFile(filename: "src/a.swift", directory: "")
+      here:       !DIFile(filename: "/src/a.swift", directory: "")
+
+- an LHS which is not the beginning of a path,
+  -debug-prefix-map src=SRC.  It matched the file name only because
+  the name was what the division had left
+
+      previously: !DIFile(filename: "SRC/a.swift", directory: "/work")
+      here:       !DIFile(filename: "src/a.swift", directory: "/work")
+
+Of note:
+- where the options make both the file path and the compilation
+  directory relative, the two are still divided at their common prefix.
+  Clang records such a file's path undivided, with no directory.
+  Dividing keeps the records which
+  test/DebugInfo/debug_prefix_map_abs_rel.swift and
+  debug_prefix_map_abs_rel_subdir.swift expect (x.swift in ".")
+- the check for a common prefix which is only the root is still for one
+  path component.  On Windows the root C:\ is two, so a file which has
+  only the drive's root in common with the compilation directory keeps
+  C:\ as its directory there, with an option as without:
+
+      !DIFile(filename: "SRC\\a.swift", directory: "C:\\")
+
+  Clang's check (llvm::sys::path::root_path) would change the records
+  of builds there which pass no option at all
+---
+ lib/IRGen/IRGenDebugInfo.cpp                  | 40 ++++++++-----------
+ ...ebug_prefix_map_beyond_common_prefix.swift | 32 +++++++++++++++
+ ...fix_map_beyond_common_prefix_windows.swift | 39 ++++++++++++++++--
+ 3 files changed, 85 insertions(+), 26 deletions(-)
+
+diff --git a/lib/IRGen/IRGenDebugInfo.cpp b/lib/IRGen/IRGenDebugInfo.cpp
+index 6e082256527..1198859061e 100644
+--- a/lib/IRGen/IRGenDebugInfo.cpp
++++ b/lib/IRGen/IRGenDebugInfo.cpp
+@@ -668,47 +668,41 @@ private:
+     SmallString<128> NormalizedFile(FileName);
+     SmallString<128> FileBuf, DirBuf;
+     llvm::sys::path::remove_dots(NormalizedFile);
++    // A prefix map may name more of a path than the file and the current
++    // directory have in common: apply the maps to the whole paths.
++    std::string RemappedFile = DebugPrefixMap.remapPath(NormalizedFile);
++    std::string RemappedDir = DebugPrefixMap.remapPath(CurDir);
+     if (llvm::sys::path::is_absolute(NormalizedFile) &&
+         llvm::sys::path::is_absolute(CurDir)) {
+       // Strip the common prefix (if it is more than just "/") from current
+       // directory and FileName for a more space-efficient encoding.
+-      auto FileIt = llvm::sys::path::begin(NormalizedFile);
+-      auto FileE = llvm::sys::path::end(NormalizedFile);
+-      auto CurDirIt = llvm::sys::path::begin(CurDir);
+-      auto CurDirE = llvm::sys::path::end(CurDir);
++      auto FileIt = llvm::sys::path::begin(RemappedFile);
++      auto FileE = llvm::sys::path::end(RemappedFile);
++      auto CurDirIt = llvm::sys::path::begin(RemappedDir);
++      auto CurDirE = llvm::sys::path::end(RemappedDir);
+       for (; CurDirIt != CurDirE && *CurDirIt == *FileIt; ++CurDirIt, ++FileIt)
+         llvm::sys::path::append(DirBuf, *CurDirIt);
+-      if (std::distance(llvm::sys::path::begin(CurDir), CurDirIt) == 1) {
++      if (llvm::sys::path::is_absolute(RemappedDir) &&
++          std::distance(llvm::sys::path::begin(RemappedDir), CurDirIt) == 1) {
+         // Don't strip the common prefix if it is only the root "/"
+         // since that would make LLVM diagnostic locations confusing.
+         Dir = {};
+-        File = NormalizedFile;
++        File = RemappedFile;
+       } else {
+         for (; FileIt != FileE; ++FileIt)
+           llvm::sys::path::append(FileBuf, *FileIt);
+         Dir = DirBuf;
+         File = FileBuf;
+-        // A prefix map which names more of the file's path than the path
+-        // shares with the current directory matches neither part. Keep the
+-        // path whole then.
+-        if (DebugPrefixMap.remapPath(Dir) == Dir &&
+-            DebugPrefixMap.remapPath(NormalizedFile) !=
+-                StringRef(NormalizedFile)) {
+-          Dir = {};
+-          File = NormalizedFile;
+-        }
+       }
+     } else {
+-      File = NormalizedFile;
++      File = RemappedFile;
+       // Leave <compiler-generated> & friends as is, without directory.
+-      if (!(File.starts_with("<") && File.ends_with(">")))
+-        Dir = CurDir;
+-      else
+-        Dir = llvm::sys::path::root_directory(CurDir);
++      if (File.starts_with("<") && File.ends_with(">"))
++        RemappedDir =
++            DebugPrefixMap.remapPath(llvm::sys::path::root_directory(CurDir));
++      Dir = RemappedDir;
+     }
+-    llvm::DIFile *F =
+-        DBuilder.createFile(DebugPrefixMap.remapPath(File),
+-                            DebugPrefixMap.remapPath(Dir), CSInfo, Source);
++    llvm::DIFile *F = DBuilder.createFile(File, Dir, CSInfo, Source);
+     DIFileCache[FileName].reset(F);
+     return F;
+   }
+diff --git a/test/DebugInfo/debug_prefix_map_beyond_common_prefix.swift b/test/DebugInfo/debug_prefix_map_beyond_common_prefix.swift
+index 5f50bf25bdd..2ef23591d4f 100644
+--- a/test/DebugInfo/debug_prefix_map_beyond_common_prefix.swift
++++ b/test/DebugInfo/debug_prefix_map_beyond_common_prefix.swift
+@@ -26,6 +26,12 @@
+ // RUN:   -debug-prefix-map /work/src=/SRC \
+ // RUN:   | %FileCheck %s --check-prefix=BELOW
+ 
++// The same when a prefix map for the common prefix follows it.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir /work/build \
++// RUN:   -debug-prefix-map /work/src=/SRC -debug-prefix-map /work=/W \
++// RUN:   | %FileCheck %s --check-prefix=BELOW
++
+ // The same for files on disk, the file being compiled among them.
+ // RUN: %empty-directory(%t)
+ // RUN: mkdir -p %t/src %t/build
+@@ -37,6 +43,26 @@
+ // RUN:   %t/src/main.swift %t/src/other.swift -o - \
+ // RUN:   | %FileCheck %s --check-prefix=DISK -implicit-check-not='filename: "src/'
+ 
++// Prefix maps which make the file's path and the compilation directory
++// relative leave the file named relative to what the two then have in common.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir /work/build \
++// RUN:   -debug-prefix-map /work/build=./build -debug-prefix-map /work/src=. \
++// RUN:   | %FileCheck %s --check-prefix=BOTH-RELATIVE
++
++// A prefix map which makes the file's path alone relative leaves the path
++// whole.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir /work/build \
++// RUN:   -debug-prefix-map /work/src=. \
++// RUN:   | %FileCheck %s --check-prefix=FILE-RELATIVE
++
++// So does a prefix map for the compilation directory alone.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir /work/build \
++// RUN:   -debug-prefix-map /work/build=/BUILD \
++// RUN:   | %FileCheck %s --check-prefix=DIRECTORY
++
+ #sourceLocation(file: "/work/src/a.swift", line: 1)
+ public func a() {}
+ #sourceLocation()
+@@ -52,3 +78,9 @@ public func a() {}
+ // DISK-DAG: !DIFile(filename: "/SRC/main.swift", directory: "/BUILD")
+ // DISK-DAG: !DIFile(filename: "/SRC/main.swift", directory: "")
+ // DISK-DAG: !DIFile(filename: "/SRC/other.swift", directory: "")
++
++// BOTH-RELATIVE: !DIFile(filename: "a.swift", directory: ".")
++
++// FILE-RELATIVE: !DIFile(filename: "./a.swift", directory: "")
++
++// DIRECTORY: !DIFile(filename: "/work/src/a.swift", directory: "")
+diff --git a/test/DebugInfo/debug_prefix_map_beyond_common_prefix_windows.swift b/test/DebugInfo/debug_prefix_map_beyond_common_prefix_windows.swift
+index 06ad19117f8..d9001e4bb64 100644
+--- a/test/DebugInfo/debug_prefix_map_beyond_common_prefix_windows.swift
++++ b/test/DebugInfo/debug_prefix_map_beyond_common_prefix_windows.swift
+@@ -26,6 +26,12 @@
+ // RUN:   -debug-prefix-map C:\work\src=C:\SRC \
+ // RUN:   | %FileCheck %s --check-prefix=BELOW
+ 
++// The same when a prefix map for the common prefix follows it.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir C:\work\build \
++// RUN:   -debug-prefix-map C:\work\src=C:\SRC -debug-prefix-map C:\work=C:\W \
++// RUN:   | %FileCheck %s --check-prefix=BELOW
++
+ // The same for files on disk, the file being compiled among them.
+ // RUN: %empty-directory(%t)
+ // RUN: mkdir -p %t/src %t/build
+@@ -37,6 +43,27 @@
+ // RUN:   %t\src\main.swift %t\src\other.swift -o - \
+ // RUN:   | %FileCheck %s --check-prefix=DISK -implicit-check-not='filename: "src\\'
+ 
++// Prefix maps which make the file's path and the compilation directory
++// relative leave the file named relative to what the two then have in common.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir C:\work\build \
++// RUN:   -debug-prefix-map C:\work\build=.\build -debug-prefix-map C:\work\src=. \
++// RUN:   | %FileCheck %s --check-prefix=BOTH-RELATIVE
++
++// A prefix map which makes the file's path alone relative leaves the path
++// whole.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir C:\work\build \
++// RUN:   -debug-prefix-map C:\work\src=. \
++// RUN:   | %FileCheck %s --check-prefix=FILE-RELATIVE
++
++// A prefix map for the compilation directory alone leaves the drive's root in
++// common.
++// RUN: %target-swift-frontend -emit-ir -g %s -o - \
++// RUN:   -file-compilation-dir C:\work\build \
++// RUN:   -debug-prefix-map C:\work\build=C:\BUILD \
++// RUN:   | %FileCheck %s --check-prefix=DIRECTORY
++
+ #sourceLocation(file: "C:\\work\\src\\a.swift", line: 1)
+ public func a() {}
+ #sourceLocation()
+@@ -46,9 +73,15 @@ public func a() {}
+ // RELATIVE: !DIFile(filename: "src\\a.swift", directory: ".")
+ 
+ // BELOW-NOT: src\\a.swift
+-// BELOW: !DIFile(filename: "C:\\SRC\\a.swift", directory: "")
++// BELOW: !DIFile(filename: "SRC\\a.swift", directory: "C:\\")
+ // BELOW-NOT: src\\a.swift
+ 
+ // DISK-DAG: !DIFile(filename: "C:\\SRC\\main.swift", directory: "C:\\BUILD")
+-// DISK-DAG: !DIFile(filename: "C:\\SRC\\main.swift", directory: "")
+-// DISK-DAG: !DIFile(filename: "C:\\SRC\\other.swift", directory: "")
++// DISK-DAG: !DIFile(filename: "SRC\\main.swift", directory: "C:\\")
++// DISK-DAG: !DIFile(filename: "SRC\\other.swift", directory: "C:\\")
++
++// BOTH-RELATIVE: !DIFile(filename: "a.swift", directory: ".")
++
++// FILE-RELATIVE: !DIFile(filename: ".\\a.swift", directory: "")
++
++// DIRECTORY: !DIFile(filename: "work\\src\\a.swift", directory: "C:\\")
