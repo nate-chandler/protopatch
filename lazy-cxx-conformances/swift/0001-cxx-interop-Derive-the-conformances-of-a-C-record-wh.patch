@@ -1,0 +1,587 @@
+From e98a34ab25a1c56b06d2b71e980441eb00d576f2 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Fri, 4 Dec 2026 17:37:33 -0800
+Subject: [PATCH] [cxx-interop] Derive the conformances of a C++ record when
+ first needed
+
+When a C++ record is imported, deriveAutomaticCxxConformances works out
+which protocols of the Cxx module it conforms to: the iterator protocols,
+the sequence and collection protocols, CxxConvertibleToBool, and the ones
+for std::optional, set, pair, map, vector and span. To decide whether a
+record is a sequence it looks up begin and end and imports the iterator
+type and what that names; a record which conforms gets typealiases and
+synthesized protocol attributes.
+
+Most records are imported because something names them, not to be
+iterated. The lookup of an operator brings in every declaration of that
+operator as a candidate, and with each the record types it is declared
+on or takes. One == in a file which imports the C++ standard library
+imports the specializations of basic_string that way, since the overlay
+declares == in extensions of them, and deriving their conformances
+imports their iterators. A type which is Equatable, Hashable or Codable
+does the same without an operator in any expression: the search for a
+witness looks == up.
+
+Derive only the iterator protocols at import. Deriving those can
+synthesize ==, - and += for the iterator and enter them into the lookup
+tables, where an operator lookup must find them once the operand's type
+is imported. The rest waits until the record's conformances or members
+are asked for. ClangModuleLoader gets deriveLazyCxxConformances, which
+lookupConformance, NominalTypeDecl::lookupDirect and
+prepareConformanceTable call first, as do the importer when it loads all
+of a record's members and the printer when it collects the protocols a
+declaration inherits. lookupConformance and lookupDirect call it in front
+of their requests, because the derivation itself asks for conformances
+and members of the same record.
+
+The derivation adds synthesized protocol attributes, and a declaration's
+attributes are printed and entered into its conformance table in the
+order of its attribute list. So the ones a late derivation adds are moved
+to where they would be had it run at import.
+
+Inferring a nominal type's actor isolation asks for all of its
+conformances, and the constraint system infers the isolation of the
+enclosing type of every candidate of an overload set, which derived the
+conformances of every record with a candidate in an extension. A C++
+record imported as a value type conforms to protocols which the importer
+derives for it, of the Cxx module and the standard library, none of them
+isolated, and to the ones requested with conforms_to.
+getIsolationFromConformances now looks at the conformances of such a
+record only if it has one of the latter.
+
+What a module emits when it uses these conformances does not change: for
+a file which iterates a std::vector, converts it to an array and uses
+std::optional, std::map, std::set, std::pair and std::string, the SIL and
+the IR, with and without optimization, the binary module and the textual
+interface are the same bytes as before. A conformance which a module does
+not use was not emitted into it before either.
+
+Type checking a file which imports CxxStdlib and compares two integers on
+macOS, 1,094 Clang entities are imported instead of 1,369 and the job
+executes 9% fewer instructions; the same for a file whose only
+declaration is a Codable struct. A file which uses std.string is
+unchanged. On Windows, building one module of 214 lines of a project of
+four million lines takes about 4% less frontend CPU time, the mean of 20
+builds with each compiler.
+
+Any conformance query derives them, one for Copyable or Escapable
+included, which importing a function asks of its parameters' types: a
+record's conformance table is built once, from the attributes the record
+has then. A compiler with assertions verifies every imported declaration
+when type checking ends, which asks for the conformances of each, so the
+test turns the verifier off to see that an iterator is not imported.
+---
+ include/swift/AST/ClangModuleLoader.h         |   9 ++
+ include/swift/ClangImporter/ClangImporter.h   |   2 +
+ lib/AST/ASTPrinter.cpp                        |   9 ++
+ lib/AST/ConformanceLookup.cpp                 |  10 ++
+ lib/AST/NameLookup.cpp                        |   8 ++
+ lib/AST/ProtocolConformance.cpp               |  11 ++
+ .../ClangDerivedConformances.cpp              |  82 +++++++++++++-
+ lib/ClangImporter/ClangDerivedConformances.h  |  16 ++-
+ lib/ClangImporter/ClangImporter.cpp           |   4 +
+ lib/ClangImporter/ImportDecl.cpp              |  11 +-
+ lib/ClangImporter/ImporterImpl.h              |  17 +++
+ lib/Sema/TypeCheckConcurrency.cpp             |  16 +++
+ .../conformances-derived-on-demand.swift      | 105 ++++++++++++++++++
+ 13 files changed, 296 insertions(+), 4 deletions(-)
+ create mode 100644 test/Interop/Cxx/stdlib/overlay/conformances-derived-on-demand.swift
+
+diff --git a/include/swift/AST/ClangModuleLoader.h b/include/swift/AST/ClangModuleLoader.h
+index b0a71e9644c..66f992a983c 100644
+--- a/include/swift/AST/ClangModuleLoader.h
++++ b/include/swift/AST/ClangModuleLoader.h
+@@ -425,6 +425,15 @@ public:
+   /// imported into Swift.
+   virtual bool isCxxMoveOnlyType(const clang::CXXRecordDecl *decl) = 0;
+ 
++  /// Derive the conformances of the imported C++ record \p nominal which are
++  /// derived when they are first needed rather than when the record is
++  /// imported, if that has not been done yet.
++  ///
++  /// These conformances are synthesized protocol attributes and members of
++  /// the record, so this must be called before its conformances, those
++  /// attributes or its members are read.
++  virtual void deriveLazyCxxConformances(NominalTypeDecl *nominal) = 0;
++
+   virtual bool isUnsafeCXXMethod(const FuncDecl *func) = 0;
+ 
+   /// Emit a note explaining why \p decl or \p type was imported as unsafe,
+diff --git a/include/swift/ClangImporter/ClangImporter.h b/include/swift/ClangImporter/ClangImporter.h
+index 557cbe80e4d..96ffa2b4e55 100644
+--- a/include/swift/ClangImporter/ClangImporter.h
++++ b/include/swift/ClangImporter/ClangImporter.h
+@@ -774,6 +774,8 @@ public:
+ 
+   bool isCxxMoveOnlyType(const clang::CXXRecordDecl *decl) override;
+ 
++  void deriveLazyCxxConformances(NominalTypeDecl *nominal) override;
++
+   bool isUnsafeCXXMethod(const FuncDecl *func) override;
+ 
+   void diagnoseCxxUnsafetyReason(const ValueDecl *decl, Type type,
+diff --git a/lib/AST/ASTPrinter.cpp b/lib/AST/ASTPrinter.cpp
+index 33636509085..e0aee8d670b 100644
+--- a/lib/AST/ASTPrinter.cpp
++++ b/lib/AST/ASTPrinter.cpp
+@@ -9260,6 +9260,15 @@ swift::getInheritedForPrinting(
+     Results.push_back(entry);
+   }
+ 
++  // Some conformances of an imported C++ record are derived when they are
++  // first needed.
++  if (auto *nominal = dyn_cast<NominalTypeDecl>(decl);
++      nominal && nominal->hasClangNode()) {
++    if (auto *clangLoader = decl->getASTContext().getClangModuleLoader())
++      clangLoader->deriveLazyCxxConformances(
++          const_cast<NominalTypeDecl *>(nominal));
++  }
++
+   // Collect synthesized conformances.
+   llvm::SetVector<ProtocolDecl *> protocols;
+   llvm::TinyPtrVector<ProtocolDecl *> uncheckedProtocols;
+diff --git a/lib/AST/ConformanceLookup.cpp b/lib/AST/ConformanceLookup.cpp
+index 727f5e5e9f8..6e107b8b7f9 100644
+--- a/lib/AST/ConformanceLookup.cpp
++++ b/lib/AST/ConformanceLookup.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include "swift/AST/ConformanceLookup.h"
+ #include "swift/AST/ASTContext.h"
++#include "swift/AST/ClangModuleLoader.h"
+ #include "swift/AST/Builtins.h"
+ #include "swift/AST/DistributedDecl.h"
+ #include "swift/AST/ExistentialLayout.h"
+@@ -202,6 +203,15 @@ ProtocolConformanceRef swift::lookupConformance(Type type,
+                                                 bool allowMissing) {
+   auto &eval = protocol->getASTContext().evaluator;
+ 
++  // Some conformances of an imported C++ record are derived when they are
++  // first needed. Derive them before the request: deriving them asks for
++  // conformances, which can be this one.
++  if (auto *nominal = type->getAnyNominal();
++      nominal && nominal->hasClangNode()) {
++    if (auto *clangLoader = protocol->getASTContext().getClangModuleLoader())
++      clangLoader->deriveLazyCxxConformances(nominal);
++  }
++
+   // If we are recursively checking for implicit conformance of a nominal
+   // type to a KnownProtocol, fail without evaluating this request. This
+   // squashes cycles.
+diff --git a/lib/AST/NameLookup.cpp b/lib/AST/NameLookup.cpp
+index bfa42023945..bc8a5297d1a 100644
+--- a/lib/AST/NameLookup.cpp
++++ b/lib/AST/NameLookup.cpp
+@@ -2238,6 +2238,14 @@ static TinyPtrVector<ValueDecl *> maybeFilterOutUnwantedDecls(
+ TinyPtrVector<ValueDecl *>
+ NominalTypeDecl::lookupDirect(DeclName name, SourceLoc loc,
+                               OptionSet<LookupDirectFlags> flags) {
++  // Some conformances of an imported C++ record are derived when they are
++  // first needed, and they come with members. Derive them before the request:
++  // deriving them looks members up, which can be this lookup.
++  if (hasClangNode()) {
++    if (auto *clangLoader = getASTContext().getClangModuleLoader())
++      clangLoader->deriveLazyCxxConformances(this);
++  }
++
+   return evaluateOrDefault(getASTContext().evaluator,
+                            DirectLookupRequest({this, name, flags}, loc), {});
+ }
+diff --git a/lib/AST/ProtocolConformance.cpp b/lib/AST/ProtocolConformance.cpp
+index 208bc668c11..23b5e39be5d 100644
+--- a/lib/AST/ProtocolConformance.cpp
++++ b/lib/AST/ProtocolConformance.cpp
+@@ -1278,6 +1278,17 @@ void NominalTypeDecl::prepareConformanceTable() const {
+ 
+   auto mutableThis = const_cast<NominalTypeDecl *>(this);
+   ASTContext &ctx = getASTContext();
++
++  // Some conformances of an imported C++ record are derived when they are
++  // first needed. They are synthesized protocol attributes, which are read
++  // below. Deriving them can ask for this table.
++  if (hasClangNode()) {
++    if (auto *clangLoader = ctx.getClangModuleLoader())
++      clangLoader->deriveLazyCxxConformances(mutableThis);
++    if (ConformanceTable)
++      return;
++  }
++
+   ConformanceTable = new (ctx) ConformanceLookupTable(ctx);
+   ++NumConformanceLookupTables;
+ 
+diff --git a/lib/ClangImporter/ClangDerivedConformances.cpp b/lib/ClangImporter/ClangDerivedConformances.cpp
+index 7e6895f5ea0..a58aa547498 100644
+--- a/lib/ClangImporter/ClangDerivedConformances.cpp
++++ b/lib/ClangImporter/ClangDerivedConformances.cpp
+@@ -24,6 +24,7 @@
+ #include "swift/AST/ProtocolConformance.h"
+ #include "swift/AST/TypeCheckRequests.h"
+ #include "swift/Basic/Assertions.h"
++#include "swift/Basic/Statistic.h"
+ #include "swift/ClangImporter/ClangImporter.h"
+ #include "swift/ClangImporter/ClangImporterRequests.h"
+ #include "clang/AST/ASTContext.h"
+@@ -1201,6 +1202,78 @@ conformToCxxSequenceIfNeeded(ClangImporter::Implementation &impl,
+   }
+ }
+ 
++/// The attribute which was added to \p decl last, if it has any.
++static const DeclAttribute *getNewestAttribute(const Decl *decl) {
++  auto &attrs = decl->getAttrs();
++  return attrs.begin() == attrs.end() ? nullptr : *attrs.begin();
++}
++
++void ClangImporter::Implementation::deferCxxConformances(
++    NominalTypeDecl *nominal, const clang::CXXRecordDecl *clangDecl) {
++  LazyCxxConformances[nominal] = {clangDecl, getNewestAttribute(nominal)};
++}
++
++/// Move the attributes added to \p decl after \p newestBefore behind the ones
++/// added after \p newestAtImport: where they would be had they been added
++/// when the declaration was imported.
++///
++/// A declaration's synthesized protocol attributes are read in the order of
++/// its attribute list, to print it and to build its conformance table, so
++/// that order must not depend on when its conformances were derived.
++static void moveNewAttributesToImportOrder(Decl *decl,
++                                           const DeclAttribute *newestAtImport,
++                                           const DeclAttribute *newestBefore) {
++  // Nothing was added between the import and the derivation.
++  if (newestBefore == newestAtImport)
++    return;
++
++  // The list has the newest attribute first.
++  SmallVector<DeclAttribute *, 4> derived;
++  SmallVector<DeclAttribute *, 4> sinceImport;
++  bool reachedImport = !newestAtImport;
++  bool reachedBefore = false;
++  for (auto *attr : decl->getAttrs()) {
++    if (attr == newestAtImport) {
++      reachedImport = true;
++      break;
++    }
++    if (attr == newestBefore)
++      reachedBefore = true;
++    (reachedBefore ? sinceImport : derived).push_back(attr);
++  }
++  if (!reachedImport || derived.empty() || sinceImport.empty())
++    return;
++
++  auto &attrs = decl->getAttrs();
++  for (auto *attr : derived)
++    attrs.removeAttribute(attr);
++  for (auto *attr : sinceImport)
++    attrs.removeAttribute(attr);
++  for (auto *attr : llvm::reverse(derived))
++    attrs.add(attr);
++  for (auto *attr : llvm::reverse(sinceImport))
++    attrs.add(attr);
++}
++
++void ClangImporter::Implementation::deriveLazyCxxConformances(
++    NominalTypeDecl *nominal) {
++  auto found = LazyCxxConformances.find(nominal);
++  if (found == LazyCxxConformances.end())
++    return;
++
++  // Deriving the conformances asks for the record's members and for
++  // conformances, its own among them, so it is no longer waiting.
++  auto [clangDecl, newestAtImport] = found->second;
++  LazyCxxConformances.erase(found);
++
++  FrontendStatsTracer tracer(SwiftContext.Stats, "derive-cxx-conformances",
++                             nominal);
++  auto *newestBefore = getNewestAttribute(nominal);
++  deriveAutomaticCxxConformances(*this, nominal, clangDecl,
++                                 CxxConformanceDerivation::OnDemand);
++  moveNewAttributesToImportOrder(nominal, newestAtImport, newestBefore);
++}
++
+ bool swift::isUnsafeStdMethod(const clang::CXXMethodDecl *methodDecl) {
+   auto *parentDecl =
+       dyn_cast<clang::CXXRecordDecl>(methodDecl->getDeclContext());
+@@ -1618,7 +1691,8 @@ static void conformToCxxSpan(ClangImporter::Implementation &impl,
+ 
+ void swift::deriveAutomaticCxxConformances(
+     ClangImporter::Implementation &Impl, NominalTypeDecl *result,
+-    const clang::CXXRecordDecl *clangDecl) {
++    const clang::CXXRecordDecl *clangDecl,
++    CxxConformanceDerivation derivation) {
+ 
+   ASSERT(result && clangDecl && "this should not be called with nullptrs");
+ 
+@@ -1642,7 +1716,11 @@ void swift::deriveAutomaticCxxConformances(
+ 
+   // Automatic conformances: these may be applied to any type that fits the
+   // requirements.
+-  conformToCxxIteratorIfNeeded(Impl, result, clangDecl);
++  if (derivation == CxxConformanceDerivation::OnImport) {
++    conformToCxxIteratorIfNeeded(Impl, result, clangDecl);
++    return;
++  }
++
+   conformToCxxSequenceIfNeeded(Impl, result, clangDecl);
+   conformToCxxConvertibleToBoolIfNeeded(Impl, result);
+ 
+diff --git a/lib/ClangImporter/ClangDerivedConformances.h b/lib/ClangImporter/ClangDerivedConformances.h
+index c0937b28bb9..9053f011f86 100644
+--- a/lib/ClangImporter/ClangDerivedConformances.h
++++ b/lib/ClangImporter/ClangDerivedConformances.h
+@@ -47,9 +47,23 @@ bool inferStdOptionalConstructorDependence(ClangImporter::Implementation &Impl,
+                                            AbstractFunctionDecl *result,
+                                            size_t returnIdx);
+ 
++/// When a conformance of a C++ record to one of the Cxx module's protocols is
++/// derived.
++enum class CxxConformanceDerivation {
++  /// When the record is imported: the iterator protocols. Deriving them can
++  /// synthesize the operators which they require, and an operator must be
++  /// there for any lookup which follows the import of its operand's type.
++  OnImport,
++  /// When the record's conformances or members are first asked for: all the
++  /// others. Deriving them imports the record's iterator and element types,
++  /// which nothing else needs from a record that is only named.
++  OnDemand,
++};
++
+ void deriveAutomaticCxxConformances(ClangImporter::Implementation &Impl,
+                                     NominalTypeDecl *result,
+-                                    const clang::CXXRecordDecl *clangDecl);
++                                    const clang::CXXRecordDecl *clangDecl,
++                                    CxxConformanceDerivation derivation);
+ } // namespace swift
+ 
+ #endif // SWIFT_CLANG_DERIVED_CONFORMANCES_H
+diff --git a/lib/ClangImporter/ClangImporter.cpp b/lib/ClangImporter/ClangImporter.cpp
+index 6d31b79de5b..74ef0143362 100644
+--- a/lib/ClangImporter/ClangImporter.cpp
++++ b/lib/ClangImporter/ClangImporter.cpp
+@@ -9218,6 +9218,10 @@ bool ClangImporter::isCXXMethodMutating(const clang::CXXMethodDecl *method) {
+   return false;
+ }
+ 
++void ClangImporter::deriveLazyCxxConformances(NominalTypeDecl *nominal) {
++  Impl.deriveLazyCxxConformances(nominal);
++}
++
+ bool ClangImporter::isCxxMoveOnlyType(const clang::CXXRecordDecl *decl) {
+   auto declTy = decl->getASTContext().getCanonicalTagType(decl);
+   return importer::getCxxValueSemanticsKind(declTy.getTypePtr(), Impl) ==
+diff --git a/lib/ClangImporter/ImportDecl.cpp b/lib/ClangImporter/ImportDecl.cpp
+index 572cb89c99a..e55fd28fc67 100644
+--- a/lib/ClangImporter/ImportDecl.cpp
++++ b/lib/ClangImporter/ImportDecl.cpp
+@@ -3877,7 +3877,11 @@ namespace {
+       validatePrivateFileIDAttributes(decl);
+ 
+       if (auto *nominalResult = dyn_cast<NominalTypeDecl>(result)) {
+-        deriveAutomaticCxxConformances(Impl, nominalResult, decl);
++        deriveAutomaticCxxConformances(Impl, nominalResult, decl,
++                                       CxxConformanceDerivation::OnImport);
++        // The other conformances are derived when the record's conformances
++        // or members are first asked for.
++        Impl.deferCxxConformances(nominalResult, decl);
+ 
+         if (ClangImporter::Implementation::needsClosureConstructor(decl)) {
+           if (auto *ctor = synthesizer.makeClosureConstructor(nominalResult))
+@@ -7886,6 +7890,9 @@ static bool conformsToProtocolInOriginalModule(NominalTypeDecl *nominal,
+   if (inheritanceListContainsProtocol(nominal, proto))
+     return true;
+ 
++  if (auto *loader = nominal->getASTContext().getClangModuleLoader())
++    loader->deriveLazyCxxConformances(nominal);
++
+   for (auto attr : nominal->getAttrs().getAttributes<SynthesizedProtocolAttr>()) {
+     auto *otherProto = attr->getProtocol();
+     if (otherProto == proto || otherProto->inheritsFrom(proto))
+@@ -12322,6 +12329,8 @@ void ClangImporter::Implementation::loadNonStorageMembers(Decl *D,
+   ASSERT(D);
+ 
+   if (isa_and_nonnull<clang::RecordDecl>(D->getClangDecl())) {
++    // The conformances which are derived on demand come with members.
++    deriveLazyCxxConformances(cast<NominalTypeDecl>(D));
+     ClangRecordMemberLoader(*this, cast<NominalTypeDecl>(D), /*storage=*/false)
+         .loadMembers();
+     if (auto *IDC = dyn_cast<IterableDeclContext>(D))
+diff --git a/lib/ClangImporter/ImporterImpl.h b/lib/ClangImporter/ImporterImpl.h
+index fda9c10bdae..342d9aa0019 100644
+--- a/lib/ClangImporter/ImporterImpl.h
++++ b/lib/ClangImporter/ImporterImpl.h
+@@ -901,6 +901,15 @@ public:
+   /// __convertToBool() that it returns is a member of \a Record.
+   FuncDecl *lookupAndImportOperatorBool(NominalTypeDecl *Struct);
+ 
++  /// Put off deriving the conformances of \p nominal, imported from
++  /// \p clangDecl, which are derived when they are first needed.
++  void deferCxxConformances(NominalTypeDecl *nominal,
++                            const clang::CXXRecordDecl *clangDecl);
++
++  /// Derive the conformances of \p nominal which were put off when it was
++  /// imported, if there are any left to derive.
++  void deriveLazyCxxConformances(NominalTypeDecl *nominal);
++
+   /// Info about a Clang record decl possibly annotated with REFCOUNTED_PTR.
+   ///
+   /// Records three pieces of information: the name of the toRawPtr operation,
+@@ -993,6 +1002,14 @@ private:
+   llvm::DenseMap<NominalTypeDecl *, llvm::SmallVector<SubscriptDecl *, 1>>
+       importedSubscriptsCache;
+   llvm::DenseMap<NominalTypeDecl *, FuncDecl *> importedOperatorBoolCache;
++
++  /// The imported C++ records whose conformances are not all derived yet:
++  /// those which are derived when they are first needed. With the Clang
++  /// record, the newest attribute the Swift declaration had when the
++  /// derivation was put off.
++  llvm::DenseMap<NominalTypeDecl *, std::pair<const clang::CXXRecordDecl *,
++                                               const DeclAttribute *>>
++      LazyCxxConformances;
+   llvm::DenseMap<NominalTypeDecl *, RefCountedPtrInfo> refCountedPtrInfoCache;
+   llvm::DenseMap<NominalTypeDecl *, VarDecl *> importedAsReferenceCache;
+ 
+diff --git a/lib/Sema/TypeCheckConcurrency.cpp b/lib/Sema/TypeCheckConcurrency.cpp
+index 99b2d740384..4ae2eb417fe 100644
+--- a/lib/Sema/TypeCheckConcurrency.cpp
++++ b/lib/Sema/TypeCheckConcurrency.cpp
+@@ -49,6 +49,7 @@
+ #include "swift/Basic/Assertions.h"
+ #include "swift/Sema/IDETypeChecking.h"
+ #include "swift/Strings.h"
++#include "clang/AST/DeclCXX.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/Support/Casting.h"
+@@ -5718,6 +5719,21 @@ getIsolationFromConformances(NominalTypeDecl *nominal) {
+   if (nominal->isAnyActor())
+     return std::nullopt;
+ 
++  // The conformances of a C++ record imported as a value type are the ones
++  // the Clang importer derives for it, which are to protocols of the Cxx
++  // module and the standard library, and the ones requested with conforms_to.
++  // Only the latter can be to an isolated protocol. Asking for the record's
++  // conformances derives the former, which imports its iterator and element
++  // types, so do not ask unless it has one of the latter.
++  if (!isa<ClassDecl>(nominal) &&
++      isa_and_nonnull<clang::CXXRecordDecl>(nominal->getClangDecl())) {
++    auto attrs = nominal->getAttrs().getAttributes<SynthesizedProtocolAttr>();
++    if (llvm::none_of(attrs, [](const SynthesizedProtocolAttr *attr) {
++          return attr->isFromConformsTo();
++        }))
++      return std::nullopt;
++  }
++
+   std::optional<InferredActorIsolation> foundIsolation;
+   for (auto conformance :
+        nominal->getLocalConformances(ConformanceLookupKind::NonStructural)) {
+diff --git a/test/Interop/Cxx/stdlib/overlay/conformances-derived-on-demand.swift b/test/Interop/Cxx/stdlib/overlay/conformances-derived-on-demand.swift
+new file mode 100644
+index 00000000000..793c89b0105
+--- /dev/null
++++ b/test/Interop/Cxx/stdlib/overlay/conformances-derived-on-demand.swift
+@@ -0,0 +1,105 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++
++// The conformances of a C++ record to the sequence and collection protocols
++// of the Cxx module are derived when its conformances or its members are
++// first asked for, not when it is imported. Deriving them imports the record's
++// iterator type, so a record which is only named, here as the parameter type
++// of an operator which another module declares for it, does not have its
++// iterator imported. A record which is converted to an array does.
++//
++// The AST verifier, which a compiler with assertions runs over every imported
++// declaration, asks for the conformances of each, so it is turned off.
++
++// RUN: %target-swift-frontend -emit-module -o %t/Operators.swiftmodule \
++// RUN:   -module-name Operators -I %t/Inputs %t/Operators.swift \
++// RUN:   -cxx-interoperability-mode=default -module-cache-path %t/cache
++
++// RUN: %empty-directory(%t/stats-named)
++// RUN: %target-swift-frontend -typecheck -verify -I %t/Inputs -I %t \
++// RUN:   %t/named.swift -cxx-interoperability-mode=default \
++// RUN:   -module-cache-path %t/cache -disable-ast-verifier \
++// RUN:   -stats-output-dir %t/stats-named -trace-stats-events
++// RUN: cat %t/stats-named/trace-*.csv | %FileCheck %s --check-prefix=NAMED
++
++// RUN: %empty-directory(%t/stats-iterated)
++// RUN: %target-swift-frontend -typecheck -verify -I %t/Inputs -I %t \
++// RUN:   %t/iterated.swift -cxx-interoperability-mode=default \
++// RUN:   -module-cache-path %t/cache -disable-ast-verifier \
++// RUN:   -stats-output-dir %t/stats-iterated -trace-stats-events
++// RUN: cat %t/stats-iterated/trace-*.csv | %FileCheck %s --check-prefix=ITERATED
++
++// NAMED-NOT: NumbersIterator
++// NAMED: "import-clang-decl",{{.*}}"CXXRecord Numbers"
++// NAMED-NOT: NumbersIterator
++
++// ITERATED: "import-clang-decl",{{.*}}"CXXRecord NumbersIterator"
++
++//--- Inputs/module.modulemap
++module Numbers {
++  header "numbers.h"
++  requires cplusplus
++}
++
++//--- Inputs/numbers.h
++#include <cstddef>
++#include <iterator>
++
++struct NumbersIterator {
++  using iterator_category = std::input_iterator_tag;
++  using value_type = int;
++  using pointer = const int *;
++  using reference = const int &;
++  using difference_type = std::ptrdiff_t;
++
++  int value;
++
++  const int &operator*() const { return value; }
++  NumbersIterator &operator++() {
++    ++value;
++    return *this;
++  }
++  NumbersIterator operator++(int) {
++    NumbersIterator old = *this;
++    ++value;
++    return old;
++  }
++  bool operator==(const NumbersIterator &other) const {
++    return value == other.value;
++  }
++  bool operator!=(const NumbersIterator &other) const {
++    return value != other.value;
++  }
++};
++
++struct Numbers {
++  NumbersIterator begin() const { return {0}; }
++  NumbersIterator end() const { return {3}; }
++};
++
++inline Numbers makeNumbers() { return {}; }
++inline int one() { return 1; }
++
++//--- Operators.swift
++import Numbers
++
++extension Numbers {
++  public static func + (lhs: Numbers, rhs: Numbers) -> Numbers { lhs }
++}
++
++//--- named.swift
++import Numbers
++import Operators
++
++func use() -> CInt {
++  let a: CInt = one()
++  return a + a
++}
++
++//--- iterated.swift
++import Cxx
++import Numbers
++
++func use() -> [CInt] {
++  return Array(makeNumbers())
++}
+
+base-commit: 274d5349c5d8baf8e97860bfac62cd599b4380ec
