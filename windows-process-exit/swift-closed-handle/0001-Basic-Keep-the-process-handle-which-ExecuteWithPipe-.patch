@@ -1,0 +1,146 @@
+From ed3c2f2cfb1ff5926375b302cb91ac7e6d165520 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 13:31:08 -0800
+Subject: [PATCH] [Basic] Keep the process handle which ExecuteWithPipe returns
+ open on Windows
+
+On Windows ExecuteWithPipe puts the new process's handle into a
+unique_handle, which closes it when the function returns, and returns the
+same handle in the ProcessInfo: the caller is handed a closed handle. It
+has been so since 06ad3a75b61.
+
+The one caller is the plugin registry. ~PluginProcess closes the pipes to
+an executable plugin and calls llvm::sys::Wait(process, 1), so that the
+plugin is waited for and is killed if it has not exited after a second
+(0a0e665c220). Given a closed handle, WaitForSingleObject fails at once:
+on Windows the frontend has never waited for a plugin process, nor
+terminated one which stayed. And if the handle's value has been given to
+another object of the frontend by then, Wait waits on that object for up
+to a second and then closes it.
+
+Release the handle to the caller instead; llvm::sys::Wait closes it.
+
+The unit test starts a shell which exits with a code, waits for it with
+llvm::sys::Wait and checks the code. On Windows it fails without the fix:
+the wait reports -2, for a status which could not be read.
+
+Tested on Windows (x64) with the compilers with assertions: without the
+fix the new test is the one Basic unit test of 273 which fails; with it,
+check-swift has 15,566 tests and the nine failures it has there without
+the change (SourceKit tests). In a debug build of a project of four
+million lines which starts 1,255 plugin processes the frontend now waits
+6 ms for a plugin process at the median and 58 s in all, summed over the
+compile jobs, and terminates the eleven which have not exited after a
+second; before, it waited for none. On macOS the test passes with and
+without the fix, which is in the Windows function only.
+---
+ include/swift/Basic/Program.h   |  3 ++
+ lib/Basic/Program.cpp           |  3 +-
+ unittests/Basic/CMakeLists.txt  |  1 +
+ unittests/Basic/ProgramTest.cpp | 55 +++++++++++++++++++++++++++++++++
+ 4 files changed, 61 insertions(+), 1 deletion(-)
+ create mode 100644 unittests/Basic/ProgramTest.cpp
+
+diff --git a/include/swift/Basic/Program.h b/include/swift/Basic/Program.h
+index bfe2f93ee87..992f323c174 100644
+--- a/include/swift/Basic/Program.h
++++ b/include/swift/Basic/Program.h
+@@ -58,6 +58,9 @@ struct ChildProcessInfo {
+ /// element should be the name of the program.
+ /// \param env An optional array of 'key=value 'strings to use for the program's
+ /// environment.
++///
++/// On Windows the \c Process of the returned \c ProcessInfo is a handle to the
++/// spawned process which the caller owns: \c llvm::sys::Wait closes it.
+ llvm::ErrorOr<swift::ChildProcessInfo> ExecuteWithPipe(
+     llvm::StringRef program, llvm::ArrayRef<llvm::StringRef> args,
+     std::optional<llvm::ArrayRef<llvm::StringRef>> env = std::nullopt);
+diff --git a/lib/Basic/Program.cpp b/lib/Basic/Program.cpp
+index 94dbfc2cf1a..7ec79dbefa7 100644
+--- a/lib/Basic/Program.cpp
++++ b/lib/Basic/Program.cpp
+@@ -285,7 +285,8 @@ swift::ExecuteWithPipe(llvm::StringRef program,
+ 
+   llvm::sys::ProcessInfo proc;
+   proc.Pid = pi.dwProcessId;
+-  proc.Process = pi.hProcess;
++  // The caller owns the process handle from here on.
++  proc.Process = hProcess.release();
+   return ChildProcessInfo(proc, ifd, ofd);
+ }
+ 
+diff --git a/unittests/Basic/CMakeLists.txt b/unittests/Basic/CMakeLists.txt
+index 3d0d554f13a..e8bf630f89b 100644
+--- a/unittests/Basic/CMakeLists.txt
++++ b/unittests/Basic/CMakeLists.txt
+@@ -31,6 +31,7 @@ add_swift_unittest(SwiftBasicTests
+   PointerIntEnumTest.cpp
+   PointerIntPairTest.cpp
+   PrefixMapTest.cpp
++  ProgramTest.cpp
+   RangeTest.cpp
+   SmallMapTest.cpp
+   SourceManagerTest.cpp
+diff --git a/unittests/Basic/ProgramTest.cpp b/unittests/Basic/ProgramTest.cpp
+new file mode 100644
+index 00000000000..e86e4e344e8
+--- /dev/null
++++ b/unittests/Basic/ProgramTest.cpp
+@@ -0,0 +1,55 @@
++//===--- ProgramTest.cpp - for swift/Basic/Program.h ----------------------===//
++//
++// This source file is part of the Swift.org open source project
++//
++// Copyright (c) 2026 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0 with Runtime Library Exception
++//
++// See https://swift.org/LICENSE.txt for license information
++// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
++//
++//===----------------------------------------------------------------------===//
++
++#include "swift/Basic/Program.h"
++#include "llvm/Support/Program.h"
++#include "gtest/gtest.h"
++
++#include <optional>
++#include <string>
++
++#if defined(_WIN32)
++#include <io.h>
++#else
++#include <unistd.h>
++#endif
++
++using namespace swift;
++
++// A process started by ExecuteWithPipe can be waited for and its exit code
++// read. The frontend waits for its plugin processes this way.
++TEST(ExecuteWithPipeTest, ChildCanBeWaitedFor) {
++#if defined(_WIN32)
++  llvm::ErrorOr<std::string> shell = llvm::sys::findProgramByName("cmd");
++  ASSERT_TRUE(bool(shell));
++  llvm::StringRef args[] = {*shell, "/c", "exit 7"};
++#else
++  llvm::ErrorOr<std::string> shell = llvm::sys::findProgramByName("sh");
++  ASSERT_TRUE(bool(shell));
++  llvm::StringRef args[] = {*shell, "-c", "exit 7"};
++#endif
++
++  llvm::ErrorOr<ChildProcessInfo> child = ExecuteWithPipe(*shell, args);
++  ASSERT_TRUE(bool(child));
++#if defined(_WIN32)
++  _close(child->Write);
++  _close(child->Read);
++#else
++  close(child->Write);
++  close(child->Read);
++#endif
++
++  llvm::sys::ProcessInfo result =
++      llvm::sys::Wait(child->ProcessInfo, /*SecondsToWait=*/std::nullopt);
++  EXPECT_EQ(child->ProcessInfo.Pid, result.Pid);
++  EXPECT_EQ(7, result.ReturnCode);
++}
+
+base-commit: e98a34ab25a1c56b06d2b71e980441eb00d576f2
