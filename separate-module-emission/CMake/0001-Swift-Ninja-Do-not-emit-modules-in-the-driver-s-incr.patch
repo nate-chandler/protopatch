@@ -1,0 +1,283 @@
+From e4cefd8443702ad85e1b47ab9fa6b37419426ff3 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 07:18:57 -0800
+Subject: [PATCH] Swift/Ninja: Do not emit modules in the driver's incremental
+ mode
+
+Enable incremental Swift builds with Swift_SEPARATE_MODULE_EMISSION, and
+enable a target's module emission and its compilation to run at the same
+time.
+
+The Swift driver keeps the state of its incremental builds beside the
+module-level swift-dependencies file which the output file map names.
+Previously, since commit b6367f723b (Swift/Ninja: Emit modules
+separately from compilation, 2026-04-10), a target's emit-module edge
+and its compile edge both ran the driver in its incremental mode with
+the same output file map, so:
+1. each found the other's arguments in that state, took them for a
+   change of options ("Incremental compilation has been disabled,
+   because different arguments were passed to the compiler") and built
+   everything again: after a change to one source of a target, every
+   source of the target was compiled
+2. the compile edge was ordered after the emit-module edge, so that the
+   two did not write that state at once, since commit d741a4fb90
+   (Swift/Ninja: Serialize compile edge after emit-module within
+   target, 2026-04-28)
+
+Here, we:
+1. no longer pass the incremental flag on the emit-module edge, so that
+   the state is the compile edge's alone
+2. no longer order the compile edge after the emit-module edge
+
+Of note:
+- the emit-module edge has no use for the incremental mode: it is one
+  frontend job, and Ninja reruns the edge when a source or an imported
+  module is newer than the module
+- giving the emit-module edge an incremental state of its own instead
+  leaves a stale module after a change to an imported module: a driver
+  which only emits a module skips that job unless a source is newer
+  than the module (swift-driver, computeCanSkipEmitModuleTasks)
+- the test of the order-only dependency (EmitModuleSeparatelyOrdering)
+  is replaced by one of the two edges' flags and order
+  (EmitModuleSeparatelyNotIncremental)
+- with a target of two sources and a Swift 6.5 development driver,
+  after a change to one source: 1 compile job and 1 emit-module job, as
+  without separate module emission; previously 2 and 1
+
+Issue: #27748
+---
+ .../Swift_SEPARATE_MODULE_EMISSION.rst        |  6 +++
+ Source/cmNinjaTargetGenerator.cxx             | 41 ++++++++++++++++---
+ ...ModuleSeparatelyNotIncremental-check.cmake | 41 +++++++++++++++++++
+ .../EmitModuleSeparatelyNotIncremental.cmake  | 16 ++++++++
+ .../EmitModuleSeparatelyOrdering-check.cmake  | 28 -------------
+ .../Swift/EmitModuleSeparatelyOrdering.cmake  | 15 -------
+ Tests/RunCMake/Swift/RunCMakeTest.cmake       |  2 +-
+ 7 files changed, 100 insertions(+), 49 deletions(-)
+ create mode 100644 Tests/RunCMake/Swift/EmitModuleSeparatelyNotIncremental-check.cmake
+ create mode 100644 Tests/RunCMake/Swift/EmitModuleSeparatelyNotIncremental.cmake
+ delete mode 100644 Tests/RunCMake/Swift/EmitModuleSeparatelyOrdering-check.cmake
+ delete mode 100644 Tests/RunCMake/Swift/EmitModuleSeparatelyOrdering.cmake
+
+diff --git a/Help/prop_tgt/Swift_SEPARATE_MODULE_EMISSION.rst b/Help/prop_tgt/Swift_SEPARATE_MODULE_EMISSION.rst
+index 81c61b67..3cbf1a4f 100644
+--- a/Help/prop_tgt/Swift_SEPARATE_MODULE_EMISSION.rst
++++ b/Help/prop_tgt/Swift_SEPARATE_MODULE_EMISSION.rst
+@@ -12,6 +12,12 @@ This allows downstream Swift targets to begin compiling as soon as the
+ module interface is available, rather than waiting for all upstream
+ compilation outputs.
+ 
++The ``-emit-module`` build edge does not run the Swift driver in its
++incremental mode: Ninja reruns the edge when a source or an imported
++module changes.  The compile edge of a target in the ``incremental``
++:prop_tgt:`Swift_COMPILATION_MODE` keeps the driver's incremental state
++alone, and the two edges may run at the same time.
++
+ The property is initialized from the value of the
+ :variable:`CMAKE_Swift_SEPARATE_MODULE_EMISSION` variable, if it is set.
+ If this property is not set, separate module emission is enabled by default.
+diff --git a/Source/cmNinjaTargetGenerator.cxx b/Source/cmNinjaTargetGenerator.cxx
+index 073a01fa..4c68756c 100644
+--- a/Source/cmNinjaTargetGenerator.cxx
++++ b/Source/cmNinjaTargetGenerator.cxx
+@@ -2089,6 +2089,31 @@ void cmNinjaTargetGenerator::WriteCxxModuleBmiBuildStatement(
+                                          bmiBuild, commandLineLengthLimit);
+ }
+ 
++namespace {
++// The flag is matched as a whole word between spaces.
++void RemoveFlag(std::string& flags, std::string const& flag)
++{
++  if (flag.empty()) {
++    return;
++  }
++  std::string::size_type pos = 0;
++  while ((pos = flags.find(flag, pos)) != std::string::npos) {
++    std::string::size_type const end = pos + flag.size();
++    if ((pos != 0 && flags[pos - 1] != ' ') ||
++        (end != flags.size() && flags[end] != ' ')) {
++      pos = end;
++      continue;
++    }
++    if (pos != 0) {
++      flags.erase(pos - 1, flag.size() + 1);
++      --pos;
++    } else {
++      flags.erase(pos, flag.size() + (end != flags.size() ? 1 : 0));
++    }
++  }
++}
++}
++
+ void cmNinjaTargetGenerator::WriteSwiftObjectBuildStatement(
+   std::vector<cmSourceFile const*> const& sources, std::string const& config,
+   std::string const& fileConfig, bool firstForConfig)
+@@ -2328,6 +2353,16 @@ void cmNinjaTargetGenerator::WriteSwiftObjectBuildStatement(
+         moduleBuild.Variables = moduleVariables;
+         this->LocalGenerator->AppendFlags(moduleBuild.Variables["FLAGS"],
+                                           commonVariables["FLAGS"]);
++        if (compileMode == cmSwiftCompileMode::Incremental) {
++          // The driver's incremental mode is the compile edge's alone: here it
++          // would leave the module stale after a change to an imported module.
++          std::string incrementalFlag = "-incremental";
++          if (cmValue flag = this->GetMakefile()->GetDefinition(
++                "CMAKE_Swift_COMPILE_OPTIONS_INCREMENTAL")) {
++            incrementalFlag = *flag;
++          }
++          RemoveFlag(moduleBuild.Variables["FLAGS"], incrementalFlag);
++        }
+         this->LocalGenerator->AppendFlags(moduleBuild.Variables["DEFINES"],
+                                           commonVariables["DEFINES"]);
+         this->LocalGenerator->AppendFlags(moduleBuild.Variables["INCLUDES"],
+@@ -2388,11 +2423,7 @@ void cmNinjaTargetGenerator::WriteSwiftObjectBuildStatement(
+     objectBuild.OrderOnlyDeps.push_back(
+       this->OrderDependsTargetForTarget(config));
+ 
+-    if (emitModuleSeparately && targetIsImportable) {
+-      // Both edges share the same -output-file-map; serialize the compile
+-      // edge after emit-module so they do not race on the module .swiftdeps.
+-      objectBuild.OrderOnlyDeps.push_back(moduleFilePath);
+-    } else {
++    if (!emitModuleSeparately || !targetIsImportable) {
+       this->LocalGenerator->AppendFlags(objectBuild.Variables["FLAGS"],
+                                         moduleVariables["FLAGS"]);
+       this->LocalGenerator->AppendFlags(objectBuild.Variables["FLAGS"],
+diff --git a/Tests/RunCMake/Swift/EmitModuleSeparatelyNotIncremental-check.cmake b/Tests/RunCMake/Swift/EmitModuleSeparatelyNotIncremental-check.cmake
+new file mode 100644
+index 00000000..ad9c2e7e
+--- /dev/null
++++ b/Tests/RunCMake/Swift/EmitModuleSeparatelyNotIncremental-check.cmake
+@@ -0,0 +1,41 @@
++# The separate emit-module edge must not run the Swift driver in its
++# incremental mode, the object compile edge must, and nothing orders the
++# one after the other.
++if(RunCMake_GENERATOR_IS_MULTI_CONFIG)
++  set(path "${RunCMake_TEST_BINARY_DIR}/CMakeFiles/impl-Debug.ninja")
++else()
++  set(path "${RunCMake_TEST_BINARY_DIR}/build.ninja")
++endif()
++file(READ "${path}" build_ninja)
++
++# An edge ends at the next `build ` at the start of a line (or end of file).
++string(REGEX MATCH
++  "build [^\n]*L\\.swift\\.o[^\n]*:[^\n]*(\n [^\n]+)*"
++  obj_edge "${build_ninja}")
++string(REGEX MATCH
++  "build [^\n]*\\.swiftmodule: Swift_COMPILER__L_[^\n]*(\n [^\n]+)*"
++  mod_edge "${build_ninja}")
++
++if(NOT obj_edge)
++  string(APPEND RunCMake_TEST_FAILED
++    "Could not find object compile edge for L.swift.\n")
++  return()
++endif()
++if(NOT mod_edge)
++  string(APPEND RunCMake_TEST_FAILED
++    "Could not find emit-module edge for L.swiftmodule.\n")
++  return()
++endif()
++
++if(NOT obj_edge MATCHES "FLAGS = [^\n]*-incremental")
++  string(APPEND RunCMake_TEST_FAILED
++    "Object compile edge for L.swift is not incremental.\nEdge:\n${obj_edge}\n")
++endif()
++if(mod_edge MATCHES "FLAGS = [^\n]*-incremental")
++  string(APPEND RunCMake_TEST_FAILED
++    "Emit-module edge for L.swiftmodule is incremental.\nEdge:\n${mod_edge}\n")
++endif()
++if(obj_edge MATCHES "\\|\\|[^\n]*L\\.swiftmodule")
++  string(APPEND RunCMake_TEST_FAILED
++    "Object compile edge for L.swift has an order-only dependency on L.swiftmodule.\nEdge:\n${obj_edge}\n")
++endif()
+diff --git a/Tests/RunCMake/Swift/EmitModuleSeparatelyNotIncremental.cmake b/Tests/RunCMake/Swift/EmitModuleSeparatelyNotIncremental.cmake
+new file mode 100644
+index 00000000..64a99d35
+--- /dev/null
++++ b/Tests/RunCMake/Swift/EmitModuleSeparatelyNotIncremental.cmake
+@@ -0,0 +1,16 @@
++cmake_policy(SET CMP0157 NEW)
++cmake_policy(SET CMP0195 NEW)
++cmake_policy(SET CMP0215 NEW)
++
++if(NOT CMAKE_GENERATOR MATCHES "Ninja")
++  message(SEND_ERROR "this test must use a Ninja generator, found ${CMAKE_GENERATOR}")
++endif()
++
++enable_language(Swift)
++
++# Only the compile edge runs the Swift driver in its incremental mode.  In
++# that mode the emit-module edge would not emit the module again after a
++# change to an imported module, and the two edges would find each other's
++# arguments in the driver's incremental state.
++add_library(L STATIC L.swift)
++set_target_properties(L PROPERTIES Swift_COMPILATION_MODE incremental)
+diff --git a/Tests/RunCMake/Swift/EmitModuleSeparatelyOrdering-check.cmake b/Tests/RunCMake/Swift/EmitModuleSeparatelyOrdering-check.cmake
+deleted file mode 100644
+index b42cfd1e..00000000
+--- a/Tests/RunCMake/Swift/EmitModuleSeparatelyOrdering-check.cmake
++++ /dev/null
+@@ -1,28 +0,0 @@
+-# The Swift object compile edge must order-only depend on the .swiftmodule
+-# produced by the separate emit-module edge.  Both edges share the same
+-# -output-file-map; running them concurrently corrupts the module-level
+-# swift-dependencies file referenced by that map.
+-if(RunCMake_GENERATOR_IS_MULTI_CONFIG)
+-  set(path "${RunCMake_TEST_BINARY_DIR}/CMakeFiles/impl-Debug.ninja")
+-else()
+-  set(path "${RunCMake_TEST_BINARY_DIR}/build.ninja")
+-endif()
+-file(READ "${path}" build_ninja)
+-
+-# Find the object compile edge for L and confirm L.swiftmodule appears
+-# after the order-only `||` separator.  The edge ends at the next `build `
+-# at the start of a line (or end of file).
+-string(REGEX MATCH
+-  "build [^\n]*L\\.swift\\.o[^\n]*:[^\n]*(\n [^\n]+)*"
+-  obj_edge "${build_ninja}")
+-
+-if(NOT obj_edge)
+-  string(APPEND RunCMake_TEST_FAILED
+-    "Could not find object compile edge for L.swift.\n")
+-  return()
+-endif()
+-
+-if(NOT obj_edge MATCHES "\\|\\|[^\n]*L\\.swiftmodule")
+-  string(APPEND RunCMake_TEST_FAILED
+-    "Object compile edge for L.swift is missing an order-only dependency on L.swiftmodule.\nEdge:\n${obj_edge}\n")
+-endif()
+diff --git a/Tests/RunCMake/Swift/EmitModuleSeparatelyOrdering.cmake b/Tests/RunCMake/Swift/EmitModuleSeparatelyOrdering.cmake
+deleted file mode 100644
+index 2c643e0d..00000000
+--- a/Tests/RunCMake/Swift/EmitModuleSeparatelyOrdering.cmake
++++ /dev/null
+@@ -1,15 +0,0 @@
+-cmake_policy(SET CMP0157 NEW)
+-cmake_policy(SET CMP0195 NEW)
+-cmake_policy(SET CMP0215 NEW)
+-
+-if(NOT CMAKE_GENERATOR MATCHES "Ninja")
+-  message(SEND_ERROR "this test must use a Ninja generator, found ${CMAKE_GENERATOR}")
+-endif()
+-
+-enable_language(Swift)
+-
+-# The compile and emit-module edges share the same -output-file-map.
+-# Within the target, the object compile edge must order-only depend on the
+-# .swiftmodule so the two edges do not run concurrently and corrupt the
+-# shared module-level swift-dependencies entry.
+-add_library(L STATIC L.swift)
+diff --git a/Tests/RunCMake/Swift/RunCMakeTest.cmake b/Tests/RunCMake/Swift/RunCMakeTest.cmake
+index 444e9593..875fffba 100644
+--- a/Tests/RunCMake/Swift/RunCMakeTest.cmake
++++ b/Tests/RunCMake/Swift/RunCMakeTest.cmake
+@@ -190,7 +190,7 @@ if(RunCMake_GENERATOR MATCHES "Ninja")
+   endblock()
+ 
+   block()
+-    run_cmake(EmitModuleSeparatelyOrdering)
++    run_cmake(EmitModuleSeparatelyNotIncremental)
+   endblock()
+ 
+   block()
+
+base-commit: f80f633b18213be5528ee7434b53aaf8d341c59b
