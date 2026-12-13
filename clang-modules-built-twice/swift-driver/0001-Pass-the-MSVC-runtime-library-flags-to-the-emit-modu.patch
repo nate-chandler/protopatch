@@ -1,0 +1,124 @@
+From bd63d470e231fbe89ca70b3819ee069cc804b4b3 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 07:04:39 -0800
+Subject: [PATCH] Pass the MSVC runtime library flags to the emit-module job
+
+For a Windows target the driver derives four frontend arguments from
+-libc (MD when it is not given): -autolink-library oldnames,
+-autolink-library msvcrt, -Xcc -D_MT and -Xcc -D_DLL. Compile jobs get
+them, as do the jobs which precompile a header, verify a module
+interface, scan dependencies, and the REPL and the interpreter. The
+emit-module job has had a FIXME in their place since it was added
+(36f1a29f).
+
+So the emit-module job reads the C and C++ headers with other macro
+definitions than the compile jobs of the same module; the C runtime's
+headers declare its functions as imported from a DLL only with _DLL. And
+macro definitions are part of the context hash of a Clang module: with
+implicit modules the emit-module job cannot use the Clang modules which
+the compile jobs build, and builds every Clang module the Swift module
+imports a second time, in another directory of the module cache.
+
+Add the arguments to the emit-module job. -autolink-library is read by
+IRGen only and does nothing in a job which emits no code.
+
+Measured on 2026-12-06 with a clean debug build of a project of four
+million lines on Windows (an x64 machine with 32 logical processors,
+building for arm64, no index store, one build each): the module cache has
+8 directories instead of 16 and half the bytes, and the frontend
+processes use 8,446 CPU seconds instead of 8,605 (159 less, 1.8%). The
+build is not shorter on that machine (691 s against 689), where the
+emit-module job and one compile job built their sets of Clang modules at
+the same time. The first module's step run alone, with an empty module
+cache, takes 45.5 s instead of 63.
+
+Testing: windowsRuntimeLibraryFlagsEmitModule fails without the change,
+for the emit-module job only, and passes with it. On macOS the package's
+tests pass (501 tests in 43 suites, and the 5 XCTest tests). On Windows a
+driver built with the change built that project twice; the driver's tests
+were not run there, and the modules and objects of the builds with and
+without the change were not compared.
+---
+ Sources/SwiftDriver/Jobs/EmitModuleJob.swift |  4 +-
+ Tests/SwiftDriverTests/LinkJobTests.swift    | 53 ++++++++++++++++++++
+ 2 files changed, 56 insertions(+), 1 deletion(-)
+
+diff --git a/Sources/SwiftDriver/Jobs/EmitModuleJob.swift b/Sources/SwiftDriver/Jobs/EmitModuleJob.swift
+index 170c9594..e96f79c1 100644
+--- a/Sources/SwiftDriver/Jobs/EmitModuleJob.swift
++++ b/Sources/SwiftDriver/Jobs/EmitModuleJob.swift
+@@ -97,7 +97,9 @@ extension Driver {
+     try addCommonFrontendOptions(commandLine: &commandLine, inputs: &inputs, kind: .emitModule,
+                                  explicitModulePlanner: explicitModulePlanner,
+                                  forVariantEmitModule: forVariantModule)
+-    // FIXME: Add MSVC runtime library flags
++    // The same as the compile jobs: `-Xcc -D_MT` and `-Xcc -D_DLL` are part
++    // of the context hash of the Clang modules this job imports.
++    try addRuntimeLibraryFlags(commandLine: &commandLine)
+ 
+     try addCommonModuleOptions(
+       commandLine: &commandLine,
+diff --git a/Tests/SwiftDriverTests/LinkJobTests.swift b/Tests/SwiftDriverTests/LinkJobTests.swift
+index 9475cb05..ad93b958 100644
+--- a/Tests/SwiftDriverTests/LinkJobTests.swift
++++ b/Tests/SwiftDriverTests/LinkJobTests.swift
+@@ -1708,4 +1708,57 @@ import Testing
+       )
+     }
+   }
++
++  // The emit-module job gets the runtime library flags of the compile jobs:
++  // the macros are part of the context hash of the Clang modules, so that
++  // without them the emit-module job builds a second set of every Clang
++  // module the Swift module imports.
++  @Test func windowsRuntimeLibraryFlagsEmitModule() async throws {
++    do {
++      var driver = try TestDriver(args: [
++        "swiftc", "-target", "x86_64-unknown-windows-msvc", "-use-ld=lld", "-c", "-emit-module",
++        "-module-name", "Test", "a.swift", "b.swift",
++      ])
++      let jobs = try await driver.planBuild()
++
++      #expect(jobs.map(\.kind) == [.emitModule, .compile, .compile])
++
++      for job in jobs {
++        expectJobInvocationMatches(
++          job,
++          .flag("-autolink-library"),
++          .flag("oldnames"),
++          .flag("-autolink-library"),
++          .flag("msvcrt"),
++          .flag("-Xcc"),
++          .flag("-D_MT"),
++          .flag("-Xcc"),
++          .flag("-D_DLL")
++        )
++      }
++    }
++
++    do {
++      var driver = try TestDriver(args: [
++        "swiftc", "-target", "x86_64-unknown-windows-msvc", "-libc", "MTd", "-use-ld=lld", "-c", "-emit-module",
++        "-module-name", "Test", "a.swift", "b.swift",
++      ])
++      let jobs = try await driver.planBuild()
++
++      #expect(jobs.map(\.kind) == [.emitModule, .compile, .compile])
++
++      for job in jobs {
++        expectJobInvocationMatches(
++          job,
++          .flag("-autolink-library"),
++          .flag("oldnames"),
++          .flag("-autolink-library"),
++          .flag("libcmtd"),
++          .flag("-Xcc"),
++          .flag("-D_MT")
++        )
++        #expect(!job.commandLine.contains(.flag("-D_DLL")))
++      }
++    }
++  }
+ }
+
+base-commit: 8c41dc5e8437c39ec4131274fb414c1d4e6a94a5
