@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift.git
+base: e98a34ab25a1c56b06d2b71e980441eb00d576f2
+branch: cxx_interop_import_cost_proto/index-lock
+head: b2ebbcc7f8c9b69eb5d53c5274ae6d3c5218f47b
+commits: 1
+exported: 2026-12-13T20:00:04Z
