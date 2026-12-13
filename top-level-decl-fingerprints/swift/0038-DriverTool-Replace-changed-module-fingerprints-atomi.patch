@@ -1,0 +1,275 @@
+From 2ec09d66f827735b5d95bf3de9b278cd41eb5684 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 15:58:23 -0800
+Subject: [PATCH 038/108] [DriverTool] Replace changed module fingerprints
+ atomically
+
+Compare the completed record before opening any output. Give the replacement a short sibling name and require rename to succeed so that readers never observe a truncated stamp, even at the filesystem name limit.
+---
+ docs/Driver.md                                |  4 ++
+ lib/DriverTool/swift_dependency_tool_main.cpp | 65 +++++++++++++----
+ .../publish-module-fingerprint-atomic.swift   | 54 ++++++++++++++
+ ...publish-module-fingerprint-stability.swift | 70 +++++++++++++++++++
+ 4 files changed, 178 insertions(+), 15 deletions(-)
+ create mode 100644 test/InterfaceHash/publish-module-fingerprint-atomic.swift
+ create mode 100644 test/InterfaceHash/publish-module-fingerprint-stability.swift
+
+diff --git a/docs/Driver.md b/docs/Driver.md
+index 5a62d1075e0..af80c742e96 100644
+--- a/docs/Driver.md
++++ b/docs/Driver.md
+@@ -266,6 +266,10 @@ digits of the complete input. The tool diagnoses this fallback. Both forms
+ return success and keep an existing output's timestamp when its bytes match.
+ Compare the entire line, including its version and kind.
+ 
++A changed value is written to a temporary file in the output directory and
++renamed over the stamp. Existing readers see the complete previous value.
++If the directory cannot support an atomic replacement, publication fails.
++
+ An unreadable, truncated or incompatible module, or a failure to publish,
+ produces a diagnostic and a nonzero exit. The tool removes a stale stamp when
+ possible. The build must propagate failure or depend on the full module.
+diff --git a/lib/DriverTool/swift_dependency_tool_main.cpp b/lib/DriverTool/swift_dependency_tool_main.cpp
+index fd6f1ee4594..7a373e97c9a 100644
+--- a/lib/DriverTool/swift_dependency_tool_main.cpp
++++ b/lib/DriverTool/swift_dependency_tool_main.cpp
+@@ -17,11 +17,14 @@
+ #include "swift/Basic/LLVMInitialize.h"
+ #include "swift/Basic/SourceManager.h"
+ #include "swift/Serialization/Validation.h"
++#include "llvm/ADT/SmallString.h"
+ #include "llvm/ADT/StringExtras.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/FileSystem.h"
+ #include "llvm/Support/MemoryBuffer.h"
++#include "llvm/Support/Path.h"
+ #include "llvm/Support/SHA256.h"
++#include "llvm/Support/ToolOutputFile.h"
+ #include "llvm/Support/VirtualFileSystem.h"
+ #include "llvm/Support/VirtualOutputBackends.h"
+ #include "llvm/Support/YAMLParser.h"
+@@ -181,8 +184,35 @@ enum class ActionType : unsigned {
+   EmitModuleFingerprint
+ };
+ 
+-static int emitModuleFingerprint(StringRef input, StringRef output,
+-                                 llvm::vfs::OutputBackend &backend) {
++/// A scheduling input must never be truncated in place, even if the output
++/// backend would normally fall back to writing directly to its destination.
++static std::error_code replaceFingerprint(StringRef path, StringRef contents) {
++  namespace fs = llvm::sys::fs;
++  StringRef parent = llvm::sys::path::parent_path(path);
++  if (!parent.empty())
++    if (auto ec = fs::create_directories(parent))
++      return ec;
++
++  // The destination's basename may already be at the filesystem limit.
++  llvm::SmallString<128> model(parent), temporary;
++  llvm::sys::path::append(model, ".swift-fingerprint-%%%%%%%%.tmp");
++  int fd;
++  if (auto ec = fs::createUniqueFile(model, fd, temporary))
++    return ec;
++  llvm::ToolOutputFile file(temporary, fd);
++  file.os() << contents;
++  file.os().close();
++  if (auto ec = file.os().error()) {
++    file.os().clear_error();
++    return ec;
++  }
++  if (auto ec = fs::rename(temporary, path))
++    return ec;
++  file.keep();
++  return {};
++}
++
++static int emitModuleFingerprint(StringRef input, StringRef output) {
+   namespace fs = llvm::sys::fs;
+   if (input.empty() || output.empty() || input == "-" || output == "-") {
+     llvm::errs() << "expected module input and fingerprint output file paths\n";
+@@ -216,24 +246,29 @@ static int emitModuleFingerprint(StringRef input, StringRef output,
+   if (info.status != serialization::Status::Valid || info.bytes != data.size())
+     return fail("invalid or incompatible Swift module '" + input + "'");
+ 
+-  auto out = backend.createFile(
+-      output, llvm::vfs::OutputConfig().setAtomicWrite().setOnlyIfDifferent());
+-  if (!out)
+-    return fail("cannot create fingerprint '" + output + "': " +
+-                llvm::toString(out.takeError()));
+-  out->getOS() << "swift-module-fingerprint-v1 ";
++  llvm::SmallString<128> contents;
++  llvm::raw_svector_ostream record(contents);
++  record << "swift-module-fingerprint-v1 ";
+   if (auto fingerprint = info.getOrdinaryModuleFingerprint(data)) {
+-    out->getOS() << "ordinary " << fingerprint->getRawValue() << "\n";
++    record << "ordinary " << fingerprint->getRawValue() << "\n";
+   } else {
+     llvm::errs() << "no compatible ordinary fingerprint in '" << input
+                  << "', using full-module SHA-256\n";
+     auto digest = llvm::SHA256::hash(llvm::arrayRefFromStringRef(data));
+-    out->getOS() << "full-sha256 " << llvm::toHex(digest, /*LowerCase=*/true)
+-                 << "\n";
++    record << "full-sha256 " << llvm::toHex(digest, /*LowerCase=*/true) << "\n";
++  }
++
++  if (!ec) {
++    if (status.getSize() == contents.size()) {
++      auto previous = llvm::MemoryBuffer::getFile(output);
++      if (previous && (*previous)->getBuffer() == contents)
++        return 0;
++    }
++    if (!fs::can_write(output))
++      return fail("cannot write fingerprint '" + output + "'");
+   }
+-  if (auto err = out->keep())
+-    return fail("cannot publish fingerprint '" + output + "': " +
+-                llvm::toString(std::move(err)));
++  if (auto ec = replaceFingerprint(output, contents))
++    return fail("cannot publish fingerprint '" + output + "': " + ec.message());
+   return 0;
+ }
+ 
+@@ -273,7 +308,7 @@ int swift_dependency_tool_main(ArrayRef<const char *> argv, void *MainAddr) {
+ 
+   switch (Action) {
+   case ActionType::EmitModuleFingerprint:
+-    return emitModuleFingerprint(InputFilename, OutputFilename, outputBackend);
++    return emitModuleFingerprint(InputFilename, OutputFilename);
+ 
+   case ActionType::None: {
+     llvm::errs() << "action required\n";
+diff --git a/test/InterfaceHash/publish-module-fingerprint-atomic.swift b/test/InterfaceHash/publish-module-fingerprint-atomic.swift
+new file mode 100644
+index 00000000000..c15449e6bda
+--- /dev/null
++++ b/test/InterfaceHash/publish-module-fingerprint-atomic.swift
+@@ -0,0 +1,54 @@
++// UNSUPPORTED: OS=windows-msvc
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Shapes Shapes.swift
++// RUN: %{emit} -o before.swiftmodule
++// RUN: %{emit} -D UPDATED -o after.swiftmodule
++// RUN: %{python} check.py %swift_frontend_plain -swift-dependency-tool -emit-module-fingerprint
++
++//--- Shapes.swift
++#if UPDATED
++public func value() -> String { "new" }
++#else
++public func value() -> Int { 1 }
++#endif
++
++//--- check.py
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++def publish(module, stamp, *, check=True):
++    return subprocess.run([*sys.argv[1:], "-input-filename", module,
++                           "-output-filename", stamp], check=check)
++
++directory = Path("output")
++# A valid destination at NAME_MAX leaves no room to append a temporary suffix.
++stamp = directory / ("s" * os.pathconf(".", "PC_NAME_MAX"))
++publish("before.swiftmodule", stamp)
++before = stamp.read_bytes()
++assert before.startswith(b"swift-module-fingerprint-v1 ordinary ")
++with stamp.open("rb") as reader:
++    publish("after.swiftmodule", stamp)
++    after = stamp.read_bytes()
++    assert after != before
++    assert reader.read() == before, "publication overwrote an existing reader's file"
++
++os.utime(stamp, (1000000000, 1000000000))
++mtime = stamp.stat().st_mtime_ns
++publish("after.swiftmodule", stamp)
++assert stamp.read_bytes() == after and stamp.stat().st_mtime_ns == mtime
++
++# If a sibling cannot be created, a writable old file must not enable an
++# in-place update. A successful retry restores the requested fingerprint.
++directory.chmod(0o555)
++try:
++    if not os.access(directory, os.W_OK):
++        assert publish("before.swiftmodule", stamp, check=False).returncode != 0
++        assert stamp.read_bytes() == after and stamp.stat().st_mtime_ns == mtime
++finally:
++    directory.chmod(0o755)
++publish("before.swiftmodule", stamp)
++assert stamp.read_bytes() == before
+diff --git a/test/InterfaceHash/publish-module-fingerprint-stability.swift b/test/InterfaceHash/publish-module-fingerprint-stability.swift
+new file mode 100644
+index 00000000000..c5978fda88a
+--- /dev/null
++++ b/test/InterfaceHash/publish-module-fingerprint-stability.swift
+@@ -0,0 +1,70 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types
++// DEFINE: %{surface} = %{emit} -module-name Surface -enable-testing -I . Surface.swift -o Surface.swiftmodule
++// DEFINE: %{publish} = %swift_frontend_plain -swift-dependency-tool -emit-module-fingerprint -input-filename Surface.swiftmodule -output-filename stamp
++// RUN: %{emit} -module-name Upstream Upstream.swift -o Upstream.swiftmodule
++// RUN: %{emit} -module-name Extras Extras.swift -o Extras.swiftmodule
++// RUN: %{surface} && %{publish}
++// RUN: %target-swift-frontend -typecheck -I . Client.swift
++// RUN: cp stamp original && cp Surface.swiftmodule original.swiftmodule
++// RUN: %{python} -c "import os; os.utime('stamp', (1000000000, 1000000000))"
++// RUN: echo 'internal func extra() {}' >> Surface.swift
++// RUN: %{surface} && not cmp original.swiftmodule Surface.swiftmodule && %{publish}
++// RUN: cmp original stamp
++// RUN: %{python} -c "import os; assert os.stat('stamp').st_mtime_ns == 1000000000000000000"
++// RUN: sed 's/Int16/Int64/' Upstream.swift > edited && mv edited Upstream.swift
++// RUN: %{emit} -module-name Upstream Upstream.swift -o Upstream.swiftmodule
++// RUN: %{surface} && %{publish} && not cmp original stamp
++// RUN: %target-swift-frontend -typecheck -I . Client.swift
++
++//--- Upstream.swift
++public func seed() -> Int16 { 7 }
++
++//--- Extras.swift
++public func exportedValue() -> Int { 70 }
++
++//--- Surface.swift
++import Upstream
++@_exported import Extras
++
++public let inferred = seed()
++public func bodyValue() -> Int { 10 }
++public func selectValue<T>(_ value: T) -> Int { 30 }
++@inlinable public func serialized() -> Int { 40 }
++
++public struct Payload {
++  private var field: UInt8 = 1
++  public init() {}
++}
++
++open class Parent {
++  public init() {}
++  open func first() -> Int { 50 }
++  open func last() -> Int { 51 }
++}
++
++public protocol Tag {}
++public struct Marker { public init() {} }
++public func firstName() -> Int { 1 }
++public func secondName() -> Int { 2 }
++
++//--- Client.swift
++import Surface
++
++final class Derived: Parent {
++  override func last() -> Int { 60 }
++}
++@inline(never) func dispatch(_ parent: Parent) -> Int { parent.last() }
++func width(_ value: Int16) -> Int { 16 }
++func width(_ value: Int64) -> Int { 64 }
++func tag<T>(_ value: T) -> Int { 0 }
++func tag<T: Tag>(_ value: T) -> Int { 1 }
++#if canImport(Surface, _version: 2)
++let version = 2
++#else
++let version = 1
++#endif
++print(bodyValue(), selectValue(1), serialized(), MemoryLayout<Payload>.size,
++      dispatch(Derived()), tag(Marker()), exportedValue(), version, width(inferred))

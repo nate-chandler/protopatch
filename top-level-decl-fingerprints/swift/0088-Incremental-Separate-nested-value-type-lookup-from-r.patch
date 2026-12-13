@@ -1,0 +1,313 @@
+From e9a9b9ead147251a81af965440a4bd75c3128038 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 02:37:06 -0800
+Subject: [PATCH 088/108] [Incremental] Separate nested value type lookup from
+ representation
+
+Keep an unused overload candidate visible by name without making every
+caller depend on its parameter layout. Preserve the layout dependency
+for code that uses a value of the nested type.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 78 ++++++++++++-------
+ lib/FrontendTool/ModuleFingerprint.cpp        | 20 ++++-
+ .../cross-module-nested-enum-overload.swift   | 73 +++++++++++++++++
+ .../cross-module-nested-value-layout.swift    | 52 +++++++++++++
+ 4 files changed, 190 insertions(+), 33 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-nested-enum-overload.swift
+ create mode 100644 test/InterfaceHash/cross-module-nested-value-layout.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 1aeb8f988c0..e98f039496c 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -688,42 +688,61 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
+ //==============================================================================
+ 
+ namespace {
+-/// A value obtained from another primary can carry a type without looking up
+-/// its name in this file, including through a generic substitution.
+-class SiblingLayoutUses : public ASTWalker {
++/// The types of selected expressions and declarations belong to this primary.
++/// Looking up a candidate in a sibling's signature can resolve other names
++/// without using their representations here.
++class PrimaryTypeUses : public ASTWalker {
+   const SourceFile *file;
+   llvm::SmallPtrSet<TypeBase *, 16> seenTypes;
++  llvm::SmallPtrSet<TypeBase *, 16> seenSiblingTypes;
++
++  void record(Type type, bool fromSibling = false) {
++    if (!type || type->hasError())
++      return;
++    auto canonical = type->getCanonicalType();
++    auto &seen = fromSibling ? seenSiblingTypes : seenTypes;
++    if (!seen.insert(canonical.getPointer()).second)
++      return;
++    canonical.visit([&](CanType part) {
++      auto *nominal = part->getAnyNominal();
++      if (!nominal || !isa<StructDecl, EnumDecl>(nominal))
++        return;
++      if (nominal->getModuleContext() != file->getParentModule()) {
++        if (!nominal->getModuleContext()->hasIncrementalInfo())
++          return;
++        if (isa<NominalTypeDecl>(nominal->getDeclContext()))
++          nestedValueTypes.insert(nominal);
++        if (fromSibling)
++          importedLayouts.insert(nominal);
++      } else if (fromSibling) {
++        if (auto *enumeration = dyn_cast<EnumDecl>(nominal))
++          if (enumeration->getParentSourceFile() != file)
++            localEnums.insert(enumeration);
++      }
++    });
++  }
+ 
+ public:
+   llvm::SmallSetVector<NominalTypeDecl *, 8> importedLayouts;
+   llvm::SmallSetVector<EnumDecl *, 8> localEnums;
++  llvm::SmallSetVector<NominalTypeDecl *, 8> nestedValueTypes;
+ 
+-  explicit SiblingLayoutUses(const SourceFile *file) : file(file) {}
++  explicit PrimaryTypeUses(const SourceFile *file) : file(file) {}
++
++  PreWalkAction walkToDeclPre(Decl *decl) override {
++    if (auto *value = dyn_cast<ValueDecl>(decl))
++      if (value->hasInterfaceType())
++        record(value->getInterfaceType());
++    return Action::Continue();
++  }
+ 
+   PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
+     auto ref = expr->getReferencedDecl(Expr::ReferencedDeclLookThrough::None);
+-    if (!ref || !expr->getType() || expr->getType()->hasError())
+-      return Action::Continue(expr);
+-    auto *scope = ref.getDecl()->getDeclContext()->getModuleScopeContext();
+-    if (scope == file || scope->getParentModule() != file->getParentModule())
+-      return Action::Continue(expr);
+-    auto type = expr->getType()->getCanonicalType();
+-    if (seenTypes.insert(type.getPointer()).second) {
+-      type.visit([&](CanType part) {
+-        auto *nominal = part->getAnyNominal();
+-        if (!nominal || !isa<StructDecl, EnumDecl>(nominal))
+-          return;
+-        if (nominal->getModuleContext() != file->getParentModule()) {
+-          if (nominal->getModuleContext()->hasIncrementalInfo())
+-            importedLayouts.insert(nominal);
+-        } else if (auto *enumeration = dyn_cast<EnumDecl>(nominal)) {
+-          // Optional chaining, for example, emits the enum's spare tag for
+-          // nil. Its cases live on the defining primary's nominal interface.
+-          if (enumeration->getParentSourceFile() != file)
+-            localEnums.insert(enumeration);
+-        }
+-      });
+-    }
++    auto *scope = ref ? ref.getDecl()->getDeclContext()->getModuleScopeContext()
++                      : nullptr;
++    bool fromSibling = scope && scope != file &&
++                       scope->getParentModule() == file->getParentModule();
++    record(expr->getType(), fromSibling);
+     return Action::Continue(expr);
+   }
+ };
+@@ -750,9 +769,8 @@ public:
+     Ctx.evaluator.enumerateReferencesInFile(SF, [&](const auto &ref) {
+       enumerateReference(ref, enumerator);
+     });
+-    if (SF->ASTStage == SourceFile::TypeChecked &&
+-        SF->getParentModule()->getFiles().size() > 1) {
+-      SiblingLayoutUses uses(SF);
++    if (SF->ASTStage == SourceFile::TypeChecked) {
++      PrimaryTypeUses uses(SF);
+       for (auto *decl : SF->getTopLevelDecls())
+         decl->walk(uses);
+       for (auto *nominal : uses.importedLayouts)
+@@ -760,6 +778,8 @@ public:
+                      enumerator);
+       for (auto *enumeration : uses.localEnums)
+         enumerateUse(nominalKey(enumeration), enumerator);
++      for (auto *nested : uses.nestedValueTypes)
++        enumerateUse(resolvedKey(nested), enumerator);
+     }
+     if (SF->hasImports()) {
+       for (const auto &import : SF->getImports()) {
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index de6294e7099..4e65c2a0073 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -294,6 +294,7 @@ class ModuleFingerprint {
+   llvm::DenseSet<Digest> reexportLookups;
+   struct TypeContributions {
+     SmallVector<Digest, 4> declaration;
++    std::optional<Digest> nestedValueName;
+     std::optional<SmallVector<Digest, 4>> resolvedDeclaration;
+     SmallVector<Digest, 4> extensions;
+     SmallVector<Digest, 2> extensionConformances;
+@@ -1022,8 +1023,13 @@ class ModuleFingerprint {
+       for (auto *conf : nominal->getLocalConformances())
+         addConformance(conf, context, &conformances);
+       combineSet(hash, conformances);
+-      if (collectProviders)
+-        addLookupFacts(nominal, hash.finish());
++      if (collectProviders) {
++        auto header = hash.finish();
++        addLookupFacts(nominal, header);
++        if (isa<StructDecl, EnumDecl>(nominal) &&
++            isa<NominalTypeDecl>(nominal->getDeclContext()))
++          typeContributions[nominal].nestedValueName = header;
++      }
+ 
+       FormHasher storage;
+       if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
+@@ -1058,8 +1064,14 @@ class ModuleFingerprint {
+         // lookups that depend on all members.
+         auto facts = ArrayRef(contributions);
+         auto &owner = typeContributions[nominal];
+-        llvm::append_range(owner.members[value->getBaseName().userFacingName()],
+-                           facts.drop_front(before));
++        auto &overloads = owner.members[value->getBaseName().userFacingName()];
++        // Resolving a nested value type in a candidate's signature can happen
++        // in another primary. Its declaration determines lookup. A selected
++        // value separately depends on its storage, members and cases.
++        if (nested && typeContributions[nested].nestedValueName)
++          overloads.push_back(*typeContributions[nested].nestedValueName);
++        else
++          llvm::append_range(overloads, facts.drop_front(before));
+         if (!owner.resolvedDeclaration)
+           owner.resolvedDeclaration.emplace();
+         llvm::append_range(*owner.resolvedDeclaration,
+diff --git a/test/InterfaceHash/cross-module-nested-enum-overload.swift b/test/InterfaceHash/cross-module-nested-enum-overload.swift
+new file mode 100644
+index 00000000000..a76c5b91cb2
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-nested-enum-overload.swift
+@@ -0,0 +1,73 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -driver-batch-count 1 -driver-show-incremental -O -I . -module-name Client -output-file-map map.json Delegate.swift Caller.swift Observer.swift Size.swift
++// DEFINE: %{read} = %target-swift-frontend -emit-ir -parse-as-library -O -I . -module-name Client Delegate.swift -primary-file Caller.swift Observer.swift Size.swift -o -
++// DEFINE: %{observe} = %target-swift-frontend -emit-ir -parse-as-library -O -I . -module-name Client Delegate.swift Caller.swift -primary-file Observer.swift Size.swift -o -
++// RUN: %{emit} && %{client}
++// RUN: %{read} > before.ll
++// RUN: %{observe} | %FileCheck %s --check-prefix=OLD
++// RUN: %{emit} -D ADDED
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefixes=CALLER,OBSERVER
++// RUN: %{read} > after.ll && diff before.ll after.ll
++// RUN: %{observe} | %FileCheck %s --check-prefix=NEW
++// RUN: %{emit} -D PAYLOAD
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefixes=OBSERVER,SIZE
++// RUN: %{observe} | %FileCheck %s --check-prefix=GROWN
++// CALLER-DAG: Skipping input: {{.*}}Caller.swift
++// SIZE-DAG: Queuing {{.*}}Size.swift
++// OBSERVER-DAG: Queuing {{.*}}Observer.swift
++// OLD: ret {{i[0-9]+}} 1
++// NEW: ret {{i[0-9]+}} 2
++// GROWN: ret {{i[0-9]+}} 9
++
++// An overload in a source sibling can introduce a nested enum's name into
++// the caller's lookup graph even when the selected overload takes a String.
++// The observer uses both its representation and the discriminant of a case.
++
++//--- U.swift
++public enum Menu {
++  public enum Action {
++    case first
++    #if ADDED
++    case added
++    #endif
++    case last
++    #if PAYLOAD
++    case payload(Int64)
++    #endif
++  }
++}
++
++//--- Delegate.swift
++import U
++public class Window {
++  public protocol Delegate: AnyObject {
++    func window(_ window: Window, didSelect action: Menu.Action) -> Int
++    func window(_ window: Window, didReceive message: String) -> Int
++  }
++  public weak var delegate: Delegate?
++}
++
++//--- Caller.swift
++public func read(_ window: Window) -> Int? {
++  window.delegate?.window(window, didReceive: "hello")
++}
++
++//--- Observer.swift
++import U
++public func observe() -> Int {
++  if MemoryLayout<Menu.Action>.size == 1 {
++    return Int(unsafeBitCast(Menu.Action.last, to: UInt8.self))
++  }
++  return MemoryLayout<Menu.Action>.size
++}
++
++//--- Size.swift
++import U
++public func size() -> Int { MemoryLayout<Menu.Action>.size }
++
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"Delegate.swift":{"object":"Delegate.o","swift-dependencies":"Delegate.swiftdeps"},"Caller.swift":{"object":"Caller.o","swift-dependencies":"Caller.swiftdeps"},"Observer.swift":{"object":"Observer.o","swift-dependencies":"Observer.swiftdeps"},"Size.swift":{"object":"Size.o","swift-dependencies":"Size.swiftdeps"}}
+diff --git a/test/InterfaceHash/cross-module-nested-value-layout.swift b/test/InterfaceHash/cross-module-nested-value-layout.swift
+new file mode 100644
+index 00000000000..52b3bb0609a
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-nested-value-layout.swift
+@@ -0,0 +1,52 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Library Library.swift -o Library.swiftmodule
++// DEFINE: %{build} = %target-swiftc_driver -c -O -parse-as-library -incremental -driver-show-incremental -enable-batch-mode -driver-batch-count 1 -I . -module-name Client -output-file-map map.json Delegate.swift Caller.swift Observer.swift
++// DEFINE: %{caller} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name Client Delegate.swift -primary-file Caller.swift Observer.swift -o -
++// DEFINE: %{observer} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name Client Delegate.swift Caller.swift -primary-file Observer.swift -o -
++// RUN: %{emit} && %{build}
++// RUN: %{caller} > before.ll && %{observer} | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE && %{build} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{caller} > after.ll && diff before.ll after.ll
++// RUN: %{observer} | %FileCheck %s --check-prefix=WIDE
++// QUEUE-DAG: Skipping input: {{.*}}Caller.swift
++// QUEUE-DAG: Queuing {{.*}}Observer.swift
++// SMALL: ret {{i[0-9]+}} 1
++// WIDE: ret {{i[0-9]+}} 2
++
++// Resolving a sibling's overload mentions Namespace.Record. The selected
++// overload accepts a String, while another primary measures the record.
++
++//--- Library.swift
++public enum Namespace {
++  public struct Record {
++    public let low: UInt64
++    #if WIDE
++    public let high: UInt64
++    #endif
++  }
++}
++
++//--- Delegate.swift
++import Library
++public class Window {
++  public protocol Delegate: AnyObject {
++    func window(_ window: Window, didSelect record: Namespace.Record) -> Int
++    func window(_ window: Window, didReceive message: String) -> Int
++  }
++  public weak var delegate: Delegate?
++}
++
++//--- Caller.swift
++public func read(_ window: Window) -> Int? {
++  window.delegate?.window(window, didReceive: "hello")
++}
++
++//--- Observer.swift
++import Library
++public func words() -> Int { MemoryLayout<Namespace.Record>.size / 8 }
++
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"Delegate.swift":{"object":"Delegate.o","swift-dependencies":"Delegate.swiftdeps"},"Caller.swift":{"object":"Caller.o","swift-dependencies":"Caller.swiftdeps"},"Observer.swift":{"object":"Observer.o","swift-dependencies":"Observer.swiftdeps"}}

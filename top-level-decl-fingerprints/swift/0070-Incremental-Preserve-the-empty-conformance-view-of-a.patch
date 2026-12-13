@@ -1,0 +1,44 @@
+From cc3351a11ff7f0dbf8d0fd46e28ca677ae1458c1 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 9 Dec 2026 23:45:33 -0800
+Subject: [PATCH 070/108] [Incremental] Preserve the empty conformance view of
+ a foreign extension
+
+A driver reading an older module must assume that a missing resolved view inherits the entire nominal lookup. Publish an independent empty fingerprint for member-only extensions so unrelated overloads cannot invalidate an already resolved call.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp          | 8 +++++++-
+ test/InterfaceHash/cross-module-resolved-members.swift | 1 +
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 0a3fdd22b19..0af807e2a17 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -869,8 +869,14 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+             .withContext(nominal)
+             .build(),
+         extensions);
+-    if (resolved)
++    if (resolved) {
+       provideTypeKey(resolvedKey(nominal), *resolved);
++    } else {
++      // A separate, empty conformance view tells existing drivers that the
++      // nominal's source lookup does not also describe resolved SIL uses.
++      g.findExistingNodeOrCreateIfNew(resolvedKey(nominal), Fingerprint::ZERO(),
++                                      /*isProvides=*/true);
++    }
+     // A member lookup also sees declarations in the nominal body.
+     g.addArc(body, members);
+     if (loweredType && nominal->getDeclContext()->isModuleScopeContext()) {
+diff --git a/test/InterfaceHash/cross-module-resolved-members.swift b/test/InterfaceHash/cross-module-resolved-members.swift
+index 0efd3f5a5f1..88617af2177 100644
+--- a/test/InterfaceHash/cross-module-resolved-members.swift
++++ b/test/InterfaceHash/cross-module-resolved-members.swift
+@@ -13,6 +13,7 @@
+ // RUN: grep '^potentialMember implementation 4Core6FlagIDV ' base > base-resolved
+ // RUN: grep '^potentialMember implementation 4Core6FlagIDV ' member > member-resolved
+ // RUN: diff base-resolved member-resolved
++// RUN: grep -F 00000000000000000000000000000000 member-resolved
+ // RUN: grep '^potentialMember implementation 4Core6FlagIDV ' conformance > conformance-resolved
+ // RUN: not diff base-resolved conformance-resolved
+ 

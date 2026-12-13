@@ -1,0 +1,134 @@
+From 52b4752f48cc97008f380fef25739e78e6ca2b7e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Fri, 11 Dec 2026 21:03:54 -0800
+Subject: [PATCH 082/108] [Incremental] Track inferred enum layouts across
+ source files
+
+A reference to a sibling declaration can use an enum representation without looking up its name. Optional chaining on a getter, for example, needs the current enum tag for nil. Record the nominal interface dependency so a change to the cases rebuilds the caller.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 27 ++++++---
+ .../inferred-sibling-enum-layout.swift        | 56 +++++++++++++++++++
+ 2 files changed, 74 insertions(+), 9 deletions(-)
+ create mode 100644 test/InterfaceHash/inferred-sibling-enum-layout.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 88fcdcbe0bd..158cfc26df3 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -661,15 +661,15 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
+ //==============================================================================
+ 
+ namespace {
+-/// A value obtained from another primary can carry an imported type without
+-/// looking up its name in this file. Record the concrete representation used
+-/// by the reference, including types substituted into a generic signature.
++/// A value obtained from another primary can carry a type without looking up
++/// its name in this file, including through a generic substitution.
+ class SiblingLayoutUses : public ASTWalker {
+   const SourceFile *file;
+   llvm::SmallPtrSet<TypeBase *, 16> seenTypes;
+ 
+ public:
+-  llvm::SmallSetVector<NominalTypeDecl *, 8> layouts;
++  llvm::SmallSetVector<NominalTypeDecl *, 8> importedLayouts;
++  llvm::SmallSetVector<EnumDecl *, 8> localEnums;
+ 
+   explicit SiblingLayoutUses(const SourceFile *file) : file(file) {}
+ 
+@@ -684,10 +684,17 @@ public:
+     if (seenTypes.insert(type.getPointer()).second) {
+       type.visit([&](CanType part) {
+         auto *nominal = part->getAnyNominal();
+-        if (nominal && isa<StructDecl, EnumDecl>(nominal) &&
+-            nominal->getModuleContext() != file->getParentModule() &&
+-            nominal->getModuleContext()->hasIncrementalInfo())
+-          layouts.insert(nominal);
++        if (!nominal || !isa<StructDecl, EnumDecl>(nominal))
++          return;
++        if (nominal->getModuleContext() != file->getParentModule()) {
++          if (nominal->getModuleContext()->hasIncrementalInfo())
++            importedLayouts.insert(nominal);
++        } else if (auto *enumeration = dyn_cast<EnumDecl>(nominal)) {
++          // Optional chaining, for example, emits the enum's spare tag for
++          // nil. Its cases live on the defining primary's nominal interface.
++          if (enumeration->getParentSourceFile() != file)
++            localEnums.insert(enumeration);
++        }
+       });
+     }
+     return Action::Continue(expr);
+@@ -721,9 +728,11 @@ public:
+       SiblingLayoutUses uses(SF);
+       for (auto *decl : SF->getTopLevelDecls())
+         decl->walk(uses);
+-      for (auto *nominal : uses.layouts)
++      for (auto *nominal : uses.importedLayouts)
+         enumerateUse(nominalKey(nominal).correspondingImplementation(),
+                      enumerator);
++      for (auto *enumeration : uses.localEnums)
++        enumerateUse(nominalKey(enumeration), enumerator);
+     }
+     if (SF->hasImports()) {
+       for (const auto &import : SF->getImports()) {
+diff --git a/test/InterfaceHash/inferred-sibling-enum-layout.swift b/test/InterfaceHash/inferred-sibling-enum-layout.swift
+new file mode 100644
+index 00000000000..a50b83d719b
+--- /dev/null
++++ b/test/InterfaceHash/inferred-sibling-enum-layout.swift
+@@ -0,0 +1,56 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -driver-show-incremental -module-name Reports -output-file-map map.json Payload.swift Caller.swift Other.swift
++// DEFINE: %{link} = %target-swiftc_driver -I . main.swift Payload.o Other.o
++// RUN: %{build}
++// RUN: %{link} Caller.o -o parent && %target-run %t/parent | %FileCheck %s --check-prefix=PARENT
++// RUN: sed -e 's/case original/case next, original/' -e 's/{ .original }/{ .next }/' Payload.swift > next && mv next Payload.swift
++// RUN: %{build} > changed.log 2>&1
++// RUN: %{link} Caller.o -o incremental && %target-run %t/incremental > incremental.txt
++// RUN: %target-swift-frontend -c -parse-as-library -module-name Reports Payload.swift -primary-file Caller.swift Other.swift -o clean.o
++// RUN: %{link} clean.o -o clean && %target-run %t/clean > clean.txt
++// RUN: %FileCheck %s --check-prefix=CHILD < clean.txt
++// RUN: diff clean.txt incremental.txt
++// RUN: %FileCheck %s --check-prefix=QUEUE < changed.log
++
++// Optional chaining constructs an Optional of the getter's result in the
++// caller. Adding a case changes the tag for nil even when the caller never
++// names the nested enum.
++// PARENT: {{^nil original$}}
++// CHILD: {{^nil next$}}
++// QUEUE-DAG: Queuing {{.*}}Caller.swift
++// QUEUE-DAG: Skipping input: {{.*}}Other.swift
++
++//--- Payload.swift
++public struct Payload {
++  public struct Triage {
++    public init() {}
++    public var channel: Channel { .original }
++  }
++  public enum Channel: String { case original }
++}
++
++func label(_ channel: Payload.Channel?) -> String { channel?.rawValue ?? "nil" }
++
++//--- Caller.swift
++public func report(_ triage: Payload.Triage?) -> String {
++  label(triage?.channel)
++}
++
++//--- Other.swift
++public func unrelated() -> Int { 0 }
++
++//--- main.swift
++import Reports
++print(report(nil), report(Payload.Triage()))
++
++//--- map.json
++{
++  "": {"swift-dependencies": "master.swiftdeps"},
++  "Payload.swift": {"object": "Payload.o", "swift-dependencies": "Payload.swiftdeps"},
++  "Caller.swift": {"object": "Caller.o", "swift-dependencies": "Caller.swiftdeps"},
++  "Other.swift": {"object": "Other.o", "swift-dependencies": "Other.swiftdeps"}
++}

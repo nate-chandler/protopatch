@@ -1,0 +1,430 @@
+From 7f7b3b6fd870e1d59f1420d7aa1dddc713e348dc Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 03:07:44 -0800
+Subject: [PATCH 090/108] [Incremental] Record privately stored class witnesses
+ when exposed
+
+Retain witnesses reached by serialized uses, including a cached SIL type
+spelling. A private reference field alone observes the reference
+representation.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 106 +++++++++++++++---
+ ...cross-module-hidden-delegate-storage.swift |  58 ++++++++++
+ ...oss-module-hidden-witness-body-order.swift |  64 +++++++++++
+ .../cross-module-hidden-witness-layout.swift  |  70 ++++++++++++
+ 4 files changed, 281 insertions(+), 17 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-hidden-delegate-storage.swift
+ create mode 100644 test/InterfaceHash/cross-module-hidden-witness-body-order.swift
+ create mode 100644 test/InterfaceHash/cross-module-hidden-witness-layout.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 4e65c2a0073..9f76b3208f0 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -312,23 +312,73 @@ class ModuleFingerprint {
+       hiddenBodies;
+   llvm::SmallPtrSet<SILFunction *, 8> sharedBodies;
+ 
++  // A non-public stored reference exposes its representation. Reading or
++  // copying it does not select a witness of its hidden class or protocol.
++  NominalTypeDecl *storedReference = nullptr;
++  llvm::SmallDenseSet<CanType, 4> deferredWitnessTypes;
++
++  NominalTypeDecl *privateStoredReference(VarDecl *field, Type fieldType = {}) {
++    if (hiddenBodies.empty() || !field || !field->hasStorage() ||
++        field->isStatic() || field->getFormalAccess() >= AccessLevel::Package ||
++        field->isUsableFromInline())
++      return nullptr;
++    if (!fieldType)
++      fieldType = field->getInterfaceType();
++    if (!fieldType)
++      return nullptr;
++    fieldType = fieldType->getReferenceStorageReferent();
++    if (auto object = fieldType->getOptionalObjectType())
++      fieldType = object;
++    if (auto *proto = dyn_cast_or_null<ProtocolDecl>(fieldType->getAnyNominal()))
++      if (proto->requiresClass() && hiddenBodies.count(proto))
++        return proto;
++    auto *cls = fieldType->getClassDecl();
++    if (cls && cls->isFinal() && !cls->isGenericContext() &&
++        hiddenBodies.count(cls))
++      return cls;
++    return nullptr;
++  }
++
+   Digest type(Type t) {
+     if (!t)
+       return Digest{};
+     CanType canonical = t->getCanonicalType();
+     auto found = types.find(canonical);
+-    if (found != types.end())
++    // A later occurrence in an opaque result or a serialized body can expose
++    // witnesses that the first, storage-only occurrence left in hiddenBodies.
++    if (found != types.end() && !deferredWitnessTypes.contains(canonical))
+       return found->second;
++    bool deferred = false;
+     if (!hiddenBodies.empty()) {
+       canonical.findIf([&](CanType part) {
+-        auto found = hiddenBodies.find(part.getAnyNominal());
+-        if (found != hiddenBodies.end()) {
+-          llvm::append_range(pendingBodies, found->second);
+-          hiddenBodies.erase(found);
++        auto owner = hiddenBodies.find(part.getAnyNominal());
++        if (owner != hiddenBodies.end()) {
++          auto &bodies = owner->second;
++          if (storedReference && owner->first == storedReference) {
++            llvm::erase_if(bodies, [&](SILFunction *body) {
++              if (body->getLoweredFunctionType()
++                      ->getWitnessMethodConformanceOrInvalid().isConcrete())
++                return false;
++              pendingBodies.push_back(body);
++              return true;
++            });
++            deferred |= !bodies.empty();
++          } else {
++            llvm::append_range(pendingBodies, bodies);
++            bodies.clear();
++          }
++          if (bodies.empty())
++            hiddenBodies.erase(owner);
+         }
+         return hiddenBodies.empty();
+       });
+     }
++    if (deferred)
++      deferredWitnessTypes.insert(canonical);
++    else if (found != types.end())
++      deferredWitnessTypes.erase(canonical);
++    if (found != types.end())
++      return found->second;
+     auto fingerprint = hashPrinted([&](raw_ostream &out) {
+       // An imported SIL archetype can refer to an opaque parameter whose
+       // source context was not serialized. Identify it by its generic
+@@ -511,7 +561,8 @@ class ModuleFingerprint {
+       layoutAttributes(hash, nominal, t);
+       if (isa<StructDecl>(nominal)) {
+         for (auto *field : nominal->getStoredProperties())
+-          hash.combine(name(field), layout(t->getTypeOfMember(field)));
++          hash.combine(name(field),
++                       storedPropertyLayout(field, t->getTypeOfMember(field)));
+       } else if (auto *enumeration = dyn_cast<EnumDecl>(nominal)) {
+         llvm::SmallDenseMap<EnumElementDecl *, Digest, 4> tags;
+         // IRGen can lower a case with an empty payload as a no-payload case.
+@@ -556,6 +607,12 @@ class ModuleFingerprint {
+     return result;
+   }
+ 
++  Digest storedPropertyLayout(VarDecl *field, Type fieldType) {
++    llvm::SaveAndRestore<NominalTypeDecl *> reference(
++        storedReference, privateStoredReference(field, fieldType));
++    return layout(fieldType);
++  }
++
+   Digest classLayout(ClassDecl *cls) {
+     auto found = classLayouts.find(cls);
+     if (found != classLayouts.end())
+@@ -568,7 +625,8 @@ class ModuleFingerprint {
+           !base->isResilient(module, ResilienceExpansion::Minimal))
+         hash.combine(classLayout(base));
+     for (auto *field : cls->getStoredProperties())
+-      hash.combine(name(field), layout(field->getInterfaceType()));
++      hash.combine(name(field),
++                   storedPropertyLayout(field, field->getInterfaceType()));
+     VTableFingerprint(hash).addVTableEntries(cls);
+     return classLayouts.try_emplace(cls, hash.finish()).first->second;
+   }
+@@ -735,6 +793,8 @@ class ModuleFingerprint {
+   void visit(Decl *decl, Digest parent) {
+     if (!visibility.isVisible(decl))
+       return;
++    llvm::SaveAndRestore<NominalTypeDecl *> reference(
++        storedReference, privateStoredReference(dyn_cast<VarDecl>(decl)));
+     auto start = contributions.size();
+     visitVisible(decl, parent);
+     if (!collectProviders)
+@@ -1274,23 +1334,23 @@ class ModuleFingerprint {
+ 
+   // A native allocator can pass an owned class reference straight to its
+   // initializing entry point. Only the receiver's allocation uses a layout.
+-  void findForwardedClasses(SILFunction &function,
+-                            const MergedFunctionDecls &decls,
+-                            llvm::SmallPtrSetImpl<NominalTypeDecl *> &classes) {
++  ClassDecl *findForwardedClasses(
++      SILFunction &function, const MergedFunctionDecls &decls,
++      llvm::SmallPtrSetImpl<NominalTypeDecl *> &classes) {
+     auto *ctor = dyn_cast_or_null<ConstructorDecl>(decls.get(&function));
+     if (!ctor || ctor->getGenericSignature() ||
+         !llvm::hasSingleElement(function))
+-      return;
++      return nullptr;
+     auto &block = function.front();
+-    if (block.getNumArguments() < 2 || !llvm::hasNItems(block, 4))
+-      return;
++    if (block.getNumArguments() == 0 || !llvm::hasNItems(block, 4))
++      return nullptr;
+     auto *ret = dyn_cast<ReturnInst>(block.getTerminator());
+     auto *apply = ret ? dyn_cast<ApplyInst>(ret->getOperand()) : nullptr;
+     if (!apply || apply->getNumArguments() != block.getNumArguments())
+-      return;
++      return nullptr;
+     auto arguments = block.getArguments().drop_back();
+     if (!llvm::equal(arguments, apply->getArguments().drop_back()))
+-      return;
++      return nullptr;
+     auto *callee = apply->getReferencedFunctionOrNull();
+     auto *receiver = dyn_cast<AllocRefInst>(apply->getArguments().back());
+     if (!receiver || !callee ||
+@@ -1300,7 +1360,7 @@ class ModuleFingerprint {
+             SILDeclRef(ctor, SILDeclRef::Kind::Initializer).mangle() ||
+         function.getName() !=
+             SILDeclRef(ctor, SILDeclRef::Kind::Allocator).mangle())
+-      return;
++      return nullptr;
+ 
+     SmallVector<CanType, 4> otherTypes;
+     for (auto *argument : arguments) {
+@@ -1320,6 +1380,9 @@ class ModuleFingerprint {
+         classes.erase(part->getAnyNominal());
+         return classes.empty();
+       });
++    return apply->getSubstitutionMap().empty()
++               ? receiver->getType().getClassDecl()
++               : nullptr;
+   }
+ 
+   Digest hashFunctionBody(SILFunction &function, const MergedFunctionDecls &decls,
+@@ -1375,7 +1438,12 @@ class ModuleFingerprint {
+     llvm::SmallPtrSet<NominalTypeDecl *, 4> forwarded;
+     if (auto *result = forwardedWitnessResult(function))
+       forwarded.insert(result);
+-    findForwardedClasses(function, decls, forwarded);
++    auto *receiver = findForwardedClasses(function, decls, forwarded);
++    // This allocator only passes the allocated object to its initializer.
++    // Seeing its own metatype and return type does not select its witnesses.
++    llvm::SaveAndRestore<NominalTypeDecl *> reference(
++        storedReference,
++        !entry && receiver && receiver->isFinal() ? receiver : nullptr);
+     auto recordNominal = [&](NominalTypeDecl *nominal) {
+       if (forwarded.contains(nominal))
+         forwardedClassUses.insert({nominal, entry});
+@@ -1441,6 +1509,10 @@ class ModuleFingerprint {
+             auto found = silTypeNames.try_emplace(t);
+             if (found.second)
+               found.first->second = Fingerprint(type(t)).getRawValue();
++            else if (deferredWitnessTypes.contains(t))
++              // The allocator already printed this type, but this body can
++              // expose its witnesses even though the spelling is unchanged.
++              (void)type(t);
+             out << found.first->second;
+           });
+     }));
+diff --git a/test/InterfaceHash/cross-module-hidden-delegate-storage.swift b/test/InterfaceHash/cross-module-hidden-delegate-storage.swift
+new file mode 100644
+index 00000000000..562ea50042d
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-delegate-storage.swift
+@@ -0,0 +1,58 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{wrapper} = %{emit} -enable-testing -module-name Wrapper Wrapper.swift -o Wrapper.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -O -parse-as-library -incremental -driver-show-incremental -I .
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -o -
++// DEFINE: %{deps} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Wrapper.swiftmodule
++// RUN: %{emit} -module-name Kit Kit.swift -o Kit.swiftmodule && %{wrapper}
++// RUN: %{B} && %{C}
++// RUN: %{ir} -module-name B B.swift > before.ll
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE -module-name Kit Kit.swift -o Kit.swiftmodule && %{wrapper}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=UNUSED
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=USED
++// RUN: %{ir} -module-name B B.swift > after.ll && diff before.ll after.ll
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=LARGE
++// RUN: %{deps} "potentialMember/interface/module Wrapper/" | %FileCheck %s --check-prefix=PAYLOAD
++// UNUSED: Skipping input: {{.*}}B.swift
++// USED: Queuing {{.*}}C.swift
++// SMALL: ret {{i[0-9]+}} 8
++// LARGE: ret {{i[0-9]+}} 16
++// PAYLOAD: nominal/implementation/3Kit7PayloadV/
++
++//--- Kit.swift
++public struct Payload {
++  public let first: Int64
++  #if WIDE
++  public let second: Int64
++  #endif
++}
++
++//--- Wrapper.swift
++import Kit
++public final class ViewModel {
++  protocol Delegate: AnyObject { func send(_ value: Payload) }
++  weak var delegate: Delegate?
++  public init() {}
++}
++public final class Controller {
++  public protocol Output: AnyObject {}
++}
++extension Controller: ViewModel.Delegate {
++  func send(_ value: Payload) {}
++}
++@inlinable public func observed() -> Int { MemoryLayout<Payload>.size }
++
++//--- B.swift
++import Wrapper
++public func pass(_ value: Controller.Output) -> AnyObject { value }
++
++//--- C.swift
++import Wrapper
++public func observe() -> Int { observed() }
+diff --git a/test/InterfaceHash/cross-module-hidden-witness-body-order.swift b/test/InterfaceHash/cross-module-hidden-witness-body-order.swift
+new file mode 100644
+index 00000000000..06387b033a3
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-witness-body-order.swift
+@@ -0,0 +1,64 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{frontend} = %target-swift-frontend -parse-as-library -emit-module -experimental-skip-non-inlinable-function-bodies-without-types
++// DEFINE: %{compile} = %{frontend} -parse-sil -enable-testing -module-name A -I . A.sil -o A.swiftmodule
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule "potentialMember/interface/module scope A/"
++// RUN: %{frontend} -module-name Kit Kit.swift -o Kit.swiftmodule
++// RUN: cat header.sil storage.sil > A.sil && %{compile} && %{graph} | %FileCheck %s --allow-empty --check-prefix=STORAGE
++// RUN: cat header.sil storage.sil factory.sil > A.sil && %{compile} && %{graph} | %FileCheck %s --check-prefix=ESCAPES
++// RUN: cat header.sil factory.sil storage.sil > A.sil && %{compile} && %{graph} | %FileCheck %s --check-prefix=ESCAPES
++// STORAGE-NOT: nominal/implementation/3Kit7PayloadV/
++// ESCAPES: nominal/implementation/3Kit7PayloadV/
++
++// Only the serialized allocator needs the hidden class for storage. Returning
++// its metatype as Any.Type lets an importer recover its public conformance.
++// Spell the two serialized bodies directly to control their order independently
++// of the optimizer's choice of which Swift functions to serialize.
++
++//--- Kit.swift
++public struct Payload { public var bits: UInt8 }
++public protocol Receiver: AnyObject { func receive(_ payload: Payload) }
++
++//--- header.sil
++sil_stage raw
++import Swift
++import Kit
++
++final class Hidden: Receiver {
++  final func receive(_ payload: Payload)
++  init()
++}
++public struct Owner {
++  @_hasStorage let stored: Hidden { get }
++}
++@_silgen_name("publish_metadata") public func publish_metadata() -> Any.Type
++
++//--- storage.sil
++sil [serialized] [exact_self_class] [ossa] @$s1A6HiddenCACycfC : $@convention(method) (@thick Hidden.Type) -> @owned Hidden {
++bb0(%0 : $@thick Hidden.Type):
++  %1 = alloc_ref $Hidden
++  %2 = function_ref @$s1A6HiddenCACycfc : $@convention(method) (@owned Hidden) -> @owned Hidden
++  %3 = apply %2(%1) : $@convention(method) (@owned Hidden) -> @owned Hidden
++  return %3 : $Hidden
++}
++sil @$s1A6HiddenCACycfc : $@convention(method) (@owned Hidden) -> @owned Hidden
++
++sil shared [transparent] [serialized] [thunk] [ossa] @$s1A6HiddenC3Kit8ReceiverAadEP7receiveyyAD7PayloadVFTW : $@convention(witness_method: Receiver) (Payload, @guaranteed Hidden) -> () {
++bb0(%0 : $Payload, %1 : @guaranteed $Hidden):
++  %2 = function_ref @$s1A6HiddenC7receiveyy3Kit7PayloadVF : $@convention(method) (Payload, @guaranteed Hidden) -> ()
++  %3 = apply %2(%0, %1) : $@convention(method) (Payload, @guaranteed Hidden) -> ()
++  return %3 : $()
++}
++sil @$s1A6HiddenC7receiveyy3Kit7PayloadVF : $@convention(method) (Payload, @guaranteed Hidden) -> ()
++sil_witness_table [serialized] Hidden: Receiver module A {
++  method #Receiver.receive: <Self where Self: Receiver> (Self) -> (Payload) -> () : @$s1A6HiddenC3Kit8ReceiverAadEP7receiveyyAD7PayloadVFTW
++}
++
++//--- factory.sil
++sil public [serialized] [ossa] @publish_metadata : $@convention(thin) () -> @thick any Any.Type {
++bb0:
++  %0 = metatype $@thick Hidden.Type
++  %1 = init_existential_metatype %0 : $@thick Hidden.Type, $@thick any Any.Type
++  return %1 : $@thick any Any.Type
++}
+diff --git a/test/InterfaceHash/cross-module-hidden-witness-layout.swift b/test/InterfaceHash/cross-module-hidden-witness-layout.swift
+new file mode 100644
+index 00000000000..74bd174373b
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-witness-layout.swift
+@@ -0,0 +1,70 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{wrapper} = %{emit} -enable-testing -module-name Wrapper Wrapper.swift -o Wrapper.swiftmodule
++// DEFINE: %{deps} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Wrapper.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -parse-as-library -O -I . -driver-show-incremental
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -o -
++// RUN: %{emit} -module-name Kit Kit.swift -o Kit.swiftmodule && %{wrapper}
++// RUN: %{B} && %{C}
++// RUN: %{ir} -module-name B B.swift > before.ll
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE -module-name Kit Kit.swift -o Kit.swiftmodule && %{wrapper}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=UNRELATED
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=OBSERVER
++// RUN: %{ir} -module-name B B.swift > after.ll && diff before.ll after.ll
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=LARGE
++// RUN: %{deps} "potentialMember/interface/module Wrapper/" | %FileCheck %s --check-prefix=PAYLOAD
++// RUN: %{wrapper} -D EXPOSE
++// RUN: %{deps} "potentialMember/implementation/7Wrapper6HiddenC/" | %FileCheck %s --check-prefix=PAYLOAD
++// PAYLOAD: nominal/implementation/3Kit7PayloadV/
++// UNRELATED: Skipping input: {{.*}}B.swift
++// OBSERVER: Queuing {{.*}}C.swift
++// SMALL: ret {{i[0-9]+}} 8
++// LARGE: ret {{i[0-9]+}} 16
++
++// Only a private stored reference and its allocating initializer mention the
++// hidden class. A testable import can use the witness. When the class is
++// public, the dependencies of its witness belong to its own provider.
++
++//--- Kit.swift
++public struct Payload {
++  public let first: Int64
++  #if WIDE
++  public let second: Int64
++  #endif
++}
++public protocol Delegate {
++  func send(_ value: Payload)
++}
++
++//--- Wrapper.swift
++import Kit
++#if EXPOSE
++public final class Hidden: Delegate {
++  public func send(_ value: Payload) {}
++}
++#else
++final class Hidden: Delegate {
++  func send(_ value: Payload) {}
++}
++#endif
++public final class Owner {
++  private let hidden = Hidden()
++  public init() {}
++}
++public func visible() -> Int { 1 }
++@inlinable public func observed() -> Int { MemoryLayout<Payload>.size }
++
++//--- B.swift
++import Wrapper
++public func read() -> Int { visible() }
++
++//--- C.swift
++import Wrapper
++public func size() -> Int { observed() }

@@ -1,0 +1,345 @@
+From 77d02b6ed8174c34d7f5ee7ac7b9d866e1e135cf Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 17:07:12 -0800
+Subject: [PATCH 045/108] [Incremental] Track imported source member lookups by
+ name
+
+Keep dependencies on matching extension overloads and resolved conformance witnesses without depending on unrelated extension names. Preserve wildcard and source-sibling dependencies for ordinary local lookup.
+---
+ include/swift/AST/DependencyCollector.h       |   7 ++
+ lib/AST/Evaluator.cpp                         |   6 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 102 +++++++++---------
+ lib/AST/NameLookupRequests.cpp                |   5 +-
+ lib/Frontend/DependencyVerifier.cpp           |   1 +
+ lib/FrontendTool/FrontendTool.cpp             |   1 +
+ test/InterfaceHash/Inputs/check-type-body.py  |   3 +-
+ .../cross-module-named-extension-lookup.swift |  60 +++++++++++
+ 8 files changed, 132 insertions(+), 53 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-named-extension-lookup.swift
+
+diff --git a/include/swift/AST/DependencyCollector.h b/include/swift/AST/DependencyCollector.h
+index 4149dd312cd..25128841282 100644
+--- a/include/swift/AST/DependencyCollector.h
++++ b/include/swift/AST/DependencyCollector.h
+@@ -46,6 +46,7 @@ struct DependencyCollector {
+       Tombstone,
+       UsedMember,
+       PotentialMember,
++      UsedConformance,
+       TopLevel,
+       Dynamic,
+     } kind;
+@@ -66,6 +67,10 @@ struct DependencyCollector {
+       return {Kind::PotentialMember, subject, DeclBaseName()};
+     }
+ 
++    static Reference usedConformance(DeclContext *subject) {
++      return {Kind::UsedConformance, subject, DeclBaseName()};
++    }
++
+     static Reference topLevel(DeclBaseName name) {
+       return {Kind::TopLevel, nullptr, name};
+     }
+@@ -118,6 +123,8 @@ public:
+   /// These dependencies are most appropriate for protocol conformances,
+   /// superclass constraints, and other requirements involving entire types.
+   void addPotentialMember(DeclContext *subject);
++  /// Records a concrete conformance supplied by an imported module.
++  void addUsedConformance(DeclContext *subject);
+   /// Registers a reference from the current dependency scope to a given
+   /// top-level \p name.
+   ///
+diff --git a/lib/AST/Evaluator.cpp b/lib/AST/Evaluator.cpp
+index cdd5371e750..37a7baae3c5 100644
+--- a/lib/AST/Evaluator.cpp
++++ b/lib/AST/Evaluator.cpp
+@@ -200,6 +200,11 @@ void evaluator::DependencyCollector::addPotentialMember(DeclContext *subject) {
+   return parent.recordDependency(Reference::potentialMember(subject));
+ }
+ 
++void evaluator::DependencyCollector::addUsedConformance(DeclContext *subject) {
++  assert(subject->isTypeContext());
++  return parent.recordDependency(Reference::usedConformance(subject));
++}
++
+ void evaluator::DependencyCollector::addTopLevelName(DeclBaseName name) {
+   return parent.recordDependency(Reference::topLevel(name));
+ }
+@@ -222,6 +227,7 @@ void evaluator::DependencyRecorder::enumerateReferencesInFile(
+       llvm_unreachable("Cannot enumerate dead reference!");
+     case DependencyCollector::Reference::Kind::UsedMember:
+     case DependencyCollector::Reference::Kind::PotentialMember:
++    case DependencyCollector::Reference::Kind::UsedConformance:
+     case DependencyCollector::Reference::Kind::TopLevel:
+     case DependencyCollector::Reference::Kind::Dynamic:
+       f(ref);
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 3c446c28862..72de16de639 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -78,6 +78,26 @@ static DependencyKey autolinkKey(const ModuleDecl *module, bool local = false) {
+           (prefix + module->getRealName().str()).str(), ""};
+ }
+ 
++static DependencyKey nominalKey(const Decl *decl) {
++  return DependencyKey::Builder(NodeKind::nominal, DeclAspect::interface)
++      .withContext(decl)
++      .build();
++}
++
++static DependencyKey resolvedKey(const NominalTypeDecl *nominal) {
++  return DependencyKey::Builder(NodeKind::potentialMember,
++                                DeclAspect::implementation)
++      .withContext(nominal)
++      .build();
++}
++
++static DependencyKey memberKey(const NominalTypeDecl *nominal, StringRef name) {
++  return DependencyKey::Builder(NodeKind::member, DeclAspect::interface)
++      .withContext(nominal)
++      .withName(name)
++      .build();
++}
++
+ //==============================================================================
+ // MARK: DependencyKey::Builder
+ //==============================================================================
+@@ -100,6 +120,7 @@ DependencyKey::Builder DependencyKey::Builder::fromReference(
+   case Kind::Empty:
+   case Kind::Tombstone:
+     llvm_unreachable("Cannot enumerate dead reference!");
++  case Kind::UsedConformance:
+   case Kind::PotentialMember:
+     return Builder{kind, aspect}.withContext(ref.subject->getAsDecl());
+   case Kind::TopLevel:
+@@ -585,14 +606,8 @@ public:
+   void enumerateAllUses(UseEnumerator enumerator) {
+     auto &Ctx = SF->getASTContext();
+     Ctx.evaluator.enumerateReferencesInFile(SF, [&](const auto &ref) {
+-      // Assume that what is depended-upon is the interface
+-      auto key =
+-          DependencyKey::Builder(translateKind(ref.kind), DeclAspect::interface)
+-              .fromReference(ref)
+-              .build();
+-      return enumerateUse(key, enumerator);
++      enumerateReference(ref, enumerator);
+     });
+-    enumerateNominalUses(enumerator);
+     if (SF->hasImports()) {
+       for (const auto &import : SF->getImports()) {
+         if (import.options.contains(ImportFlags::Testable) ||
+@@ -609,39 +624,43 @@ private:
+     createDefUse(key, sourceFileImplementation);
+   }
+ 
+-  void enumerateNominalUses(UseEnumerator enumerator) {
+-    auto &Ctx = SF->getASTContext();
+-    Ctx.evaluator.enumerateReferencesInFile(SF, [&](const auto &ref) {
+-      const DeclContext *subject = ref.subject;
+-      if (!subject) {
+-        return;
+-      }
+-
+-      auto nominalKey =
+-          DependencyKey::Builder(NodeKind::nominal, DeclAspect::interface)
+-              .withContext(subject->getSelfNominalTypeDecl())
+-              .build();
+-      enumerateUse(nominalKey, enumerator);
+-
+-      auto declKey =
+-          DependencyKey::Builder(NodeKind::nominal, DeclAspect::interface)
+-              .withContext(subject->getAsDecl())
++  using ReferenceKind = evaluator::DependencyCollector::Reference::Kind;
++  void enumerateReference(const evaluator::DependencyCollector::Reference &ref,
++                          UseEnumerator enumerator) {
++    auto *subject = ref.subject;
++    auto *nominal = subject ? subject->getSelfNominalTypeDecl() : nullptr;
++    bool resolvedImport =
++        nominal && nominal->getModuleContext() != SF->getParentModule() &&
++        subject->getParentModule() != SF->getParentModule() &&
++        (ref.kind == ReferenceKind::UsedMember ||
++         ref.kind == ReferenceKind::UsedConformance);
++
++    // A named lookup still sees new overloads from any visible extension.
++    // A concrete conformance already has its witnesses in the binary.
++    if (!resolvedImport || ref.kind != ReferenceKind::UsedConformance) {
++      auto key =
++          DependencyKey::Builder(translateKind(ref.kind), DeclAspect::interface)
++              .fromReference(ref)
+               .build();
+-
+-      // If the subject of this dependency is not the nominal type itself,
+-      // record another arc for the extension this member came from.
+-      if (nominalKey != declKey) {
+-        assert(isa<ExtensionDecl>(subject));
+-        enumerateUse(declKey, enumerator);
+-      }
+-    });
++      enumerateUse(key, enumerator);
++    }
++    if (!nominal)
++      return;
++    enumerateUse(resolvedImport ? resolvedKey(nominal) : nominalKey(nominal),
++                 enumerator);
++    if (isa<ExtensionDecl>(subject)) {
++      // Source siblings can also provide the parser's extension-specific key.
++      enumerateUse(nominalKey(subject->getAsDecl()), enumerator);
++      if (resolvedImport && ref.kind == ReferenceKind::UsedMember)
++        enumerateUse(memberKey(nominal, ref.name.userFacingName()), enumerator);
++    }
+   }
+ 
+-  using ReferenceKind = evaluator::DependencyCollector::Reference::Kind;
+   static NodeKind translateKind(ReferenceKind kind) {
+     switch (kind) {
+     case ReferenceKind::UsedMember:
+       return NodeKind::member;
++    case ReferenceKind::UsedConformance:
+     case ReferenceKind::PotentialMember:
+       return NodeKind::potentialMember;
+     case ReferenceKind::TopLevel:
+@@ -758,23 +777,6 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+         .withName(name)
+         .build();
+   };
+-  auto nominalKey = [](NominalTypeDecl *nominal) {
+-    return DependencyKey::Builder(NodeKind::nominal, DeclAspect::interface)
+-        .withContext(nominal)
+-        .build();
+-  };
+-  auto resolvedKey = [](NominalTypeDecl *nominal) {
+-    return DependencyKey::Builder(NodeKind::potentialMember,
+-                                  DeclAspect::implementation)
+-        .withContext(nominal)
+-        .build();
+-  };
+-  auto memberKey = [](NominalTypeDecl *nominal, StringRef name) {
+-    return DependencyKey::Builder(NodeKind::member, DeclAspect::interface)
+-        .withContext(nominal)
+-        .withName(name)
+-        .build();
+-  };
+   for (auto &[name, fp] : info.topLevelFingerprints)
+     provide(namedKey(NodeKind::topLevel, name), fp);
+   for (auto &[name, fp] : info.dynamicLookupFingerprints)
+diff --git a/lib/AST/NameLookupRequests.cpp b/lib/AST/NameLookupRequests.cpp
+index 2e3740d6f75..2d1d861ace0 100644
+--- a/lib/AST/NameLookupRequests.cpp
++++ b/lib/AST/NameLookupRequests.cpp
+@@ -451,9 +451,10 @@ void LookupConformanceRequest::writeDependencySink(
+   // dependency information available.
+   auto *conformance = lookupResult.getConcrete();
+   auto *module = conformance->getDeclContext()->getParentModule();
+-  if (module->isMainModule() || module->hasIncrementalInfo()) {
++  if (module->isMainModule())
+     reqTracker.addPotentialMember(Adoptee);
+-  }
++  else if (module->hasIncrementalInfo())
++    reqTracker.addUsedConformance(Adoptee);
+ }
+ 
+ //----------------------------------------------------------------------------//
+diff --git a/lib/Frontend/DependencyVerifier.cpp b/lib/Frontend/DependencyVerifier.cpp
+index 78a4595b2fa..5219ee05ef2 100644
+--- a/lib/Frontend/DependencyVerifier.cpp
++++ b/lib/Frontend/DependencyVerifier.cpp
+@@ -380,6 +380,7 @@ bool DependencyVerifier::constructObligations(const SourceFile *SF,
+     case NodeKind::Tombstone:
+       llvm_unreachable("Cannot enumerate dead dependency!");
+ 
++    case NodeKind::UsedConformance:
+     case NodeKind::PotentialMember: {
+       auto key = copyQualifiedTypeName(Ctx, reference.subject->getSelfNominalTypeDecl());
+       Obligations.insert({Obligation::Key::forPotentialMember(key),
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index 2dda80f253c..d8e772b1c9c 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -383,6 +383,7 @@ static void countASTStats(UnifiedStatsReporter &Stats,
+         C.NumReferencedDynamicNames += 1;
+         return;
+       case NodeKind::PotentialMember:
++      case NodeKind::UsedConformance:
+       case NodeKind::UsedMember:
+         C.NumReferencedMemberNames += 1;
+         return;
+diff --git a/test/InterfaceHash/Inputs/check-type-body.py b/test/InterfaceHash/Inputs/check-type-body.py
+index ab9323e62ea..07c178a8b56 100644
+--- a/test/InterfaceHash/Inputs/check-type-body.py
++++ b/test/InterfaceHash/Inputs/check-type-body.py
+@@ -41,7 +41,8 @@ for marker, member, expected_b, expected_c in [
+     ("PRIVATE_EXTENSION_METHOD", "private func helper() {}", set(), set()),
+     # Copy only uses the representation of W. It does not look up a member of T.
+     ("PUBLIC_METHOD", "public func added() {}", users, set()),
+-    ("PUBLIC_EXTENSION_METHOD", "public func extra() {}", users, set()),
++    # B looks up init and twice. The extension introduces a different base name.
++    ("PUBLIC_EXTENSION_METHOD", "public func extra() {}", set(), set()),
+     ("FIELD", "private var bits: Int = 0", users, copies),
+ ]:
+     for action, text in [("add", original.replace("// " + marker, member)),
+diff --git a/test/InterfaceHash/cross-module-named-extension-lookup.swift b/test/InterfaceHash/cross-module-named-extension-lookup.swift
+new file mode 100644
+index 00000000000..4871c9143e0
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-named-extension-lookup.swift
+@@ -0,0 +1,60 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{build} = %target-swiftc_driver -parse-as-library -c -incremental -enable-batch-mode -emit-module -I . -driver-show-incremental
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// RUN: %{A} && %{B} && %{C}
++// RUN: sed 's@// new flag@public static var pane: Self { Self() }@' B.swift > tmp && mv tmp B.swift
++// RUN: %{B}
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: cp B.swift baseline
++// RUN: sed 's@// overload@public static func choose(_ flag: FlagID) -> String { "" }@' B.swift > tmp && mv tmp B.swift
++// RUN: %{B}
++// RUN: not %{C} > failed 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILD < failed
++// RUN: mv baseline B.swift && touch B.swift
++// RUN: %{B} && %{C}
++// RUN: sed 's@var value: Int { 1 }@var value: String { "" }@' B.swift > tmp && mv tmp B.swift
++// RUN: %{B}
++// RUN: not %{C} > failed 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILD < failed
++
++// A generated flag and another flag are different source lookups on the
++// same imported Hashable type. Adding a more specific overload for the
++// name the primary uses must still change overload resolution. A change
++// to the associated type of a selected conformance must also reach it.
++// SKIP-NOT: Queuing {{.*}}C.swift
++// SKIP: Skipping input: {{.*}}C.swift
++// REBUILD: Queuing {{.*}}C.swift
++// REBUILD: cannot convert return expression of type {{.*}}String{{.*}} to return type 'Int'
++
++//--- A.swift
++public struct FlagID: Hashable { public init() {} }
++public func lookup(_ flag: some Hashable) {}
++
++//--- B.swift
++import A
++public protocol Projected { associatedtype Value; var value: Value { get } }
++extension FlagID: Projected { public var value: Int { 1 } }
++public func project<T: Projected>(_ input: T) -> T.Value { input.value }
++
++extension FlagID {
++  public static var existing: Self { Self() }
++  public static func choose(_ flag: Any) -> Int { 1 }
++  // new flag
++  // overload
++}
++
++//--- C.swift
++import A
++import B
++public func read() -> Int {
++  lookup(FlagID.existing)
++  let choice = FlagID.choose(FlagID.existing)
++  return choice
++}
++public func readWitness() -> Int { project(FlagID.existing) }

@@ -1,0 +1,123 @@
+From 52be98665821e2a962918276791ff5ef7d82346b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 16:34:24 -0800
+Subject: [PATCH 005/108] [Frontend] Fingerprint protocol requirement
+ signatures for importers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Include the resolved requirements and type aliases in a protocol’s requirement signature. The generic signature of the protocol itself does not describe the bounds its associated types must satisfy.
+
+Check that strengthening an imported bound invalidates client conformances even when the protocol source is unchanged.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 28 ++++++++++-
+ .../cross-module-protocol-requirements.swift  | 46 +++++++++++++++++++
+ 2 files changed, 72 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-protocol-requirements.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 7178cf6e1d4..c28611cd66a 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -249,6 +249,30 @@ class ModuleFingerprint {
+     return classLayouts.try_emplace(cls, hash.finish()).first->second;
+   }
+ 
++  Digest requirement(Requirement req) {
++    return hashPrinted(
++        [&](raw_ostream &out) { req.getCanonical().print(out, options); });
++  }
++
++  void protocolRequirements(FormHasher &hash, ProtocolDecl *proto) {
++    auto sig = proto->getRequirementSignature();
++    // The minimized requirements include bounds on associated types. Their
++    // conformance entries are also ordered slots in the witness table.
++    auto reqs = sig.getRequirements();
++    hash.combine(uint64_t(reqs.size()));
++    for (auto req : reqs)
++      hash.combine(requirement(req));
++
++    SmallVector<Digest, 4> aliases;
++    for (const auto &alias : sig.getTypeAliases()) {
++      FormHasher item;
++      item.combine(hashText(alias.getName().str()),
++                   type(alias.getUnderlyingType()));
++      aliases.push_back(item.finish());
++    }
++    combineSet(hash, aliases);
++  }
++
+   void addConformance(ProtocolConformance *conformance, Digest context) {
+     FormHasher hash;
+     auto *proto = conformance->getProtocol();
+@@ -257,8 +281,7 @@ class ModuleFingerprint {
+     hash.combine(context, type(proto->getDeclaredInterfaceType()));
+     SmallVector<Digest, 4> requirements;
+     for (const auto &req : conformance->getConditionalRequirements())
+-      requirements.push_back(hashPrinted(
+-          [&](raw_ostream &out) { req.getCanonical().print(out, options); }));
++      requirements.push_back(requirement(req));
+     combineSet(hash, requirements);
+     conformance->forEachTypeWitness(
+         [&](AssociatedTypeDecl *req, Type t, TypeDecl *) {
+@@ -427,6 +450,7 @@ class ModuleFingerprint {
+               if (isa<InheritedProtocolConformance>(conf))
+                 addConformance(conf, context);
+         } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
++          protocolRequirements(hash, proto);
+           SmallVector<Digest, 4> inherited;
+           for (auto *p : proto->getInheritedProtocols())
+             inherited.push_back(type(p->getDeclaredInterfaceType()));
+diff --git a/test/InterfaceHash/cross-module-protocol-requirements.swift b/test/InterfaceHash/cross-module-protocol-requirements.swift
+new file mode 100644
+index 00000000000..aa0ae0a4813
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-protocol-requirements.swift
+@@ -0,0 +1,46 @@
++// UNSUPPORTED: legacy_swift_driver
++// A protocol's requirement signature constrains conformances in other modules.
++
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -I .
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{root} = %llvm-bcanalyzer -dump B.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++// RUN: %{A} && %{B} && %{C}
++// RUN: %{root} > initial.root
++// RUN: cp stronger.swift A.swift
++// RUN: %{A} && %{B}
++// RUN: not %target-swiftc_driver -I . -typecheck C.swift > clean.log 2>&1
++// RUN: %FileCheck %s < clean.log
++// RUN: not %{C} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %FileCheck %s < incremental.log
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// CHECK: error: type 'Provider' does not conform to protocol 'P'
++// REBUILT: Starting Compiling C.swift
++
++// The same requirement can be written on P or on its associated type.
++// RUN: %{root} > original.root
++// RUN: not diff initial.root original.root
++// RUN: cp equivalent.swift B.swift
++// RUN: %{B}
++// RUN: %{root} > equivalent.root
++// RUN: diff original.root equivalent.root
++
++//--- A.swift
++public typealias Bound = Equatable
++//--- stronger.swift
++public typealias Bound = Hashable
++//--- B.swift
++import A
++public protocol P { associatedtype Item: Bound }
++//--- equivalent.swift
++import A
++public protocol P where Item: Bound { associatedtype Item }
++//--- C.swift
++import B
++struct NoHash: Equatable {}
++struct Provider: P { typealias Item = NoHash }

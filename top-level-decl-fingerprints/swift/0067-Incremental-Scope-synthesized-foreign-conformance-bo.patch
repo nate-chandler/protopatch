@@ -1,0 +1,93 @@
+From ef00843eec6cd0e214dde8885d16506a7b823ae8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 9 Dec 2026 23:26:54 -0800
+Subject: [PATCH 067/108] [Incremental] Scope synthesized foreign conformance
+ bodies to their uses
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 20 +++++++---
+ .../cross-module-imported-objc-witness.swift  | 38 +++++++++++++++++++
+ 2 files changed, 53 insertions(+), 5 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-imported-objc-witness.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index f1ff5cfcafc..f4bc6ec1d61 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -939,17 +939,27 @@ class ModuleFingerprint {
+   // affect a serialized caller without introducing a local entry point.
+   bool isImportedBody(SILFunction &function) const {
+     auto *parent = function.getParentModule();
+-    if (!parent || parent == module || !function.wasDeserializedCanonical() ||
+-        function.getLinkage() != SILLinkage::Shared)
++    if (!parent || parent == module || function.getLinkage() != SILLinkage::Shared)
+       return false;
+-    if (function.isAlwaysEmitIntoClient())
+-      return true;
++    // A Clang-imported type's witness thunk may be synthesized at the use
++    // instead of deserialized. Its conformance still belongs to the importer
++    // that introduced it.
+     auto conformance = function.getLoweredFunctionType()
+                            ->getWitnessMethodConformanceOrInvalid();
+     if (conformance.isConcrete() &&
+         conformance.getConcrete()->getDeclContext()->getParentModule() != module)
+       return true;
+-
++    // ClangImporter also synthesizes the raw-value accessors and initializers
++    // called by these thunks. They have no local entry in the Swift module.
++    if (auto *decl = function.getDeclRef().getDecl())
++      if (auto *nominal = decl->getDeclContext()->getSelfNominalTypeDecl())
++        if (nominal->hasClangNode())
++          return true;
++
++    if (!function.wasDeserializedCanonical())
++      return false;
++    if (function.isAlwaysEmitIntoClient())
++      return true;
+     auto ref = function.getDeclRef();
+     if (ref.getDecl())
+       return ref.isDefaultArgGenerator();
+diff --git a/test/InterfaceHash/cross-module-imported-objc-witness.swift b/test/InterfaceHash/cross-module-imported-objc-witness.swift
+new file mode 100644
+index 00000000000..01c076339ea
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-imported-objc-witness.swift
+@@ -0,0 +1,38 @@
++// REQUIRES: objc_interop
++// REQUIRES: OS=macosx
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{dump} = %{python} %S/Inputs/named-fingerprints.py dump %swift-dependency-tool A.swiftmodule
++// DEFINE: %{client} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name B B.swift -o -
++// DEFINE: %{run} = %target-swiftc_driver -I . -O Main.swift -o client && %target-run %t/client
++// RUN: %{emit} && %{dump} > before.json && %{client} > before.ll
++// RUN: %{run} | %FileCheck %s --check-prefix=FALSE
++// RUN: sed 's/return false/return lhs == rhs/' A.swift > next && mv next A.swift
++// RUN: %{emit} && %{dump} > after.json && %{client} > after.ll
++// RUN: %{run} | %FileCheck %s --check-prefix=TRUE
++// RUN: diff before.ll after.ll
++// RUN: %{python} %S/Inputs/named-fingerprints.py before.json after.json topLevel//same
++//
++// Conformance thunks for a Clang-imported newtype can be synthesized where
++// used. The client of a separate entry does not consume that conformance.
++// FALSE: {{^false$}}
++// TRUE: {{^true$}}
++
++//--- A.swift
++import Foundation
++@inlinable @inline(__always)
++public func same(_ lhs: RunLoop.Mode?, _ rhs: RunLoop.Mode?) -> Bool { return false }
++@inlinable @inline(__always) public func unrelated() -> Int { 17 }
++
++//--- B.swift
++import A
++public func independent() -> Int { unrelated() }
++
++//--- Main.swift
++import A
++import Foundation
++print(same(.default, .default))

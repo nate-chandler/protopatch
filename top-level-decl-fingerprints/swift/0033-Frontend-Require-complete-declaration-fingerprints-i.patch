@@ -1,0 +1,712 @@
+From 7c60d623404fe729002367b585ac3a85c6bffeaf Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 09:19:41 -0800
+Subject: [PATCH 033/108] [Frontend] Require complete declaration fingerprints
+ in module graphs
+
+---
+ include/swift/AST/DiagnosticsFrontend.def     |   4 +
+ lib/FrontendTool/FrontendTool.cpp             |  32 +-
+ lib/FrontendTool/ModuleFingerprint.cpp        | 420 ++++++++++--------
+ .../Inputs/check-fingerprint-visitor.py       |  71 +++
+ ...ncomplete-module-fingerprints-assert.swift |   7 +
+ .../incomplete-module-fingerprints.swift      |  82 ++++
+ 6 files changed, 435 insertions(+), 181 deletions(-)
+ create mode 100644 test/InterfaceHash/Inputs/check-fingerprint-visitor.py
+ create mode 100644 test/InterfaceHash/incomplete-module-fingerprints-assert.swift
+ create mode 100644 test/InterfaceHash/incomplete-module-fingerprints.swift
+
+diff --git a/include/swift/AST/DiagnosticsFrontend.def b/include/swift/AST/DiagnosticsFrontend.def
+index 22cce1bf600..f368eabee6f 100644
+--- a/include/swift/AST/DiagnosticsFrontend.def
++++ b/include/swift/AST/DiagnosticsFrontend.def
+@@ -324,6 +324,10 @@ ERROR(error_index_failed_status_check,none,
+       "failed file status check: %0", (StringRef))
+ ERROR(error_index_inputs_more_than_outputs,none,
+       "index output filenames do not match input source files", ())
++REMARK(incomplete_module_dependency_fingerprints,none,
++       "module '%0' is missing a fingerprint for '%1'; using whole-module "
++       "invalidation for importers", (StringRef, StringRef))
++
+ REMARK(remark_indexing_system_module,none,
+        "indexing system module at %0"
+        "%select{|; skipping because of a broken swiftinterface}1",
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index 0342c0ac216..dc1fabe6959 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -127,6 +127,12 @@ static llvm::cl::opt<std::string> SaveSIL(
+     "save-sil", llvm::cl::Hidden,
+     llvm::cl::desc("Save SIL to a file after SIL optimizations"));
+ 
++static llvm::cl::opt<std::string> TestDropModuleFingerprint(
++    "test-drop-module-fingerprint", llvm::cl::Hidden,
++    llvm::cl::value_desc("dependency key"),
++    llvm::cl::desc("Remove one module provider's fingerprint before serialization "
++                   "to test incremental import fallback"));
++
+ static llvm::cl::opt<std::string> DumpDeclVisibility(
+     "dump-decl-visibility", llvm::cl::Hidden, llvm::cl::value_desc("source file"),
+     llvm::cl::desc("Dump ordinary, testable and private import visibility "
+@@ -934,6 +940,29 @@ static bool writeAPIDescriptorIfNeeded(CompilerInstance &Instance) {
+                             Instance.getOutputBackend(), TBDOpts);
+ }
+ 
++/// The absence of the incremental-information block tells both the module
++/// loader and the driver to invalidate importers at module granularity.
++static bool hasCompleteModuleFingerprints(
++    ModuleDecl *module, const fine_grained_dependencies::SourceFileDepGraph &graph) {
++  bool complete = true;
++  graph.forEachNode([&](fine_grained_dependencies::SourceFileDepGraphNode *node) {
++    // A use-only key refers to a provider owned by another module.
++    if (!node->getIsProvides())
++      return;
++    if (!TestDropModuleFingerprint.empty() &&
++        node->getKey().asString() == TestDropModuleFingerprint)
++      node->setFingerprint(std::nullopt);
++    if (node->getFingerprint())
++      return;
++    module->getASTContext().Diags.diagnose(
++        SourceLoc(), diag::incomplete_module_dependency_fingerprints,
++        module->getNameStr(), node->getKey().asString());
++    assert(false && "module dependency provider is missing a fingerprint");
++    complete = false;
++  });
++  return complete;
++}
++
+ static bool performCompileStepsPostSILGen(
+     CompilerInstance &Instance, std::unique_ptr<SILModule> SM,
+     ModuleOrSourceFile MSF, const PrimarySpecificPaths &PSPs, int &ReturnValue,
+@@ -2670,7 +2699,8 @@ static bool performCompileStepsPostSILGen(
+           Mod, computeModuleDependencyInfo(Mod, *SM, serializationOpts),
+           Instance.getOutputBackend(), alsoEmitDotFile,
+           [&](SourceFileDepGraph &&g) {
+-            serialize(MSF, serializationOpts, Invocation.getSymbolGraphOptions(), SM.get(), &g);
++            serialize(MSF, serializationOpts, Invocation.getSymbolGraphOptions(),
++                      SM.get(), hasCompleteModuleFingerprints(Mod, g) ? &g : nullptr);
+             return false;
+           });
+     } else {
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 0dff138d6f8..30a2d3f2eee 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -503,199 +503,259 @@ class ModuleFingerprint {
+       }
+   }
+ 
++  // Overload resolution must select an exact handler even for subclasses of
++  // known declarations. A new kind cannot inherit an existing fingerprint.
++  template <typename D> void visitForm(D *, FormHasher &) = delete;
++
+   void visitVisible(Decl *decl, Digest parent) {
+-    // Bindings and enum-case groups contribute through their value decls.
+-    // Accessor interfaces are recorded with the corresponding storage.
+-    if (isa<PatternBindingDecl, EnumCaseDecl, AccessorDecl>(decl))
+-      return;
+     FormHasher hash;
+     hash.combine(parent, decl->getKind());
+-    if (auto *ext = dyn_cast<ExtensionDecl>(decl)) {
+-      hash.combine(type(ext->getExtendedType()),
+-                   signature(ext->getGenericSignature()));
+-      attributes(hash, ext);
+-      auto context = hash.finish();
+-      for (auto *conf : ext->getLocalConformances())
+-        addConformance(conf, context);
+-      for (auto *member : ext->getMembers())
+-        visit(member, context);
+-      return;
++    switch (decl->getKind()) {
++#define DECL(Id, Parent)                                                       \
++    case DeclKind::Id:                                                         \
++      return visitForm(cast<Id##Decl>(decl), hash);
++#include "swift/AST/DeclNodes.def"
+     }
+-    if (auto *imp = dyn_cast<ImportDecl>(decl)) {
+-      if (!imp->getModule())
+-        return;
+-      hash.combine(hashText(imp->getModule()->getNameStr()),
+-                   imp->getImportKind());
+-      for (auto component : imp->getAccessPath())
+-        hash.combine(hashText(component.Item.str()));
+-      attributes(hash, imp);
+-    } else if (auto *op = dyn_cast<OperatorDecl>(decl)) {
+-      hash.combine(hashText(op->getName().str()));
+-      if (auto *infix = dyn_cast<InfixOperatorDecl>(op))
+-        hash.combine(precedenceGroup(infix->getPrecedenceGroup()));
+-    } else if (auto *group = dyn_cast<PrecedenceGroupDecl>(decl)) {
+-      hash.combine(precedenceGroup(group));
+-    } else if (auto *value = dyn_cast<ValueDecl>(decl)) {
+-      // getInterfaceType is a request, including for a property whose type
+-      // has to be inferred from an initializer in an emit-module job.
+-      auto interfaceType = value->getInterfaceType();
+-      // T! and T? have the same canonical type. The declaration tells the
+-      // importer whether it may implicitly unwrap a reference to the value.
+-      hash.combine(name(value), type(interfaceType), value->getFormalAccess(),
+-                   value->isStatic(), value->isFinal(), value->isDynamic(),
+-                   value->isImplicitlyUnwrappedOptional());
+-      attributes(hash, value);
+-      auto isolation = getActorIsolation(value);
+-      hash.combine(isolation.getKind());
+-      if (isolation.isGlobalActor())
+-        hash.combine(type(isolation.getGlobalActor()));
+-      if (module->arePrivateImportsEnabled() &&
+-          value->getFormalAccess() <= AccessLevel::FilePrivate)
+-        if (auto *file = dyn_cast<FileUnit>(
+-                value->getDeclContext()->getModuleScopeContext()))
+-          hash.combine(
+-              hashText(file->getDiscriminatorForPrivateDecl(value).str()));
+-      if (auto *fn = dyn_cast<AbstractFunctionDecl>(value)) {
+-        hash.combine(signature(fn->getGenericSignature()));
+-        if (fn->isObjC()) {
+-          SmallString<64> buffer;
+-          hash.combine(hashText(fn->getObjCSelector().getString(buffer)));
+-        }
+-      }
+-      // Subscripts, enum cases and macros can also supply defaults to callers.
+-      if (auto *params = value->getParameterList()) {
+-        for (auto *param : *params) {
+-          hash.combine(param->getDefaultArgumentKind(),
+-                       param->getValueOwnership(),
+-                       param->isImplicitlyUnwrappedOptional());
+-          attributes(hash, param);
+-        }
++    llvm_unreachable("unknown declaration kind");
++  }
++
++  void visitForm(ExtensionDecl *ext, FormHasher &hash) {
++    hash.combine(type(ext->getExtendedType()),
++                 signature(ext->getGenericSignature()));
++    attributes(hash, ext);
++    auto context = hash.finish();
++    for (auto *conf : ext->getLocalConformances())
++      addConformance(conf, context);
++    for (auto *member : ext->getMembers())
++      visit(member, context);
++  }
++
++  void visitForm(ImportDecl *imp, FormHasher &hash) {
++    if (!imp->getModule())
++      return;
++    hash.combine(hashText(imp->getModule()->getNameStr()),
++                 imp->getImportKind());
++    for (auto component : imp->getAccessPath())
++      hash.combine(hashText(component.Item.str()));
++    attributes(hash, imp);
++    contributions.push_back(hash.finish());
++  }
++
++  void visitOperator(OperatorDecl *op, FormHasher &hash) {
++    hash.combine(hashText(op->getName().str()));
++    if (auto *infix = dyn_cast<InfixOperatorDecl>(op))
++      hash.combine(precedenceGroup(infix->getPrecedenceGroup()));
++    contributions.push_back(hash.finish());
++  }
++
++  void visitForm(InfixOperatorDecl *op, FormHasher &hash) {
++    visitOperator(op, hash);
++  }
++  void visitForm(PrefixOperatorDecl *op, FormHasher &hash) {
++    visitOperator(op, hash);
++  }
++  void visitForm(PostfixOperatorDecl *op, FormHasher &hash) {
++    visitOperator(op, hash);
++  }
++
++  void visitForm(PrecedenceGroupDecl *group, FormHasher &hash) {
++    hash.combine(precedenceGroup(group));
++    contributions.push_back(hash.finish());
++  }
++
++  // Bindings and case groups contribute through their values, accessors through
++  // storage, macro expansions through expanded declarations, and missing
++  // layout/dispatch members through their nominal. Source-only nodes add no form.
++#define NO_SEPARATE_FORM(Kind) void visitForm(Kind##Decl *, FormHasher &) {}
++  NO_SEPARATE_FORM(PatternBinding)
++  NO_SEPARATE_FORM(EnumCase)
++  NO_SEPARATE_FORM(Accessor)
++  NO_SEPARATE_FORM(MacroExpansion)
++  NO_SEPARATE_FORM(MissingMember)
++  NO_SEPARATE_FORM(Missing)
++  NO_SEPARATE_FORM(TopLevelCode)
++  NO_SEPARATE_FORM(FileDefault)
++#undef NO_SEPARATE_FORM
++
++#define VALUE_FORM(Kind)                                                       \
++  void visitForm(Kind##Decl *decl, FormHasher &hash) { visitValue(decl, hash); }
++  VALUE_FORM(Enum)
++  VALUE_FORM(Struct)
++  VALUE_FORM(Class)
++  VALUE_FORM(Protocol)
++  VALUE_FORM(BuiltinTuple)
++  VALUE_FORM(OpaqueType)
++  VALUE_FORM(TypeAlias)
++  VALUE_FORM(GenericTypeParam)
++  VALUE_FORM(AssociatedType)
++  VALUE_FORM(Module)
++  VALUE_FORM(HiddenTypeLayoutInfo)
++  VALUE_FORM(Var)
++  VALUE_FORM(Param)
++  VALUE_FORM(Subscript)
++  VALUE_FORM(Constructor)
++  VALUE_FORM(Destructor)
++  VALUE_FORM(Func)
++  VALUE_FORM(Macro)
++  VALUE_FORM(EnumElement)
++#undef VALUE_FORM
++
++  void visitValue(ValueDecl *value, FormHasher &hash) {
++    // getInterfaceType is a request, including for a property whose type
++    // has to be inferred from an initializer in an emit-module job.
++    auto interfaceType = value->getInterfaceType();
++    // T! and T? have the same canonical type. The declaration tells the
++    // importer whether it may implicitly unwrap a reference to the value.
++    hash.combine(name(value), type(interfaceType), value->getFormalAccess(),
++                 value->isStatic(), value->isFinal(), value->isDynamic(),
++                 value->isImplicitlyUnwrappedOptional());
++    attributes(hash, value);
++    auto isolation = getActorIsolation(value);
++    hash.combine(isolation.getKind());
++    if (isolation.isGlobalActor())
++      hash.combine(type(isolation.getGlobalActor()));
++    if (module->arePrivateImportsEnabled() &&
++        value->getFormalAccess() <= AccessLevel::FilePrivate)
++      if (auto *file = dyn_cast<FileUnit>(
++              value->getDeclContext()->getModuleScopeContext()))
++        hash.combine(
++            hashText(file->getDiscriminatorForPrivateDecl(value).str()));
++    if (auto *fn = dyn_cast<AbstractFunctionDecl>(value)) {
++      hash.combine(signature(fn->getGenericSignature()));
++      if (fn->isObjC()) {
++        SmallString<64> buffer;
++        hash.combine(hashText(fn->getObjCSelector().getString(buffer)));
+       }
+-      if (auto *storage = dyn_cast<AbstractStorageDecl>(value)) {
+-        hash.combine(storage->isSettable(nullptr));
+-        if (storage->isSettable(nullptr))
+-          hash.combine(storage->getSetterFormalAccess());
+-        SmallVector<Digest, 4> accessors;
+-        for (auto *acc : storage->getAllAccessors()) {
+-          if (!visibility.isVisible(acc))
+-            continue;
+-          FormHasher accessor;
+-          accessor.combine(acc->getAccessorKind());
+-          // The storage type omits the getter's effects and receiver convention.
+-          // The parameters of willSet and didSet are private to the producer.
+-          if (!acc->isObservingAccessor())
+-            accessor.combine(type(acc->getInterfaceType()),
+-                             acc->getSelfAccessKind());
+-          attributes(accessor, acc);
+-          accessors.push_back(accessor.finish());
+-        }
+-        combineSet(hash, accessors);
++    }
++    // Subscripts, enum cases and macros can also supply defaults to callers.
++    if (auto *params = value->getParameterList()) {
++      for (auto *param : *params) {
++        hash.combine(param->getDefaultArgumentKind(),
++                     param->getValueOwnership(),
++                     param->isImplicitlyUnwrappedOptional());
++        attributes(hash, param);
+       }
+-      if (auto *var = dyn_cast<VarDecl>(value))
+-        hash.combine(var->isLet(), var->hasStorage());
+-      if (auto *alias = dyn_cast<TypeAliasDecl>(value)) {
+-        hash.combine(type(alias->getUnderlyingType()));
+-        // Canonicalizing the underlying type erases the alias. Its own
+-        // requirements still decide which arguments a client may use.
+-        if (auto sig = alias->getGenericSignature())
+-          hash.combine(signature(sig));
++    }
++    if (auto *storage = dyn_cast<AbstractStorageDecl>(value)) {
++      hash.combine(storage->isSettable(nullptr));
++      if (storage->isSettable(nullptr))
++        hash.combine(storage->getSetterFormalAccess());
++      SmallVector<Digest, 4> accessors;
++      for (auto *acc : storage->getAllAccessors()) {
++        if (!visibility.isVisible(acc))
++          continue;
++        FormHasher accessor;
++        accessor.combine(acc->getAccessorKind());
++        // The storage type omits the getter's effects and receiver convention.
++        // The parameters of willSet and didSet are private to the producer.
++        if (!acc->isObservingAccessor())
++          accessor.combine(type(acc->getInterfaceType()),
++                           acc->getSelfAccessKind());
++        attributes(accessor, acc);
++        accessors.push_back(accessor.finish());
+       }
+-      if (interfaceType && interfaceType->hasOpaqueArchetype()) {
+-        if (auto *opaque = value->getOpaqueResultTypeDecl()) {
+-          if (auto subs = opaque->getUniqueUnderlyingTypeSubstitutions())
+-            for (auto t : subs->getReplacementTypes())
++      combineSet(hash, accessors);
++    }
++    if (auto *var = dyn_cast<VarDecl>(value))
++      hash.combine(var->isLet(), var->hasStorage());
++    if (auto *alias = dyn_cast<TypeAliasDecl>(value)) {
++      hash.combine(type(alias->getUnderlyingType()));
++      // Canonicalizing the underlying type erases the alias. Its own
++      // requirements still decide which arguments a client may use.
++      if (auto sig = alias->getGenericSignature())
++        hash.combine(signature(sig));
++    }
++    if (interfaceType && interfaceType->hasOpaqueArchetype()) {
++      if (auto *opaque = value->getOpaqueResultTypeDecl()) {
++        if (auto subs = opaque->getUniqueUnderlyingTypeSubstitutions())
++          for (auto t : subs->getReplacementTypes())
++            hash.combine(type(t));
++        else if (opaque->hasConditionallyAvailableSubstitutions())
++          for (auto *alt : opaque->getConditionallyAvailableSubstitutions())
++            for (auto t : alt->getSubstitutions().getReplacementTypes())
+               hash.combine(type(t));
+-          else if (opaque->hasConditionallyAvailableSubstitutions())
+-            for (auto *alt : opaque->getConditionallyAvailableSubstitutions())
+-              for (auto t : alt->getSubstitutions().getReplacementTypes())
+-                hash.combine(type(t));
+-        }
+       }
+-      if (auto *macro = dyn_cast<MacroDecl>(value)) {
+-        auto def = macro->getDefinition();
+-        hash.combine(def.kind, signature(macro->getGenericSignature()));
+-        if (def.kind == MacroDefinition::Kind::External) {
+-          auto external = def.getExternalMacro();
+-          hash.combine(hashText(external.moduleName.str()),
+-                       hashText(external.macroTypeName.str()));
+-        } else if (def.kind == MacroDefinition::Kind::Builtin) {
+-          hash.combine(def.getBuiltinKind());
+-        } else if (def.kind == MacroDefinition::Kind::Expanded) {
+-          auto expansion = def.getExpanded();
+-          hash.combine(hashText(expansion.getExpansionText()));
+-          for (auto replacements : {expansion.getReplacements(),
+-                                    expansion.getGenericReplacements()}) {
+-            hash.combine(uint64_t(replacements.size()));
+-            for (auto r : replacements)
+-              hash.combine(r.startOffset, r.endOffset, r.parameterIndex);
+-          }
++    }
++    if (auto *macro = dyn_cast<MacroDecl>(value)) {
++      auto def = macro->getDefinition();
++      hash.combine(def.kind, signature(macro->getGenericSignature()));
++      if (def.kind == MacroDefinition::Kind::External) {
++        auto external = def.getExternalMacro();
++        hash.combine(hashText(external.moduleName.str()),
++                     hashText(external.macroTypeName.str()));
++      } else if (def.kind == MacroDefinition::Kind::Builtin) {
++        hash.combine(def.getBuiltinKind());
++      } else if (def.kind == MacroDefinition::Kind::Expanded) {
++        auto expansion = def.getExpanded();
++        hash.combine(hashText(expansion.getExpansionText()));
++        for (auto replacements : {expansion.getReplacements(),
++                                  expansion.getGenericReplacements()}) {
++          hash.combine(uint64_t(replacements.size()));
++          for (auto r : replacements)
++            hash.combine(r.startOffset, r.endOffset, r.parameterIndex);
+         }
+       }
+-      if (auto *assoc = dyn_cast<AssociatedTypeDecl>(value))
+-        hash.combine(type(assoc->getDefaultDefinitionType()));
+-      if (auto *elt = dyn_cast<EnumElementDecl>(value)) {
+-        if (auto *raw = elt->getRawValueExpr()) {
+-          hash.combine(raw->getKind());
+-          if (auto *integer = dyn_cast<IntegerLiteralExpr>(raw))
+-            hash.combine(
+-                integer->isNegative(),
+-                hashText(llvm::toString(integer->getRawValue(), 10, false)));
+-          else if (auto *number = dyn_cast<NumberLiteralExpr>(raw))
+-            hash.combine(number->isNegative(),
+-                         hashText(number->getDigitsText()));
+-          else if (auto *str = dyn_cast<StringLiteralExpr>(raw))
+-            hash.combine(hashText(str->getValue()));
+-        }
++    }
++    if (auto *assoc = dyn_cast<AssociatedTypeDecl>(value))
++      hash.combine(type(assoc->getDefaultDefinitionType()));
++    if (auto *elt = dyn_cast<EnumElementDecl>(value)) {
++      if (auto *raw = elt->getRawValueExpr()) {
++        hash.combine(raw->getKind());
++        if (auto *integer = dyn_cast<IntegerLiteralExpr>(raw))
++          hash.combine(
++              integer->isNegative(),
++              hashText(llvm::toString(integer->getRawValue(), 10, false)));
++        else if (auto *number = dyn_cast<NumberLiteralExpr>(raw))
++          hash.combine(number->isNegative(),
++                       hashText(number->getDigitsText()));
++        else if (auto *str = dyn_cast<StringLiteralExpr>(raw))
++          hash.combine(hashText(str->getValue()));
+       }
+-      if (auto *nominal = dyn_cast<NominalTypeDecl>(value)) {
+-        auto declared = nominal->getDeclaredInterfaceType();
+-        auto context = type(declared);
+-        hash.combine(signature(nominal->getGenericSignature()));
+-        SmallVector<Digest, 4> conformances;
+-        if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
+-          hash.combine(type(cls->getSuperclass()));
+-          if (cls->getSuperclass())
+-            for (auto *conf : cls->getAllConformances())
+-              if (isa<InheritedProtocolConformance>(conf))
+-                addConformance(conf, context, &conformances);
+-        } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
+-          SmallVector<Digest, 4> inherited;
+-          for (auto *p : proto->getInheritedProtocols())
+-            inherited.push_back(type(p->getDeclaredInterfaceType()));
+-          combineSet(hash, inherited);
+-          // The arguments of a constrained existential bind by position.
+-          auto primaryTypes = proto->getPrimaryAssociatedTypes();
+-          hash.combine(uint64_t(primaryTypes.size()));
+-          for (auto *assoc : primaryTypes)
+-            hash.combine(type(assoc->getProtocol()->getDeclaredInterfaceType()),
+-                         name(assoc));
+-        } else if (auto *enumeration = dyn_cast<EnumDecl>(nominal)) {
+-          hash.combine(type(enumeration->getRawType()),
+-                       enumeration->isIndirect());
+-        }
+-        for (auto *conf : nominal->getLocalConformances())
+-          addConformance(conf, context, &conformances);
+-        combineSet(hash, conformances);
+-        if (collectProviders)
+-          addLookupFacts(nominal, hash.finish());
+-
+-        if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
+-          hash.combine(classLayout(cls));
+-        } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
+-          protocolRequirements(hash, proto);
+-          for (auto *member : proto->getMembers())
+-            if (auto *req = dyn_cast<ValueDecl>(member))
+-              hash.combine(name(req), type(req->getInterfaceType()));
+-        } else {
+-          hash.combine(layout(declared));
+-        }
+-        for (auto *member : nominal->getMembers())
+-          visit(member, context);
++    }
++    if (auto *nominal = dyn_cast<NominalTypeDecl>(value)) {
++      auto declared = nominal->getDeclaredInterfaceType();
++      auto context = type(declared);
++      hash.combine(signature(nominal->getGenericSignature()));
++      SmallVector<Digest, 4> conformances;
++      if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
++        hash.combine(type(cls->getSuperclass()));
++        if (cls->getSuperclass())
++          for (auto *conf : cls->getAllConformances())
++            if (isa<InheritedProtocolConformance>(conf))
++              addConformance(conf, context, &conformances);
++      } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
++        SmallVector<Digest, 4> inherited;
++        for (auto *p : proto->getInheritedProtocols())
++          inherited.push_back(type(p->getDeclaredInterfaceType()));
++        combineSet(hash, inherited);
++        // The arguments of a constrained existential bind by position.
++        auto primaryTypes = proto->getPrimaryAssociatedTypes();
++        hash.combine(uint64_t(primaryTypes.size()));
++        for (auto *assoc : primaryTypes)
++          hash.combine(type(assoc->getProtocol()->getDeclaredInterfaceType()),
++                       name(assoc));
++      } else if (auto *enumeration = dyn_cast<EnumDecl>(nominal)) {
++        hash.combine(type(enumeration->getRawType()),
++                     enumeration->isIndirect());
+       }
+-    } else {
+-      // Pattern bindings and enum-case groupings are represented by their
+-      // VarDecls and EnumElementDecls. Source-only constructs add no entry.
+-      return;
++      for (auto *conf : nominal->getLocalConformances())
++        addConformance(conf, context, &conformances);
++      combineSet(hash, conformances);
++      if (collectProviders)
++        addLookupFacts(nominal, hash.finish());
++
++      if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
++        hash.combine(classLayout(cls));
++      } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
++        protocolRequirements(hash, proto);
++        for (auto *member : proto->getMembers())
++          if (auto *req = dyn_cast<ValueDecl>(member))
++            hash.combine(name(req), type(req->getInterfaceType()));
++      } else {
++        hash.combine(layout(declared));
++      }
++      for (auto *member : nominal->getMembers())
++        visit(member, context);
+     }
+     contributions.push_back(hash.finish());
+   }
+diff --git a/test/InterfaceHash/Inputs/check-fingerprint-visitor.py b/test/InterfaceHash/Inputs/check-fingerprint-visitor.py
+new file mode 100644
+index 00000000000..2da46ad3581
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/check-fingerprint-visitor.py
+@@ -0,0 +1,71 @@
++"""Compile the real module fingerprint visitor with a new kind in a scratch worktree."""
++import argparse
++import json
++from pathlib import Path
++import shlex
++import subprocess
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("compile_commands", type=Path)
++    parser.add_argument("worktree", type=Path)
++    parser.add_argument("--expect-accepted", action="store_true",
++                        help="check the control revision preceding the exhaustive visitor")
++    args = parser.parse_args()
++    scratch = args.worktree.resolve()
++    relative = Path("lib/FrontendTool/ModuleFingerprint.cpp")
++    entry = next(entry for entry in json.loads(args.compile_commands.read_text())
++                 if Path(entry["file"]).as_posix().endswith("/" + relative.as_posix()))
++    source = Path(entry["file"]).resolve().parents[2]
++    if source == scratch or not (scratch / ".git").is_file():
++        parser.error("a separate git worktree is required for the dummy declaration")
++
++    nodes = scratch / "include/swift/AST/DeclNodes.def"
++    header = scratch / "include/swift/AST/Decl.h"
++    original = {path: path.read_bytes() for path in (nodes, header)}
++    anchor = b"  CONTEXT_VALUE_DECL(EnumElement, ValueDecl)"
++    assert original[nodes].count(anchor) == 1
++    dummy = b"""
++namespace swift {
++class FingerprintTestDecl final : public ValueDecl {
++public:
++  static bool classof(const Decl *decl) {
++    return decl->getKind() == DeclKind::FingerprintTest;
++  }
++};
++}
++"""
++    command = entry.get("arguments") or shlex.split(entry["command"])
++    command = [arg.replace(str(source) + "/", str(scratch) + "/") for arg in command]
++    index = command.index("-o")
++    del command[index:index + 2]
++    command[command.index("-c")] = "-fsyntax-only"
++    command.append("-fno-color-diagnostics")
++    try:
++        nodes.write_bytes(original[nodes].replace(
++            anchor, b"  VALUE_DECL(FingerprintTest, ValueDecl)\n" + anchor))
++        end = original[header].rindex(b"#endif")
++        header.write_bytes(original[header][:end] + dummy + original[header][end:])
++        print("Working tree:", scratch, flush=True)
++        subprocess.run(["git", "-C", scratch, "diff", "--", nodes, header], check=True)
++        print("Directory:", entry["directory"], "\nCommand:", shlex.join(command), flush=True)
++        result = subprocess.run(command, cwd=entry["directory"], text=True,
++                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        print(result.stdout)
++        errors = [line for line in result.stdout.splitlines() if "error:" in line]
++        if args.expect_accepted:
++            assert result.returncode == 0, errors
++            print("Control accepted FingerprintTestDecl.")
++        else:
++            assert result.returncode != 0 and len(errors) == 1, errors
++            assert "deleted member function 'visitForm'" in errors[0], errors
++            assert "FingerprintTest" in result.stdout and str(relative) in result.stdout
++            print("FingerprintTestDecl requires its own module fingerprint visitor handler.")
++    finally:
++        for path, contents in original.items():
++            path.write_bytes(contents)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/test/InterfaceHash/incomplete-module-fingerprints-assert.swift b/test/InterfaceHash/incomplete-module-fingerprints-assert.swift
+new file mode 100644
+index 00000000000..7f17dea1b5c
+--- /dev/null
++++ b/test/InterfaceHash/incomplete-module-fingerprints-assert.swift
+@@ -0,0 +1,7 @@
++// REQUIRES: asserts
++// RUN: %empty-directory(%t)
++// RUN: not --crash %target-swift-frontend -emit-module -parse-as-library -module-name A -experimental-skip-non-inlinable-function-bodies-without-types %s -o %t/A.swiftmodule -Xllvm '-test-drop-module-fingerprint=topLevel aspect: interface, focus' 2>&1 | %FileCheck %s
++// CHECK: module 'A' is missing a fingerprint for 'topLevel aspect: interface, focus'
++// CHECK: module dependency provider is missing a fingerprint
++
++public func focus() {}
+diff --git a/test/InterfaceHash/incomplete-module-fingerprints.swift b/test/InterfaceHash/incomplete-module-fingerprints.swift
+new file mode 100644
+index 00000000000..a108d300da1
+--- /dev/null
++++ b/test/InterfaceHash/incomplete-module-fingerprints.swift
+@@ -0,0 +1,82 @@
++// REQUIRES: no_asserts
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -module-name A -experimental-skip-non-inlinable-function-bodies-without-types A.swift -o A.swiftmodule
++// DEFINE: %{missing} = -Xllvm '-test-drop-module-fingerprint=topLevel aspect: interface, focus'
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -disable-batch-mode -parse-as-library -module-name B -I . -output-file-map outputs.json Caller.swift Other.swift -driver-show-incremental -driver-show-job-lifecycle
++// RUN: %{emit}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %FileCheck %s --check-prefix=GRAPH
++// GRAPH: <INCREMENTAL_INFORMATION_BLOCK
++// RUN: %{client}
++// RUN: %{client} > noop.log 2>&1
++// RUN: not grep 'Starting Compiling' noop.log
++
++// Losing one provider discards the entire graph. Both primaries still load A.
++// RUN: %{emit} %{missing} > producer.log 2>&1
++// RUN: %FileCheck %s --check-prefix=MISSING < producer.log
++// MISSING: remark: module 'A' is missing a fingerprint for 'topLevel aspect: interface, focus'; using whole-module invalidation for importers
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule > coarse.dump
++// RUN: not grep '<INCREMENTAL_INFORMATION_BLOCK ' coarse.dump
++// RUN: %{client} > transition.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILD < transition.log
++
++// Even when both revisions lack the block, changing an unrelated declaration
++// recompiles each importer. Compare the subsequent warm build with a producer
++// that deliberately omits incremental information.
++// RUN: %{emit} -D NEXT %{missing} > changed.log 2>&1
++// RUN: %FileCheck %s --check-prefix=MISSING < changed.log
++// RUN: %{client} > coarse.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILD < coarse.log
++// REBUILD: Could not read: Invalidating all nodes
++// REBUILD-DAG: Starting Compiling Caller.swift
++// REBUILD-DAG: Starting Compiling Other.swift
++// The driver records the build start in whole seconds. Make the unchanged
++// module unambiguously older than the recorded client build in both controls.
++// DEFINE: %{older} = %{python} -c "import os; os.utime('A.swiftmodule', (1, 1))"
++// RUN: %{older}
++// RUN: %{client} > warm.log 2>&1
++// RUN: not grep 'Starting Compiling' warm.log
++// DEFINE: %{jobs} = sed -n 's/^remark: Starting Compiling //p'
++// RUN: %{jobs} warm.log | sort > warm.jobs
++
++// The merge writer checks implementation providers as well.
++// RUN: %target-swift-frontend -emit-module -parse-as-library -module-name A -primary-file A.swift -o part.swiftmodule
++// RUN: %target-swift-frontend -emit-module -parse-as-library -merge-modules -module-name A part.swiftmodule -o A.swiftmodule -Xllvm '-test-drop-module-fingerprint=topLevel aspect: implementation, focus' 2>&1 | %FileCheck %s --check-prefix=MERGE
++// MERGE: remark: module 'A' is missing a fingerprint for 'topLevel aspect: implementation, focus'
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule > merge.dump
++// RUN: not grep '<INCREMENTAL_INFORMATION_BLOCK ' merge.dump
++
++// Use a separate client history for the established no-data representation.
++// RUN: mkdir reference
++// RUN: cp A.swift Caller.swift Other.swift outputs.json reference/
++// RUN: cd reference
++// RUN: %{emit} && %{client}
++// RUN: %{emit} -disable-incremental-imports
++// RUN: %{client} > transition.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILD < transition.log
++// RUN: %{emit} -D NEXT -disable-incremental-imports
++// RUN: %{client} > changed.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILD < changed.log
++// RUN: %{older}
++// RUN: %{client} > warm.log 2>&1
++// RUN: %{jobs} warm.log | sort | diff ../warm.jobs -
++
++//--- A.swift
++public func focus() {}
++#if NEXT
++public let unrelated = 1
++#endif
++//--- Caller.swift
++import A
++func caller() { focus() }
++//--- Other.swift
++import A
++func other() {}
++//--- outputs.json
++{
++  "": {"swift-dependencies": "B-master.swiftdeps"},
++  "Caller.swift": {"object": "Caller.o", "swift-dependencies": "Caller.swiftdeps"},
++  "Other.swift": {"object": "Other.o", "swift-dependencies": "Other.swiftdeps"}
++}

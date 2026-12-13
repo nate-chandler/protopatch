@@ -1,0 +1,71 @@
+From 2f0d6f14286e1008c7a229f2d8bf042acc42d8ba Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 10:57:21 -0800
+Subject: [PATCH 035/108] [Frontend] Keep member changes out of name-only type
+ lookups
+
+A typealias or metatype lookup need not look up a member of its type. Propagate changes to the nominal representation and declaration header to these clients. Continue to trace member lookups from the nominal body.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  5 ++-
+ .../cross-module-nominal-name-uses.swift      | 36 +++++++++++++++++++
+ 2 files changed, 40 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-nominal-name-uses.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 45322acaf78..34381f22a6d 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -686,7 +686,10 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+         nominal->getDeclContext()->isModuleScopeContext()) {
+       if (auto name = g.findExistingNode(
+               namedKey(NodeKind::topLevel, nominal->getNameStr())))
+-        g.addArc(body, name.get());
++        // A primary can resolve the name for a typealias or a metatype
++        // without looking up any members. It still needs representation
++        // changes, even when it recorded only the unqualified name.
++        g.addArc(loweredType, name.get());
+     }
+     for (auto &[name, fp] : memberNames)
+       provide(DependencyKey::Builder(NodeKind::member, DeclAspect::interface)
+diff --git a/test/InterfaceHash/cross-module-nominal-name-uses.swift b/test/InterfaceHash/cross-module-nominal-name-uses.swift
+new file mode 100644
+index 00000000000..1be72f71c8d
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-nominal-name-uses.swift
+@@ -0,0 +1,36 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{build} = %target-swiftc_driver -parse-as-library -c -incremental -enable-batch-mode -emit-module -I . -driver-show-incremental
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// RUN: %{A} && %{B} && %{C}
++// RUN: sed 's/func value()/func value(_ flag: Bool = false)/' A.swift > tmp && mv tmp A.swift
++// RUN: %{A}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=CALL
++// RUN: sed 's@// field@private var extra = 0@' A.swift > tmp && mv tmp A.swift
++// RUN: %{A}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SHAPE
++
++// A name lookup can be recorded even if the primary never looked up a
++// member. Representation changes must still reach name-only clients.
++// SKIP: Skipping input: {{.*}}B.swift
++// CALL: Queuing {{.*}}C.swift
++// SHAPE: Queuing {{.*}}B.swift
++
++//--- A.swift
++public final class Payload {
++  // field
++  public func value() -> Int { 1 }
++}
++//--- B.swift
++import A
++public typealias P = Payload
++public func pass(_ type: Payload.Type) {}
++//--- C.swift
++import A
++public func read(_ value: Payload) -> Int { value.value() }

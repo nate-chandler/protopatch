@@ -1,0 +1,127 @@
+From 40334e3de5ad4db6b8264bce7a94f93cf0826a73 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 18:53:37 -0800
+Subject: [PATCH 013/108] [Frontend] Fingerprint the target checked by binary
+ module imports
+
+A non-resilient module can become too new for its importer even when
+its declarations do not change. Include the target architecture, OS and
+environment in the module root, together with the numeric deployment
+floor when the loader enforces it. Recheck incremental clients when an
+import becomes incompatible.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 19 +++++-
+ .../cross-module-deployment-target.swift      | 59 +++++++++++++++++++
+ 2 files changed, 75 insertions(+), 3 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-deployment-target.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index fbe0b6104f0..10f3403f41d 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -24,6 +24,7 @@
+ #include "swift/AST/SubstitutionMap.h"
+ #include "swift/AST/Type.h"
+ #include "swift/Basic/Fingerprint.h"
++#include "swift/Basic/Platform.h"
+ #include "swift/SIL/SILFingerprint.h"
+ #include "swift/SIL/SILModule.h"
+ #include "swift/SIL/SILVTableVisitor.h"
+@@ -62,6 +63,11 @@ class FormHasher {
+     add(value.second);
+   }
+ 
++  void add(llvm::VersionTuple version) {
++    auto [major, minor, subminor, build, subbuild] = version.asTuple();
++    combine(major, minor, subminor, build, subbuild);
++  }
++
+ public:
+   template <typename... T>
+   void combine(T... fields) {
+@@ -514,10 +520,17 @@ public:
+         module->hasCxxInteroperability());
+     if (module->hasCxxInteroperability())
+       hash.combine(module->getCXXStdlibKind());
++    // The binary loader checks the target even when the declarations match.
++    // Darwin and macOS spellings describe the same OS and deployment floor.
++    const auto &target = module->getASTContext().LangOpts.Target;
++    hash.combine(target.getArch(), target.getSubArch(),
++                 target.isMacOSX() ? llvm::Triple::MacOSX : target.getOS(),
++                 target.getEnvironment(), target.hasEnvironment());
++    if (!module->isResilient())
++      hash.combine(target.isMacOSX() ? getVersionForTriple(target).withoutBuild()
++                                    : target.getOSVersion());
+     // canImport compares the numeric version with omitted components set to zero.
+-    auto [major, minor, subminor, build, subbuild] =
+-        opts.UserModuleVersion.asTuple();
+-    hash.combine(major, minor, subminor, build, subbuild);
++    hash.combine(opts.UserModuleVersion);
+     // The module loader enforces this sorted set against the client's name.
+     hash.combine(opts.AllowableClients.size());
+     for (const auto &client : opts.AllowableClients)
+diff --git a/test/InterfaceHash/cross-module-deployment-target.swift b/test/InterfaceHash/cross-module-deployment-target.swift
+new file mode 100644
+index 00000000000..b874416eed9
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-deployment-target.swift
+@@ -0,0 +1,59 @@
++// REQUIRES: OS=macosx
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -o A.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -target %target-cpu-apple-macosx14.0 -parse-as-library -module-name C -I .
++// DEFINE: %{incremental} = %{client} -c -emit-module -incremental -enable-batch-mode -output-file-map C.json C.swift
++// DEFINE: %{root} = %llvm-bcanalyzer -dump A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++
++// Raising only the producer's deployment target makes the existing import invalid.
++// RUN: %{emit} -target %target-cpu-apple-macosx14.0 A.swift
++// RUN: %{root} > initial.root
++// RUN: %{incremental}
++// RUN: %{emit} -target %target-cpu-apple-macosx15.0 A.swift
++// RUN: %{root} > raised.root
++// RUN: not %{client} -typecheck C.swift > clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=TOO-NEW < clean.log
++// RUN: not %{incremental} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: %FileCheck %s --check-prefix=TOO-NEW < incremental.log
++// RUN: not diff initial.root raised.root
++// REBUILT: Starting Compiling C.swift
++// TOO-NEW: error: compiling for macOS 14.0, but module 'A' has a minimum deployment target of macOS 15.0
++
++// The loader compares numeric versions, including the patch component.
++// RUN: %{emit} -target %target-cpu-apple-macosx15.0.0 A.swift
++// RUN: %{root} > equivalent.root
++// RUN: diff raised.root equivalent.root
++// RUN: %{emit} -target %target-cpu-apple-macosx15.0.1 A.swift
++// RUN: %{root} > patch.root
++// RUN: not diff raised.root patch.root
++
++// A resilient binary module can be imported with an older deployment target.
++// RUN: %{emit} -enable-library-evolution -target %target-cpu-apple-macosx14.0 A.swift
++// RUN: %{root} > resilient.root
++// RUN: %{emit} -enable-library-evolution -target %target-cpu-apple-macosx15.0 A.swift
++// RUN: %{root} > newer-resilient.root
++// RUN: diff resilient.root newer-resilient.root
++// RUN: %{client} -typecheck C.swift
++
++// The target platform and architecture also constrain import compatibility.
++// Use an empty module to avoid depending on another target's standard library.
++// RUN: %{emit} -parse-stdlib -target arm64-apple-ios15.0 Empty.swift
++// RUN: %{root} > device.root
++// RUN: %{emit} -parse-stdlib -target arm64-apple-ios15.0-simulator Empty.swift
++// RUN: %{root} > simulator.root
++// RUN: not diff device.root simulator.root
++// RUN: %{emit} -parse-stdlib -target x86_64-apple-ios15.0-simulator Empty.swift
++// RUN: %{root} > intel-simulator.root
++// RUN: not diff simulator.root intel-simulator.root
++
++//--- A.swift
++public func answer() -> Int { 1 }
++//--- C.swift
++import A
++public func client() -> Int { answer() }
++//--- Empty.swift

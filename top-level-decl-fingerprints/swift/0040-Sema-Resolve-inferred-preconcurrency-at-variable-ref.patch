@@ -1,0 +1,96 @@
+From ee902ab74fa61796a4bcb75a4cd04bcc799f4cef Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Fri, 4 Dec 2026 18:35:25 -0800
+Subject: [PATCH 040/108] [Sema] Resolve inferred preconcurrency at variable
+ references
+
+A source property can inherit @preconcurrency when its isolation is computed. Reading the attribute before that request ran made the type of a closure depend on which files were primary. Resolve the inherited attribute when it affects a reference in a non-strict context.
+
+Check the closure convention in a single-primary and a batched compile, including an async caller that preserves @Sendable.
+---
+ lib/Sema/TypeCheckConcurrency.cpp             | 29 ++++++----------
+ ...reconcurrency_property_primary_files.swift | 34 +++++++++++++++++++
+ 2 files changed, 45 insertions(+), 18 deletions(-)
+ create mode 100644 test/Concurrency/preconcurrency_property_primary_files.swift
+
+diff --git a/lib/Sema/TypeCheckConcurrency.cpp b/lib/Sema/TypeCheckConcurrency.cpp
+index 99b2d740384..fc347e65c03 100644
+--- a/lib/Sema/TypeCheckConcurrency.cpp
++++ b/lib/Sema/TypeCheckConcurrency.cpp
+@@ -8401,25 +8401,18 @@ Type swift::adjustVarTypeForConcurrency(
+     Type type, VarDecl *var, DeclContext *dc,
+     llvm::function_ref<Type(const AbstractClosureExpr *)> getType,
+     llvm::function_ref<bool(const ClosureExpr *)> isolatedByPreconcurrency) {
+-  if (!var->preconcurrency())
++  auto *lvalue = type->getAs<LValueType>();
++  Type objectType = lvalue ? lvalue->getObjectType() : type;
++  Type adjusted = objectType->stripConcurrency(/*recurse=*/false,
++                                               /*dropGlobalActor=*/true);
++  // A source property can inherit @preconcurrency when its isolation is
++  // computed. Request it only if it can change the type of this reference.
++  if (adjusted.getPointer() == objectType.getPointer() ||
++      contextRequiresStrictConcurrencyChecking(dc, getType,
++                                               isolatedByPreconcurrency) ||
++      !var->preconcurrencyIncludingInferred())
+     return type;
+-
+-  if (contextRequiresStrictConcurrencyChecking(
+-          dc, getType, isolatedByPreconcurrency))
+-    return type;
+-
+-  bool isLValue = false;
+-  if (auto *lvalueType = type->getAs<LValueType>()) {
+-    type = lvalueType->getObjectType();
+-    isLValue = true;
+-  }
+-
+-  type = type->stripConcurrency(/*recurse=*/false, /*dropGlobalActor=*/true);
+-
+-  if (isLValue)
+-    type = LValueType::get(type);
+-
+-  return type;
++  return lvalue ? LValueType::get(adjusted) : adjusted;
+ }
+ 
+ /// Adjust a function type for @_unsafeSendable, @_unsafeMainActor, and
+diff --git a/test/Concurrency/preconcurrency_property_primary_files.swift b/test/Concurrency/preconcurrency_property_primary_files.swift
+new file mode 100644
+index 00000000000..3fb4b1a1016
+--- /dev/null
++++ b/test/Concurrency/preconcurrency_property_primary_files.swift
+@@ -0,0 +1,34 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: %target-swift-frontend -emit-silgen -swift-version 5 -module-name Views %t/Target.swift -primary-file %t/Caller.swift -o %t/alone.sil
++// RUN: %FileCheck %s < %t/alone.sil
++// RUN: %target-swift-frontend -emit-silgen -swift-version 5 -module-name Views -primary-file %t/Target.swift -primary-file %t/Caller.swift -o %t/target.sil -o %t/batch.sil
++// RUN: %FileCheck %s < %t/batch.sil
++// REQUIRES: concurrency
++
++// The callback property's inferred @preconcurrency must be visible at the
++// reference even when the file declaring the property is not a primary.
++// CHECK-LABEL: // closure #1 in Caller.configure(_:)
++// CHECK: sil private {{.*}} : $@convention(thin) @async
++// CHECK-LABEL: // closure #1 in Caller.configureAsync(_:)
++// CHECK: sil private {{.*}} : $@convention(thin) @Sendable @async
++
++//--- Target.swift
++@preconcurrency @MainActor class LegacyView {}
++
++final class Target: LegacyView {
++  var callback: (@Sendable (Int) async -> Int?)?
++}
++
++//--- Caller.swift
++final class Caller: LegacyView {
++  var callback: (@Sendable (Int) async -> Int?)?
++
++  func configure(_ target: Target) {
++    target.callback = { [weak self] in await self?.callback?($0) }
++  }
++
++  func configureAsync(_ target: Target) async {
++    target.callback = { [weak self] in await self?.callback?($0) }
++  }
++}

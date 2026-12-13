@@ -1,0 +1,149 @@
+From 514840a36b272dd9c66eb47a9a46d96c55538ef2 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 9 Dec 2026 23:01:05 -0800
+Subject: [PATCH 063/108] [Incremental] Follow reabstraction thunks from
+ serialized uses
+
+Attach a shared adapter's body and lowered types to the serialized function that references it. Keep references from serialized static initializers reachable. An unrelated lookup does not depend on the argument convention of an enum constructor.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 27 +++++++--
+ ...cross-module-reabstraction-thunk-use.swift | 57 +++++++++++++++++++
+ 2 files changed, 79 insertions(+), 5 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-reabstraction-thunk-use.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 8778f48a814..ab16edc0855 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -33,6 +33,7 @@
+ #include "swift/SIL/DeclVisibility.h"
+ #include "swift/SIL/DynamicCasts.h"
+ #include "swift/SIL/SILFingerprint.h"
++#include "swift/SIL/SILGlobalVariable.h"
+ #include "swift/SIL/SILModule.h"
+ #include "swift/SIL/SILSymbolVisitor.h"
+ #include "swift/SIL/SILVTableVisitor.h"
+@@ -258,7 +259,7 @@ class ModuleFingerprint {
+   SmallVector<SILFunction *, 32> pendingBodies;
+   llvm::DenseMap<NominalTypeDecl *, SmallVector<SILFunction *, 4>>
+       hiddenBodies;
+-  llvm::SmallPtrSet<SILFunction *, 8> importedBodies;
++  llvm::SmallPtrSet<SILFunction *, 8> sharedBodies;
+ 
+   Digest type(Type t) {
+     if (!t)
+@@ -932,8 +933,12 @@ class ModuleFingerprint {
+       if (!function.isAnySerialized() || function.isExternalDeclaration() ||
+           function.isAvailableExternally() || function.isNeverEmitIntoClient())
+         continue;
+-      if (isImportedBody(function)) {
+-        importedBodies.insert(&function);
++      // A reabstraction thunk adapts a function value at its point of use.
++      // It has no independently callable source or dispatch entry.
++      if ((function.isThunk() == IsReabstractionThunk &&
++           function.getLinkage() == SILLinkage::Shared) ||
++          isImportedBody(function)) {
++        sharedBodies.insert(&function);
+         continue;
+       }
+       if (auto *owner = hiddenBodyOwner(function, decls)) {
+@@ -942,6 +947,18 @@ class ModuleFingerprint {
+       }
+       pendingBodies.push_back(&function);
+     }
++    // A function value can also escape through a serialized global's static
++    // initializer without a reference from another SIL function.
++    for (auto &global : sil.getSILGlobals()) {
++      if (!global.isAnySerialized())
++        continue;
++      for (auto &inst : global)
++        if (auto *ref = dyn_cast<FunctionRefBaseInst>(&inst)) {
++          auto *fn = ref->getInitiallyReferencedFunction();
++          if (sharedBodies.contains(fn))
++            pendingBodies.push_back(fn);
++        }
++    }
+   }
+ 
+   // Keep the introducing context for witness thunks. Their entry point is
+@@ -1077,7 +1094,7 @@ class ModuleFingerprint {
+     };
+     auto recordFunction = [&](SILFunction *callee) {
+       recordSelectedDecl(decls.get(callee));
+-      if (importedBodies.contains(callee))
++      if (sharedBodies.contains(callee))
+         referencedBodies.push_back(callee);
+     };
+     auto recordMethod = [&](SILDeclRef method) {
+@@ -1374,7 +1391,7 @@ public:
+       for (auto &entry : hiddenBodies)
+         llvm::append_range(remaining, entry.second);
+       hiddenBodies.clear();
+-      llvm::append_range(remaining, importedBodies);
++      llvm::append_range(remaining, sharedBodies);
+       llvm::sort(remaining, [](SILFunction *lhs, SILFunction *rhs) {
+         return lhs->getName() < rhs->getName();
+       });
+diff --git a/test/InterfaceHash/cross-module-reabstraction-thunk-use.swift b/test/InterfaceHash/cross-module-reabstraction-thunk-use.swift
+new file mode 100644
+index 00000000000..23957c05b74
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-reabstraction-thunk-use.swift
+@@ -0,0 +1,57 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -emit-module -enable-testing -I . -driver-show-incremental
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -O -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{run} = %target-swiftc_driver -I . main.swift A.o B.o -o client && %target-run %t/client
++// DEFINE: %{nodes} = %{python} %S/Inputs/named-fingerprints.py dump %swift-dependency-tool A.swiftmodule
++// RUN: %{A} && %{B} && %{C} && %{nodes} > before.json
++// RUN: %{run} | %FileCheck %s --check-prefix=EMPTY
++// RUN: sed 's/return .window(.first)/return apply(window, makeAction)/' A.swift > next && mv next A.swift
++// RUN: %{A} && %{B} && %{nodes} > after.json
++// RUN: %{run} | %FileCheck %s --check-prefix=INITIAL
++// RUN: %{python} %S/Inputs/named-fingerprints.py before.json after.json topLevel//wrap
++// RUN: %{C} > untouched.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < untouched.log
++// RUN: sed 's/case first, last/case first, inserted, last/' A.swift > next && mv next A.swift
++// RUN: %{A} && %{B}
++// RUN: %{run} | %FileCheck %s --check-prefix=INSERTED
++//
++// Passing the concrete constructor to a generic function adapts its calling convention.
++// The serialized caller can change, as can the tag of its enum argument.
++// EMPTY: {{^0$}}
++// INITIAL: {{^1$}}
++// INSERTED: {{^2$}}
++// SKIP-NOT: Queuing {{.*}}C.swift
++// SKIP: Skipping input: {{.*}}C.swift
++
++//--- A.swift
++public enum Action {
++  public enum Window: Int { case first, last }
++  case window(Window)
++}
++@inline(never) public func apply<T,R>(_ value: T, _ fn: (T) -> R) -> R { fn(value) }
++public func makeAction(_ window: Action.Window) -> Action { .window(window) }
++@inlinable public func wrap(_ window: Action.Window) -> Action { return .window(.first) }
++public func unrelated() -> Int { 17 }
++
++//--- B.swift
++import A
++public func result() -> Int {
++  switch wrap(.last) {
++  case .window(let window): return window.rawValue
++  }
++}
++
++//--- C.swift
++import A
++public func other() -> Int { unrelated() }
++
++//--- main.swift
++import B
++print(result())

@@ -1,0 +1,211 @@
+From be9a2ffe5c8d34a4ef8c63f4a381abe111074590 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 05:27:44 -0800
+Subject: [PATCH 094/108] [Incremental] Isolate wrapper key-path lookup during
+ field layout
+
+Distinguish the getter selected in a wrapper initializer from the field
+representation used by an adjacent projection. Inspect the value of
+writable key-path components.
+---
+ lib/Sema/TypeCheckStorage.cpp                 | 29 ++++++++
+ .../cross-module-wrapper-keypath-layout.swift | 64 +++++++++++++++++
+ .../source-wrapper-writable-keypath.swift     | 70 +++++++++++++++++++
+ 3 files changed, 163 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-wrapper-keypath-layout.swift
+ create mode 100644 test/InterfaceHash/source-wrapper-writable-keypath.swift
+
+diff --git a/lib/Sema/TypeCheckStorage.cpp b/lib/Sema/TypeCheckStorage.cpp
+index 1f1701e2a18..e2d3b65cdb0 100644
+--- a/lib/Sema/TypeCheckStorage.cpp
++++ b/lib/Sema/TypeCheckStorage.cpp
+@@ -123,6 +123,7 @@ static void recordWrapperForFieldLayout(Evaluator &evaluator, VarDecl *var,
+   using Reference = evaluator::DependencyCollector::Reference;
+   StructDecl *wrapper = nullptr;
+   llvm::SmallPtrSet<NominalTypeDecl *, 2> indirectArguments;
++  SmallVector<ValueDecl *, 2> keyPathProperties;
+   evaluator.withMappedDependencies([&] {
+     initializer();
+     if (!evaluator.isRecordingDependencies())
+@@ -150,7 +151,35 @@ static void recordWrapperForFieldLayout(Evaluator &evaluator, VarDecl *var,
+     for (auto arg : bound->getGenericArgs())
+       if (auto *nominal = arg->getAnyNominal())
+         indirectArguments.insert(nominal);
++
++    // A key path in the initializer can select an extension getter whose
++    // serialized result depends on the argument's layout. The primary that
++    // emits that path uses the getter. Computing a neighboring offset only
++    // needs the representation of the backing field.
++    auto *init = storage->getParentInitializer();
++    if (!init || indirectArguments.empty())
++      return;
++    init->forEachChildExpr([&](Expr *expr) {
++      auto *path = dyn_cast<KeyPathExpr>(expr);
++      if (!path)
++        return expr;
++      for (const auto &component : path->getComponents()) {
++        // A writable component carries an lvalue even in a read-only key path.
++        auto type = component.getComponentType();
++        if (component.getKind() == KeyPathExpr::Component::Kind::Member && type &&
++            indirectArguments.contains(type->getRValueType()->getAnyNominal()))
++          keyPathProperties.push_back(component.getDeclRef().getDecl());
++      }
++      return expr;
++    });
+   }, [&](const Reference &ref) {
++    if (ref.kind == Reference::Kind::UsedMember &&
++        llvm::any_of(keyPathProperties, [&](ValueDecl *property) {
++          return property->getBaseName() == ref.name &&
++                 property->getDeclContext()->getSelfNominalTypeDecl() ==
++                     ref.subject->getSelfNominalTypeDecl();
++        }))
++      return Reference::topLevel(wrapper->getBaseName());
+     if (ref.kind == Reference::Kind::UsedConformance &&
+         indirectArguments.contains(ref.subject->getSelfNominalTypeDecl()))
+       return Reference::topLevel(wrapper->getBaseName());
+diff --git a/test/InterfaceHash/cross-module-wrapper-keypath-layout.swift b/test/InterfaceHash/cross-module-wrapper-keypath-layout.swift
+new file mode 100644
+index 00000000000..de948d693bd
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-wrapper-keypath-layout.swift
+@@ -0,0 +1,64 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -parse-as-library -enable-batch-mode -driver-batch-count 1 -I . -module-name Client -output-file-map map.json -driver-show-incremental Controller.swift Edit.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I . -module-name Client -o -
++// RUN: %{emit} -module-name Core Core.swift -o Core.swiftmodule
++// RUN: %{emit} -module-name Services Services.swift -o Services.swiftmodule
++// RUN: %{client}
++// RUN: %{ir} Controller.swift -primary-file Edit.swift > before.ll
++// RUN: %{ir} -primary-file Controller.swift Edit.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE -module-name Services Services.swift -o Services.swiftmodule
++// RUN: %{client} 2>&1 | %FileCheck %s
++// RUN: %{ir} Controller.swift -primary-file Edit.swift > after.ll && diff before.ll after.ll
++// RUN: %{ir} -primary-file Controller.swift Edit.swift | %FileCheck %s --check-prefix=LARGE
++// CHECK-DAG: Queuing {{.*}}Controller.swift
++// CHECK-DAG: Skipping input: {{.*}}Edit.swift
++// SMALL: ret {{i[0-9]+}} 1
++// LARGE: ret {{i[0-9]+}} 2
++
++// The key path names a getter supplied by an extension in another module.
++// Its result is used by the wrapped getter. The offset of a neighboring
++// stored field only depends on the representation of the wrapper.
++
++//--- Core.swift
++public struct Values { public init() {} }
++public protocol ServiceProtocol {}
++@propertyWrapper public struct Lookup<Value: ServiceProtocol> {
++  private let read: () -> Value
++  public init(_ path: KeyPath<Values, Value>) {
++    read = { Values()[keyPath: path] }
++  }
++  public var wrappedValue: Value { read() }
++}
++
++//--- Services.swift
++import Core
++public struct Service: ServiceProtocol {
++  public var first: UInt8 = 0
++  #if WIDE
++  public var second: UInt8 = 0
++  #endif
++  @inlinable public init() {}
++}
++extension Values {
++  @inlinable public var service: Service { Service() }
++}
++
++//--- Controller.swift
++import Core
++import Services
++public final class Controller {
++  @Lookup(\.service) var service
++  var count = 0
++  public init() {}
++  public func size() -> Int { MemoryLayout.size(ofValue: service) }
++}
++
++//--- Edit.swift
++public func increment(_ controller: Controller) { controller.count += 1 }
++
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"Controller.swift":{"object":"Controller.o","swift-dependencies":"Controller.swiftdeps"},"Edit.swift":{"object":"Edit.o","swift-dependencies":"Edit.swiftdeps"}}
+diff --git a/test/InterfaceHash/source-wrapper-writable-keypath.swift b/test/InterfaceHash/source-wrapper-writable-keypath.swift
+new file mode 100644
+index 00000000000..aca2b6ae15a
+--- /dev/null
++++ b/test/InterfaceHash/source-wrapper-writable-keypath.swift
+@@ -0,0 +1,70 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -parse-as-library -enable-batch-mode -driver-batch-count 1 -I . -module-name Client -output-file-map map.json -driver-show-incremental Controller.swift Neighbor.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name Client -o -
++// RUN: %{emit} -module-name Core Core.swift -o Core.swiftmodule
++// RUN: %{emit} -module-name Services Services.swift -o Services.swiftmodule
++// RUN: %{client}
++// RUN: %{ir} Controller.swift -primary-file Neighbor.swift > neighbor-before.ll
++// RUN: %{ir} -primary-file Controller.swift Neighbor.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE -module-name Services Services.swift -o Services.swiftmodule
++// RUN: %{client} 2>&1 | %FileCheck %s --implicit-check-not='Queuing {{.*}}Neighbor.swift'
++// RUN: %{ir} Controller.swift -primary-file Neighbor.swift > neighbor-after.ll
++// RUN: diff neighbor-before.ll neighbor-after.ll
++// RUN: %{ir} -primary-file Controller.swift Neighbor.swift | %FileCheck %s --check-prefix=WIDE
++// CHECK-DAG: Queuing {{.*}}Controller.swift
++// CHECK-DAG: Skipping input: {{.*}}Neighbor.swift
++// SMALL: ret {{i[0-9]+}} 1
++// WIDE: ret {{i[0-9]+}} 2
++
++// A writable member has an lvalue component even when the initializer
++// takes a read-only KeyPath. Its value type determines the wrapper argument.
++//--- Core.swift
++public struct Values { public init() {} }
++public protocol ServiceProtocol {}
++@propertyWrapper public struct Lookup<Value: ServiceProtocol> {
++  private let read: () -> Value
++  public init(_ path: KeyPath<Values, Value>) {
++    read = { Values()[keyPath: path] }
++  }
++  public var wrappedValue: Value { read() }
++}
++
++//--- Services.swift
++import Core
++public struct Service: ServiceProtocol {
++  public var first: UInt8 = 0
++  #if WIDE
++  public var second: UInt8 = 0
++  #endif
++  @inlinable public init() {}
++}
++extension Values {
++  @inlinable public var service: Service {
++    get { Service() }
++    set {}
++  }
++}
++
++//--- Controller.swift
++import Core
++import Services
++public final class Controller {
++  @Lookup(\.service) var service
++  var count = 0
++  public init() {}
++  public func size() -> Int { MemoryLayout.size(ofValue: service) }
++}
++
++//--- Neighbor.swift
++public func increment(_ controller: Controller) { controller.count += 1 }
++
++//--- map.json
++{
++  "": {"swift-dependencies": "Client.priors"},
++  "Controller.swift": {"object": "Controller.o", "swift-dependencies": "Controller.swiftdeps"},
++  "Neighbor.swift": {"object": "Neighbor.o", "swift-dependencies": "Neighbor.swiftdeps"}
++}

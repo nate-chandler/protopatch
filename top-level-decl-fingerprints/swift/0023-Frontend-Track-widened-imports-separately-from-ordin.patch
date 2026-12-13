@@ -1,0 +1,192 @@
+From 837ef8fa0a06488b68f65f584a1ade6de8b4a898 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 00:00:13 -0800
+Subject: [PATCH 023/108] [Frontend] Track widened imports separately from
+ ordinary module lookup
+
+---
+ include/swift/AST/FineGrainedDependencies.h   |  2 ++
+ include/swift/SIL/DeclVisibility.h            |  2 +-
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 20 +++++++++++
+ lib/FrontendTool/ModuleFingerprint.cpp        | 28 ++++++++++++---
+ .../cross-module-ordinary-import.swift        | 35 +++++++++++++++++++
+ 5 files changed, 82 insertions(+), 5 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-ordinary-import.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index b55a616ab78..b887a1a9876 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -310,6 +310,8 @@ bool withReferenceDependencies(const SourceFile *SF,
+ struct ModuleDependencyInfo {
+   Fingerprint fingerprint;
+   SmallVector<Decl *, 32> visibleTopLevelDecls;
++  /// Present when the producer permits testable or private imports.
++  std::optional<Fingerprint> privilegedFingerprint;
+ };
+ 
+ bool withReferenceDependencies(const ModuleDecl *module,
+diff --git a/include/swift/SIL/DeclVisibility.h b/include/swift/SIL/DeclVisibility.h
+index d3e5bc2147b..5b9fbde98cf 100644
+--- a/include/swift/SIL/DeclVisibility.h
++++ b/include/swift/SIL/DeclVisibility.h
+@@ -36,7 +36,7 @@ public:
+     Testable,
+     /// Adds internal and file-specific access when the producer permits it.
+     Private,
+-    /// A single module-wide fingerprint must cover every enabled import.
++    /// The union of the views enabled by the producer.
+     AllEnabled
+   };
+ 
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index fc51772f797..6b13ee9778a 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -25,6 +25,7 @@
+ #include "swift/AST/DiagnosticEngine.h"
+ #include "swift/AST/FineGrainedDependencies.h"
+ #include "swift/AST/FineGrainedDependencyFormat.h"
++#include "swift/AST/Import.h"
+ #include "swift/AST/Module.h"
+ #include "swift/AST/ModuleLoader.h"
+ #include "swift/AST/NameLookup.h"
+@@ -62,6 +63,14 @@ static std::string identifierForContext(const DeclContext *DC) {
+   return (typeStr + "@" + fp.getRawValue()).str();
+ }
+ 
++/// A widened import depends on the set of members accessible through that
++/// module. Qualify the context so it cannot collide with a nominal type USR.
++/// Use the producer's real name on both sides of a module alias.
++static DependencyKey privilegedImportKey(const ModuleDecl *module) {
++  return {NodeKind::potentialMember, DeclAspect::interface,
++          ("module " + module->getRealName().str()).str(), ""};
++}
++
+ //==============================================================================
+ // MARK: DependencyKey::Builder
+ //==============================================================================
+@@ -466,6 +475,14 @@ public:
+       return enumerateUse(key, enumerator);
+     });
+     enumerateNominalUses(enumerator);
++    if (SF->hasImports()) {
++      for (const auto &import : SF->getImports()) {
++        if (import.options.contains(ImportFlags::Testable) ||
++            import.options.contains(ImportFlags::PrivateImport))
++          enumerateUse(privilegedImportKey(import.module.importedModule),
++                       enumerator);
++      }
++    }
+   }
+ 
+ private:
+@@ -597,6 +614,9 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+ 
+   // Many kinds of Decls become top-level depends.
+ 
++  if (info.privilegedFingerprint)
++    addADefinedDecl(privilegedImportKey(Mod), info.privilegedFingerprint);
++
+   DeclFinder declFinder(info.visibleTopLevelDecls,
+                         [this](VisibleDeclConsumer &consumer) {
+                           return Mod->lookupClassMembers({}, consumer);
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 51a81f23468..8a1357d46fe 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -579,8 +579,8 @@ class ModuleFingerprint {
+   }
+ 
+ public:
+-  explicit ModuleFingerprint(ModuleDecl *module)
+-      : module(module), visibility(module, DeclVisibility::Importer::AllEnabled) {
++  ModuleFingerprint(ModuleDecl *module, DeclVisibility::Importer importer)
++      : module(module), visibility(module, importer) {
+     options.FullyQualifiedTypes = true;
+     options.UseModuleSelectors = true;
+     options.PreferTypeRepr = false;
+@@ -619,6 +619,18 @@ public:
+       hash.combine(hashText(client));
+     SmallVector<Decl *, 32> decls;
+     module->getTopLevelDeclsWithAuxiliaryDecls(decls);
++    // Both kinds of import see the same module options and serialized SIL.
++    // Only declarations need a second traversal for a widened import.
++    std::optional<Digest> privilegedDecls;
++    if (module->isTestingEnabled() || module->arePrivateImportsEnabled()) {
++      ModuleFingerprint widened(module, DeclVisibility::Importer::AllEnabled);
++      for (auto *decl : decls)
++        widened.visit(decl, {});
++      FormHasher declarations;
++      combineSet(declarations, widened.contributions);
++      privilegedDecls = declarations.finish();
++    }
++
+     llvm::erase_if(decls,
+                    [&](Decl *decl) { return !visibility.isVisible(decl); });
+     for (auto *decl : decls)
+@@ -653,7 +665,14 @@ public:
+                                     bool forceLoad) {
+       hash.combine(hashText(name), isStatic, forceLoad);
+     });
+-    return {Fingerprint(hash.finish()), std::move(decls)};
++    auto ordinary = hash.finish();
++    std::optional<Fingerprint> privileged;
++    if (privilegedDecls) {
++      FormHasher combined;
++      combined.combine(ordinary, *privilegedDecls);
++      privileged.emplace(combined.finish());
++    }
++    return {Fingerprint(ordinary), std::move(decls), privileged};
+   }
+ };
+ } // end anonymous namespace
+@@ -661,5 +680,6 @@ public:
+ fine_grained_dependencies::ModuleDependencyInfo
+ swift::computeModuleDependencyInfo(ModuleDecl *module, SILModule &sil,
+                                    const SerializationOptions &opts) {
+-  return ModuleFingerprint(module).compute(sil, opts);
++  return ModuleFingerprint(module, DeclVisibility::Importer::Ordinary)
++      .compute(sil, opts);
+ }
+diff --git a/test/InterfaceHash/cross-module-ordinary-import.swift b/test/InterfaceHash/cross-module-ordinary-import.swift
+new file mode 100644
+index 00000000000..c8def3f6af8
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-ordinary-import.swift
+@@ -0,0 +1,35 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{A} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -enable-testing -enable-private-imports -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{B} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -module-name B -I . -output-file-map B.json B.swift -driver-show-job-lifecycle
++// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -module-name C -I . -output-file-map C.json C.swift -driver-show-job-lifecycle
++// DEFINE: %{root} = %llvm-bcanalyzer -dump A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++// RUN: %{A}
++// RUN: %{root} > initial.root
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=ORDINARY-BUILT
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=TESTABLE-BUILT
++// RUN: sed 's/hidden() -> Int { 1 }/hidden() -> String { "" }/' A.swift > edit
++// RUN: mv edit A.swift
++// RUN: %{A}
++// RUN: %{root} > edited.root
++// RUN: diff initial.root edited.root
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=ORDINARY-SKIPPED
++// RUN: not %{C} > client.log 2>&1
++// RUN: %FileCheck %s --check-prefix=TESTABLE-ERROR < client.log
++// ORDINARY-BUILT: Starting Compiling B.swift
++// TESTABLE-BUILT: Starting Compiling C.swift
++// ORDINARY-SKIPPED: Skipped Compiling B.swift
++// TESTABLE-ERROR: cannot convert return expression of type 'String' to return type 'Int'
++
++//--- A.swift
++public func visible() -> Int { 0 }
++internal func hidden() -> Int { 1 }
++//--- B.swift
++import A
++public func ordinary() -> Int { visible() }
++//--- C.swift
++@testable import A
++public func privileged() -> Int { hidden() }

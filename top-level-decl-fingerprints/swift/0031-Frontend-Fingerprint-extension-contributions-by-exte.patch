@@ -1,0 +1,313 @@
+From a159e5947b9c5e212aad6adac753f87f12d57460 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 06:21:02 -0800
+Subject: [PATCH 031/108] [Frontend] Fingerprint extension contributions by
+ extended type
+
+Collect visible extension members, conformances and serialized bodies under the extended nominal. Publish their aggregate on the potential-member node while retaining the full nominal fingerprint and its lookup dependencies.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  8 +-
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 10 ++-
+ lib/FrontendTool/ModuleFingerprint.cpp        | 66 +++++++++-----
+ .../Inputs/named-fingerprints.py              |  7 +-
+ ...cross-module-extension-contributions.swift | 90 +++++++++++++++++++
+ 5 files changed, 151 insertions(+), 30 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-extension-contributions.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 29e2d20efcf..ac894db039d 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -317,7 +317,13 @@ struct ModuleDependencyInfo {
+   NamedFingerprints topLevelFingerprints;
+   NamedFingerprints dynamicLookupFingerprints;
+   SmallVector<ValueDecl *, 16> extensionMembers;
+-  SmallVector<std::pair<NominalTypeDecl *, Fingerprint>, 16> typeFingerprints;
++  struct TypeFingerprints {
++    NominalTypeDecl *nominal;
++    Fingerprint body;
++    /// What this module contributes in extensions of the nominal.
++    Fingerprint extensions;
++  };
++  SmallVector<TypeFingerprints, 16> typeFingerprints;
+   /// A serialized entry point can use a declaration its caller never names. A
+   /// null entry point denotes serialized code shared across the module.
+   SmallVector<std::pair<ValueDecl *, ValueDecl *>, 16> serializedUses;
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index eb5280fcda2..3570f610760 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -666,16 +666,18 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     provide(namedKey(NodeKind::topLevel, name), fp);
+   for (auto &[name, fp] : info.dynamicLookupFingerprints)
+     provide(namedKey(NodeKind::dynamicLookup, name), fp);
+-  for (auto &[nominal, fingerprint] : info.typeFingerprints) {
++  for (auto &[nominal, bodyFingerprint, extensions] : info.typeFingerprints) {
+     // Clients of an extension already record the extended nominal's key.
+     // In particular, no parser fingerprint is needed to identify the
+     // extension across two versions of a binary module.
+-    auto *body = provide(nominalKey(nominal), fingerprint);
+-    provide(
++    auto *body = provide(nominalKey(nominal), bodyFingerprint);
++    auto *members = provide(
+         DependencyKey::Builder(NodeKind::potentialMember, DeclAspect::interface)
+             .withContext(nominal)
+             .build(),
+-        fingerprint);
++        extensions);
++    // A member lookup also sees declarations in the nominal body.
++    g.addArc(body, members);
+     if (nominal->getModuleContext() == Mod &&
+         nominal->getDeclContext()->isModuleScopeContext()) {
+       if (auto name = g.findExistingNode(
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index de11e390c43..ccca3e3dd06 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -169,7 +169,11 @@ class ModuleFingerprint {
+   SmallVector<Digest, 32> moduleScope;
+   using NameMap = llvm::MapVector<StringRef, SmallVector<Digest, 2>>;
+   NameMap topLevelNames, dynamicNames;
+-  llvm::MapVector<NominalTypeDecl *, SmallVector<Digest, 4>> typeBodies;
++  struct TypeContributions {
++    SmallVector<Digest, 4> declaration;
++    SmallVector<Digest, 4> extensions;
++  };
++  llvm::MapVector<NominalTypeDecl *, TypeContributions> typeContributions;
+   SmallVector<ValueDecl *, 16> extensionMembers;
+   bool collectProviders;
+   llvm::SetVector<std::pair<ValueDecl *, ValueDecl *>> serializedUses;
+@@ -481,12 +485,12 @@ class ModuleFingerprint {
+       return;
+ 
+     auto facts = ArrayRef(contributions).drop_front(start);
+-    auto *nominal = dyn_cast<NominalTypeDecl>(decl);
+-    if (auto *ext = dyn_cast<ExtensionDecl>(decl))
+-      nominal = ext->getExtendedNominal();
+-    if (nominal) {
+-      llvm::append_range(typeBodies[nominal], facts);
++    if (auto *ext = dyn_cast<ExtensionDecl>(decl)) {
++      auto *nominal = ext->getExtendedNominal();
++      llvm::append_range(typeContributions[nominal].extensions, facts);
++    } else if (auto *nominal = dyn_cast<NominalTypeDecl>(decl)) {
+       // The nominal name was recorded before entering the body.
++      llvm::append_range(typeContributions[nominal].declaration, facts);
+     } else if (!addLookupFacts(decl, facts) &&
+                decl->getDeclContext()->isModuleScopeContext()) {
+       llvm::append_range(moduleScope, facts);
+@@ -724,16 +728,20 @@ class ModuleFingerprint {
+     }
+   }
+ 
+-  ValueDecl *entryPoint(SILFunction &function,
+-                        const MergedFunctionDecls &decls) {
++  // Keep the introducing context for witness thunks. Their entry point is
++  // the nominal even when an extension supplies the conformance.
++  std::pair<ValueDecl *, DeclContext *>
++  entryPoint(SILFunction &function, const MergedFunctionDecls &decls) {
+     auto *entry = decls.get(&function);
+     if (auto *acc = dyn_cast_or_null<AccessorDecl>(entry))
+       entry = acc->getStorage();
+     if (entry && entry->getModuleContext() == module && entry->hasName() &&
+-        visibility.isVisible(entry) &&
+-        (entry->getDeclContext()->isModuleScopeContext() ||
+-         typeBodies.count(entry->getDeclContext()->getSelfNominalTypeDecl())))
+-      return entry;
++        visibility.isVisible(entry)) {
++      auto *context = entry->getDeclContext();
++      if (context->isModuleScopeContext() ||
++          typeContributions.count(context->getSelfNominalTypeDecl()))
++        return {entry, context};
++    }
+ 
+     // A serialized witness thunk has a conformance even when it has no
+     // SILDeclRef. Clients reach it through the conforming type.
+@@ -741,10 +749,10 @@ class ModuleFingerprint {
+                            ->getWitnessMethodConformanceOrInvalid();
+     if (conformance.isConcrete()) {
+       auto *nominal = conformance.getConcrete()->getType()->getAnyNominal();
+-      if (nominal && typeBodies.count(nominal))
+-        return nominal;
++      if (nominal && typeContributions.count(nominal))
++        return {nominal, conformance.getConcrete()->getDeclContext()};
+     }
+-    return nullptr;
++    return {};
+   }
+ 
+   Digest functionBody(SILFunction &function, const MergedFunctionDecls &decls,
+@@ -864,17 +872,22 @@ public:
+     // type and enqueue the witnesses that an importer could specialize.
+     while (!pendingBodies.empty()) {
+       auto *function = pendingBodies.pop_back_val();
+-      auto *entry = entryPoint(*function, functionDecls);
++      auto [entry, context] = entryPoint(*function, functionDecls);
+       auto body =
+           functionBody(*function, functionDecls, entry, /*trackUses=*/true);
+       if (!entry) {
+         moduleScope.push_back(body);
+-      } else if (auto *nominal = dyn_cast<NominalTypeDecl>(entry)) {
+-        typeBodies[nominal].push_back(body);
+       } else {
+-        addLookupFacts(entry, body);
+-        if (auto *owner = entry->getDeclContext()->getSelfNominalTypeDecl())
+-          typeBodies[owner].push_back(body);
++        auto *owner = dyn_cast<NominalTypeDecl>(entry);
++        if (!owner) {
++          addLookupFacts(entry, body);
++          owner = context->getSelfNominalTypeDecl();
++        }
++        if (owner) {
++          auto &facts = typeContributions[owner];
++          (isa<ExtensionDecl>(context) ? facts.extensions : facts.declaration)
++              .push_back(body);
++        }
+       }
+     }
+     combineSet(hash, moduleScope);
+@@ -907,11 +920,16 @@ public:
+     auto topLevel = finishNames(NodeKind::topLevel, topLevelNames);
+     auto dynamic = finishNames(NodeKind::dynamicLookup, dynamicNames);
+     decltype(ModuleDependencyInfo::typeFingerprints) typeFingerprints;
+-    for (auto &[nominal, facts] : typeBodies) {
++    for (auto &[nominal, facts] : typeContributions) {
+       Mangle::ASTMangler mangler(module->getASTContext());
+       auto key = mangler.mangleTypeAsContextUSR(nominal);
+-      typeFingerprints.emplace_back(nominal,
+-                                    finishNode(NodeKind::nominal, key, facts));
++      auto extensions = finishNode(NodeKind::potentialMember, key,
++                                   facts.extensions);
++      // A client of the nominal can use both its body and its extensions.
++      // Preserve that aggregate while publishing the extension set on its own.
++      llvm::append_range(facts.declaration, facts.extensions);
++      auto body = finishNode(NodeKind::nominal, key, facts.declaration);
++      typeFingerprints.push_back({nominal, body, extensions});
+     }
+     FormHasher root;
+     root.combine(scope);
+diff --git a/test/InterfaceHash/Inputs/named-fingerprints.py b/test/InterfaceHash/Inputs/named-fingerprints.py
+index 490d00da006..717f7b7c102 100644
+--- a/test/InterfaceHash/Inputs/named-fingerprints.py
++++ b/test/InterfaceHash/Inputs/named-fingerprints.py
+@@ -26,7 +26,7 @@ def dump(tool, module):
+     print(json.dumps(result, sort_keys=True, indent=2))
+ 
+ 
+-def compare(before, after, names, body=False, scope=False):
++def compare(before, after, names, body=False, scope=False, extensions=None):
+     with open(before) as old, open(after) as new:
+         a, b = json.load(old), json.load(new)
+     changed = {k for k in a.keys() | b.keys() if a.get(k) != b.get(k) or k not in a or k not in b}
+@@ -34,6 +34,10 @@ def compare(before, after, names, body=False, scope=False):
+     assert lookup == set(names), f"lookup changes: {sorted(lookup)}, expected {names}"
+     assert any(k.startswith("nominal/") for k in changed) == body, sorted(changed)
+     assert any(k.startswith("potentialMember/module scope ") for k in changed) == scope, sorted(changed)
++    if extensions is not None:
++        groups = {k for k in changed if k.startswith("potentialMember/")
++                  and not k.startswith("potentialMember/module ")}
++        assert groups == {f"potentialMember/{t}/" for t in extensions}, sorted(groups)
+     root = {k for k in changed if k.startswith("sourceFileProvide/")}
+     assert bool(root) == bool(changed - root), f"root and providers disagree: {sorted(changed)}"
+ 
+@@ -47,4 +51,5 @@ else:
+     parser.add_argument("names", nargs="*")
+     parser.add_argument("--body", action="store_true")
+     parser.add_argument("--scope", action="store_true")
++    parser.add_argument("--extensions", nargs="*", metavar="TYPE")
+     compare(**vars(parser.parse_args()))
+diff --git a/test/InterfaceHash/cross-module-extension-contributions.swift b/test/InterfaceHash/cross-module-extension-contributions.swift
+new file mode 100644
+index 00000000000..e738eb7f2d8
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-extension-contributions.swift
+@@ -0,0 +1,90 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{frontend} = %target-swift-frontend -emit-module -parse-as-library -module-name A
++// DEFINE: %{emit} = %{frontend} -experimental-skip-non-inlinable-function-bodies-without-types
++// DEFINE: %{check} = %{python} %S/Inputs/named-fingerprints.py
++// DEFINE: %{dump} = %{check} dump %swift-dependency-tool A.swiftmodule
++// RUN: %{emit} Types.swift Parts.swift -o A.swiftmodule
++// RUN: %{python} %S/../Inputs/process_fine_grained_swiftdeps_with_fingerprints.py %swift-dependency-tool A.swiftmodule | %FileCheck %s
++// CHECK-DAG: potentialMember interface 1A1TV '' true {{[0-9a-f]+$}}
++// CHECK-DAG: potentialMember interface Si '' true {{[0-9a-f]+$}}
++// RUN: %{dump} > base
++
++// A change inside the nominal can affect layout without changing any extension.
++// RUN: %{emit} -D LAYOUT Types.swift Parts.swift -o A.swiftmodule && %{dump} > layout
++// RUN: %{check} base layout --body --extensions
++// RUN: %{emit} -D LOCAL_MEMBER Types.swift Parts.swift -o A.swiftmodule && %{dump} > local-member
++// RUN: %{check} base local-member --body --extensions 1A1TV
++// RUN: %{emit} -D FOREIGN_MEMBER Types.swift Parts.swift -o A.swiftmodule && %{dump} > foreign-member
++// RUN: %{check} base foreign-member --body --extensions Si
++// RUN: %{emit} -D CONFORMANCE Types.swift Parts.swift -o A.swiftmodule && %{dump} > conformance
++// RUN: %{check} base conformance --body --extensions Si
++// RUN: %{emit} -D CONSTRAINED Types.swift Parts.swift -o A.swiftmodule && %{dump} > constrained
++// RUN: %{check} base constrained --body --extensions 1A1TV
++// RUN: %{emit} -D SERIALIZED Types.swift Parts.swift -o A.swiftmodule && %{dump} > serialized
++// RUN: %{check} base serialized --body --extensions Si
++// RUN: %{emit} -D HIDDEN Types.swift Parts.swift -o A.swiftmodule && %{dump} > hidden
++// RUN: diff base hidden
++
++// Reverse file order and combine two extensions in the other source file.
++// RUN: %{emit} -D COMBINED Parts.swift Types.swift -o A.swiftmodule && %{dump} > combined
++// RUN: diff base combined
++// DEFINE: %{partials} = %{frontend} -primary-file Types.swift Parts.swift -o one.swiftmodule
++// DEFINE: %{other} = %{frontend} -primary-file Parts.swift Types.swift -o two.swiftmodule
++// DEFINE: %{merge} = %{frontend} -merge-modules one.swiftmodule two.swiftmodule -o A.swiftmodule
++// RUN: %{partials} && %{other} && %{merge} && %{dump} > partial
++// RUN: %{partials} -D COMBINED && %{other} -D COMBINED && %{merge} && %{dump} > partial-combined
++// RUN: diff partial partial-combined
++// RUN: %{partials} -D SERIALIZED && %{other} -D SERIALIZED && %{merge} && %{dump} > partial-serialized
++// RUN: %{check} partial partial-serialized --body --extensions Si
++
++//--- Types.swift
++public protocol Marker {}
++public struct T<Value> {
++  #if LAYOUT
++  private var bits: UInt64 = 0
++  #else
++  private var bits: UInt8 = 0
++  #endif
++  public init() {}
++}
++#if !COMBINED
++extension T { public func first() {} }
++#endif
++extension Int {
++  @inlinable public func fromA() -> Int {
++    #if SERIALIZED
++    return 2
++    #else
++    return 1
++    #endif
++  }
++}
++
++//--- Parts.swift
++extension T {
++  public func second() {}
++  #if COMBINED
++  public func first() {}
++  #endif
++}
++#if CONSTRAINED
++extension T where Value: Hashable { public func constrained() {} }
++#else
++extension T where Value: Equatable { public func constrained() {} }
++#endif
++#if LOCAL_MEMBER
++extension T { public func extra() {} }
++#endif
++#if FOREIGN_MEMBER
++extension Int { public func extra() {} }
++#endif
++#if CONFORMANCE
++extension Int: Marker {}
++#endif
++#if HIDDEN
++extension T { private func hidden() {} }
++extension Int { internal func hidden() {} }
++extension Bool { private func hidden() {} }
++#endif

@@ -1,0 +1,471 @@
+From 89cabcb1f0afd034ed18ca31cfc45b03f2e9761b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 09:11:08 -0800
+Subject: [PATCH 059/108] [Incremental] Describe ordered autolink records for
+ filtered clients
+
+Use the same library selection as IRGen for shared source dependencies.
+Serialize each import's link records so a driver can omit just the directives
+disabled by the consumer. Exercise the actual linked product through static
+archives for filtered and unfiltered clients.
+---
+ include/swift/AST/FineGrainedDependencies.h   |   3 +-
+ include/swift/AST/LinkLibrary.h               |  10 ++
+ .../Serialization/SerializationOptions.h      |  11 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  22 ++--
+ lib/AST/Module.cpp                            |  18 ++++
+ lib/FrontendTool/FrontendTool.cpp             |   3 +-
+ lib/FrontendTool/ModuleFingerprint.cpp        |  18 ++--
+ lib/FrontendTool/ModuleFingerprint.h          |   2 +-
+ lib/IRGen/IRGenModule.cpp                     |  31 +-----
+ lib/Serialization/ModuleFormat.h              |   9 ++
+ lib/Serialization/Serialization.cpp           |  12 +++
+ .../autolink-disabled-archives.swift          | 100 ++++++++++++++++++
+ 12 files changed, 195 insertions(+), 44 deletions(-)
+ create mode 100644 test/InterfaceHash/autolink-disabled-archives.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 100108dca88..ff6a1cb6614 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -64,6 +64,7 @@ class Decl;
+ class DependencyTracker;
+ class DiagnosticEngine;
+ class FrontendOptions;
++class IRGenOptions;
+ class ModuleDecl;
+ class SourceFile;
+ class NominalTypeDecl;
+@@ -301,7 +302,7 @@ private:
+ struct AutolinkDependencies {
+   std::optional<Fingerprint> objectFingerprint;
+   SmallVector<const ModuleDecl *, 16> imports;
+-  explicit AutolinkDependencies(const ModuleDecl *module);
++  AutolinkDependencies(const ModuleDecl *module, const IRGenOptions &opts);
+ };
+ 
+ /// Uses the provided module or source file to construct a dependency graph,
+diff --git a/include/swift/AST/LinkLibrary.h b/include/swift/AST/LinkLibrary.h
+index 45489685c48..9ce23505759 100644
+--- a/include/swift/AST/LinkLibrary.h
++++ b/include/swift/AST/LinkLibrary.h
+@@ -19,6 +19,7 @@
+ 
+ namespace swift {
+ 
++class IRGenOptions;
+ class ModuleDecl;
+ class SourceFile;
+ 
+@@ -51,6 +52,15 @@ public:
+   bool shouldForceLoad() const { return ForceLoad; }
+ };
+ 
++/// The native linker directive and the Swift force-load symbol can be
++/// suppressed independently.
++struct LinkLibraryEmission {
++  bool directive;
++  bool forceLoad;
++};
++LinkLibraryEmission getLinkLibraryEmission(const LinkLibrary &library,
++                                           const IRGenOptions &opts);
++
+ /// Visit the link libraries a client will see through a serialized module's
+ /// imports, in linker order. The module's own serialization options supply
+ /// its local records separately.
+diff --git a/include/swift/Serialization/SerializationOptions.h b/include/swift/Serialization/SerializationOptions.h
+index c47c775855e..64847d9d857 100644
+--- a/include/swift/Serialization/SerializationOptions.h
++++ b/include/swift/Serialization/SerializationOptions.h
+@@ -52,6 +52,17 @@ public:
+   bool SerializeBridgingHeader = false;
+   bool SerializeEmptyBridgingHeader = false;
+   StringRef ModuleLinkName;
++
++  /// Ordered inputs to the autolink fingerprint. An incremental importer can
++  /// omit the records its own code generator disables.
++  struct IncrementalAutolinkLibrary {
++    std::string owner;
++    std::string name;
++    bool framework;
++    bool isStatic;
++    bool forceLoad;
++  };
++  std::vector<IncrementalAutolinkLibrary> IncrementalAutolinkLibraries;
+   StringRef ModuleInterface;
+   std::vector<std::string> ExtraClangOptions;
+   std::vector<swift::PluginSearchOption> PluginSearchOptions;
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 11f17678cff..ae15ebf5fae 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -317,12 +317,16 @@ static bool sourceFilesShareImports(const ModuleDecl *module,
+ }
+ 
+ static Fingerprint
+-fingerprintLinkLibraries(const ModuleDecl *module,
++fingerprintLinkLibraries(const ModuleDecl *module, const IRGenOptions &opts,
+                          const SourceFile *source = nullptr) {
+   auto hasher = StableHasher::defaultHasher();
+   auto addLibrary = [&](LinkLibrary lib) {
+-    hasher.combine(lib.getName(), lib.getKind(), lib.isStaticLibrary(),
+-                   lib.shouldForceLoad());
++    auto emission = getLinkLibraryEmission(lib, opts);
++    if (emission.directive)
++      hasher.combine(lib.getName(), lib.getKind(), lib.isStaticLibrary(),
++                     emission.forceLoad);
++    else if (emission.forceLoad)
++      hasher.combine("force load", lib.getName());
+   };
+   if (source)
+     collectAutolinkLibrariesForSource(source, addLibrary);
+@@ -332,7 +336,8 @@ fingerprintLinkLibraries(const ModuleDecl *module,
+ }
+ 
+ static std::optional<Fingerprint>
+-getSharedObjectAutolinkFingerprint(const ModuleDecl *module) {
++getSharedObjectAutolinkFingerprint(const ModuleDecl *module,
++                                  const IRGenOptions &opts) {
+   // Identical roots in both of IRGen's import traversals always yield the
+   // same libraries. Avoid walking the dependencies of each source in that case.
+   using Kind = ModuleDecl::ImportFilterKind;
+@@ -343,21 +348,22 @@ getSharedObjectAutolinkFingerprint(const ModuleDecl *module) {
+   // Different imports can yield the same ordered libraries. When each
+   // source alone yields the whole module's sequence, an unedited primary
+   // already accounts for each of its object's link records.
+-  auto wholeModule = fingerprintLinkLibraries(module);
++  auto wholeModule = fingerprintLinkLibraries(module, opts);
+   for (auto *file : module->getFiles()) {
+     if (file->getKind() == FileUnitKind::Synthesized)
+       continue;
+     auto *source = dyn_cast<SourceFile>(file);
+-    if (!source || fingerprintLinkLibraries(module, source) != wholeModule)
++    if (!source || fingerprintLinkLibraries(module, opts, source) != wholeModule)
+       return wholeModule;
+   }
+   return std::nullopt;
+ }
+ 
+-AutolinkDependencies::AutolinkDependencies(const ModuleDecl *module) {
++AutolinkDependencies::AutolinkDependencies(const ModuleDecl *module,
++                                           const IRGenOptions &opts) {
+   if (module->getASTContext().hadError())
+     return;
+-  objectFingerprint = getSharedObjectAutolinkFingerprint(module);
++  objectFingerprint = getSharedObjectAutolinkFingerprint(module, opts);
+   SmallVector<ImportedModule, 16> direct;
+   module->getImportedModules(direct, ModuleDecl::getImportFilterLocal());
+   llvm::SmallPtrSet<const ModuleDecl *, 16> seen;
+diff --git a/lib/AST/Module.cpp b/lib/AST/Module.cpp
+index 04020f45838..9ac747ec9ba 100644
+--- a/lib/AST/Module.cpp
++++ b/lib/AST/Module.cpp
+@@ -26,6 +26,7 @@
+ #include "swift/AST/DiagnosticsSema.h"
+ #include "swift/AST/FileUnit.h"
+ #include "swift/AST/GenericEnvironment.h"
++#include "swift/AST/IRGenOptions.h"
+ #include "swift/AST/Import.h"
+ #include "swift/AST/ImportCache.h"
+ #include "swift/AST/LazyResolver.h"
+@@ -2265,6 +2266,23 @@ bool ModuleDecl::registerEntryPointFile(
+   return true;
+ }
+ 
++LinkLibraryEmission swift::getLinkLibraryEmission(const LinkLibrary &library,
++                                                  const IRGenOptions &opts) {
++  bool directive = !opts.DisableAllAutolinking;
++  if (directive) {
++    const bool framework = library.getKind() == LibraryKind::Framework;
++    if (framework && opts.DisableFrameworkAutolinking) {
++      directive = false;
++    } else {
++      const auto &disabled = framework ? opts.DisableAutolinkFrameworks
++                                       : opts.DisableAutolinkLibraries;
++      if (llvm::is_contained(disabled, library.getName()))
++        return {false, false};
++    }
++  }
++  return {directive, library.shouldForceLoad() && !opts.DisableForceLoadSymbols};
++}
++
+ /// Each reachable module contributes its records on the first visit. A
+ /// second path to the same module must not move its libraries later.
+ static void visitAutolinkModules(SmallVectorImpl<ImportedModule> &stack,
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index d8e772b1c9c..44c1d10d5ab 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -772,7 +772,8 @@ static void emitSwiftdepsForAllPrimaryInputsIfNeeded(
+     }
+ 
+     if (!autolink)
+-      autolink.emplace(SF->getParentModule());
++      autolink.emplace(SF->getParentModule(),
++                       Instance.getInvocation().getIRGenOptions());
+     emitReferenceDependencies(Instance, SF, *autolink,
+                               referenceDependenciesFilePath);
+   }
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index e1e4fae4bd2..4a9f52d5998 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1188,7 +1188,7 @@ public:
+   }
+ 
+   fine_grained_dependencies::ModuleDependencyInfo
+-  compute(SILModule &sil, const SerializationOptions &opts) {
++  compute(SILModule &sil, SerializationOptions &opts) {
+     FormHasher hash;
+     hash.combine(
+         hashText(module->getNameStr()), hashText(module->getABIName().str()),
+@@ -1270,16 +1270,22 @@ public:
+     opts.forEachAutolinkLibrary(
+         [&](StringRef name, bool isStatic, bool forceLoad) {
+           autolink.combine(hashText(name), isStatic, forceLoad);
++          opts.IncrementalAutolinkLibraries.push_back(
++              {"", name.str(), false, isStatic, forceLoad});
+         });
+     // A client can also reach a library through a different import. Preserve
+     // the contributing module so first visits can be composed across imports.
+     collectAutolinkLibrariesForImporter(
+         module, opts.SerializeBridgingHeader,
+         [&](const ModuleDecl *import, const LinkLibrary &library) {
+-          auto owner = hashPrinted([&](raw_ostream &out) {
+-            import->getReverseFullModuleName().printForward(out);
+-          });
+-          autolink.combine(owner, hashText(library.getName()),
++          SmallString<64> owner;
++          llvm::raw_svector_ostream out(owner);
++          import->getReverseFullModuleName().printForward(out);
++          opts.IncrementalAutolinkLibraries.push_back(
++              {owner.str().str(), library.getName().str(),
++               library.getKind() == LibraryKind::Framework,
++               library.isStaticLibrary(), library.shouldForceLoad()});
++          autolink.combine(hashText(owner), hashText(library.getName()),
+                            library.getKind(), library.isStaticLibrary(),
+                            library.shouldForceLoad());
+         });
+@@ -1394,7 +1400,7 @@ public:
+ 
+ fine_grained_dependencies::ModuleDependencyInfo
+ swift::computeModuleDependencyInfo(ModuleDecl *module, SILModule &sil,
+-                                   const SerializationOptions &opts) {
++                                   SerializationOptions &opts) {
+   return ModuleFingerprint(module, DeclVisibility::Importer::Ordinary)
+       .compute(sil, opts);
+ }
+diff --git a/lib/FrontendTool/ModuleFingerprint.h b/lib/FrontendTool/ModuleFingerprint.h
+index 2ba7b6dbd3d..1f97c04bb4d 100644
+--- a/lib/FrontendTool/ModuleFingerprint.h
++++ b/lib/FrontendTool/ModuleFingerprint.h
+@@ -23,7 +23,7 @@ class SILModule;
+ 
+ fine_grained_dependencies::ModuleDependencyInfo
+ computeModuleDependencyInfo(ModuleDecl *module, SILModule &sil,
+-                            const SerializationOptions &opts);
++                            SerializationOptions &opts);
+ } // namespace swift
+ 
+ #endif
+diff --git a/lib/IRGen/IRGenModule.cpp b/lib/IRGen/IRGenModule.cpp
+index 1da147ed1e5..cfd39af8a3f 100644
+--- a/lib/IRGen/IRGenModule.cpp
++++ b/lib/IRGen/IRGenModule.cpp
+@@ -1962,34 +1962,11 @@ void IRGenModule::addLinkLibrary(const LinkLibrary &linkLib) {
+   if (Context.LangOpts.hasFeature(Feature::Embedded))
+     return;
+ 
+-  // '-disable-autolinking' means we will not auto-link
+-  // any loaded library at all.
+-  if (!IRGen.Opts.DisableAllAutolinking) {
+-    switch (linkLib.getKind()) {
+-    case LibraryKind::Library: {
+-      auto &libraries = IRGen.Opts.DisableAutolinkLibraries;
+-      if (llvm::find(libraries, linkLib.getName()) != libraries.end())
+-	return;
+-      AutolinkEntries.emplace_back(linkLib);
+-      break;
+-    }
+-    case LibraryKind::Framework: {
+-      // 'disable-autolink-frameworks' means we will not auto-link
+-      // any loaded framework.
+-      if (!IRGen.Opts.DisableFrameworkAutolinking) {
+-	auto &frameworks = IRGen.Opts.DisableAutolinkFrameworks;
+-	if (llvm::find(frameworks, linkLib.getName()) != frameworks.end())
+-	  return;
+-	AutolinkEntries.emplace_back(linkLib);
+-      }
+-      break;
+-    }
+-    }
+-  }
++  auto emission = getLinkLibraryEmission(linkLib, IRGen.Opts);
++  if (emission.directive)
++    AutolinkEntries.emplace_back(linkLib);
+ 
+-  // Embedded Swift does not use force-load symbols.
+-  if (!IRGen.Opts.DisableForceLoadSymbols && linkLib.shouldForceLoad() &&
+-      !Context.LangOpts.hasFeature(Feature::Embedded)) {
++  if (emission.forceLoad) {
+     llvm::SmallString<64> buf;
+     encodeForceLoadSymbolName(buf, linkLib.getName());
+     auto ForceImportThunk = cast<llvm::Function>(
+diff --git a/lib/Serialization/ModuleFormat.h b/lib/Serialization/ModuleFormat.h
+index a2eead9d5ca..29a381b5521 100644
+--- a/lib/Serialization/ModuleFormat.h
++++ b/lib/Serialization/ModuleFormat.h
+@@ -918,8 +918,17 @@ enum BlockID {
+   /// This is part of a stable format and should not be renumbered.
+   INCREMENTAL_INFORMATION_BLOCK_ID =
+       fine_grained_dependencies::INCREMENTAL_INFORMATION_BLOCK_ID,
++  /// Optional ordered linker directives for incremental consumers with filters.
++  INCREMENTAL_AUTOLINK_BLOCK_ID = 197,
+ };
+ 
++namespace incremental_autolink_block {
++  enum { LIBRARY = 1 };
++  // The blob contains the contributing module's UTF-8 bytes then the library
++  // name. An empty owner denotes the module's own serialization options.
++  using LibraryLayout = BCRecordLayout<LIBRARY, BCFixed<3>, BCVBR<6>, BCBlob>;
++}
++
+ /// The record types within the control block.
+ ///
+ /// Be VERY VERY careful when changing this block; it is also used by the
+diff --git a/lib/Serialization/Serialization.cpp b/lib/Serialization/Serialization.cpp
+index f45e141bfa8..4c8a1f4f4f0 100644
+--- a/lib/Serialization/Serialization.cpp
++++ b/lib/Serialization/Serialization.cpp
+@@ -1026,6 +1026,8 @@ void Serializer::writeBlockInfoBlock() {
+   BLOCK_RECORD(sil_index_block, SIL_DEFAULT_OVERRIDE_TABLE_OFFSETS);
+   BLOCK_RECORD(sil_index_block, SIL_ASM_NAMES);
+ 
++  BLOCK(INCREMENTAL_AUTOLINK_BLOCK);
++  BLOCK_RECORD(incremental_autolink_block, LIBRARY);
+   BLOCK(INCREMENTAL_INFORMATION_BLOCK);
+   BLOCK_RECORD(fine_grained_dependencies::record_block, METADATA);
+   BLOCK_RECORD(fine_grained_dependencies::record_block, SOURCE_FILE_DEP_GRAPH_NODE);
+@@ -8008,6 +8010,16 @@ void Serializer::writeToStream(
+     if (!options.DisableCrossModuleIncrementalInfo && DepGraph) {
+       fine_grained_dependencies::writeFineGrainedDependencyGraph(
+           S.Out, *DepGraph, fine_grained_dependencies::Purpose::ForSwiftModule);
++      // Keep the ordinary graph readable by clients that do not project its
++      // linker fingerprint. Even an empty list is complete and meaningful.
++      BCBlockRAII links(S.Out, INCREMENTAL_AUTOLINK_BLOCK_ID, 3);
++      incremental_autolink_block::LibraryLayout library(S.Out);
++      for (const auto &entry : options.IncrementalAutolinkLibraries) {
++        unsigned flags = entry.framework | (entry.isStatic << 1) |
++                         (entry.forceLoad << 2);
++        library.emit(S.ScratchRecord, flags, entry.owner.size(),
++                     entry.owner + entry.name);
++      }
+     }
+   }
+ 
+diff --git a/test/InterfaceHash/autolink-disabled-archives.swift b/test/InterfaceHash/autolink-disabled-archives.swift
+new file mode 100644
+index 00000000000..c0f4473cf2c
+--- /dev/null
++++ b/test/InterfaceHash/autolink-disabled-archives.swift
+@@ -0,0 +1,100 @@
++// REQUIRES: OS=macosx, executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{module} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types
++// DEFINE: %{A} = %{module} -enable-testing -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{C} = %target-swiftc_driver -parse-as-library -module-name C -c -I . C.swift
++// DEFINE: %{inc} = %{C} -incremental -emit-module -enable-batch-mode -output-file-map C.json -driver-show-job-lifecycle
++// DEFINE: %{skip-libraries} = -Xfrontend -disable-autolink-library -Xfrontend UnusedOne -Xfrontend -disable-autolink-library -Xfrontend UnusedTwo
++// DEFINE: %{link} = %target-swiftc_driver main.o -L . -Xlinker -fatal_warnings -o app
++// DEFINE: %{archive} = llvm-ar crs libTestClient.a C.o
++// DEFINE: %{compare} = mv app incremental && %{archive} && %{link} && cmp incremental app
++// RUN: %{module} -module-name Anchor -module-link-name TestClient A.swift -o Anchor.swiftmodule
++// RUN: %target-swiftc_driver -I . -c main.swift -o main.o
++// RUN: %target-clang -x c -c first.c -o first.o && llvm-ar crs libKeptOne.a first.o
++// RUN: %target-clang -x c -c second.c -o second.o && llvm-ar crs libKeptTwo.a second.o
++//
++// Only the consumer disables these libraries. The same producer remains
++// usable by clients that actually want its records.
++// RUN: %{A} -module-link-name KeptOne -public-autolink-library UnusedOne
++// RUN: %{inc} %{skip-libraries} && %{archive} && %{link}
++// RUN: %target-run %t/app | %FileCheck %s --check-prefix=FIRST
++// RUN: %{A} -module-link-name KeptOne -public-autolink-library UnusedTwo
++// RUN: %{inc} %{skip-libraries} > filtered.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < filtered.log
++// RUN: %{archive} && %{link} && %{C} %{skip-libraries} -o C.o && %{compare}
++// An enabled library still reaches this archived object.
++// RUN: %{A} -module-link-name KeptTwo -public-autolink-library UnusedTwo
++// RUN: %{inc} %{skip-libraries} > changed.log 2>&1
++// RUN: %FileCheck %s --check-prefix=BUILD < changed.log
++// RUN: %{archive} && %{link} && %target-run %t/app | %FileCheck %s --check-prefix=SECOND
++// RUN: %{C} %{skip-libraries} -o C.o && %{compare}
++//
++// Suppress every directive in C, including future additions. main still
++// discovers this static client archive through its own import of Anchor.
++// RUN: %{inc} -D LOCAL -Xfrontend -disable-all-autolinking
++// RUN: %{A} -module-link-name AnotherLibrary
++// RUN: %{inc} -D LOCAL -Xfrontend -disable-all-autolinking > all.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < all.log
++// RUN: %{archive} && %{link} && %target-run %t/app | %FileCheck %s --check-prefix=LOCAL
++// RUN: %{C} -D LOCAL -Xfrontend -disable-all-autolinking -o C.o && %{compare}
++//
++// A source edit that changes only disabled sibling records must leave C.o
++// untouched as well. Its archive remains the sole provider of client_entry.
++// RUN: cp C.json one.json
++// RUN: %{python} -c "import json; p=json.load(open('one.json')); p['Other.swift']={'object':'Other.o','swift-dependencies':'Other.swiftdeps'}; json.dump(p,open('C.json','w'))"
++// RUN: touch Other.swift
++// RUN: %{inc} Other.swift -D LOCAL -Xfrontend -disable-all-autolinking
++// RUN: echo 'import A' > Other.swift
++// RUN: %{inc} Other.swift -D LOCAL -Xfrontend -disable-all-autolinking > sibling.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < sibling.log
++// RUN: %{archive} && %{link} && %target-run %t/app | %FileCheck %s --check-prefix=LOCAL
++// RUN: mv app incremental
++// RUN: %target-swiftc_driver -parse-as-library -module-name C -c -I . C.swift Other.swift -D LOCAL -Xfrontend -disable-all-autolinking -output-file-map C.json
++// RUN: %{archive} && %{link} && cmp incremental app
++//
++// With default tracking, adding a source that contributes no library leaves
++// both existing objects usable. C.o still supplies the only path to KeptOne.
++// RUN: %{A} -module-link-name KeptOne
++// RUN: echo 'public func unrelated() {}' > Other.swift
++// RUN: %{inc} Other.swift
++// RUN: %{python} -c "import json; p=json.load(open('C.json')); p['Added.swift']={'object':'Added.o','swift-dependencies':'Added.swiftdeps'}; json.dump(p,open('C.json','w'))"
++// RUN: touch Added.swift
++// RUN: %{inc} Other.swift Added.swift > added.log 2>&1
++// RUN: %FileCheck %s --check-prefix=ADD < added.log
++// RUN: %{archive} && %{link} && %target-run %t/app | %FileCheck %s --check-prefix=FIRST
++// RUN: mv app incremental
++// RUN: %target-swiftc_driver -parse-as-library -module-name C -c -I . C.swift Other.swift Added.swift -output-file-map C.json
++// RUN: %{archive} && %{link} && cmp incremental app
++// ADD-DAG: Starting Compiling Added.swift
++// ADD-DAG: Skipped Compiling C.swift
++// ADD-DAG: Skipped Compiling Other.swift
++// SKIP: Skipped Compiling C.swift
++// BUILD: Starting Compiling C.swift
++// FIRST: {{^11$}}
++// SECOND: {{^22$}}
++// LOCAL: {{^44$}}
++
++//--- A.swift
++public struct Marker {}
++//--- C.swift
++@testable import A
++@_silgen_name("choice") func choice() -> Int32
++@_cdecl("client_entry") public func client() -> Int32 {
++#if LOCAL
++  return 44
++#else
++  return choice()
++#endif
++}
++//--- main.swift
++import Anchor
++@_silgen_name("client_entry") func client() -> Int32
++print(client())
++//--- first.c
++int choice(void) { return 11; }
++//--- second.c
++int choice(void) { return 22; }

@@ -1,0 +1,353 @@
+From 2dae8e6bfe1a7fa7dc5a91d1dfb61cdea52baa13 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 16:16:50 -0800
+Subject: [PATCH 044/108] [Incremental] Track selected extension members in
+ serialized bodies
+
+---
+ include/swift/AST/FineGrainedDependencies.h   |  2 +
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 50 +++++++++++++------
+ lib/FrontendTool/ModuleFingerprint.cpp        | 39 ++++++++++++---
+ .../Inputs/serialized-type-edges.py           |  9 ++--
+ .../cross-module-resolved-members.swift       | 35 +++++++++++++
+ ...s-module-serialized-extension-lookup.swift | 50 +++++++++++++++++++
+ 6 files changed, 161 insertions(+), 24 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-resolved-members.swift
+ create mode 100644 test/InterfaceHash/cross-module-serialized-extension-lookup.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index a21827365c6..cfc5892e1c9 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -334,6 +334,8 @@ struct ModuleDependencyInfo {
+     Fingerprint representation;
+     /// What this module contributes in extensions of the nominal.
+     Fingerprint extensions;
++    /// The nominal declaration and conformances used by resolved SIL.
++    Fingerprint resolved;
+     /// Overload sets introduced by this module, keyed by member base name.
+     SmallVector<std::pair<StringRef, Fingerprint>, 2> members;
+   };
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 4304348d8b4..3c446c28862 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -763,12 +763,24 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+         .withContext(nominal)
+         .build();
+   };
++  auto resolvedKey = [](NominalTypeDecl *nominal) {
++    return DependencyKey::Builder(NodeKind::potentialMember,
++                                  DeclAspect::implementation)
++        .withContext(nominal)
++        .build();
++  };
++  auto memberKey = [](NominalTypeDecl *nominal, StringRef name) {
++    return DependencyKey::Builder(NodeKind::member, DeclAspect::interface)
++        .withContext(nominal)
++        .withName(name)
++        .build();
++  };
+   for (auto &[name, fp] : info.topLevelFingerprints)
+     provide(namedKey(NodeKind::topLevel, name), fp);
+   for (auto &[name, fp] : info.dynamicLookupFingerprints)
+     provide(namedKey(NodeKind::dynamicLookup, name), fp);
+-  for (auto &[nominal, bodyFingerprint, representation, extensions, memberNames] :
+-       info.typeFingerprints) {
++  for (auto &[nominal, bodyFingerprint, representation, extensions, resolved,
++              memberNames] : info.typeFingerprints) {
+     // Clients of an extension already record the extended nominal's key.
+     // In particular, no parser fingerprint is needed to identify the
+     // extension across two versions of a binary module.
+@@ -782,6 +794,9 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+             .withContext(nominal)
+             .build(),
+         extensions);
++    auto *resolvedType = g.findExistingNode(resolvedKey(nominal)).get();
++    resolvedType->setFingerprint(resolved);
++    g.addArc(scope, resolvedType);
+     // A member lookup also sees declarations in the nominal body.
+     g.addArc(body, members);
+     if (nominal->getModuleContext() == Mod &&
+@@ -794,10 +809,7 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+         g.addArc(loweredType, name.get());
+     }
+     for (auto &[name, fp] : memberNames)
+-      provide(DependencyKey::Builder(NodeKind::member, DeclAspect::interface)
+-                  .withContext(nominal)
+-                  .withName(name)
+-                  .build(), fp);
++      provide(memberKey(nominal, name), fp);
+   }
+ 
+   // Importers compile serialized SIL without necessarily doing a source-level
+@@ -812,22 +824,32 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+       connect(scope->getKey());
+     } else if (auto *nominal = dyn_cast<NominalTypeDecl>(entry)) {
+       connect(nominalKey(nominal));
++      connect(resolvedKey(nominal));
+     } else {
+-      if (auto *owner = entry->getDeclContext()->getSelfNominalTypeDecl())
++      auto *context = entry->getDeclContext();
++      if (auto *owner = context->getSelfNominalTypeDecl()) {
+         connect(nominalKey(owner));
++        if (isa<ExtensionDecl>(context) && entry->hasName())
++          connect(memberKey(owner, entry->getBaseName().userFacingName()));
++        else
++          connect(resolvedKey(owner));
++      }
+       DependencyKey::Builder::forEachLookupName(
+           entry, [&](NodeKind kind, StringRef name) {
+             connect(namedKey(kind, name));
+           });
+     }
+   };
+-  for (auto [used, entry] : info.serializedUses) {
+-    auto def = isa<NominalTypeDecl>(used)
+-                   ? nominalKey(cast<NominalTypeDecl>(used))
+-                   : namedKey(NodeKind::topLevel,
+-                              used->getBaseName().userFacingName());
+-    addSerializedUse(def, entry);
+-  }
++  auto keyForSelectedDecl = [&](ValueDecl *decl) {
++    if (auto *nominal = dyn_cast<NominalTypeDecl>(decl))
++      return resolvedKey(nominal);
++    auto name = decl->getBaseName().userFacingName();
++    if (auto *ext = dyn_cast<ExtensionDecl>(decl->getDeclContext()))
++      return memberKey(ext->getExtendedNominal(), name);
++    return namedKey(NodeKind::topLevel, name);
++  };
++  for (auto [used, entry] : info.serializedUses)
++    addSerializedUse(keyForSelectedDecl(used), entry);
+   for (auto [type, entry] : info.serializedTypeUses)
+     addSerializedUse(nominalKey(type).correspondingImplementation(), entry);
+ }
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 419535e34cf..6a8f86692f3 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -176,6 +176,7 @@ class ModuleFingerprint {
+   struct TypeContributions {
+     SmallVector<Digest, 4> declaration;
+     SmallVector<Digest, 4> extensions;
++    SmallVector<Digest, 2> extensionConformances;
+     NameMap members;
+     std::optional<Digest> representation;
+   };
+@@ -455,6 +456,11 @@ class ModuleFingerprint {
+         [&](ValueDecl *req, Witness w) {
+           if (auto *impl = w.getDecl()) {
+             auto *dc = impl->getDeclContext();
++            // A conformance can select an inlinable witness from another
++            // extension, including a default implementation on a protocol.
++            if (collectProviders && impl->hasName() && isa<ExtensionDecl>(dc))
++              if (auto *nominal = conformance->getType()->getAnyNominal())
++                serializedUses.insert({impl, nominal});
+             hash.combine(
+                 name(req), type(req->getInterfaceType()), name(impl),
+                 type(dc->isTypeContext() ? dc->getSelfInterfaceType() : Type()),
+@@ -530,8 +536,13 @@ class ModuleFingerprint {
+                  signature(ext->getGenericSignature()));
+     attributes(hash, ext);
+     auto context = hash.finish();
++    auto start = contributions.size();
+     for (auto *conf : ext->getLocalConformances())
+       addConformance(conf, context);
++    if (collectProviders && start != contributions.size())
++      llvm::append_range(typeContributions[ext->getExtendedNominal()]
++                             .extensionConformances,
++                         ArrayRef(contributions).drop_front(start));
+     for (auto *member : ext->getMembers())
+       visit(member, context);
+   }
+@@ -841,7 +852,7 @@ class ModuleFingerprint {
+     if (!owner && entry)
+       owner = entry->getDeclContext()->getSelfNominalTypeDecl();
+     auto recordUse = [&](ValueDecl *used) {
+-      if (used && used != owner && used != entry)
++      if (used && used != entry)
+         serializedUses.insert({used, entry});
+     };
+     // A reference to a selected function or a conformance is stronger than
+@@ -864,11 +875,15 @@ class ModuleFingerprint {
+         return;
+       if (auto *accessor = dyn_cast<AccessorDecl>(decl))
+         decl = accessor->getStorage();
+-      if (auto *nominal = decl->getDeclContext()->getSelfNominalTypeDecl())
++      auto *context = decl->getDeclContext();
++      if (auto *nominal = context->getSelfNominalTypeDecl()) {
+         recordUse(nominal);
+-      else if (decl->getDeclContext()->isModuleScopeContext() &&
+-               decl->hasName() && visibility.isVisible(decl))
++        if (isa<ExtensionDecl>(context) && decl->hasName())
++          recordUse(decl);
++      } else if (context->isModuleScopeContext() && decl->hasName() &&
++                 visibility.isVisible(decl)) {
+         recordUse(decl);
++      }
+     };
+     auto recordFunction = [&](SILFunction *callee) {
+       recordSelectedDecl(decls.get(callee));
+@@ -882,7 +897,8 @@ class ModuleFingerprint {
+       if (trackUses && seenTypes.insert(t.getPointer()).second)
+         t.findIf([&](CanType part) {
+           if (auto *nominal = part->getAnyNominal())
+-            if (nominal != owner && nominal != entry)
++            if (nominal != owner || nominal->getModuleContext() != module ||
++                (entry && isa<ExtensionDecl>(entry->getDeclContext())))
+               serializedTypeUses.insert({nominal, entry});
+           return false;
+         });
+@@ -1030,6 +1046,8 @@ public:
+             facts.extensions.push_back(body);
+             if (entry != owner)
+               facts.members[entry->getBaseName().userFacingName()].push_back(body);
++            else
++              facts.extensionConformances.push_back(body);
+           } else {
+             facts.declaration.push_back(body);
+           }
+@@ -1086,6 +1104,14 @@ public:
+       auto key = mangler.mangleTypeAsContextUSR(nominal);
+       auto extensions = finishNode(NodeKind::potentialMember, key,
+                                    facts.extensions);
++      // SIL already resolved its calls. An extension contributes to this
++      // view through its conformances; a selected member has its own key.
++      FormHasher resolved;
++      resolved.combine(hashText("resolved nominal"), hashText(key));
++      combineSet(resolved, facts.declaration);
++      combineSet(resolved, facts.extensionConformances);
++      auto selected = resolved.finish();
++      providers.push_back(selected);
+       // A client of the nominal can use both its body and its extensions.
+       // Preserve that aggregate while publishing the extension set on its own.
+       llvm::append_range(facts.declaration, facts.extensions);
+@@ -1100,7 +1126,8 @@ public:
+       auto shape = representation.finish();
+       providers.push_back(shape);
+       typeFingerprints.push_back(
+-          {nominal, body, Fingerprint(shape), extensions, {}});
++          {nominal, body, Fingerprint(shape), extensions, Fingerprint(selected),
++           {}});
+       for (auto &[name, overloads] : facts.members) {
+         auto fp = finishNode(NodeKind::member, key, overloads, name);
+         typeFingerprints.back().members.emplace_back(name, fp);
+diff --git a/test/InterfaceHash/Inputs/serialized-type-edges.py b/test/InterfaceHash/Inputs/serialized-type-edges.py
+index 25b97c898ab..eb0ca191935 100644
+--- a/test/InterfaceHash/Inputs/serialized-type-edges.py
++++ b/test/InterfaceHash/Inputs/serialized-type-edges.py
+@@ -14,12 +14,13 @@ for block in yaml.split("  - key:")[1:]:
+     nodes[key] = (int(fields["sequenceNumber"]), {int(i) for i in re.findall(r"\d+", edges)})
+ 
+ lookup = nodes["nominal", "interface", "1A7PayloadV", ""][0]
++resolved = nodes["potentialMember", "implementation", "1A7PayloadV", ""][0]
+ representation = nodes["nominal", "implementation", "1A7PayloadV", ""][0]
+ carry = nodes["topLevel", "interface", "", "carry"][1]
+ call = nodes["topLevel", "interface", "", "call"][1]
+-assert representation in carry and lookup not in carry, (representation, lookup, carry)
+-assert lookup in call, (lookup, call)
++assert representation in carry and not {lookup, resolved} & carry, (representation, carry)
++assert resolved in call, (resolved, call)
+ for name in ("field", "check"):
+-    assert lookup in nodes["topLevel", "interface", "", name][1], name
+-receiver = nodes["nominal", "interface", "1A16DispatchReceiverC", ""][0]
++    assert resolved in nodes["topLevel", "interface", "", name][1], name
++receiver = nodes["potentialMember", "implementation", "1A16DispatchReceiverC", ""][0]
+ assert receiver in nodes["topLevel", "interface", "", "dispatch"][1]
+diff --git a/test/InterfaceHash/cross-module-resolved-members.swift b/test/InterfaceHash/cross-module-resolved-members.swift
+new file mode 100644
+index 00000000000..0efd3f5a5f1
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-resolved-members.swift
+@@ -0,0 +1,35 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %target-swift-frontend -emit-module -parse-as-library -module-name Core Core.swift -o Core.swiftmodule
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -module-name Flags -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -I . Flags.swift -o Flags.swiftmodule
++// DEFINE: %{dump} = %{python} %S/../Inputs/process_fine_grained_swiftdeps_with_fingerprints.py %swift-dependency-tool Flags.swiftmodule
++// RUN: %{emit} && %{dump} > base
++// RUN: %{emit} -D MEMBER && %{dump} > member
++// RUN: %{emit} -D CONFORMANCE && %{dump} > conformance
++// RUN: grep '^potentialMember interface 4Core6FlagIDV ' base > base-lookup
++// RUN: grep '^potentialMember interface 4Core6FlagIDV ' member > member-lookup
++// RUN: not diff base-lookup member-lookup
++// RUN: grep '^potentialMember implementation 4Core6FlagIDV ' base > base-resolved
++// RUN: grep '^potentialMember implementation 4Core6FlagIDV ' member > member-resolved
++// RUN: diff base-resolved member-resolved
++// RUN: grep '^potentialMember implementation 4Core6FlagIDV ' conformance > conformance-resolved
++// RUN: not diff base-resolved conformance-resolved
++
++// A serialized call or cast on FlagID can depend on its conformances.
++// A new static property in a foreign extension changes source lookup.
++//--- Core.swift
++public struct FlagID { public init() {} }
++public protocol Marker {}
++
++//--- Flags.swift
++import Core
++extension FlagID {
++  public static var existing: Self { Self() }
++  #if MEMBER
++  public static var pane: Self { Self() }
++  #endif
++}
++#if CONFORMANCE
++extension FlagID: @retroactive Marker {}
++#endif
+diff --git a/test/InterfaceHash/cross-module-serialized-extension-lookup.swift b/test/InterfaceHash/cross-module-serialized-extension-lookup.swift
+new file mode 100644
+index 00000000000..247eab59236
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-serialized-extension-lookup.swift
+@@ -0,0 +1,50 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{build} = %target-swiftc_driver -parse-as-library -c -incremental -enable-batch-mode -enable-testing -emit-module -I . -driver-show-incremental
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// RUN: %{A} && %{B} && %{C}
++// RUN: sed 's@// new flag@public static var pane: Self { Self(2) }@' B.swift > tmp && mv tmp B.swift
++// RUN: %{B}
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: sed 's/value > 0/value >= 0/' A.swift > tmp && mv tmp A.swift
++// RUN: %{A} && %{B}
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=CHANGE
++// RUN: echo 'public func useExtension() -> Bool { currentFlag() }' >> C.swift
++// RUN: %{C}
++// RUN: sed 's/Self(1)/Self(3)/' B.swift > tmp && mv tmp B.swift
++// RUN: %{B}
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=CHANGE
++
++// B generates a new flag. The serialized call that C imports was resolved
++// in A, where B's extension is unavailable. Editing the selected method's
++// inlinable body must still reach C through defaultEnabled.
++// SKIP-NOT: Queuing {{.*}}C.swift
++// SKIP: Skipping input: {{.*}}C.swift
++// CHANGE: Queuing {{.*}}C.swift
++
++//--- A.swift
++public struct FlagID: Hashable {
++  public let value: Int
++  @inlinable public init(_ value: Int) { self.value = value }
++  @inlinable public func enabled() -> Bool { value > 0 }
++}
++@inlinable public func defaultEnabled() -> Bool { FlagID(1).enabled() }
++
++//--- B.swift
++import A
++extension FlagID {
++  @inlinable public static var existing: Self { Self(1) }
++  // new flag
++}
++
++@inlinable public func currentFlag() -> Bool { FlagID.existing.enabled() }
++
++//--- C.swift
++import A
++import B
++public func read() -> Bool { defaultEnabled() }

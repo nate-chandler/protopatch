@@ -1,0 +1,270 @@
+From fa9e8a279a8231710737a90d1e7c270b3fc68519 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 9 Dec 2026 23:35:46 -0800
+Subject: [PATCH 068/108] [Incremental] Publish representation keys only from
+ the nominal owner
+
+An extension supplies new lookup candidates and can introduce a conformance. Adding an extension with only named methods does not change the storage or resolved conformances of its extended type. Emit those providers only when the module contributes to them.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  4 +-
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 38 ++++++++------
+ lib/FrontendTool/ModuleFingerprint.cpp        | 39 ++++++++------
+ .../Inputs/module-fingerprint-dependencies.py |  8 ++-
+ ...ross-module-foreign-extension-lookup.swift | 52 +++++++++++++++++++
+ ...ule-foreign-extension-representation.swift |  3 +-
+ 6 files changed, 107 insertions(+), 37 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-foreign-extension-lookup.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index ff6a1cb6614..50ae191acc7 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -332,11 +332,11 @@ struct ModuleDependencyInfo {
+     NominalTypeDecl *nominal;
+     Fingerprint body;
+     /// Lowered representation used by already type-checked serialized SIL.
+-    Fingerprint representation;
++    std::optional<Fingerprint> representation;
+     /// What this module contributes in extensions of the nominal.
+     Fingerprint extensions;
+     /// The nominal declaration and conformances used by resolved SIL.
+-    Fingerprint resolved;
++    std::optional<Fingerprint> resolved;
+     /// Overload sets introduced by this module, keyed by member base name.
+     SmallVector<std::pair<StringRef, Fingerprint>, 2> members;
+   };
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 45633edde7f..0a3fdd22b19 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -849,31 +849,31 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+   }
+   for (auto &[name, fp] : info.dynamicLookupFingerprints)
+     provide(namedKey(NodeKind::dynamicLookup, name), fp);
++  auto provideTypeKey = [&](DependencyKey key, Fingerprint fp) {
++    auto *node = g.findExistingNodeOrCreateIfNew(key, fp, /*isProvides=*/true);
++    g.addArc(scope, node);
++    return node;
++  };
+   for (auto &[nominal, bodyFingerprint, representation, extensions, resolved,
+               memberNames] : info.typeFingerprints) {
+     // Clients of an extension already record the extended nominal's key.
+     // In particular, no parser fingerprint is needed to identify the
+     // extension across two versions of a binary module.
+-    auto *body = provide(nominalKey(nominal), bodyFingerprint);
+-    auto *loweredType =
+-        g.findExistingNode(body->getKey().correspondingImplementation()).get();
+-    loweredType->setFingerprint(representation);
+-    // Only the defining module's settings can affect the nominal's storage.
+-    // Another module may extend its interface or add a conformance.
+-    if (nominal->getModuleContext() == Mod)
+-      g.addArc(scope, loweredType);
+-    auto *members = provide(
++    auto *body = provideTypeKey(nominalKey(nominal), bodyFingerprint);
++    SourceFileDepGraphNode *loweredType = nullptr;
++    if (representation)
++      loweredType = provideTypeKey(body->getKey().correspondingImplementation(),
++                                   *representation);
++    auto *members = provideTypeKey(
+         DependencyKey::Builder(NodeKind::potentialMember, DeclAspect::interface)
+             .withContext(nominal)
+             .build(),
+         extensions);
+-    auto *resolvedType = g.findExistingNode(resolvedKey(nominal)).get();
+-    resolvedType->setFingerprint(resolved);
+-    g.addArc(scope, resolvedType);
++    if (resolved)
++      provideTypeKey(resolvedKey(nominal), *resolved);
+     // A member lookup also sees declarations in the nominal body.
+     g.addArc(body, members);
+-    if (nominal->getModuleContext() == Mod &&
+-        nominal->getDeclContext()->isModuleScopeContext()) {
++    if (loweredType && nominal->getDeclContext()->isModuleScopeContext()) {
+       if (auto name = g.findExistingNode(
+               namedKey(NodeKind::topLevel, nominal->getNameStr()))) {
+         // A primary can resolve the name for a typealias or a metatype
+@@ -905,13 +905,19 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+       if (def != use)
+         addAUsedDecl(def, use);
+     };
++    auto connectResolved = [&](NominalTypeDecl *nominal) {
++      auto key = resolvedKey(nominal);
++      if (auto node = g.findExistingNode(key))
++        if (node.get()->getIsProvides())
++          connect(key);
++    };
+     if (entry == Mod) {
+       connect(privilegedImportKey(Mod));
+     } else if (!entry) {
+       connect(scope->getKey());
+     } else if (auto *nominal = dyn_cast<NominalTypeDecl>(entry)) {
+       connect(nominalKey(nominal));
+-      connect(resolvedKey(nominal));
++      connectResolved(nominal);
+     } else {
+       auto *context = entry->getDeclContext();
+       if (auto *owner = context->getSelfNominalTypeDecl()) {
+@@ -919,7 +925,7 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+         if (isa<ExtensionDecl>(context) && entry->hasName())
+           connect(memberKey(owner, entry->getBaseName().userFacingName()));
+         else
+-          connect(resolvedKey(owner));
++          connectResolved(owner);
+       }
+       DependencyKey::Builder::forEachLookupName(
+           entry, [&](NodeKind kind, StringRef name) {
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index f4bc6ec1d61..7a3876293c1 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1386,28 +1386,35 @@ public:
+                                    facts.extensions);
+       // SIL already resolved its calls. An extension contributes to this
+       // view through its conformances; a selected member has its own key.
+-      FormHasher resolved;
+-      resolved.combine(hashText("resolved nominal"), hashText(key));
+-      combineSet(resolved, facts.declaration);
+-      combineSet(resolved, facts.extensionConformances);
+-      auto selected = resolved.finish();
+-      providers.push_back(selected);
++      bool local = nominal->getModuleContext() == module;
++      std::optional<Fingerprint> selected;
++      if (local || !facts.extensionConformances.empty()) {
++        FormHasher resolved;
++        resolved.combine(hashText("resolved nominal"), hashText(key));
++        combineSet(resolved, facts.declaration);
++        combineSet(resolved, facts.extensionConformances);
++        auto digest = resolved.finish();
++        providers.push_back(digest);
++        selected.emplace(digest);
++      }
+       // A client of the nominal can use both its body and its extensions.
+       // Preserve that aggregate while publishing the extension set on its own.
+       llvm::append_range(facts.declaration, facts.extensions);
+       auto body = finishNode(NodeKind::nominal, key, facts.declaration);
+       // A foreign extension can introduce source lookup candidates, but it
+       // cannot change the representation published by the defining module.
+-      FormHasher representation;
+-      representation.combine(hashText("serialized representation"),
+-                             hashText(key));
+-      if (facts.representation)
+-        representation.combine(*facts.representation);
+-      auto shape = representation.finish();
+-      providers.push_back(shape);
+-      typeFingerprints.push_back(
+-          {nominal, body, Fingerprint(shape), extensions, Fingerprint(selected),
+-           {}});
++      std::optional<Fingerprint> shape;
++      if (local) {
++        FormHasher representation;
++        representation.combine(hashText("serialized representation"),
++                               hashText(key));
++        if (facts.representation)
++          representation.combine(*facts.representation);
++        auto digest = representation.finish();
++        providers.push_back(digest);
++        shape.emplace(digest);
++      }
++      typeFingerprints.push_back({nominal, body, shape, extensions, selected, {}});
+       for (auto &[name, overloads] : facts.members) {
+         auto fp = finishNode(NodeKind::member, key, overloads, name);
+         typeFingerprints.back().members.emplace_back(name, fp);
+diff --git a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+index b526850979d..592d7179c6a 100644
+--- a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
++++ b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+@@ -3,15 +3,21 @@ import re
+ import subprocess
+ import sys
+ 
+-tool, module, provider = sys.argv[1:]
++tool, module, provider, *options = sys.argv[1:]
+ graph = subprocess.check_output(
+     [tool, "--to-yaml", "--input-filename=" + module, "--output-filename=-"], text=True)
+ nodes = {}
++providers = set()
+ for block in graph.split("  - key:")[1:]:
+     fields = dict(re.findall(r"^\s*(\w+):[ \t]*(.*?)$", block, re.MULTILINE))
+     key = "/".join(fields[k].strip("'") for k in ("kind", "aspect", "context", "name"))
++    if fields["isProvides"] == "true":
++        providers.add(key)
+     nodes[int(fields["sequenceNumber"])] = key, re.findall(r"\d+", fields["defsIDependUpon"])
+ 
++if options == ["--not-provided"]:
++    sys.exit(int(provider in providers))
++assert not options
+ dependencies, = (edges for key, edges in nodes.values() if key == provider)
+ for key in sorted(nodes[int(number)][0] for number in dependencies):
+     print(key)
+diff --git a/test/InterfaceHash/cross-module-foreign-extension-lookup.swift b/test/InterfaceHash/cross-module-foreign-extension-lookup.swift
+new file mode 100644
+index 00000000000..94f0d78e9b8
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-foreign-extension-lookup.swift
+@@ -0,0 +1,52 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -module-name C -I . -output-file-map C.json C.swift -driver-show-incremental
++// DEFINE: %{B} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -module-name B -I . -output-file-map B.json B.swift -driver-show-incremental
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
++// RUN: %{emit} -module-name U -o U.swiftmodule U.swift
++// RUN: %{A} && %{C} && %{B}
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=GENERIC
++// RUN: %{ir} -module-name B B.swift -o - > before.ll
++// RUN: %{A} -D MEMBER
++// RUN: %{C} > used.log 2>&1
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=SPECIFIC
++// RUN: %{ir} -module-name B B.swift -o - > after.ll && diff before.ll after.ll
++// RUN: %{B} > unused.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < unused.log
++// RUN: %FileCheck %s --check-prefix=QUEUE < used.log
++// RUN: %{A} && %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=GENERIC
++// GENERIC: ret {{i[0-9]+}} 3
++// SPECIFIC: ret {{i[0-9]+}} 4
++// QUEUE: Queuing {{.*}}C.swift
++// SKIP-NOT: Queuing {{.*}}B.swift
++// SKIP: Skipping input: {{.*}}B.swift
++
++// Adding a member in A changes member lookup on Int, but cannot change
++// the layout that an unrelated serialized function uses for its result.
++//--- U.swift
++public extension BinaryInteger {
++  @inlinable @inline(__always) func preference() -> Int { 3 }
++}
++
++//--- A.swift
++#if MEMBER
++public extension Int {
++  @inlinable @inline(__always) func preference() -> Int { 4 }
++}
++#endif
++@inlinable @inline(__always) public func unrelated() -> Int { 17 }
++
++//--- C.swift
++import A
++import U
++public func member() -> Int { 7.preference() }
++
++//--- B.swift
++import A
++public func independent() -> Int { unrelated() }
+diff --git a/test/InterfaceHash/cross-module-foreign-extension-representation.swift b/test/InterfaceHash/cross-module-foreign-extension-representation.swift
+index 5a3ba87d2f0..47d19460049 100644
+--- a/test/InterfaceHash/cross-module-foreign-extension-representation.swift
++++ b/test/InterfaceHash/cross-module-foreign-extension-representation.swift
+@@ -11,8 +11,7 @@
+ // RUN: %{emit} -D REEXPORT -module-name A A.swift -o A.swiftmodule
+ // RUN: %{client} > child.ll && diff parent.ll child.ll
+ // RUN: %target-swift-frontend -typecheck -I . ViaReexport.swift
+-// RUN: %{deps} nominal/implementation/1U7PayloadV/ > foreign-shape
+-// RUN: not grep -F 'module scope A' foreign-shape
++// RUN: %{deps} nominal/implementation/1U7PayloadV/ --not-provided
+ // RUN: %{deps} member/interface/1U7PayloadV/tag | %FileCheck %s
+ // CHECK: potentialMember/interface/module scope A/
+ //

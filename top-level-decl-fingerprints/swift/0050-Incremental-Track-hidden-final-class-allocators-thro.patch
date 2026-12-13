@@ -1,0 +1,439 @@
+From c05100350ea7f95701dd3863480be400f67f8634 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 20:13:03 -0800
+Subject: [PATCH 050/108] [Incremental] Track hidden final class allocators
+ through their import view
+
+Testing can serialize an allocator whose class is unavailable to ordinary clients. Defer its body until the class appears in a visible layout or other serialized SIL. Keep the body and its lowered dependencies on the widened import when the class remains hidden, including after merging partial modules.
+---
+ include/swift/AST/FineGrainedDependencies.h   |   3 +-
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |   4 +-
+ lib/FrontendTool/ModuleFingerprint.cpp        | 169 ++++++++++--------
+ ...dule-hidden-class-initializer-layout.swift |  43 +++++
+ ...ross-module-hidden-class-initializer.swift |  67 +++++++
+ 5 files changed, 207 insertions(+), 79 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-hidden-class-initializer-layout.swift
+ create mode 100644 test/InterfaceHash/cross-module-hidden-class-initializer.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index cfc5892e1c9..8f0555cea7e 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -341,7 +341,8 @@ struct ModuleDependencyInfo {
+   };
+   SmallVector<TypeFingerprints, 16> typeFingerprints;
+   /// A serialized entry point can use a declaration its caller never names. A
+-  /// null entry point denotes serialized code shared across the module.
++  /// null entry point denotes code shared across ordinary imports. The module
++  /// declaration denotes code shared only by testable or private imports.
+   SmallVector<std::pair<ValueDecl *, ValueDecl *>, 16> serializedUses;
+   SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 16> serializedTypeUses;
+ };
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 5438eb5963d..bfe9997cf73 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -884,7 +884,9 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+       if (def != use)
+         addAUsedDecl(def, use);
+     };
+-    if (!entry) {
++    if (entry == Mod) {
++      connect(privilegedImportKey(Mod));
++    } else if (!entry) {
+       connect(scope->getKey());
+     } else if (auto *nominal = dyn_cast<NominalTypeDecl>(entry)) {
+       connect(nominalKey(nominal));
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index def48b2fc38..edc85a8253d 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -196,16 +196,23 @@ public:
+           sil, function.getTypeExpansionContext());
+       auto *cls = self->getClassDecl();
+       if (!cls || cls->getModuleContext() != module ||
+-          !indexedClasses.insert(cls).second || !visibility.isVisible(cls))
++          !indexedClasses.insert(cls).second)
+         continue;
+-      // An Objective-C initializer can have a shared dispatch thunk, even
+-      // when the initializer is unavailable. Record all of its entry points
+-      // so that both their bodies and calls to them refer to the constructor.
++      bool visible = visibility.isVisible(cls);
++      if (!visible && !cls->isFinal())
++        continue;
++      // A native allocator can be serialized even for a hidden final class.
++      // Visible classes can also have shared Objective-C dispatch thunks,
++      // including thunks for unavailable initializers.
+       for (auto *member : cls->getMembers()) {
+         auto *ctor = dyn_cast<ConstructorDecl>(member);
+         if (!ctor)
+           continue;
++        if (!visible && ctor->shouldUseObjCDispatch())
++          continue;
+         addFunction(SILDeclRef(ctor, SILDeclRef::Kind::Allocator));
++        if (!visible)
++          continue;
+         SILDeclRef init(ctor, SILDeclRef::Kind::Initializer);
+         addFunction(init);
+         if (ctor->shouldUseObjCDispatch())
+@@ -248,7 +255,7 @@ class ModuleFingerprint {
+   llvm::SetVector<std::pair<NominalTypeDecl *, ValueDecl *>> serializedTypeUses;
+   SmallVector<SILFunction *, 32> pendingBodies;
+   llvm::DenseMap<NominalTypeDecl *, SmallVector<SILFunction *, 4>>
+-      hiddenWitnesses;
++      hiddenBodies;
+ 
+   Digest type(Type t) {
+     if (!t)
+@@ -257,14 +264,14 @@ class ModuleFingerprint {
+     auto found = types.find(canonical);
+     if (found != types.end())
+       return found->second;
+-    if (!hiddenWitnesses.empty()) {
++    if (!hiddenBodies.empty()) {
+       canonical.findIf([&](CanType part) {
+-        auto found = hiddenWitnesses.find(part.getAnyNominal());
+-        if (found != hiddenWitnesses.end()) {
++        auto found = hiddenBodies.find(part.getAnyNominal());
++        if (found != hiddenBodies.end()) {
+           llvm::append_range(pendingBodies, found->second);
+-          hiddenWitnesses.erase(found);
++          hiddenBodies.erase(found);
+         }
+-        return hiddenWitnesses.empty();
++        return hiddenBodies.empty();
+       });
+     }
+     auto fingerprint = hashPrinted([&](raw_ostream &out) {
+@@ -850,10 +857,19 @@ class ModuleFingerprint {
+     contributions.push_back(hash.finish());
+   }
+ 
+-  // Testing can serialize a conformance whose type or protocol is hidden.
+-  // Its witness bodies matter if that type is exposed in an opaque result,
+-  // in a visible layout, or in other serialized SIL.
+-  NominalTypeDecl *hiddenWitnessOwner(SILFunction &function) {
++  // Testing can serialize a native allocating initializer or a witness for a
++  // hidden type. An ordinary importer can reach it through a visible layout,
++  // an opaque result, or other serialized SIL that mentions the type.
++  NominalTypeDecl *hiddenBodyOwner(SILFunction &function,
++                                   const MergedFunctionDecls &decls) {
++    if (auto *ctor = dyn_cast_or_null<ConstructorDecl>(decls.get(&function))) {
++      auto *cls = ctor->getDeclContext()->getSelfClassDecl();
++      if (cls && cls->isFinal() && cls->getModuleContext() == module &&
++          !visibility.isVisible(cls) && !ctor->shouldUseObjCDispatch() &&
++          function.getName() ==
++              SILDeclRef(ctor, SILDeclRef::Kind::Allocator).mangle())
++        return cls;
++    }
+     auto conformance = function.getLoweredFunctionType()
+                            ->getWitnessMethodConformanceOrInvalid();
+     if (!conformance.isConcrete())
+@@ -868,13 +884,14 @@ class ModuleFingerprint {
+     return nullptr;
+   }
+ 
+-  void collectSerializedBodies(SILModule &sil) {
++  void collectSerializedBodies(SILModule &sil,
++                               const MergedFunctionDecls &decls) {
+     for (auto &function : sil.getFunctions()) {
+       if (!function.isAnySerialized() || function.isExternalDeclaration() ||
+           function.isAvailableExternally() || function.isNeverEmitIntoClient())
+         continue;
+-      if (auto *owner = hiddenWitnessOwner(function)) {
+-        hiddenWitnesses[owner].push_back(&function);
++      if (auto *owner = hiddenBodyOwner(function, decls)) {
++        hiddenBodies[owner].push_back(&function);
+         continue;
+       }
+       pendingBodies.push_back(&function);
+@@ -917,10 +934,11 @@ class ModuleFingerprint {
+   }
+ 
+   Digest functionBody(SILFunction &function, const MergedFunctionDecls &decls,
+-                      ValueDecl *entry, bool trackUses) {
++                      ValueDecl *entry) {
+     auto *owner = dyn_cast_or_null<NominalTypeDecl>(entry);
+-    if (!owner && entry)
+-      owner = entry->getDeclContext()->getSelfNominalTypeDecl();
++    auto *context = entry && entry != module ? entry->getDeclContext() : nullptr;
++    if (!owner && context)
++      owner = context->getSelfNominalTypeDecl();
+     auto recordUse = [&](ValueDecl *used) {
+       if (used && used != entry)
+         serializedUses.insert({used, entry});
+@@ -964,59 +982,57 @@ class ModuleFingerprint {
+     };
+     llvm::SmallPtrSet<TypeBase *, 16> seenTypes;
+     auto recordType = [&](CanType t) {
+-      if (trackUses && seenTypes.insert(t.getPointer()).second)
++      if (seenTypes.insert(t.getPointer()).second)
+         t.findIf([&](CanType part) {
+           if (auto *nominal = part->getAnyNominal())
+             if (nominal != owner || nominal->getModuleContext() != module ||
+-                (entry && isa<ExtensionDecl>(entry->getDeclContext())))
++                isa_and_nonnull<ExtensionDecl>(context))
+               serializedTypeUses.insert({nominal, entry});
+           return false;
+         });
+     };
+-    if (trackUses) {
+-      recordType(function.getLoweredFunctionType());
+-      for (auto &block : function)
+-        for (auto &inst : block) {
+-          if (auto cast = SILDynamicCastInst::getAs(&inst)) {
+-            recordLookupType(cast.getSourceFormalType());
+-            recordLookupType(cast.getTargetFormalType());
+-          }
+-          if (auto apply = ApplySite::isa(&inst))
+-            for (auto conf : apply.getSubstitutionMap().getConformances())
+-              recordConformance(conf);
+-          if (auto *witness = dyn_cast<WitnessMethodInst>(&inst))
+-            recordConformance(witness->getConformance());
+-          llvm::TypeSwitch<SILInstruction *>(&inst)
+-              .Case<AllocExistentialBoxInst, InitExistentialAddrInst,
+-                    InitExistentialValueInst, InitExistentialRefInst,
+-                    InitExistentialMetatypeInst>([&](auto *i) {
+-                for (auto conf : i->getConformances())
+-                  recordConformance(conf);
+-              });
+-          if (auto *ref = dyn_cast<FunctionRefBaseInst>(&inst))
+-            recordFunction(ref->getInitiallyReferencedFunction());
+-          if (auto *method = dyn_cast<MethodInst>(&inst))
+-            recordMethod(method->getMember());
+-          if (auto *branch = dyn_cast<DynamicMethodBranchInst>(&inst))
+-            recordMethod(branch->getMember());
+-          if (auto *path = dyn_cast<KeyPathInst>(&inst))
+-            for (const auto &component : path->getPattern()->getComponents()) {
+-              using Kind = KeyPathPatternComponent::Kind;
+-              if (component.getKind() == Kind::StoredProperty)
+-                recordSelectedDecl(component.getStoredPropertyDecl());
+-              else if (component.getKind() == Kind::GettableProperty ||
+-                       component.getKind() == Kind::SettableProperty ||
+-                       component.getKind() == Kind::Method) {
+-                recordSelectedDecl(component.getExternalDecl());
+-                auto id = component.getComputedPropertyId();
+-                if (id.getKind() == KeyPathPatternComponent::ComputedPropertyId::Property)
+-                  recordSelectedDecl(id.getProperty());
+-              }
+-              component.visitReferencedFunctionsAndMethods(recordFunction,
+-                                                           recordMethod);
+-            }
++    recordType(function.getLoweredFunctionType());
++    for (auto &block : function)
++      for (auto &inst : block) {
++        if (auto cast = SILDynamicCastInst::getAs(&inst)) {
++          recordLookupType(cast.getSourceFormalType());
++          recordLookupType(cast.getTargetFormalType());
+         }
+-    }
++        if (auto apply = ApplySite::isa(&inst))
++          for (auto conf : apply.getSubstitutionMap().getConformances())
++            recordConformance(conf);
++        if (auto *witness = dyn_cast<WitnessMethodInst>(&inst))
++          recordConformance(witness->getConformance());
++        llvm::TypeSwitch<SILInstruction *>(&inst)
++            .Case<AllocExistentialBoxInst, InitExistentialAddrInst,
++                  InitExistentialValueInst, InitExistentialRefInst,
++                  InitExistentialMetatypeInst>([&](auto *i) {
++              for (auto conf : i->getConformances())
++                recordConformance(conf);
++            });
++        if (auto *ref = dyn_cast<FunctionRefBaseInst>(&inst))
++          recordFunction(ref->getInitiallyReferencedFunction());
++        if (auto *method = dyn_cast<MethodInst>(&inst))
++          recordMethod(method->getMember());
++        if (auto *branch = dyn_cast<DynamicMethodBranchInst>(&inst))
++          recordMethod(branch->getMember());
++        if (auto *path = dyn_cast<KeyPathInst>(&inst))
++          for (const auto &component : path->getPattern()->getComponents()) {
++            using Kind = KeyPathPatternComponent::Kind;
++            if (component.getKind() == Kind::StoredProperty)
++              recordSelectedDecl(component.getStoredPropertyDecl());
++            else if (component.getKind() == Kind::GettableProperty ||
++                     component.getKind() == Kind::SettableProperty ||
++                     component.getKind() == Kind::Method) {
++              recordSelectedDecl(component.getExternalDecl());
++              auto id = component.getComputedPropertyId();
++              if (id.getKind() == KeyPathPatternComponent::ComputedPropertyId::Property)
++                recordSelectedDecl(id.getProperty());
++            }
++            component.visitReferencedFunctionsAndMethods(recordFunction,
++                                                         recordMethod);
++          }
++      }
+     FormHasher body;
+     body.combine(hashText(function.getName()),
+                  type(function.getLoweredFunctionType()), function.getLinkage(),
+@@ -1077,7 +1093,8 @@ public:
+       hash.combine(hashText(client));
+     SmallVector<Decl *, 32> decls;
+     module->getTopLevelDeclsWithAuxiliaryDecls(decls);
+-    collectSerializedBodies(sil);
++    MergedFunctionDecls functionDecls(sil, visibility);
++    collectSerializedBodies(sil, functionDecls);
+     // Both views share module options and the bodies reachable from them.
+     std::optional<Digest> privilegedDecls;
+     if (module->isTestingEnabled() || module->arePrivateImportsEnabled()) {
+@@ -1094,14 +1111,12 @@ public:
+       // Each fact now belongs to its name, its enclosing type or the module.
+       contributions.clear();
+     }
+-    MergedFunctionDecls functionDecls(sil, visibility);
+     // Hash reachable serialized bodies. Printing a body can reach another
+-    // type and enqueue the witnesses that an importer could specialize.
++    // type and enqueue the bodies that an importer could specialize.
+     while (!pendingBodies.empty()) {
+       auto *function = pendingBodies.pop_back_val();
+       auto [entry, context] = entryPoint(*function, functionDecls);
+-      auto body =
+-          functionBody(*function, functionDecls, entry, /*trackUses=*/true);
++      auto body = functionBody(*function, functionDecls, entry);
+       if (!entry) {
+         moduleScope.push_back(body);
+       } else {
+@@ -1211,15 +1226,15 @@ public:
+     if (privilegedDecls) {
+       FormHasher combined;
+       combined.combine(ordinary, *privilegedDecls);
+-      // A widened importer may also see the remaining conformances.
+-      decltype(hiddenWitnesses) remaining;
+-      remaining.swap(hiddenWitnesses);
+-      SmallVector<Digest, 16> witnesses;
++      // A widened importer can reach the remaining bodies. Their lowered
++      // types and selected callees affect only that import view.
++      decltype(hiddenBodies) remaining;
++      remaining.swap(hiddenBodies);
++      SmallVector<Digest, 16> bodies;
+       for (auto &entry : remaining)
+         for (auto *function : entry.second)
+-          witnesses.push_back(functionBody(*function, functionDecls, nullptr,
+-                                           /*trackUses=*/false));
+-      combineSet(combined, witnesses);
++          bodies.push_back(functionBody(*function, functionDecls, module));
++      combineSet(combined, bodies);
+       privileged.emplace(combined.finish());
+     }
+     ModuleDependencyInfo info{Fingerprint(ordinary),
+diff --git a/test/InterfaceHash/cross-module-hidden-class-initializer-layout.swift b/test/InterfaceHash/cross-module-hidden-class-initializer-layout.swift
+new file mode 100644
+index 00000000000..6b0cdfd693a
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-class-initializer-layout.swift
+@@ -0,0 +1,43 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{kit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Kit Kit.swift -o Kit.swiftmodule
++// DEFINE: %{A} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -enable-testing -module-name A -I . A.swift -o A.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -driver-show-job-lifecycle -I .
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// RUN: %{kit} && %{A} && %{B} && %{C}
++// RUN: %{kit} -D EXTRA
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=ORDINARY
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=WIDENED
++
++// The serialized allocator takes a foreign value. Changing its lowered
++// representation reaches the widened importer through the unchanged A module.
++// ORDINARY: Skipped Compiling B.swift
++// WIDENED: Starting Compiling C.swift
++
++//--- Kit.swift
++public struct Metric {
++  public var value: Int
++  #if EXTRA
++  public var extra: Int
++  #endif
++}
++
++//--- A.swift
++import Kit
++final class PaneHost {
++  var pane: Metric
++  init(pane: Metric) { self.pane = pane }
++}
++public func visible() -> Int { 1 }
++
++//--- B.swift
++import A
++public func ordinary() -> Int { visible() }
++
++//--- C.swift
++@testable import A
++public func widened() -> Int { visible() }
+diff --git a/test/InterfaceHash/cross-module-hidden-class-initializer.swift b/test/InterfaceHash/cross-module-hidden-class-initializer.swift
+new file mode 100644
+index 00000000000..717436f911f
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-class-initializer.swift
+@@ -0,0 +1,67 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -enable-testing -module-name A
++// DEFINE: %{direct} = %{emit} A.swift Other.swift -o A.swiftmodule
++// DEFINE: %{partial} = %{emit} -primary-file A.swift Other.swift -o merged/host.swiftmodule
++// DEFINE: %{merge} = %{emit} -merge-modules merged/host.swiftmodule merged/other.swiftmodule -o merged/A.swiftmodule
++// DEFINE: %{root} = %llvm-bcanalyzer -dump A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++// DEFINE: %{client} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -driver-show-job-lifecycle -I .
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// RUN: mkdir merged
++// RUN: cp B.swift C.swift B.json C.json merged
++// RUN: %{direct} && %{root} > initial.root && %{B} && %{C}
++// RUN: %{direct} -D EXPOSE && %{root} > exposed.initial.root
++// RUN: %{emit} A.swift -primary-file Other.swift -o merged/other.swiftmodule
++// RUN: %{partial} && %{merge}
++// RUN: cd merged && %{root} > initial.root && %{B} && %{C}
++// RUN: cd ..
++// RUN: sed 's/init(pane: Int)/init(pane: Int, cornerRadius: Int)/' A.swift > next && mv next A.swift
++// RUN: %{direct} && %{root} > edited.root
++// RUN: diff initial.root edited.root
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=ORDINARY
++// RUN: not %{C} > testable.log 2>&1
++// RUN: %FileCheck %s --check-prefix=TESTABLE < testable.log
++// RUN: not %target-swiftc_driver -typecheck -I . C.swift > clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=TESTABLE < clean.log
++// RUN: %{partial} && %{merge}
++// RUN: cd merged && %{root} > edited.root
++// RUN: diff initial.root edited.root
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=ORDINARY
++// RUN: not %{C} > testable.log 2>&1
++// RUN: %FileCheck %s --check-prefix=TESTABLE < testable.log
++
++// RUN: cd ..
++// RUN: %{direct} -D EXPOSE && %{root} > exposed.edited.root
++// RUN: not diff exposed.initial.root exposed.edited.root
++
++// A testing-enabled module can serialize an allocating entry point for a
++// class unavailable to ordinary importers. Its extra initializer parameter
++// changes the API available to the testable client. A visible stored layout
++// mentioning the hidden class keeps the serialized entry point reachable.
++// ORDINARY: Skipped Compiling B.swift
++// TESTABLE: missing argument for parameter 'cornerRadius' in call
++
++//--- A.swift
++final class PaneHost {
++  let pane: Int
++  init(pane: Int) { self.pane = pane }
++}
++public func visible() -> Int { 1 }
++#if EXPOSE
++public struct Container { private let host: PaneHost? }
++#endif
++
++//--- Other.swift
++public struct Other {}
++
++//--- B.swift
++import A
++public func ordinary() -> Int { visible() }
++
++//--- C.swift
++@testable import A
++public func testable() -> Int { PaneHost(pane: 5).pane }

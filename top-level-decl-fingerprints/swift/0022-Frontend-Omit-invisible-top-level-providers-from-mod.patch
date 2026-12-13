@@ -1,0 +1,284 @@
+From 8d70bf825e4c0747db3989fbdbb942dafad71205 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 23:58:17 -0800
+Subject: [PATCH 022/108] [Frontend] Omit invisible top-level providers from
+ module dependency graphs
+
+---
+ include/swift/AST/FineGrainedDependencies.h   |  9 +++-
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 23 ++++-----
+ lib/AST/FrontendSourceFileDepGraphFactory.h   |  3 +-
+ lib/FrontendTool/FrontendTool.cpp             |  2 +-
+ lib/FrontendTool/ModuleFingerprint.cpp        | 27 ++++++----
+ lib/FrontendTool/ModuleFingerprint.h          |  9 ++--
+ .../cross-module-invisible-names.swift        | 50 +++++++++++++++++++
+ 7 files changed, 95 insertions(+), 28 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-invisible-names.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 83cff2730d4..b55a616ab78 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -22,6 +22,7 @@
+ #include "swift/Basic/ReferenceDependencyKeys.h"
+ #include "llvm/ADT/Hashing.h"
+ #include "llvm/ADT/SetVector.h"
++#include "llvm/ADT/SmallVector.h"
+ #include "llvm/Support/MemoryBuffer.h"
+ #include "llvm/Support/VirtualOutputBackend.h"
+ #include "llvm/Support/YAMLParser.h"
+@@ -305,8 +306,14 @@ bool withReferenceDependencies(const SourceFile *SF,
+                                StringRef outputPath, bool alsoEmitDotFile,
+                                llvm::function_ref<bool(SourceFileDepGraph &&)>);
+ 
++/// The module root and the declarations that supply lookup keys to importers.
++struct ModuleDependencyInfo {
++  Fingerprint fingerprint;
++  SmallVector<Decl *, 32> visibleTopLevelDecls;
++};
++
+ bool withReferenceDependencies(const ModuleDecl *module,
+-                               Fingerprint fingerprint,
++                               const ModuleDependencyInfo &info,
+                                llvm::vfs::OutputBackend &backend,
+                                bool alsoEmitDotFile,
+                                llvm::function_ref<bool(SourceFileDepGraph &&)>);
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index bc317abb71a..fc51772f797 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -236,11 +236,11 @@ bool fine_grained_dependencies::withReferenceDependencies(
+ }
+ 
+ bool fine_grained_dependencies::withReferenceDependencies(
+-    const ModuleDecl *module, Fingerprint fingerprint,
++    const ModuleDecl *module, const ModuleDependencyInfo &info,
+     llvm::vfs::OutputBackend &backend, bool alsoEmitDotFile,
+     llvm::function_ref<bool(SourceFileDepGraph &&)> cont) {
+   return cont(
+-      ModuleDepGraphFactory(backend, module, fingerprint, alsoEmitDotFile)
++      ModuleDepGraphFactory(backend, module, info, alsoEmitDotFile)
+           .construct());
+ }
+ 
+@@ -583,14 +583,13 @@ void FrontendSourceFileDepGraphFactory::addAllUsedDecls() {
+ // MARK: ModuleDepGraphFactory
+ //==============================================================================
+ 
+-ModuleDepGraphFactory::ModuleDepGraphFactory(llvm::vfs::OutputBackend &backend,
+-                                             const ModuleDecl *Mod,
+-                                             Fingerprint fingerprint,
+-                                             bool emitDot)
+-    : AbstractSourceFileDepGraphFactory(Mod->getASTContext().hadError(),
+-                                        Mod->getNameStr(), fingerprint, emitDot,
+-                                        Mod->getASTContext().Diags, backend),
+-      Mod(Mod) {}
++ModuleDepGraphFactory::ModuleDepGraphFactory(
++    llvm::vfs::OutputBackend &backend, const ModuleDecl *Mod,
++    const ModuleDependencyInfo &info, bool emitDot)
++    : AbstractSourceFileDepGraphFactory(
++          Mod->getASTContext().hadError(), Mod->getNameStr(), info.fingerprint,
++          emitDot, Mod->getASTContext().Diags, backend),
++      Mod(Mod), info(info) {}
+ 
+ void ModuleDepGraphFactory::addAllDefinedDecls() {
+   // TODO: express the multiple provides and depends streams with variadic
+@@ -598,9 +597,7 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+ 
+   // Many kinds of Decls become top-level depends.
+ 
+-  SmallVector<Decl *, 32> TopLevelDecls;
+-  Mod->getTopLevelDeclsWithAuxiliaryDecls(TopLevelDecls);
+-  DeclFinder declFinder(TopLevelDecls,
++  DeclFinder declFinder(info.visibleTopLevelDecls,
+                         [this](VisibleDeclConsumer &consumer) {
+                           return Mod->lookupClassMembers({}, consumer);
+                         });
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.h b/lib/AST/FrontendSourceFileDepGraphFactory.h
+index 72c81a8454d..1c0412a3585 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.h
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.h
+@@ -43,10 +43,11 @@ private:
+ 
+ class ModuleDepGraphFactory : public AbstractSourceFileDepGraphFactory {
+   const ModuleDecl *Mod;
++  const ModuleDependencyInfo &info;
+ 
+ public:
+   ModuleDepGraphFactory(llvm::vfs::OutputBackend &backend,
+-                        const ModuleDecl *Mod, Fingerprint fingerprint,
++                        const ModuleDecl *Mod, const ModuleDependencyInfo &info,
+                         bool emitDot);
+ 
+   ~ModuleDepGraphFactory() override = default;
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index 5637879cbe3..0342c0ac216 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -2667,7 +2667,7 @@ static bool performCompileStepsPostSILGen(
+       using SourceFileDepGraph = fine_grained_dependencies::SourceFileDepGraph;
+       auto *Mod = cast<ModuleDecl *>(MSF);
+       fine_grained_dependencies::withReferenceDependencies(
+-          Mod, computeClientModuleFingerprint(Mod, *SM, serializationOpts),
++          Mod, computeModuleDependencyInfo(Mod, *SM, serializationOpts),
+           Instance.getOutputBackend(), alsoEmitDotFile,
+           [&](SourceFileDepGraph &&g) {
+             serialize(MSF, serializationOpts, Invocation.getSymbolGraphOptions(), SM.get(), &g);
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 47d7c82e01f..51a81f23468 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -15,7 +15,7 @@
+ #include "swift/AST/ASTPrinter.h"
+ #include "swift/AST/ActorIsolation.h"
+ #include "swift/AST/Decl.h"
+-#include "swift/SIL/DeclVisibility.h"
++#include "swift/AST/FineGrainedDependencies.h"
+ #include "swift/AST/Expr.h"
+ #include "swift/AST/FileUnit.h"
+ #include "swift/AST/MacroDefinition.h"
+@@ -26,6 +26,7 @@
+ #include "swift/AST/Type.h"
+ #include "swift/Basic/Fingerprint.h"
+ #include "swift/Basic/Platform.h"
++#include "swift/SIL/DeclVisibility.h"
+ #include "swift/SIL/SILFingerprint.h"
+ #include "swift/SIL/SILModule.h"
+ #include "swift/SIL/SILVTableVisitor.h"
+@@ -390,10 +391,14 @@ class ModuleFingerprint {
+   }
+ 
+   void visit(Decl *decl, Digest parent) {
++    if (visibility.isVisible(decl))
++      visitVisible(decl, parent);
++  }
++
++  void visitVisible(Decl *decl, Digest parent) {
+     // Bindings and enum-case groups contribute through their value decls.
+     // Accessor interfaces are recorded with the corresponding storage.
+-    if (isa<PatternBindingDecl, EnumCaseDecl, AccessorDecl>(decl) ||
+-        !visibility.isVisible(decl))
++    if (isa<PatternBindingDecl, EnumCaseDecl, AccessorDecl>(decl))
+       return;
+     FormHasher hash;
+     hash.combine(parent, decl->getKind());
+@@ -583,7 +588,8 @@ public:
+     options.PrintStorageRepresentationAttrs = true;
+   }
+ 
+-  Digest compute(SILModule &sil, const SerializationOptions &opts) {
++  fine_grained_dependencies::ModuleDependencyInfo
++  compute(SILModule &sil, const SerializationOptions &opts) {
+     FormHasher hash;
+     hash.combine(
+         hashText(module->getNameStr()), hashText(module->getABIName().str()),
+@@ -613,8 +619,10 @@ public:
+       hash.combine(hashText(client));
+     SmallVector<Decl *, 32> decls;
+     module->getTopLevelDeclsWithAuxiliaryDecls(decls);
++    llvm::erase_if(decls,
++                   [&](Decl *decl) { return !visibility.isVisible(decl); });
+     for (auto *decl : decls)
+-      visit(decl, Digest{});
++      visitVisible(decl, Digest{});
+     // Serialized SIL contains the selected overload, substitutions, literal
+     // values and control flow, including synthesized default generators.
+     for (auto &function : sil.getFunctions()) {
+@@ -645,12 +653,13 @@ public:
+                                     bool forceLoad) {
+       hash.combine(hashText(name), isStatic, forceLoad);
+     });
+-    return hash.finish();
++    return {Fingerprint(hash.finish()), std::move(decls)};
+   }
+ };
+ } // end anonymous namespace
+ 
+-Fingerprint swift::computeClientModuleFingerprint(
+-    ModuleDecl *module, SILModule &sil, const SerializationOptions &opts) {
+-  return Fingerprint(ModuleFingerprint(module).compute(sil, opts));
++fine_grained_dependencies::ModuleDependencyInfo
++swift::computeModuleDependencyInfo(ModuleDecl *module, SILModule &sil,
++                                   const SerializationOptions &opts) {
++  return ModuleFingerprint(module).compute(sil, opts);
+ }
+diff --git a/lib/FrontendTool/ModuleFingerprint.h b/lib/FrontendTool/ModuleFingerprint.h
+index 2a31708727d..2ba7b6dbd3d 100644
+--- a/lib/FrontendTool/ModuleFingerprint.h
++++ b/lib/FrontendTool/ModuleFingerprint.h
+@@ -14,13 +14,16 @@
+ #define SWIFT_FRONTENDTOOL_MODULEFINGERPRINT_H
+ 
+ namespace swift {
+-class Fingerprint;
++namespace fine_grained_dependencies {
++struct ModuleDependencyInfo;
++}
+ class ModuleDecl;
+ class SerializationOptions;
+ class SILModule;
+ 
+-Fingerprint computeClientModuleFingerprint(ModuleDecl *module, SILModule &sil,
+-                                           const SerializationOptions &opts);
++fine_grained_dependencies::ModuleDependencyInfo
++computeModuleDependencyInfo(ModuleDecl *module, SILModule &sil,
++                            const SerializationOptions &opts);
+ } // namespace swift
+ 
+ #endif
+diff --git a/test/InterfaceHash/cross-module-invisible-names.swift b/test/InterfaceHash/cross-module-invisible-names.swift
+new file mode 100644
+index 00000000000..e48bb810ab9
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-invisible-names.swift
+@@ -0,0 +1,50 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types
++// DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -module-name C -I . -output-file-map C.json C.swift -driver-show-job-lifecycle
++// DEFINE: %{root} = %llvm-bcanalyzer -dump A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++// RUN: %{emit} -module-name B -o B.swiftmodule B.swift
++// RUN: %{A}
++// RUN: %{root} > initial.root
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=COMPILE
++
++// C uses these names from B. Adding invisible names in A must not introduce
++// new providers for either lookup in C's incremental graph.
++// RUN: echo 'private func makeValue() {}' >> A.swift
++// RUN: %{A}
++// RUN: %{root} > private.root
++// RUN: diff initial.root private.root
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: echo 'internal struct Token {}' >> A.swift
++// RUN: %{A}
++// RUN: %{root} > internal.root
++// RUN: diff initial.root internal.root
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=SKIP
++
++// A plain import is local to A. Re-exporting the same module changes lookup.
++// RUN: echo 'import B' >> A.swift
++// RUN: %{A} -I .
++// RUN: %{root} > plain.root
++// RUN: diff initial.root plain.root
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: sed 's/^import B/@_exported import B/' A.swift > reexport.swift
++// RUN: %{emit} -module-name A -o A.swiftmodule -I . reexport.swift
++// RUN: %{root} > reexport.root
++// RUN: not diff initial.root reexport.root
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=COMPILE
++// COMPILE: Starting Compiling C.swift
++// SKIP: Skipped Compiling C.swift
++
++//--- A.swift
++extension Int { public func doubled() -> Int { self * 2 } }
++//--- B.swift
++public struct Token { public init() {} }
++public func makeValue() -> Int { 1 }
++//--- C.swift
++import A
++import B
++public func client(_: Token) -> Int { makeValue().doubled() }

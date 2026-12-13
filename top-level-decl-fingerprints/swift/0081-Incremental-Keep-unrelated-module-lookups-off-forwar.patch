@@ -1,0 +1,132 @@
+From ac4d9cd2adc81984dffefc619cb1ee133f98a2e9 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 10 Dec 2026 03:03:15 -0800
+Subject: [PATCH 081/108] [Incremental] Keep unrelated module lookups off
+ forwarded class references
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A serialized witness passing an already-resolved class reference needs the class declaration and the defining module’s ABI options. Fingerprint those inputs directly so changing another declaration or scoped re-export does not invalidate the witness.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  2 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  6 ++--
+ lib/FrontendTool/ModuleFingerprint.cpp        |  2 ++
+ .../cross-module-optional-class-witness.swift | 31 ++++++++++++++++++-
+ 4 files changed, 37 insertions(+), 4 deletions(-)
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 7cc5b912534..8cd96514566 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -327,6 +327,8 @@ struct ModuleDependencyInfo {
+   Fingerprint fingerprint;
+   /// Present when the producer permits testable or private imports.
+   std::optional<Fingerprint> privilegedFingerprint;
++  /// Module identity and import options shared by all declarations.
++  Fingerprint moduleOptionsFingerprint;
+   /// Import options, re-exports and shared serialized code affect all lookups.
+   Fingerprint moduleScopeFingerprint;
+   /// Ordered link-library records that an importer emits in each object.
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index cd0d9cdbdbb..88fcdcbe0bd 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -952,16 +952,16 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+         // without looking up any members. It still needs representation
+         // changes, even when it recorded only the unqualified name.
+         g.addArc(loweredType, name.get());
+-        // The name's digest includes the class declaration before its instance
+-        // layout. A forwarded reference consumes that declaration directly.
++        // A forwarded reference already names its class. It depends on the
++        // declaration and module options, without performing another lookup.
+         if (isa<ClassDecl>(nominal)) {
+           auto hash = StableHasher::defaultHasher();
+           hash.combine(StringRef("forwarded class"),
++                       info.moduleOptionsFingerprint,
+                        *name.get()->getFingerprint());
+           auto *reference = g.findExistingNode(
+               name.get()->getKey().correspondingImplementation()).get();
+           reference->setFingerprint(Fingerprint(std::move(hash)));
+-          g.addArc(scope, reference);
+         }
+       }
+     }
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 59af24b89f0..a3172fc7a5b 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1491,6 +1491,7 @@ public:
+     hash.combine(opts.AllowableClients.size());
+     for (const auto &client : opts.AllowableClients)
+       hash.combine(hashText(client));
++    const auto moduleOptions = hash.finish();
+     SmallVector<Decl *, 32> decls;
+     module->getTopLevelDeclsWithAuxiliaryDecls(decls);
+     MergedFunctionDecls functionDecls(sil, visibility);
+@@ -1699,6 +1700,7 @@ public:
+     }
+     ModuleDependencyInfo info{Fingerprint(ordinary),
+                               privileged,
++                              Fingerprint(moduleOptions),
+                               Fingerprint(scope),
+                               Fingerprint(links),
+                               std::move(topLevel),
+diff --git a/test/InterfaceHash/cross-module-optional-class-witness.swift b/test/InterfaceHash/cross-module-optional-class-witness.swift
+index 23a14d15009..72cdfa8b614 100644
+--- a/test/InterfaceHash/cross-module-optional-class-witness.swift
++++ b/test/InterfaceHash/cross-module-optional-class-witness.swift
+@@ -13,6 +13,7 @@
+ // DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
+ // DEFINE: %{obj} = %target-swift-frontend -emit-object -parse-as-library -I .
+ // DEFINE: %{run} = %target-swiftc_driver -I . main.swift Kit.o A.o B.o C.o -o client && %target-run %t/client
++// RUN: %{emit} -module-name Extras Extras.swift -o Extras.swiftmodule
+ // RUN: %{kit} && %{A} && %{B} && %{C}
+ // RUN: %{obj} -module-name Kit Kit.swift -o Kit.o && %{obj} -module-name A A.swift -o A.o
+ // RUN: %{run} | %FileCheck %s --check-prefix=VALUE
+@@ -25,16 +26,44 @@
+ // RUN: %{ir} -module-name C C.swift -o - > new-read.ll && not diff old-read.ll new-read.ll
+ // RUN: %{obj} -D WIDE -module-name Kit Kit.swift -o Kit.o && %{obj} -module-name A A.swift -o A.o
+ // RUN: %{run} | %FileCheck %s --check-prefix=VALUE
++// A scoped re-export changes ordinary lookup in Kit. Passing the same Model
++// reference through the witness does not consult that lookup.
++// RUN: not %target-swift-frontend -typecheck -I . Lookup.swift 2>&1 | %FileCheck %s --check-prefix=HIDDEN
++// RUN: %{kit} -D WIDE -D EXPORT && %{A}
++// RUN: %target-swift-frontend -typecheck -I . Lookup.swift
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{ir} -module-name B B.swift -o - > exported-title.ll && cmp old-title.ll exported-title.ll
++// RUN: %{ir} -module-name Creator Creator.swift -o - | %FileCheck %s --check-prefix=OLD-ABI
++// RUN: %{kit} -D WIDE -D EXPORT -module-abi-name OtherKit && %{A}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=HEADER
++// RUN: %{ir} -module-name Creator Creator.swift -o - | %FileCheck %s --check-prefix=NEW-ABI
+ // RUN: sed 's/public final class Model/public class Model/' Kit.swift > next && mv next Kit.swift
+-// RUN: %{kit} -D WIDE && %{A}
++// RUN: %{kit} -D WIDE -D EXPORT -module-abi-name OtherKit && %{A}
+ // RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=HEADER
++// HIDDEN: cannot find 'selected' in scope
++// OLD-ABI: call {{.*}}@"$s3Kit5ModelC
++// NEW-ABI: call {{.*}}@"$s8OtherKit5ModelC
+ // VALUE: {{^17 61$}}
+ // HEADER: Queuing {{.*}}B.swift
+ // SKIP-NOT: Queuing {{.*}}B.swift
+ // SKIP: Skipping input: {{.*}}B.swift
+ // FIELD: Queuing {{.*}}C.swift
+ 
++//--- Extras.swift
++public func selected() -> Int { 73 }
++
++//--- Lookup.swift
++import Kit
++func selection() -> Int { selected() }
++
++//--- Creator.swift
++import Kit
++public func create(_ value: UInt8) -> Model { Model(value) }
++
+ //--- Kit.swift
++#if EXPORT
++@_exported import func Extras.selected
++#endif
+ public final class Model {
+   #if WIDE
+   public let first: UInt64

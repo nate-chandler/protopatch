@@ -1,0 +1,129 @@
+From c707d716eaa83a5da5cd29d145b57fadc44858ff Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 20:27:40 -0800
+Subject: [PATCH 104/108] [Incremental] Compare Swift import routes by their
+ emitted link directives
+
+A Swift library can move between a direct import and a re-export without changing the ordered Darwin linker directives or force-load references. Compare the emitted records and retain the ordered roots for Clang metadata, C++ interop and LTO. Exercise the separate-module and primary records against the actual Mach-O options.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 18 ++++-
+ .../InterfaceHash/autolink-import-roots.swift | 71 +++++++++++++++++++
+ 2 files changed, 86 insertions(+), 3 deletions(-)
+ create mode 100644 test/InterfaceHash/autolink-import-roots.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index b889a6d33ae..c6b12b99db1 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -425,19 +425,31 @@ fine_grained_dependencies::getEmittedAutolinkFingerprint(
+ 
+   const auto &lang = module->getASTContext().LangOpts;
+   auto hash = StableHasher::defaultHasher();
+-  // A separate module emission can predict an object's records only with the
+-  // same filtering policy and the same ordered roots of IRGen's traversal.
++  // A separate module emission must use the object's filtering policy.
+   hash.combine(StringRef("emitted autolink"), lang.Target.str(),
+                bool(opts.DisableAllAutolinking),
+                bool(opts.DisableFrameworkAutolinking),
+-               bool(opts.DisableForceLoadSymbols));
++               bool(opts.DisableForceLoadSymbols), bool(lang.EnableCXXInterop),
++               opts.LLVMLTOKind);
+   for (const auto &library : opts.DisableAutolinkLibraries)
+     hash.combine(StringRef("disable library"), library);
+   for (const auto &framework : opts.DisableAutolinkFrameworks)
+     hash.combine(StringRef("disable framework"), framework);
++  // Swift imports contribute their directives and force-load references
++  // through collectLinkLibraries. The route to a library is immaterial
++  // when the resulting sequence is the same. Keep the roots that can also
++  // contribute Clang codegen metadata. C++ interop also consults the loaded
++  // overlays for runtime libraries and LTO emits Clang pragma comments.
+   auto addRoots = [&](ModuleDecl::ImportFilter filter) {
+     SmallVector<ImportedModule, 16> roots;
+     module->getImportedModules(roots, filter);
++    if (!lang.EnableCXXInterop && opts.LLVMLTOKind == IRGenLLVMLTOKind::None) {
++      llvm::erase_if(roots, [](const ImportedModule &root) {
++        auto *import = root.importedModule;
++        return !import->isNonSwiftModule() &&
++               !import->getUnderlyingModuleIfOverlay();
++      });
++    }
+     hash.combine(uint64_t(roots.size()));
+     for (auto &root : roots) {
+       SmallString<64> name;
+diff --git a/test/InterfaceHash/autolink-import-roots.swift b/test/InterfaceHash/autolink-import-roots.swift
+new file mode 100644
+index 00000000000..e8c177f1e02
+--- /dev/null
++++ b/test/InterfaceHash/autolink-import-roots.swift
+@@ -0,0 +1,71 @@
++// REQUIRES: OS=macosx
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{common} = -parse-as-library -I . -disable-implicit-concurrency-module-import -disable-implicit-string-processing-module-import
++// DEFINE: %{module} = %target-swift-frontend -emit-module %{common} -experimental-skip-non-inlinable-function-bodies-without-types
++// DEFINE: %{relay} = %{module} -module-name Relay -module-link-name Ignored Relay.swift -o Relay.swiftmodule
++// DEFINE: %{filter} = -disable-autolink-library Ignored -disable-autolink-library swiftCore -disable-autolink-library swiftSwiftOnoneSupport
++// DEFINE: %{consumer} = %{common} -module-name Client %{filter}
++// DEFINE: %{object} = %target-swift-frontend -emit-object %{consumer} -primary-file Spare.swift Imports.swift -emit-reference-dependencies-path Spare.swiftdeps -o Spare.o
++// DEFINE: %{emit} = %{module} -module-name Client %{filter} Spare.swift Imports.swift -o Client.swiftmodule
++// DEFINE: %{fingerprint} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// DEFINE: %{key} = potentialMember/implementation/emitted\ autolink\ Client/
++// DEFINE: %{capture} = %{object} && %{emit} && %{fingerprint} Spare.swiftdeps %{key} --fingerprint > object.fp && %{fingerprint} Client.swiftmodule %{key} --fingerprint > module.fp && diff object.fp module.fp && llvm-objdump --macho --private-headers Spare.o | grep 'string #' > options
++// RUN: %{module} -module-name Leaf -module-link-name First Leaf.swift -o Leaf.swiftmodule
++// RUN: %{module} -module-name Other -module-link-name Second Other.swift -o Other.swiftmodule
++// RUN: %{relay} && %{capture}
++// RUN: cp options parent.options && cp object.fp parent.fp
++// RUN: %FileCheck %s --check-prefix=FIRST < parent.options
++// FIRST: -lFirst
++
++// Transfer the same library from a re-export to a direct import. A sibling
++// emits exactly the same linker options with either route to Leaf.
++// RUN: %{relay} -D DIRECT
++// RUN: echo 'import Leaf' >> Imports.swift
++// RUN: %{capture} && diff parent.options options && diff parent.fp object.fp
++
++// The order still matters when two distinct libraries are present.
++// RUN: echo 'import Other' >> Imports.swift
++// RUN: %{capture} && cp options forward.options && cp object.fp forward.fp
++// RUN: not cmp parent.fp forward.fp
++// RUN: %FileCheck %s --check-prefix=FORWARD < forward.options
++// RUN: cp Reversed.swift Imports.swift
++// RUN: %{capture} && not cmp forward.options options && not cmp forward.fp object.fp
++// RUN: %FileCheck %s --check-prefix=REVERSE < options
++// FORWARD: -lSecond
++// FORWARD: -lFirst
++// REVERSE: -lFirst
++// REVERSE: -lSecond
++
++// ClangCodeGen can contribute its own linker metadata. Keep a change of
++// Clang root visible even when the Swift traversal finds the same library.
++// RUN: echo 'import ClangAlpha' > Imports.swift
++// RUN: %{capture} && cp options clang.options && cp object.fp clang.fp
++// RUN: echo 'import ClangBeta' > Imports.swift
++// RUN: %{capture} && diff clang.options options && not cmp clang.fp object.fp
++
++//--- module.modulemap
++module ClangAlpha { header "Alpha.h" link "First" }
++module ClangBeta { header "Beta.h" link "First" }
++//--- Alpha.h
++void alpha(void);
++//--- Beta.h
++void beta(void);
++//--- Leaf.swift
++public struct LeafValue {}
++//--- Other.swift
++public struct OtherValue {}
++//--- Relay.swift
++#if !DIRECT
++@_exported import Leaf
++#endif
++public struct RelayValue {}
++//--- Spare.swift
++public func spare() {}
++//--- Imports.swift
++import Relay
++//--- Reversed.swift
++import Relay
++import Other
++import Leaf

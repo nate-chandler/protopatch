@@ -1,0 +1,86 @@
+From faa41b8b8cd55292c4f853aa36a9fcf3e65a115a Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 23:17:55 -0800
+Subject: [PATCH 052/108] [Incremental] Serialize hidden body dependencies in a
+ stable order
+
+Number dependencies of hidden allocators and witness thunks in symbol order. Visiting the table of declaring types by address changed the incremental information block between identical module emissions.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 16 +++++---
+ ...module-fingerprint-hidden-body-order.swift | 39 +++++++++++++++++++
+ 2 files changed, 50 insertions(+), 5 deletions(-)
+ create mode 100644 test/InterfaceHash/module-fingerprint-hidden-body-order.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index bd1ee3102a0..ab37bd8d776 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1289,12 +1289,18 @@ public:
+       combined.combine(ordinary, *privilegedDecls);
+       // A widened importer can reach the remaining bodies. Their lowered
+       // types and selected callees affect only that import view.
+-      decltype(hiddenBodies) remaining;
+-      remaining.swap(hiddenBodies);
++      // Visiting these bodies also assigns sequence numbers to newly used
++      // dependency keys. A declaration's address cannot order the binary.
++      SmallVector<SILFunction *, 16> remaining;
++      for (auto &entry : hiddenBodies)
++        llvm::append_range(remaining, entry.second);
++      hiddenBodies.clear();
++      llvm::sort(remaining, [](SILFunction *lhs, SILFunction *rhs) {
++        return lhs->getName() < rhs->getName();
++      });
+       SmallVector<Digest, 16> bodies;
+-      for (auto &entry : remaining)
+-        for (auto *function : entry.second)
+-          bodies.push_back(functionBody(*function, functionDecls, module));
++      for (auto *function : remaining)
++        bodies.push_back(functionBody(*function, functionDecls, module));
+       combineSet(combined, bodies);
+       privileged.emplace(combined.finish());
+     }
+diff --git a/test/InterfaceHash/module-fingerprint-hidden-body-order.swift b/test/InterfaceHash/module-fingerprint-hidden-body-order.swift
+new file mode 100644
+index 00000000000..0b1b61fe9bb
+--- /dev/null
++++ b/test/InterfaceHash/module-fingerprint-hidden-body-order.swift
+@@ -0,0 +1,39 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types
++// DEFINE: %{panel} = %{emit} -enable-testing -I . -module-name Panel Panel.swift -o Panel.swiftmodule
++// RUN: %{emit} -module-name Kit Kit.swift -o Kit.swiftmodule
++// RUN: %{panel} && cp Panel.swiftmodule first.swiftmodule
++// RUN: %{panel} && cmp first.swiftmodule Panel.swiftmodule
++// RUN: %llvm-bcanalyzer -dump Panel.swiftmodule | %FileCheck %s
++
++// The hidden allocators record dependencies on distinct foreign types for
++// testable importers. Visiting their owners in address order changes the
++// numbering of those dependencies between independent frontend processes.
++// CHECK: <INCREMENTAL_INFORMATION_BLOCK
++// CHECK-DAG: <IDENTIFIER_NODE {{.*}}'3Kit6ValueAV'
++// CHECK-DAG: <IDENTIFIER_NODE {{.*}}'3Kit6ValueHV'
++// CHECK: </INCREMENTAL_INFORMATION_BLOCK>
++
++//--- Kit.swift
++public struct ValueA { public var value: Int }
++public struct ValueB { public var value: Int }
++public struct ValueC { public var value: Int }
++public struct ValueD { public var value: Int }
++public struct ValueE { public var value: Int }
++public struct ValueF { public var value: Int }
++public struct ValueG { public var value: Int }
++public struct ValueH { public var value: Int }
++
++//--- Panel.swift
++import Kit
++final class HostA { init(_ value: ValueA) {} }
++final class HostB { init(_ value: ValueB) {} }
++final class HostC { init(_ value: ValueC) {} }
++final class HostD { init(_ value: ValueD) {} }
++final class HostE { init(_ value: ValueE) {} }
++final class HostF { init(_ value: ValueF) {} }
++final class HostG { init(_ value: ValueG) {} }
++final class HostH { init(_ value: ValueH) {} }
++public func visible() {}

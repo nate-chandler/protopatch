@@ -1,0 +1,161 @@
+From a2f127dd09e7226848954bbaead9a7a4693762e1 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 19:07:23 -0800
+Subject: [PATCH 049/108] [Incremental] Track imported value layouts used
+ through source siblings
+
+A member reference can acquire a concrete value type from another primary without looking up the type in the using file. Record its binary representation so that a changed enum payload invalidates code that passes or measures the value.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 45 ++++++++++++++
+ ...cross-module-inferred-sibling-layout.swift | 62 +++++++++++++++++++
+ 2 files changed, 107 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-inferred-sibling-layout.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index e2d44e72976..5438eb5963d 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -20,9 +20,11 @@
+ // may not all be needed
+ #include "swift/AST/ASTContext.h"
+ #include "swift/AST/ASTMangler.h"
++#include "swift/AST/ASTWalker.h"
+ #include "swift/AST/AbstractSourceFileDepGraphFactory.h"
+ #include "swift/AST/Decl.h"
+ #include "swift/AST/DiagnosticEngine.h"
++#include "swift/AST/Expr.h"
+ #include "swift/AST/FineGrainedDependencies.h"
+ #include "swift/AST/FineGrainedDependencyFormat.h"
+ #include "swift/AST/Import.h"
+@@ -36,6 +38,7 @@
+ #include "swift/Basic/LLVM.h"
+ #include "swift/Basic/ReferenceDependencyKeys.h"
+ #include "llvm/ADT/DenseSet.h"
++#include "llvm/ADT/SetVector.h"
+ #include "llvm/Support/VirtualOutputBackend.h"
+ #include "llvm/Support/YAMLParser.h"
+ 
+@@ -587,6 +590,39 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
+ //==============================================================================
+ 
+ namespace {
++/// A value obtained from another primary can carry an imported type without
++/// looking up its name in this file. Record the concrete representation used
++/// by the reference, including types substituted into a generic signature.
++class SiblingLayoutUses : public ASTWalker {
++  const SourceFile *file;
++  llvm::SmallPtrSet<TypeBase *, 16> seenTypes;
++
++public:
++  llvm::SmallSetVector<NominalTypeDecl *, 8> layouts;
++
++  explicit SiblingLayoutUses(const SourceFile *file) : file(file) {}
++
++  PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
++    auto ref = expr->getReferencedDecl(Expr::ReferencedDeclLookThrough::None);
++    if (!ref || !expr->getType() || expr->getType()->hasError())
++      return Action::Continue(expr);
++    auto *scope = ref.getDecl()->getDeclContext()->getModuleScopeContext();
++    if (scope == file || scope->getParentModule() != file->getParentModule())
++      return Action::Continue(expr);
++    auto type = expr->getType()->getCanonicalType();
++    if (seenTypes.insert(type.getPointer()).second) {
++      type.visit([&](CanType part) {
++        auto *nominal = part->getAnyNominal();
++        if (nominal && isa<StructDecl, EnumDecl>(nominal) &&
++            nominal->getModuleContext() != file->getParentModule() &&
++            nominal->getModuleContext()->hasIncrementalInfo())
++          layouts.insert(nominal);
++      });
++    }
++    return Action::Continue(expr);
++  }
++};
++
+ /// Extracts uses out of a SourceFile
+ class UsedDeclEnumerator {
+   const SourceFile *SF;
+@@ -609,6 +645,15 @@ public:
+     Ctx.evaluator.enumerateReferencesInFile(SF, [&](const auto &ref) {
+       enumerateReference(ref, enumerator);
+     });
++    if (SF->ASTStage == SourceFile::TypeChecked &&
++        SF->getParentModule()->getFiles().size() > 1) {
++      SiblingLayoutUses uses(SF);
++      for (auto *decl : SF->getTopLevelDecls())
++        decl->walk(uses);
++      for (auto *nominal : uses.layouts)
++        enumerateUse(nominalKey(nominal).correspondingImplementation(),
++                     enumerator);
++    }
+     if (SF->hasImports()) {
+       for (const auto &import : SF->getImports()) {
+         if (import.options.contains(ImportFlags::Testable) ||
+diff --git a/test/InterfaceHash/cross-module-inferred-sibling-layout.swift b/test/InterfaceHash/cross-module-inferred-sibling-layout.swift
+new file mode 100644
+index 00000000000..839a6e3ff4f
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-inferred-sibling-layout.swift
+@@ -0,0 +1,62 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{A} = %target-swiftc_driver -c -parse-as-library -emit-module -enable-testing -module-name A A.swift -o A.o
++// DEFINE: %{B} = %target-swiftc_driver -c -parse-as-library -emit-module -enable-testing -incremental -enable-batch-mode -driver-show-incremental -I . -module-name B -output-file-map B.json Controller.swift Observer.swift Other.swift
++// DEFINE: %{link} = %target-swiftc_driver -I . main.swift A.o Controller.o Other.o
++// RUN: %{A} && %{B}
++// RUN: %{link} Observer.o -o parent && %target-run %t/parent | %FileCheck %s --check-prefix=PARENT
++// RUN: sed 's/case first, second/case first, second, storage(Int64, Int64)/' A.swift > next && mv next A.swift
++// RUN: %{A}
++// RUN: %{B} > changed.log 2>&1
++// RUN: %{link} Observer.o -o incremental && %target-run %t/incremental > incremental.txt
++// RUN: %target-swift-frontend -c -parse-as-library -enable-testing -I . -module-name B Controller.swift -primary-file Observer.swift Other.swift -o clean.o
++// RUN: %{link} clean.o -o clean && %target-run %t/clean > clean.txt
++// RUN: %FileCheck %s --check-prefix=GROWN < clean.txt
++// RUN: diff clean.txt incremental.txt
++// RUN: %FileCheck %s --check-prefix=QUEUE < changed.log
++// RUN: sed 's/public enum Mode {/public enum Mode { public var isVisible: Bool { true };/' A.swift > next && mv next A.swift
++// RUN: %{A}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=STABLE
++
++// Observer never looks up Mode or its case. Its sibling's property still gives
++// it a concrete value whose size the optimizer and calling convention can use.
++// PARENT: {{^small$}}
++// GROWN: {{^large$}}
++// QUEUE-DAG: Queuing {{.*}}Observer.swift
++// QUEUE-DAG: Skipping input: {{.*}}Other.swift
++// STABLE-DAG: Skipping input: {{.*}}Observer.swift
++// STABLE-DAG: Skipping input: {{.*}}Other.swift
++
++//--- A.swift
++public enum PaneRenderer { case first, second }
++public enum Mode { case splitController, pane(PaneRenderer) }
++
++//--- Controller.swift
++import A
++public final class Controller {
++  public var mode = Mode.splitController
++  public init() {}
++}
++
++//--- Observer.swift
++extension Controller {
++  public func backingSize() -> Int { MemoryLayout.size(ofValue: mode) }
++}
++
++//--- Other.swift
++extension Controller { public func unrelated() -> Int { 0 } }
++
++//--- main.swift
++import B
++print(Controller().backingSize() > 1 ? "large" : "small")
++
++//--- B.json
++{
++  "": {"swift-dependencies": "B-master.swiftdeps"},
++  "Controller.swift": {"object": "Controller.o", "swift-dependencies": "Controller.swiftdeps"},
++  "Observer.swift": {"object": "Observer.o", "swift-dependencies": "Observer.swiftdeps"},
++  "Other.swift": {"object": "Other.o", "swift-dependencies": "Other.swiftdeps"}
++}

@@ -1,0 +1,191 @@
+From 34f09f2b21880362a04f1f2ad64dceaac7d4ce2c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 03:53:32 -0800
+Subject: [PATCH 054/108] [Incremental] Track value layouts in extension member
+ signatures
+
+A conformance can infer an associated type from a foreign extension member whose accessor has no serialized body. Record its concrete value layouts on the member lookup so an optimized caller can safely fold the size of the witness type through a precompiled module.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  2 +
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  4 +
+ lib/FrontendTool/ModuleFingerprint.cpp        | 16 +++
+ ...ross-module-extension-witness-layout.swift | 97 +++++++++++++++++++
+ 4 files changed, 119 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-extension-witness-layout.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 2053a099f5e..100108dca88 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -347,6 +347,8 @@ struct ModuleDependencyInfo {
+   SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 16> serializedTypeUses;
+   /// Native class references forwarded by a serialized allocating initializer.
+   SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 4> forwardedClassUses;
++  /// Concrete value layouts used by clients of a named extension member.
++  SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 8> memberSignatureUses;
+ };
+ 
+ bool withReferenceDependencies(const ModuleDecl *module,
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index bb8ddfdf07b..c95c65df83e 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -934,6 +934,10 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     addSerializedUse(keyForSelectedDecl(used), entry);
+   for (auto [type, entry] : info.serializedTypeUses)
+     addSerializedUse(nominalKey(type).correspondingImplementation(), entry);
++  for (auto [type, member] : info.memberSignatureUses)
++    addAUsedDecl(nominalKey(type).correspondingImplementation(),
++                 memberKey(member->getDeclContext()->getSelfNominalTypeDecl(),
++                           member->getBaseName().userFacingName()));
+   for (auto [type, entry] : info.forwardedClassUses)
+     addSerializedUse(namedKey(NodeKind::topLevel, type->getNameStr())
+                          .correspondingImplementation(), entry);
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 34d02e58ffb..a018b18d3e6 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -254,6 +254,7 @@ class ModuleFingerprint {
+   llvm::SetVector<std::pair<ValueDecl *, ValueDecl *>> serializedUses;
+   llvm::SetVector<std::pair<NominalTypeDecl *, ValueDecl *>> serializedTypeUses;
+   llvm::SetVector<std::pair<NominalTypeDecl *, ValueDecl *>> forwardedClassUses;
++  llvm::SetVector<std::pair<NominalTypeDecl *, ValueDecl *>> memberSignatureUses;
+   SmallVector<SILFunction *, 32> pendingBodies;
+   llvm::DenseMap<NominalTypeDecl *, SmallVector<SILFunction *, 4>>
+       hiddenBodies;
+@@ -583,6 +584,19 @@ class ModuleFingerprint {
+         auto *nominal = value->getDeclContext()->getSelfNominalTypeDecl();
+         auto name = value->getBaseName().userFacingName();
+         llvm::append_range(typeContributions[nominal].members[name], facts);
++        // A client can infer an associated type from this member even when
++        // the producer serializes no SIL body for its implementation.
++        Type memberType = value->getInterfaceType();
++        if (auto *method = dyn_cast<AbstractFunctionDecl>(value))
++          memberType = method->getMethodInterfaceType();
++        if (memberType)
++          memberType->getCanonicalType().visit([&](CanType part) {
++            auto *type = part->getAnyNominal();
++            if (type && isa<StructDecl, EnumDecl>(type) &&
++                (type->getModuleContext() == module ||
++                 type->getModuleContext()->hasIncrementalInfo()))
++              memberSignatureUses.insert({type, value});
++          });
+       }
+   }
+ 
+@@ -1364,10 +1378,12 @@ public:
+                               std::move(typeFingerprints),
+                               {},
+                               {},
++                              {},
+                               {}};
+     llvm::append_range(info.serializedUses, serializedUses);
+     llvm::append_range(info.serializedTypeUses, serializedTypeUses);
+     llvm::append_range(info.forwardedClassUses, forwardedClassUses);
++    llvm::append_range(info.memberSignatureUses, memberSignatureUses);
+     return info;
+   }
+ };
+diff --git a/test/InterfaceHash/cross-module-extension-witness-layout.swift b/test/InterfaceHash/cross-module-extension-witness-layout.swift
+new file mode 100644
+index 00000000000..80cf9e9f19c
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-extension-witness-layout.swift
+@@ -0,0 +1,97 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{compile} = %target-swiftc_driver -parse-as-library -O -enable-testing -I . -c -emit-module
++// DEFINE: %{model} = %{compile} -module-name Model Model.swift -o Model.o
++// DEFINE: %{client} = %{compile} -incremental -enable-batch-mode -driver-show-incremental -module-name Client -output-file-map Client.json Witness.swift Unrelated.swift
++// DEFINE: %{direct-link} = %target-swiftc_driver -I . main.swift Values.o Status.o Unrelated.o Witness.o
++// DEFINE: %{link} = %target-swiftc_driver -I . main.swift Model.o Values.o Bridge.o Unrelated.o
++// RUN: mkdir direct && cd direct
++// RUN: cp ../Values.swift ../Client.json ../main.swift .
++// RUN: sed 's/import Bridge/import Status/g' ../Witness.swift > Witness.swift
++// RUN: sed 's/import Bridge/import Status/g' ../Unrelated.swift > Unrelated.swift
++// RUN: cat ../Model.swift > Status.swift && sed '/^import Model$/d' ../Bridge.swift >> Status.swift
++// RUN: %{compile} -module-name Values Values.swift -o Values.o
++// RUN: %{compile} -module-name Status Status.swift -o Status.o
++// RUN: %{client}
++// RUN: %{direct-link} -o parent && %target-run %t/direct/parent | %FileCheck %s --check-prefix=PARENT
++// RUN: sed 's@// grow@public let second: Int64 = 2; public let third: Int64 = 3@' Status.swift > next && mv next Status.swift
++// RUN: %{compile} -module-name Status Status.swift -o Status.o
++// RUN: %{client} > changed.log 2>&1
++// RUN: %{direct-link} -o incremental && %target-run %t/direct/incremental | %FileCheck %s --check-prefix=GROWN
++// RUN: %FileCheck %s --check-prefix=QUEUE < changed.log
++// RUN: %FileCheck %s --check-prefix=MEMBER < changed.log
++// RUN: cd ..
++// RUN: %{model}
++// RUN: %{compile} -module-name Values Values.swift -o Values.o
++// RUN: %{compile} -module-name Bridge Bridge.swift -o Bridge.o
++// RUN: %{client}
++// RUN: %{link} Witness.o -o parent && %target-run %t/parent | %FileCheck %s --check-prefix=PARENT
++// RUN: sed 's@// grow@public let second: Int64 = 2; public let third: Int64 = 3@' Model.swift > next && mv next Model.swift
++// RUN: %{model}
++// RUN: %{client} > changed.log 2>&1
++// RUN: %{link} Witness.o -o incremental && %target-run %t/incremental > incremental.txt
++// RUN: %target-swift-frontend -c -O -parse-as-library -enable-testing -I . -module-name Client -primary-file Witness.swift Unrelated.swift -o clean.o
++// RUN: %{link} clean.o -o clean && %target-run %t/clean > clean.txt
++// RUN: %FileCheck %s --check-prefix=GROWN < clean.txt
++// RUN: diff clean.txt incremental.txt
++// RUN: %FileCheck %s --check-prefix=QUEUE < changed.log
++
++// The extension in Bridge provides the witness. The client's conformance
++// infers its associated type without naming the value type. An optimized
++// caller can fold its width even when Bridge itself is never rebuilt.
++// PARENT: {{^8$}}
++// GROWN: {{^24$}}
++// MEMBER: implementation of type '{{[^']+}}' -> interface of member 'systemStatusClient' of '{{[^']+}}' -> implementation of source file Witness
++// QUEUE-DAG: Queuing {{.*}}Witness.swift
++// QUEUE-DAG: Skipping input: {{.*}}Unrelated.swift
++
++//--- Values.swift
++public struct Values { public init() {} }
++public protocol StatusProviding {
++  associatedtype Payload
++  var systemStatusClient: Payload { get }
++}
++
++//--- Model.swift
++public struct SystemStatusClient {
++  public let first: Int64 = 1
++  // grow
++  public init() {}
++}
++
++//--- Bridge.swift
++import Model
++import Values
++extension Values {
++  public var systemStatusClient: SystemStatusClient { .init() }
++  public var stable: Int { 1 }
++}
++
++//--- Witness.swift
++import Bridge
++import Values
++extension Values: @retroactive StatusProviding {}
++@inline(__always)
++private func width<T: StatusProviding>(_: T.Type) -> Int {
++  MemoryLayout<T.Payload>.size
++}
++public func readWidth() -> Int { width(Values.self) }
++
++//--- Unrelated.swift
++import Bridge
++import Values
++public func unrelated() -> Int { Values().stable }
++
++//--- main.swift
++import Client
++print(readWidth())
++
++//--- Client.json
++{
++  "": {"swift-dependencies": "Client-master.swiftdeps"},
++  "Witness.swift": {"object": "Witness.o", "swift-dependencies": "Witness.swiftdeps"},
++  "Unrelated.swift": {"object": "Unrelated.o", "swift-dependencies": "Unrelated.swiftdeps"}
++}

@@ -1,0 +1,107 @@
+From 15acd94a7bd7533564d7a4489fe883d07748e057 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 08:33:18 -0800
+Subject: [PATCH 056/108] [Incremental] Add a driver option for exact autolink
+ records
+
+---
+ include/swift/Option/Options.td                     |  5 +++++
+ test/InterfaceHash/autolink-add-input.swift         |  2 +-
+ .../autolink-link-neutral-import.swift              |  2 +-
+ test/InterfaceHash/autolink-primary-files.swift     |  2 +-
+ test/InterfaceHash/cross-module-autolink.swift      | 13 ++++++++++++-
+ .../cross-module-transitive-autolink.swift          |  2 +-
+ 6 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/include/swift/Option/Options.td b/include/swift/Option/Options.td
+index 3ba225e51de..77230185289 100644
+--- a/include/swift/Option/Options.td
++++ b/include/swift/Option/Options.td
+@@ -1826,6 +1826,11 @@ def disable_incremental_imports :
+   HelpText<"Disable cross-module incremental build metadata and "
+            "driver scheduling for Swift modules">;
+ 
++def enable_incremental_autolink :
++  Flag<["-"], "enable-incremental-autolink">,
++  Flags<[NewDriverOnlyOption]>,
++  HelpText<"Recompile incremental build inputs when their embedded autolink options change">;
++
+ def enable_incremental_file_hashing :
+   Flag<["-"], "enable-incremental-file-hashing">,
+   Flags<[NewDriverOnlyOption]>,
+diff --git a/test/InterfaceHash/autolink-add-input.swift b/test/InterfaceHash/autolink-add-input.swift
+index e7777315cab..1e55f3a7332 100644
+--- a/test/InterfaceHash/autolink-add-input.swift
++++ b/test/InterfaceHash/autolink-add-input.swift
+@@ -4,7 +4,7 @@
+ // RUN: split-file %s %t
+ // RUN: cd %t
+ // DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name Client -I . -output-file-map Client.json
+-// DEFINE: %{inc} = %{driver} -emit-module -incremental -driver-show-job-lifecycle
++// DEFINE: %{inc} = %{driver} -emit-module -incremental -enable-incremental-autolink -driver-show-job-lifecycle
+ // DEFINE: %{links} = llvm-objdump --macho --private-headers
+ // RUN: %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Leaf -module-link-name HistoricalLeaf Leaf.swift -o Leaf.swiftmodule
+ // RUN: %{inc} Main.swift Other.swift
+diff --git a/test/InterfaceHash/autolink-link-neutral-import.swift b/test/InterfaceHash/autolink-link-neutral-import.swift
+index 26064b0a6df..88965099055 100644
+--- a/test/InterfaceHash/autolink-link-neutral-import.swift
++++ b/test/InterfaceHash/autolink-link-neutral-import.swift
+@@ -6,7 +6,7 @@
+ // DEFINE: %{imports} = -disable-implicit-concurrency-module-import -disable-implicit-string-processing-module-import
+ // DEFINE: %{leaf} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Leaf %{imports} Leaf.swift -o Leaf.swiftmodule
+ // DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name Client -I . -Xfrontend -disable-implicit-concurrency-module-import -Xfrontend -disable-implicit-string-processing-module-import Main.swift Other.swift
+-// DEFINE: %{inc} = %{driver} -emit-module -incremental -driver-show-job-lifecycle -output-file-map Client.json
++// DEFINE: %{inc} = %{driver} -emit-module -incremental -enable-incremental-autolink -driver-show-job-lifecycle -output-file-map Client.json
+ // DEFINE: %{clean} = %{driver} -output-file-map Clean.json
+ // DEFINE: %{dump} = llvm-objdump --macho --private-headers
+ // RUN: %{leaf}
+diff --git a/test/InterfaceHash/autolink-primary-files.swift b/test/InterfaceHash/autolink-primary-files.swift
+index 7a10bfeefca..ad63eb0a5e4 100644
+--- a/test/InterfaceHash/autolink-primary-files.swift
++++ b/test/InterfaceHash/autolink-primary-files.swift
+@@ -5,7 +5,7 @@
+ // RUN: cd %t
+ // DEFINE: %{leaf} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types Leaf.swift
+ // DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name C -I . C.swift Other.swift
+-// DEFINE: %{incremental} = %{driver} -emit-module -incremental -driver-show-job-lifecycle -output-file-map C.json
++// DEFINE: %{incremental} = %{driver} -emit-module -incremental -enable-incremental-autolink -driver-show-job-lifecycle -output-file-map C.json
+ // DEFINE: %{links} = grep 'string #1 -lHistorical'
+ // DEFINE: %{dump} = llvm-objdump --macho --private-headers
+ // RUN: %{leaf} -module-name First -module-link-name HistoricalFirst -o First.swiftmodule
+diff --git a/test/InterfaceHash/cross-module-autolink.swift b/test/InterfaceHash/cross-module-autolink.swift
+index 9b01dcc5c15..d411cc9be8b 100644
+--- a/test/InterfaceHash/cross-module-autolink.swift
++++ b/test/InterfaceHash/cross-module-autolink.swift
+@@ -14,7 +14,18 @@
+ // RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers C.o | %FileCheck %s --check-prefix=OLD %}
+ // RUN: %{A} -module-link-name FingerprintNew
+ // RUN: %{root} > renamed.root
+-// RUN: %{C} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %{C} -driver-show-job-lifecycle > default.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < default.log
++// RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers C.o | %FileCheck %s --check-prefix=OLD %}
++// SKIP: Skipped Compiling C.swift
++//
++// Opting into exact object link records must also refresh existing objects.
++// RUN: %{C} -enable-incremental-autolink
++// RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers C.o | %FileCheck %s --check-prefix=NEW %}
++// RUN: %{A} -module-link-name FingerprintOld
++// RUN: %{C} -enable-incremental-autolink
++// RUN: %{A} -module-link-name FingerprintNew
++// RUN: %{C} -enable-incremental-autolink -driver-show-job-lifecycle > incremental.log 2>&1
+ // RUN: %target-swiftc_driver -c -parse-as-library -I . -module-name C C.swift -o clean.o
+ // RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers C.o | grep 'string #1 -lFingerprint' > incremental.links %}
+ // RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers clean.o | grep 'string #1 -lFingerprint' > clean.links %}
+diff --git a/test/InterfaceHash/cross-module-transitive-autolink.swift b/test/InterfaceHash/cross-module-transitive-autolink.swift
+index 3b36b2dda7c..be40aa3c44a 100644
+--- a/test/InterfaceHash/cross-module-transitive-autolink.swift
++++ b/test/InterfaceHash/cross-module-transitive-autolink.swift
+@@ -7,7 +7,7 @@
+ // DEFINE: %{branch} = %{module} -module-name ZBranch ZBranch.swift -o ZBranch.swiftmodule
+ // DEFINE: %{wrapper} = %{module} -module-name A A.swift -o A.swiftmodule
+ // DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name C -I . -output-file-map C.json C.swift Other.swift
+-// DEFINE: %{incremental} = %{driver} -emit-module -incremental -driver-show-job-lifecycle
++// DEFINE: %{incremental} = %{driver} -emit-module -incremental -enable-incremental-autolink -driver-show-job-lifecycle
+ // DEFINE: %{dump} = llvm-objdump --macho --private-headers
+ // DEFINE: %{links} = grep 'string #1 -lHistorical'
+ // RUN: %{module} -module-name First -module-link-name HistoricalFirst Leaf.swift -o First.swiftmodule

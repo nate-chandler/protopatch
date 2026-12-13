@@ -1,0 +1,188 @@
+From e6418b0a60bb5fecbeff5b939e1c0e2e899715c8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 10 Dec 2026 01:31:57 -0800
+Subject: [PATCH 079/108] [Incremental] Track the reference returned by a
+ forwarding witness
+
+---
+ include/swift/AST/FineGrainedDependencies.h   |  2 +-
+ lib/FrontendTool/ModuleFingerprint.cpp        | 54 +++++++++++--
+ .../cross-module-optional-class-witness.swift | 77 +++++++++++++++++++
+ 3 files changed, 126 insertions(+), 7 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-optional-class-witness.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 619e28959a9..7cc5b912534 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -352,7 +352,7 @@ struct ModuleDependencyInfo {
+   /// declaration denotes code shared only by testable or private imports.
+   SmallVector<std::pair<ValueDecl *, ValueDecl *>, 16> serializedUses;
+   SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 16> serializedTypeUses;
+-  /// Native class references forwarded by a serialized allocating initializer.
++  /// Native class references passed unchanged through serialized entry points.
+   SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 4> forwardedClassUses;
+   /// Concrete value layouts used by clients of a named extension member.
+   SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 8> memberSignatureUses;
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 614b19b8909..59af24b89f0 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1209,6 +1209,51 @@ class ModuleFingerprint {
+     return {};
+   }
+ 
++  bool isForwardedClass(ClassDecl *cls) const {
++    return cls && cls->isFinal() && !cls->hasClangNode() &&
++           !cls->getSuperclass() && !cls->getGenericSignature() &&
++           cls->getDeclContext()->isModuleScopeContext() &&
++           cls->getFormalAccess() >= AccessLevel::Public &&
++           cls->getObjectModel() == ReferenceCounting::Native &&
++           cls->getModuleContext() != module;
++  }
++
++  // A witness which returns the result of a direct method call unchanged
++  // passes the reference, even when Optional uses a spare bit for nil.
++  // Access to the instance belongs to the method or to a caller that opens it.
++  ClassDecl *forwardedWitnessResult(SILFunction &function) {
++    auto type = function.getLoweredFunctionType();
++    if (!type->getWitnessMethodConformanceOrInvalid().isConcrete() ||
++        type->isPolymorphic() || type->isAsync() || type->getNumResults() != 1 ||
++        type->getSingleResult().getConvention() != ResultConvention::Owned ||
++        !llvm::hasSingleElement(function))
++      return nullptr;
++    auto &block = function.front();
++    if (!llvm::hasNItems(block, 3))
++      return nullptr;
++    auto *ret = dyn_cast<ReturnInst>(block.getTerminator());
++    auto *apply = ret ? dyn_cast<ApplyInst>(ret->getOperand()) : nullptr;
++    if (!apply || !isa<FunctionRefInst>(apply->getCallee()) ||
++        !apply->getSubstitutionMap().empty() ||
++        !llvm::equal(block.getArguments(), apply->getArguments()))
++      return nullptr;
++    auto *callee = apply->getReferencedFunctionOrNull();
++    if (!callee || callee->isAnySerialized() ||
++        callee->getLoweredFunctionType()->isPolymorphic())
++      return nullptr;
++    auto result = apply->getType().getASTType();
++    if (auto object = result.getOptionalObjectType())
++      result = object;
++    auto *cls = result.getClassDecl();
++    if (!isForwardedClass(cls))
++      return nullptr;
++    for (auto *argument : block.getArguments())
++      if (argument->getType().getASTType().findIf(
++              [&](CanType part) { return part.getClassDecl() == cls; }))
++        return nullptr;
++    return cls;
++  }
++
+   // A native allocator can pass an owned class reference straight to its
+   // initializing entry point. Only the receiver's allocation uses a layout.
+   void findForwardedClasses(SILFunction &function,
+@@ -1243,12 +1288,7 @@ class ModuleFingerprint {
+     for (auto *argument : arguments) {
+       auto type = argument->getType().getASTType();
+       auto *cls = type.getClassDecl();
+-      if (cls && cls->isFinal() && !cls->hasClangNode() &&
+-          !cls->getSuperclass() && !cls->getGenericSignature() &&
+-          cls->getDeclContext()->isModuleScopeContext() &&
+-          cls->getFormalAccess() >= AccessLevel::Public &&
+-          cls->getObjectModel() == ReferenceCounting::Native &&
+-          cls->getModuleContext() != module &&
++      if (isForwardedClass(cls) &&
+           cast<SILFunctionArgument>(argument)->hasConvention(
+               SILArgumentConvention::Direct_Owned))
+         classes.insert(cls);
+@@ -1315,6 +1355,8 @@ class ModuleFingerprint {
+         recordSelectedDecl(method.getDecl());
+     };
+     llvm::SmallPtrSet<NominalTypeDecl *, 4> forwarded;
++    if (auto *result = forwardedWitnessResult(function))
++      forwarded.insert(result);
+     findForwardedClasses(function, decls, forwarded);
+     auto recordNominal = [&](NominalTypeDecl *nominal) {
+       if (forwarded.contains(nominal))
+diff --git a/test/InterfaceHash/cross-module-optional-class-witness.swift b/test/InterfaceHash/cross-module-optional-class-witness.swift
+new file mode 100644
+index 00000000000..23a14d15009
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-optional-class-witness.swift
+@@ -0,0 +1,77 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{kit} = %{emit} -module-name Kit Kit.swift -o Kit.swiftmodule
++// DEFINE: %{A} = %{emit} -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -O -incremental -enable-batch-mode -emit-module -driver-show-incremental -I .
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
++// DEFINE: %{obj} = %target-swift-frontend -emit-object -parse-as-library -I .
++// DEFINE: %{run} = %target-swiftc_driver -I . main.swift Kit.o A.o B.o C.o -o client && %target-run %t/client
++// RUN: %{kit} && %{A} && %{B} && %{C}
++// RUN: %{obj} -module-name Kit Kit.swift -o Kit.o && %{obj} -module-name A A.swift -o A.o
++// RUN: %{run} | %FileCheck %s --check-prefix=VALUE
++// RUN: %{ir} -module-name B B.swift -o - > old-title.ll
++// RUN: %{ir} -module-name C C.swift -o - > old-read.ll
++// RUN: %{kit} -D WIDE && %{A}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{ir} -module-name B B.swift -o - > new-title.ll && cmp old-title.ll new-title.ll
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=FIELD
++// RUN: %{ir} -module-name C C.swift -o - > new-read.ll && not diff old-read.ll new-read.ll
++// RUN: %{obj} -D WIDE -module-name Kit Kit.swift -o Kit.o && %{obj} -module-name A A.swift -o A.o
++// RUN: %{run} | %FileCheck %s --check-prefix=VALUE
++// RUN: sed 's/public final class Model/public class Model/' Kit.swift > next && mv next Kit.swift
++// RUN: %{kit} -D WIDE && %{A}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=HEADER
++// VALUE: {{^17 61$}}
++// HEADER: Queuing {{.*}}B.swift
++// SKIP-NOT: Queuing {{.*}}B.swift
++// SKIP: Skipping input: {{.*}}B.swift
++// FIELD: Queuing {{.*}}C.swift
++
++//--- Kit.swift
++public final class Model {
++  #if WIDE
++  public let first: UInt64
++  #endif
++  public let value: UInt8
++  public init(_ value: UInt8) {
++    #if WIDE
++    self.first = 42
++    #endif
++    self.value = value
++  }
++}
++
++//--- A.swift
++import Kit
++public protocol Provider: AnyObject { func session() -> Model? }
++public final class Controller: Provider {
++  private var current: Model?
++  public init(_ value: UInt8) { current = Model(value) }
++  public func session() -> Model? { current }
++}
++extension Controller { public var title: Int { 17 } }
++@inlinable public func read(_ controller: Controller) -> UInt8 {
++  controller.session()?.value ?? 0
++}
++
++//--- B.swift
++import A
++public func title(_ controller: Controller) -> Int { controller.title }
++
++//--- C.swift
++import A
++public func value(_ controller: Controller) -> UInt8 { read(controller) }
++
++//--- main.swift
++import A
++import B
++import C
++let controller = Controller(61)
++print(title(controller), value(controller))

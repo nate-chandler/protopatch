@@ -1,0 +1,103 @@
+From e16242a2e6ffd7086afde2f4a48a1f57aa9472f0 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 19:47:14 -0800
+Subject: [PATCH 015/108] [Frontend] Preserve reference storage in module
+ layout fingerprints
+
+Retain weak, unowned and unmanaged storage when printing canonical types for the module fingerprint. Clients can observe how a value copies a private stored reference, including through another module that embeds the value.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  2 +
+ .../cross-module-reference-storage.swift      | 71 +++++++++++++++++++
+ 2 files changed, 73 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-reference-storage.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 9e238c4bbd1..4b0c476d2d4 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -509,6 +509,8 @@ public:
+     options.FullyQualifiedTypes = true;
+     options.UseModuleSelectors = true;
+     options.PreferTypeRepr = false;
++    // Ownership of a stored reference affects how clients copy its container.
++    options.PrintStorageRepresentationAttrs = true;
+   }
+ 
+   Digest compute(SILModule &sil, const SerializationOptions &opts) {
+diff --git a/test/InterfaceHash/cross-module-reference-storage.swift b/test/InterfaceHash/cross-module-reference-storage.swift
+new file mode 100644
+index 00000000000..a8398666e88
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-reference-storage.swift
+@@ -0,0 +1,71 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -O -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{B} = %{emit} -module-name B -o B.swiftmodule B.swift
++// DEFINE: %{objects} = %target-swift-frontend -emit-object -O -parse-as-library -I .
++// DEFINE: %{client} = %target-swiftc_driver -O -parse-as-library -I . -module-name C
++// DEFINE: %{incremental} = %{client} -c -emit-module -incremental -enable-batch-mode -driver-show-job-lifecycle -output-file-map C.json C.swift
++// DEFINE: %{link} = %target-swiftc_driver -I . main.swift A.o B.o
++// DEFINE: %{root} = %{python} %S/Inputs/module-fingerprint.py
++
++// B embeds a value from A. Its private weak reference makes both values
++// nontrivial to copy, which a client of B can observe without reading the field.
++// RUN: cp Weak.swift A.swift
++// RUN: %{A} && %{B}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > weak-A.root
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > weak-B.root
++// RUN: %{objects} -module-name A -o A.o A.swift
++// RUN: %{objects} -module-name B -o B.o B.swift
++// RUN: %{incremental}
++// RUN: %{link} C.o -o initial && %target-run %t/initial > initial.txt
++// RUN: %FileCheck %s --check-prefix=NONTRIVIAL < initial.txt
++
++// Changing to an unmanaged reference makes both values trivial, even though
++// B's source, the property's name and its referent type are unchanged.
++// RUN: sed 's/private weak/private unowned(unsafe)/' Weak.swift > A.swift
++// RUN: %{A} && %{B}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > unsafe-A.root
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > unsafe-B.root
++// RUN: %{objects} -module-name A -o A.o A.swift
++// RUN: %{objects} -module-name B -o B.o B.swift
++// RUN: %{incremental} > incremental.log 2>&1
++// RUN: %{link} C.o -o incremental && %target-run %t/incremental > incremental.txt
++// RUN: %{client} -c C.swift -o clean.o
++// RUN: %{link} clean.o -o clean && %target-run %t/clean > clean.txt
++// RUN: %FileCheck %s --check-prefix=TRIVIAL < clean.txt
++// RUN: %FileCheck %s --check-prefix=TRIVIAL < incremental.txt
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: not diff weak-A.root unsafe-A.root
++// RUN: not diff weak-B.root unsafe-B.root
++// NONTRIVIAL: {{^false$}}
++// TRIVIAL: {{^true$}}
++// REBUILT: Starting Compiling C.swift
++
++// The two spellings of safe unowned storage describe the same layout.
++// RUN: sed 's/private weak/private unowned/' Weak.swift > A.swift
++// RUN: %{A} && %{B}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > unowned.root
++// RUN: not diff weak-B.root unowned.root
++// RUN: not diff unsafe-B.root unowned.root
++// RUN: sed 's/private weak/private unowned(safe)/' Weak.swift > A.swift
++// RUN: %{A} && %{B}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > explicit-safe.root
++// RUN: diff unowned.root explicit-safe.root
++
++//--- Weak.swift
++public final class Ref {}
++public struct Box { private weak var ref: Ref? }
++//--- B.swift
++import A
++public struct Wrapper { private var box: Box }
++//--- C.swift
++import B
++public func trivial() -> Bool { _isPOD(Wrapper.self) }
++//--- main.swift
++import C
++print(trivial())

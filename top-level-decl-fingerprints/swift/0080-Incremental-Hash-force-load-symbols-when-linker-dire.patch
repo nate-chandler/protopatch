@@ -1,0 +1,64 @@
+From a0b95ab0fa907176cc95546e93e2155ca3e342d3 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 10 Dec 2026 01:35:17 -0800
+Subject: [PATCH 080/108] [Incremental] Hash force-load symbols when linker
+ directives are disabled
+
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  2 +-
+ .../multi-file-force-load-fingerprint.swift   | 33 +++++++++++++++++++
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/multi-file-force-load-fingerprint.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 2d4b4673761..cd0d9cdbdbb 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -338,7 +338,7 @@ fingerprintLinkLibraries(const ModuleDecl *module, const IRGenOptions &opts,
+       hasher.combine(lib.getName(), lib.getKind(), lib.isStaticLibrary(),
+                      emission.forceLoad);
+     else if (emission.forceLoad)
+-      hasher.combine("force load", lib.getName());
++      hasher.combine(StringRef("force load"), lib.getName());
+   };
+   if (source)
+     collectAutolinkLibrariesForSource(source, addLibrary);
+diff --git a/test/InterfaceHash/multi-file-force-load-fingerprint.swift b/test/InterfaceHash/multi-file-force-load-fingerprint.swift
+new file mode 100644
+index 00000000000..6183d4e7902
+--- /dev/null
++++ b/test/InterfaceHash/multi-file-force-load-fingerprint.swift
+@@ -0,0 +1,33 @@
++// REQUIRES: OS=macosx
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{producer} = %target-swift-frontend -emit-module -parse-as-library -module-name P -module-link-name FingerprintArchive -o P.swiftmodule P.swift
++// DEFINE: %{compile} = %target-swift-frontend -emit-object -parse-as-library -I . -module-name C -primary-file Plain.swift Import.swift -disable-all-autolinking -emit-reference-dependencies-path C.swiftdeps -o C.o
++// DEFINE: %{key} = potentialMember/implementation/emitted\ autolink\ C/
++// DEFINE: %{shared} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool C.swiftdeps potentialMember/interface/object\ autolink\ C/
++// DEFINE: %{digest} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool C.swiftdeps %{key} --fingerprint
++// RUN: %{producer} && %{compile} && %{digest} > plain.fp
++// RUN: llvm-nm -u C.o | %FileCheck %s --check-prefix=PLAIN --allow-empty
++// RUN: %{producer} -autolink-force-load && %{compile} && %{digest} > forced.fp
++// RUN: not cmp plain.fp forced.fp
++// RUN: %{shared} --fingerprint > first.fp
++// RUN: llvm-nm -u C.o | %FileCheck %s --check-prefix=FORCE
++// RUN: %{producer} -autolink-force-load -module-link-name Replacement && %{compile}
++// RUN: %{shared} --fingerprint > second.fp && not cmp first.fp second.fp
++// RUN: llvm-nm -u C.o | %FileCheck %s --check-prefix=REPLACED
++// RUN: %{compile} -disable-force-load-symbols
++// RUN: %{shared} --not-provided
++// RUN: llvm-nm -u C.o | %FileCheck %s --check-prefix=PLAIN --allow-empty
++// PLAIN-NOT: FORCE_LOAD_$_FingerprintArchive
++// FORCE: FORCE_LOAD_$_FingerprintArchive
++// REPLACED-NOT: FORCE_LOAD_$_FingerprintArchive
++// REPLACED: FORCE_LOAD_$_Replacement
++
++//--- P.swift
++public func value() -> Int { 1 }
++//--- Plain.swift
++public func ordinary() -> Int { 17 }
++//--- Import.swift
++import P
++public func imported() -> Int { value() }

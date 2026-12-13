@@ -1,0 +1,149 @@
+From 621e1a14d8b4b3b698f21f7b320385c1700e6f7f Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 9 Dec 2026 23:38:53 -0800
+Subject: [PATCH 069/108] [Incremental] Track the names introduced by a Swift
+ re-export
+
+Record the lookup sets exposed by a re-exported Swift leaf module. This lets a client keep an unrelated serialized function while recompiling both a free call and an extension member whose selected overload changes. Retain the module scope dependency when the imported visibility cannot be enumerated.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 53 +++++++++++++++++
+ .../cross-module-reexport-lookup.swift        | 59 +++++++++++++++++++
+ 2 files changed, 112 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-reexport-lookup.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 7a3876293c1..5e60dc6a7cc 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -595,6 +595,56 @@ class ModuleFingerprint {
+     return named;
+   }
+ 
++  // A re-export introduces lookup candidates. Its presence does not change
++  // the layout or the already type-checked body of a local declaration.
++  // For an ordinary Swift leaf module we can enumerate those candidates.
++  // Keep the scope contribution for imports that also expose another module,
++  // a Clang overlay, or a cross-import overlay.
++  bool addReexportLookups(ImportDecl *imp, ArrayRef<Digest> facts) {
++    auto *exported = imp->getModule();
++    if (!exported || imp->getImportKind() != ImportKind::Module ||
++        imp->isTestable() || imp->getAttrs().hasAttribute<SPIAccessControlAttr>() ||
++        !exported->hasIncrementalInfo() || exported->isSystemModule() ||
++        exported->getUnderlyingModuleIfOverlay() ||
++        exported->mightDeclareCrossImportOverlays())
++      return false;
++    SmallVector<ImportedModule, 4> imports;
++    exported->getImportedModules(imports,
++                                 ModuleDecl::ImportFilterKind::Exported);
++    if (!imports.empty())
++      return false;
++
++    llvm::append_range(topLevelNames[exported->getNameStr()], facts);
++    DeclVisibility exposed(exported, DeclVisibility::Importer::Ordinary);
++    SmallVector<Decl *, 32> pending;
++    exported->getTopLevelDeclsWithAuxiliaryDecls(pending);
++    while (!pending.empty()) {
++      auto *decl = pending.pop_back_val();
++      if (!exposed.isVisible(decl))
++        continue;
++      addLookupFacts(decl, facts);
++      if (auto *type = dyn_cast<NominalTypeDecl>(decl)) {
++        // Operators and dynamic members are also visible outside the type.
++        llvm::append_range(pending, type->getMembers());
++      } else if (auto *ext = dyn_cast<ExtensionDecl>(decl)) {
++        auto &type = typeContributions[ext->getExtendedNominal()];
++        llvm::append_range(type.extensions, facts);
++        if (!ext->getLocalConformances().empty())
++          llvm::append_range(type.extensionConformances, facts);
++        for (auto *member : ext->getMembers()) {
++          pending.push_back(member);
++          if (auto *value = dyn_cast<ValueDecl>(member)) {
++            if (value->hasName() && exposed.isVisible(value)) {
++              auto name = value->getBaseName().userFacingName();
++              llvm::append_range(type.members[name], facts);
++            }
++          }
++        }
++      }
++    }
++    return true;
++  }
++
+   void visit(Decl *decl, Digest parent) {
+     if (!visibility.isVisible(decl))
+       return;
+@@ -604,6 +654,9 @@ class ModuleFingerprint {
+       return;
+ 
+     auto facts = ArrayRef(contributions).drop_front(start);
++    if (auto *imp = dyn_cast<ImportDecl>(decl))
++      if (addReexportLookups(imp, facts))
++        return;
+     if (auto *ext = dyn_cast<ExtensionDecl>(decl)) {
+       auto *nominal = ext->getExtendedNominal();
+       llvm::append_range(typeContributions[nominal].extensions, facts);
+diff --git a/test/InterfaceHash/cross-module-reexport-lookup.swift b/test/InterfaceHash/cross-module-reexport-lookup.swift
+new file mode 100644
+index 00000000000..7e916ecae0b
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-reexport-lookup.swift
+@@ -0,0 +1,59 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -module-name C -I . -output-file-map C.json C.swift -driver-show-incremental
++// DEFINE: %{B} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -module-name B -I . -output-file-map B.json B.swift -driver-show-incremental
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
++// RUN: %{emit} -module-name U -o U.swiftmodule U.swift
++// RUN: %{emit} -module-name R -o R.swiftmodule R.swift
++// RUN: %{A} && %{C} && %{B}
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=GENERIC
++// RUN: %{ir} -module-name B B.swift -o - > before.ll
++// RUN: %{A} -D REEXPORT
++// RUN: %{C} > used.log 2>&1
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=SPECIFIC
++// RUN: %{ir} -module-name B B.swift -o - > after.ll && diff before.ll after.ll
++// RUN: %{B} > unused.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < unused.log
++// RUN: %FileCheck %s --check-prefix=QUEUE < used.log
++// RUN: %{A} && %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=GENERIC
++// GENERIC-DAG: ret {{i[0-9]+}} 1
++// GENERIC-DAG: ret {{i[0-9]+}} 3
++// SPECIFIC-DAG: ret {{i[0-9]+}} 2
++// SPECIFIC-DAG: ret {{i[0-9]+}} 4
++// QUEUE: Queuing {{.*}}C.swift
++// SKIP-NOT: Queuing {{.*}}B.swift
++// SKIP: Skipping input: {{.*}}B.swift
++
++//--- U.swift
++@inlinable @inline(__always) public func pick<T>(_ value: T) -> Int { 1 }
++public extension BinaryInteger {
++  @inlinable @inline(__always) func preference() -> Int { 3 }
++}
++
++//--- R.swift
++@inlinable @inline(__always) public func pick(_ value: Int) -> Int { 2 }
++public extension Int {
++  @inlinable @inline(__always) func preference() -> Int { 4 }
++}
++
++//--- A.swift
++#if REEXPORT
++@_exported import R
++#endif
++@inlinable @inline(__always) public func unrelated() -> Int { 17 }
++
++//--- C.swift
++import A
++import U
++public func chosen() -> Int { pick(7) }
++public func member() -> Int { 7.preference() }
++
++//--- B.swift
++import A
++public func independent() -> Int { unrelated() }

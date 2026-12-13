@@ -1,0 +1,209 @@
+From b0f0cb16b748f10096ef293dc62b55b10bf0745c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 17:06:19 -0800
+Subject: [PATCH 008/108] [Frontend] Fingerprint the autolink records emitted
+ for importers
+
+Hash each serialized library name and its link flags in emission order. A producer link-name change must rebuild the importing object so its autolink directive names the new library.
+---
+ .../Serialization/SerializationOptions.h      |  5 ++
+ lib/FrontendTool/FrontendTool.cpp             |  2 +-
+ lib/FrontendTool/ModuleFingerprint.cpp        | 18 +++++--
+ lib/FrontendTool/ModuleFingerprint.h          |  4 +-
+ lib/Serialization/Serialization.cpp           | 20 ++++----
+ .../InterfaceHash/cross-module-autolink.swift | 48 +++++++++++++++++++
+ 6 files changed, 82 insertions(+), 15 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-autolink.swift
+
+diff --git a/include/swift/Serialization/SerializationOptions.h b/include/swift/Serialization/SerializationOptions.h
+index 6a698f66ea1..c47c775855e 100644
+--- a/include/swift/Serialization/SerializationOptions.h
++++ b/include/swift/Serialization/SerializationOptions.h
+@@ -158,6 +158,11 @@ public:
+   ArrayRef<FileDependency> Dependencies;
+   ArrayRef<std::tuple<std::string, bool>> PublicDependentLibraries;
+ 
++  /// Visit the autolink records that clients read from the module, in order.
++  void forEachAutolinkLibrary(
++      function_ref<void(StringRef name, bool isStatic, bool forceLoad)> visit)
++      const;
++
+   /// IRGen options used to derive TypeInfo for hidden layout records.
+   const IRGenOptions *IRGenOpts = nullptr;
+ 
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index 4cbb24ebd5d..ec6ea147ecf 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -2610,7 +2610,7 @@ static bool performCompileStepsPostSILGen(
+       using SourceFileDepGraph = fine_grained_dependencies::SourceFileDepGraph;
+       auto *Mod = cast<ModuleDecl *>(MSF);
+       fine_grained_dependencies::withReferenceDependencies(
+-          Mod, computeClientModuleFingerprint(Mod, *SM),
++          Mod, computeClientModuleFingerprint(Mod, *SM, serializationOpts),
+           Instance.getOutputBackend(), alsoEmitDotFile,
+           [&](SourceFileDepGraph &&g) {
+             serialize(MSF, serializationOpts, Invocation.getSymbolGraphOptions(), SM.get(), &g);
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 1247b4deadf..b0bcb46da09 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -27,6 +27,7 @@
+ #include "swift/SIL/SILFingerprint.h"
+ #include "swift/SIL/SILModule.h"
+ #include "swift/SIL/SILVTableVisitor.h"
++#include "swift/Serialization/SerializationOptions.h"
+ #include "llvm/Support/xxhash.h"
+ 
+ using namespace swift;
+@@ -495,7 +496,7 @@ public:
+     options.PreferTypeRepr = false;
+   }
+ 
+-  Digest compute(SILModule &sil) {
++  Digest compute(SILModule &sil, const SerializationOptions &opts) {
+     FormHasher hash;
+     hash.combine(
+         hashText(module->getNameStr()), hashText(module->getABIName().str()),
+@@ -503,7 +504,8 @@ public:
+         hashText(module->getExportAsName().str()),
+         module->getResilienceStrategy(), module->isTestingEnabled(),
+         module->arePrivateImportsEnabled(), module->isImplicitDynamicEnabled(),
+-        module->getASTContext().LangOpts.DefaultIsolationBehavior);
++        module->getASTContext().LangOpts.DefaultIsolationBehavior,
++        opts.StaticLibrary);
+     SmallVector<Decl *, 32> decls;
+     module->getTopLevelDeclsWithAuxiliaryDecls(decls);
+     for (auto *decl : decls)
+@@ -532,12 +534,18 @@ public:
+       contributions.push_back(body.finish());
+     }
+     combineSet(hash, contributions);
++    // Importers emit linker options and force-load references into their own
++    // objects. Use the same ordered records as the module serializer.
++    opts.forEachAutolinkLibrary([&](StringRef name, bool isStatic,
++                                    bool forceLoad) {
++      hash.combine(hashText(name), isStatic, forceLoad);
++    });
+     return hash.finish();
+   }
+ };
+ } // end anonymous namespace
+ 
+-Fingerprint swift::computeClientModuleFingerprint(ModuleDecl *module,
+-                                                  SILModule &sil) {
+-  return Fingerprint(ModuleFingerprint(module).compute(sil));
++Fingerprint swift::computeClientModuleFingerprint(
++    ModuleDecl *module, SILModule &sil, const SerializationOptions &opts) {
++  return Fingerprint(ModuleFingerprint(module).compute(sil, opts));
+ }
+diff --git a/lib/FrontendTool/ModuleFingerprint.h b/lib/FrontendTool/ModuleFingerprint.h
+index ab8e9cbf0aa..2a31708727d 100644
+--- a/lib/FrontendTool/ModuleFingerprint.h
++++ b/lib/FrontendTool/ModuleFingerprint.h
+@@ -16,9 +16,11 @@
+ namespace swift {
+ class Fingerprint;
+ class ModuleDecl;
++class SerializationOptions;
+ class SILModule;
+ 
+-Fingerprint computeClientModuleFingerprint(ModuleDecl *module, SILModule &sil);
++Fingerprint computeClientModuleFingerprint(ModuleDecl *module, SILModule &sil,
++                                           const SerializationOptions &opts);
+ } // namespace swift
+ 
+ #endif
+diff --git a/lib/Serialization/Serialization.cpp b/lib/Serialization/Serialization.cpp
+index 435f7f7e3ed..ce99d0544fa 100644
+--- a/lib/Serialization/Serialization.cpp
++++ b/lib/Serialization/Serialization.cpp
+@@ -83,6 +83,14 @@ using namespace llvm::support;
+ using swift::version::Version;
+ using llvm::BCBlockRAII;
+ 
++void SerializationOptions::forEachAutolinkLibrary(
++    function_ref<void(StringRef, bool, bool)> visit) const {
++  if (!ModuleLinkName.empty())
++    visit(ModuleLinkName, StaticLibrary, AutolinkForceLoad);
++  for (const auto &[name, isStatic] : PublicDependentLibraries)
++    visit(name, isStatic, AutolinkForceLoad);
++}
++
+ ASTContext &SerializerBase::getASTContext() const { return M->getASTContext(); }
+ 
+ /// Used for static_assert.
+@@ -1645,15 +1653,11 @@ void Serializer::writeInputBlock() {
+           getOrCreateDependencyDir(entry.getValue().moduleMapPath),
+           flattenModuleMapEntry(entry.getKey(), entry.getValue()));
+ 
+-  if (!Options.ModuleLinkName.empty())
++  Options.forEachAutolinkLibrary([&](StringRef name, bool isStatic,
++                                     bool forceLoad) {
+     LinkLibrary.emit(ScratchRecord, serialization::LibraryKind::Library,
+-                     Options.StaticLibrary, Options.AutolinkForceLoad,
+-                     Options.ModuleLinkName);
+-
+-  for (auto dependency : Options.PublicDependentLibraries)
+-    LinkLibrary.emit(ScratchRecord, serialization::LibraryKind::Library,
+-                     std::get<1>(dependency), Options.AutolinkForceLoad,
+-                     std::get<0>(dependency));
++                     isStatic, forceLoad, name);
++  });
+ }
+ 
+ /// Translate AST default argument kind to the Serialization enum values, which
+diff --git a/test/InterfaceHash/cross-module-autolink.swift b/test/InterfaceHash/cross-module-autolink.swift
+new file mode 100644
+index 00000000000..9b01dcc5c15
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-autolink.swift
+@@ -0,0 +1,48 @@
++// UNSUPPORTED: legacy_swift_driver
++// An importer records the producer's autolink libraries in its own object.
++
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{A} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -I . -module-name C -output-file-map C.json C.swift
++// DEFINE: %{root} = %llvm-bcanalyzer -dump A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++// RUN: %{A} -module-link-name FingerprintOld
++// RUN: %{root} > initial.root
++// RUN: %{C}
++// RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers C.o | %FileCheck %s --check-prefix=OLD %}
++// RUN: %{A} -module-link-name FingerprintNew
++// RUN: %{root} > renamed.root
++// RUN: %{C} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %target-swiftc_driver -c -parse-as-library -I . -module-name C C.swift -o clean.o
++// RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers C.o | grep 'string #1 -lFingerprint' > incremental.links %}
++// RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers clean.o | grep 'string #1 -lFingerprint' > clean.links %}
++// RUN: %if OS=macosx %{ %FileCheck %s --check-prefix=NEW < clean.links %}
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: %if OS=macosx %{ diff clean.links incremental.links %}
++// RUN: not diff initial.root renamed.root
++// OLD: string #1 -lFingerprintOld
++// NEW: string #1 -lFingerprintNew
++// REBUILT: Starting Compiling C.swift
++
++// Public dependencies and force-load flags also reach importers. A library
++// specified only for the producer does not contribute a serialized record.
++// RUN: %{A} -module-link-name FingerprintNew -public-autolink-library Support
++// RUN: %{root} > dependency.root
++// RUN: not diff renamed.root dependency.root
++// RUN: %{A} -module-link-name FingerprintNew -autolink-force-load
++// RUN: %{root} > forced.root
++// RUN: not diff renamed.root forced.root
++// RUN: %{A} -module-link-name FingerprintNew -static
++// RUN: %{root} > static.root
++// RUN: not diff renamed.root static.root
++// RUN: %{A} -module-link-name FingerprintNew -autolink-library PrivateSupport
++// RUN: %{root} > private.root
++// RUN: diff renamed.root private.root
++
++//--- A.swift
++public func answer(_ x: Int) -> Int { x }
++//--- C.swift
++import A
++public func client(_ x: Int) -> Int { answer(x) }

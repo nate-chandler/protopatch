@@ -1,0 +1,197 @@
+From ffcee9fd5d2d0b90aac35c416529b4089be0242b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 00:49:33 -0800
+Subject: [PATCH 026/108] [Frontend] Track type dependencies of serialized
+ entry points
+
+An optimized importer can inline a method through a top-level wrapper in an unoptimized module without looking up the receiver type. Record the types used by serialized SIL on its entry point so that changes to the method reach that caller.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  3 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 24 +++++++++
+ lib/FrontendTool/ModuleFingerprint.cpp        | 50 ++++++++++++++++---
+ .../cross-module-serialized-member-use.swift  | 35 +++++++++++++
+ 4 files changed, 105 insertions(+), 7 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-serialized-member-use.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 8af3d247387..324cf44edac 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -315,6 +315,9 @@ struct ModuleDependencyInfo {
+   Fingerprint moduleScopeFingerprint;
+   SmallVector<Decl *, 32> visibleDecls;
+   SmallVector<std::pair<NominalTypeDecl *, Fingerprint>, 16> typeFingerprints;
++  /// A serialized entry point can use a type its caller never names. A null
++  /// entry point denotes serialized code shared across the module.
++  SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 16> serializedUses;
+ };
+ 
+ bool withReferenceDependencies(const ModuleDecl *module,
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 3e10fe3cde4..90b5f9107e8 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -676,4 +676,28 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+               .withName(value)
+               .build());
+   }
++
++  // Importers compile serialized SIL without necessarily doing a source-level
++  // lookup of the types it uses. Trace those uses through the entry point.
++  for (auto [used, entry] : info.serializedUses) {
++    auto use = scope->getKey();
++    if (entry) {
++      if (auto *owner = entry->getDeclContext()->getSelfNominalTypeDecl())
++        use = DependencyKey::Builder(NodeKind::nominal, DeclAspect::interface)
++                  .withContext(owner)
++                  .build();
++      else
++        use = DependencyKey::Builder(NodeKind::topLevel, DeclAspect::interface)
++                  .withName(entry)
++                  .build();
++    }
++    auto def = DependencyKey::Builder(NodeKind::nominal, DeclAspect::interface)
++                   .withContext(used)
++                   .build();
++    auto node = g.findExistingNode(use);
++    if (!node || !node.get()->getIsProvides())
++      use = scope->getKey();
++    if (def != use)
++      addAUsedDecl(def, use);
++  }
+ }
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 685320fbd6c..4956815373d 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -131,6 +131,7 @@ class ModuleFingerprint {
+   llvm::MapVector<NominalTypeDecl *, SmallVector<Digest, 4>> typeBodies;
+   SmallVector<Decl *, 32> visibleDecls;
+   bool collectProviders;
++  llvm::SetVector<std::pair<NominalTypeDecl *, ValueDecl *>> serializedUses;
+   SmallVector<SILFunction *, 32> pendingBodies;
+   llvm::DenseMap<NominalTypeDecl *, SmallVector<SILFunction *, 4>>
+       hiddenWitnesses;
+@@ -653,7 +654,43 @@ class ModuleFingerprint {
+     }
+   }
+ 
+-  Digest functionBody(SILFunction &function) {
++  Digest functionBody(SILFunction &function, bool trackUses = false) {
++    auto *entry = function.getDeclRef().getDecl();
++    if (auto *acc = dyn_cast_or_null<AccessorDecl>(entry))
++      entry = acc->getStorage();
++    if (entry && (!visibility.isVisible(entry) || !entry->hasName() ||
++                  entry->isOperator() ||
++                  (entry->canBeAccessedByDynamicLookup() && entry->isObjC())))
++      entry = nullptr;
++    auto *owner =
++        entry ? entry->getDeclContext()->getSelfNominalTypeDecl() : nullptr;
++    if (entry && !typeBodies.count(owner) &&
++        !entry->getDeclContext()->isModuleScopeContext())
++      entry = nullptr;
++    auto recordUse = [&](NominalTypeDecl *used) {
++      if (used && used != owner)
++        serializedUses.insert({used, entry});
++    };
++    // Record both the types in the serialized instructions and the owner of
++    // a referenced function. Its lowered convention can omit a self operand.
++    llvm::SmallPtrSet<TypeBase *, 16> seenTypes;
++    auto recordType = [&](CanType t) {
++      if (trackUses && seenTypes.insert(t.getPointer()).second)
++        t.findIf([&](CanType part) {
++          recordUse(part->getAnyNominal());
++          return false;
++        });
++    };
++    if (trackUses) {
++      recordType(function.getLoweredFunctionType());
++      for (auto &block : function)
++        for (auto &inst : block)
++          if (auto *ref = dyn_cast<FunctionRefBaseInst>(&inst))
++            if (auto *decl = ref->getInitiallyReferencedFunction()
++                                 ->getDeclRef()
++                                 .getDecl())
++              recordUse(decl->getDeclContext()->getSelfNominalTypeDecl());
++    }
+     FormHasher body;
+     body.combine(hashText(function.getName()),
+                  type(function.getLoweredFunctionType()),
+@@ -663,6 +700,7 @@ class ModuleFingerprint {
+       function.writeEffects(out);
+       printSILBodyForFingerprint(
+           out, function, [&](raw_ostream &out, CanType t) {
++            recordType(t);
+             auto found = silTypeNames.try_emplace(t);
+             if (found.second)
+               found.first->second = Fingerprint(type(t)).getRawValue();
+@@ -732,7 +770,7 @@ public:
+     // type and enqueue the witnesses that an importer could specialize.
+     while (!pendingBodies.empty()) {
+       auto *function = pendingBodies.pop_back_val();
+-      auto body = functionBody(*function);
++      auto body = functionBody(*function, /*trackUses=*/true);
+       contributions.push_back(body);
+       auto *decl = function->getDeclRef().getDecl();
+       auto *owner =
+@@ -772,16 +810,14 @@ public:
+       privileged.emplace(combined.finish());
+     }
+     fine_grained_dependencies::ModuleDependencyInfo info{
+-        Fingerprint(ordinary),
+-        privileged,
+-        Fingerprint(scope.finish()),
+-        std::move(visibleDecls),
+-        {}};
++        Fingerprint(ordinary),   privileged, Fingerprint(scope.finish()),
++        std::move(visibleDecls), {},         {}};
+     for (auto &[nominal, facts] : typeBodies) {
+       FormHasher body;
+       combineSet(body, facts);
+       info.typeFingerprints.emplace_back(nominal, Fingerprint(body.finish()));
+     }
++    llvm::append_range(info.serializedUses, serializedUses);
+     return info;
+   }
+ };
+diff --git a/test/InterfaceHash/cross-module-serialized-member-use.swift b/test/InterfaceHash/cross-module-serialized-member-use.swift
+new file mode 100644
+index 00000000000..31fd5bf4b43
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-serialized-member-use.swift
+@@ -0,0 +1,35 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// An optimized C can inline through a debug producer's top-level wrapper
++// without naming the member's type.
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{build} = %target-swiftc_driver -O -c -parse-as-library -emit-module -incremental -enable-batch-mode -I .
++// DEFINE: %{A} = %{build} -Onone -module-name A -output-file-map A.json A.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{link} = %target-swiftc_driver -I . main.swift A.o
++// RUN: %{A} && %{C}
++// RUN: %{link} C.o -o initial && %target-run %t/initial | %FileCheck %s --check-prefix=INITIAL
++// RUN: sed 's/return 1/return 2/' A.swift > changed && mv changed A.swift
++// RUN: %{A} && %{C} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %target-swiftc_driver -O -I . -parse-as-library -module-name C -c C.swift -o clean.o
++// RUN: %{link} clean.o -o clean && %target-run %t/clean | %FileCheck %s --check-prefix=EDITED
++// RUN: %{link} C.o -o incremental && %target-run %t/incremental | %FileCheck %s --check-prefix=EDITED
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// INITIAL: {{^1$}}
++// EDITED: {{^2$}}
++// REBUILT: Starting Compiling C.swift
++
++//--- A.swift
++public struct S {
++  @inlinable @inline(__always) public static func value() -> Int { return 1 }
++}
++@inlinable @inline(__always) public func answer() -> Int { S.value() }
++//--- C.swift
++import A
++public func use() -> Int { answer() }
++//--- main.swift
++import C
++print(use())

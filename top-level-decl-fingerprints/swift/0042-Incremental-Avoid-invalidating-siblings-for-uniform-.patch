@@ -1,0 +1,150 @@
+From c0d7bee9793c970bf53c390e44c4618284091fd6 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 5 Dec 2026 17:01:05 -0800
+Subject: [PATCH 042/108] [Incremental] Avoid invalidating siblings for uniform
+ autolink imports
+
+An added source with the same imports as every other primary leaves the ordered link libraries unchanged. Publish the local autolink provider only when the import sequences can differ, and continue to record the dependency in every primary so that the first library change updates existing objects.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  2 +-
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 49 ++++++++++++++++---
+ test/InterfaceHash/autolink-add-input.swift   | 47 ++++++++++++++++++
+ 3 files changed, 89 insertions(+), 9 deletions(-)
+ create mode 100644 test/InterfaceHash/autolink-add-input.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index d31bb1cb4ca..a21827365c6 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -299,7 +299,7 @@ private:
+ /// Every primary emits the same autolink records. Collect these inputs once
+ /// for the batch, including direct imports from its non-primary files.
+ struct AutolinkDependencies {
+-  Fingerprint objectFingerprint = Fingerprint::ZERO();
++  std::optional<Fingerprint> objectFingerprint;
+   SmallVector<const ModuleDecl *, 16> imports;
+   explicit AutolinkDependencies(const ModuleDecl *module);
+ };
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 07a8cf17fc1..07835bd339d 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -265,15 +265,47 @@ StringRef DependencyKey::Builder::getTopLevelName(const Decl *decl) {
+ // MARK: Entry point into frontend graph construction
+ //==============================================================================
+ 
++/// Repeating the same import sequence in another source cannot change the
++/// first-visit order of its libraries. A loaded file may also contribute
++/// its own link records.
++static bool sourceFilesShareImports(const ModuleDecl *module,
++                                    ModuleDecl::ImportFilter filter) {
++  SmallVector<ImportedModule, 16> first, current;
++  bool haveFirst = false;
++  for (auto *file : module->getFiles()) {
++    if (file->getKind() == FileUnitKind::Synthesized)
++      continue;
++    auto *source = dyn_cast<SourceFile>(file);
++    if (!source)
++      return false;
++    if (!haveFirst) {
++      source->getImportedModules(first, filter);
++      haveFirst = true;
++      continue;
++    }
++    current.clear();
++    source->getImportedModules(current, filter);
++    if (current != first)
++      return false;
++  }
++  return true;
++}
++
+ AutolinkDependencies::AutolinkDependencies(const ModuleDecl *module) {
+   if (module->getASTContext().hadError())
+     return;
+-  auto links = StableHasher::defaultHasher();
+-  module->collectLinkLibraries([&](LinkLibrary lib) {
+-    links.combine(lib.getName(), lib.getKind(), lib.isStaticLibrary(),
+-                  lib.shouldForceLoad());
+-  });
+-  objectFingerprint = Fingerprint(std::move(links));
++  // IRGen walks normal and exported imports of the root, then the other
++  // local imports. Both sequences must be independent of the source file.
++  using Kind = ModuleDecl::ImportFilterKind;
++  if (!sourceFilesShareImports(module, ModuleDecl::getImportFilterLocal()) ||
++      !sourceFilesShareImports(module, {Kind::Exported, Kind::Default})) {
++    auto links = StableHasher::defaultHasher();
++    module->collectLinkLibraries([&](LinkLibrary lib) {
++      links.combine(lib.getName(), lib.getKind(), lib.isStaticLibrary(),
++                    lib.shouldForceLoad());
++    });
++    objectFingerprint.emplace(std::move(links));
++  }
+ 
+   SmallVector<ImportedModule, 16> direct;
+   module->getImportedModules(direct, ModuleDecl::getImportFilterLocal());
+@@ -470,8 +502,9 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
+   // emits into every primary. Keep this definition independent of the
+   // source-file interface so an unrelated declaration edit stays local.
+   auto *module = SF->getParentModule();
+-  g.findExistingNodePairOrCreateAndAddIfNew(autolinkKey(module, /*local=*/true),
+-                                            autolink.objectFingerprint);
++  if (autolink.objectFingerprint)
++    g.findExistingNodePairOrCreateAndAddIfNew(
++        autolinkKey(module, /*local=*/true), autolink.objectFingerprint);
+ 
+   // TODO: express the multiple provides and depends streams with variadic
+   // templates
+diff --git a/test/InterfaceHash/autolink-add-input.swift b/test/InterfaceHash/autolink-add-input.swift
+new file mode 100644
+index 00000000000..e7777315cab
+--- /dev/null
++++ b/test/InterfaceHash/autolink-add-input.swift
+@@ -0,0 +1,47 @@
++// REQUIRES: OS=macosx
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name Client -I . -output-file-map Client.json
++// DEFINE: %{inc} = %{driver} -emit-module -incremental -driver-show-job-lifecycle
++// DEFINE: %{links} = llvm-objdump --macho --private-headers
++// RUN: %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Leaf -module-link-name HistoricalLeaf Leaf.swift -o Leaf.swiftmodule
++// RUN: %{inc} Main.swift Other.swift
++// RUN: %{inc} Main.swift Other.swift Added.swift > added.log 2>&1
++// RUN: %FileCheck %s --check-prefix=ADD < added.log
++// ADD-DAG: Starting Compiling Added.swift
++// ADD-DAG: Skipped Compiling Main.swift
++// ADD-DAG: Skipped Compiling Other.swift
++
++// Adding a source with the same imports leaves the old objects up to date.
++// Giving that source the module's first library import changes all objects.
++// RUN: echo 'import Leaf' >> Added.swift
++// RUN: %{inc} Main.swift Other.swift Added.swift
++// RUN: %{links} Main.o | grep 'string #' > incremental-links
++// RUN: rm Main.o Other.o Added.o
++// RUN: %{driver} Main.swift Other.swift Added.swift
++// RUN: %{links} Main.o | grep 'string #' > clean-links
++// RUN: %FileCheck %s --check-prefix=LINK < clean-links
++// RUN: diff clean-links incremental-links
++// LINK: string #1 -lHistoricalLeaf
++
++//--- Leaf.swift
++public struct LeafToken {}
++
++//--- Main.swift
++public func base() {}
++
++//--- Other.swift
++public func other() { base() }
++
++//--- Added.swift
++public func added() { base() }
++
++//--- Client.json
++{
++  "": {"swift-dependencies": "Client-master.swiftdeps"},
++  "Main.swift": {"object": "Main.o", "swift-dependencies": "Main.swiftdeps"},
++  "Other.swift": {"object": "Other.o", "swift-dependencies": "Other.swiftdeps"},
++  "Added.swift": {"object": "Added.o", "swift-dependencies": "Added.swiftdeps"}
++}

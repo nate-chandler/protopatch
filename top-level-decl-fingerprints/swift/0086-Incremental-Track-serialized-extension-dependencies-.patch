@@ -1,0 +1,89 @@
+From 6f9cfb7f6e25d391353eddffb23bbd1b616fbf75 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 01:51:50 -0800
+Subject: [PATCH 086/108] [Incremental] Track serialized extension dependencies
+ by member name
+
+Attach dependencies of serialized signature and body data to the named member they can change. An imported nominal and its other extension members keep their existing fingerprints when only that lowered dependency changes.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  7 ++-
+ ...cross-module-extension-result-layout.swift | 52 +++++++++++++++++++
+ 2 files changed, 58 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-extension-result-layout.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 1f62c593629..1aeb8f988c0 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -1029,7 +1029,12 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     } else {
+       auto *context = entry->getDeclContext();
+       if (auto *owner = context->getSelfNominalTypeDecl()) {
+-        connect(nominalKey(owner));
++        // A lowered type used in the body of a foreign extension member
++        // affects callers of that member. It cannot change which members
++        // the extension introduces, or the declaration of the foreign type.
++        if (!isa<ExtensionDecl>(context) || owner->getModuleContext() == Mod ||
++            !entry->hasName())
++          connect(nominalKey(owner));
+         if (DependencyKey::Builder::hasNamedMemberFingerprint(entry))
+           connect(memberKey(owner, entry->getBaseName().userFacingName()));
+         else
+diff --git a/test/InterfaceHash/cross-module-extension-result-layout.swift b/test/InterfaceHash/cross-module-extension-result-layout.swift
+new file mode 100644
+index 00000000000..0788a372316
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-extension-result-layout.swift
+@@ -0,0 +1,52 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{client} = %target-swiftc_driver -parse-as-library -c -incremental -enable-batch-mode -O -I . -driver-show-incremental
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I . -o -
++// RUN: %{emit} -module-name Core Core.swift -o Core.swiftmodule
++// RUN: %{emit} -module-name A A.swift -o A.swiftmodule
++// RUN: %{B} && %{C}
++// RUN: %{ir} -module-name B B.swift > before.ll
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D GROWN -module-name A A.swift -o A.swiftmodule
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=USED
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=LARGE
++// RUN: %{ir} -module-name B B.swift > after.ll && diff before.ll after.ll
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=UNUSED
++// USED: Queuing {{.*}}C.swift
++// UNUSED-NOT: Queuing {{.*}}B.swift
++// UNUSED: Skipping input: {{.*}}B.swift
++// SMALL: ret {{i[0-9]+}} 1
++// LARGE: ret {{i[0-9]+}} 2
++
++//--- Core.swift
++public struct Values { public init() {} }
++
++//--- A.swift
++import Core
++public struct Payload {
++  public var first: UInt8 = 0
++  #if GROWN
++  public var second: UInt8 = 0
++  #endif
++  @inlinable public init() {}
++}
++extension Values {
++  @inlinable public var payload: Payload { Payload() }
++}
++
++//--- B.swift
++import Core
++import A
++extension Values { var own: Int { 19 } }
++public func read(_ values: Values) -> Int { values.own }
++
++//--- C.swift
++import Core
++import A
++public func size(_ values: Values) -> Int { MemoryLayout.size(ofValue: values.payload) }

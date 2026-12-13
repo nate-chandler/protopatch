@@ -1,0 +1,76 @@
+From efd6e5f8ee43d9378d1880c6386123e403540e41 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 01:41:49 -0800
+Subject: [PATCH 084/108] [Frontend] Accept a list of libraries to exclude from
+ autolinking
+
+Allow a build system with an explicit list of link libraries to forward it in one option. Use the same IRGen suppression list for individual and comma-separated names.
+---
+ include/swift/Option/FrontendOptions.td       |  3 +++
+ lib/Frontend/CompilerInvocation.cpp           |  7 +++---
+ .../InterfaceHash/autolink-library-list.swift | 24 +++++++++++++++++++
+ 3 files changed, 31 insertions(+), 3 deletions(-)
+ create mode 100644 test/InterfaceHash/autolink-library-list.swift
+
+diff --git a/include/swift/Option/FrontendOptions.td b/include/swift/Option/FrontendOptions.td
+index d8d33841e30..84fe7df9d36 100644
+--- a/include/swift/Option/FrontendOptions.td
++++ b/include/swift/Option/FrontendOptions.td
+@@ -708,6 +708,9 @@ def disable_autolink_framework : Separate<["-"],"disable-autolink-framework">,
+ def disable_autolink_library : Separate<["-"],"disable-autolink-library">,
+   HelpText<"Disable autolinking against the provided library">;
+ 
++def disable_autolink_libraries_EQ : CommaJoined<["-"],"disable-autolink-libraries=">,
++  HelpText<"Disable autolinking against the listed libraries">;
++
+ def disable_autolink_frameworks : Flag<["-"],"disable-autolink-frameworks">,
+   HelpText<"Disable autolinking against all frameworks">;
+ 
+diff --git a/lib/Frontend/CompilerInvocation.cpp b/lib/Frontend/CompilerInvocation.cpp
+index d2d3ccf7876..4bd3006a3c2 100644
+--- a/lib/Frontend/CompilerInvocation.cpp
++++ b/lib/Frontend/CompilerInvocation.cpp
+@@ -4072,9 +4072,10 @@ ParseIRGenArgs(IRGenOptions &Opts, ArgList &Args, DiagnosticEngine &Diags,
+   for (const Arg *A : Args.filtered(OPT_disable_autolink_framework)) {
+     Opts.DisableAutolinkFrameworks.push_back(A->getValue());
+   }
+-  for (const Arg *A : Args.filtered(OPT_disable_autolink_library)) {
+-    Opts.DisableAutolinkLibraries.push_back(A->getValue());
+-  }
++  for (const Arg *A : Args.filtered(OPT_disable_autolink_library,
++                                    OPT_disable_autolink_libraries_EQ))
++    for (const char *library : A->getValues())
++      Opts.DisableAutolinkLibraries.push_back(library);
+   Opts.DisableFrameworkAutolinking = Args.hasArg(OPT_disable_autolink_frameworks);
+   Opts.DisableAllAutolinking = Args.hasArg(OPT_disable_all_autolinking);
+   Opts.DisableForceLoadSymbols = Args.hasArg(OPT_disable_force_load_symbols);
+diff --git a/test/InterfaceHash/autolink-library-list.swift b/test/InterfaceHash/autolink-library-list.swift
+new file mode 100644
+index 00000000000..67d3916c3c2
+--- /dev/null
++++ b/test/InterfaceHash/autolink-library-list.swift
+@@ -0,0 +1,24 @@
++// REQUIRES: OS=macosx
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %target-swift-frontend -emit-module -parse-as-library -module-name A A.swift -module-link-name Keep -public-autolink-library One -public-autolink-library Two -public-autolink-library Three -o A.swiftmodule
++// DEFINE: %{client} = %target-swift-frontend -emit-ir -parse-as-library -module-name Client -I . Client.swift -o -
++// RUN: %{client} > default.ll
++// RUN: %FileCheck %s --check-prefix=DEFAULT < default.ll
++// RUN: %{client} -disable-autolink-library One -disable-autolink-library Two -disable-autolink-library Three > individual.ll
++// RUN: %{client} -disable-autolink-libraries=One,Two -disable-autolink-library Three > list.ll
++// RUN: cmp individual.ll list.ll
++// RUN: %FileCheck %s --check-prefix=KEPT --implicit-check-not='"-lOne"' --implicit-check-not='"-lTwo"' --implicit-check-not='"-lThree"' < list.ll
++// DEFAULT-DAG: !"-lOne"
++// DEFAULT-DAG: !"-lTwo"
++// DEFAULT-DAG: !"-lThree"
++// DEFAULT-DAG: !"-lKeep"
++// KEPT: !"-lKeep"
++
++//--- A.swift
++public func value() -> Int { 1 }
++
++//--- Client.swift
++import A
++public func client() -> Int { value() }

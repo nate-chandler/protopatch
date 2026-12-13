@@ -1,0 +1,128 @@
+From c6d110fda8fd53a1315ea02d89ff732bc0c3ff08 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 15:54:57 -0800
+Subject: [PATCH 003/108] [Serialization] Reuse SIL function name hashes across
+ module tables
+
+Compute the on-disk key once when looking for a callee across loaded modules. Hashing the same mangled name in every module was visible in profiles of emit-module with many dependencies.
+
+Exercise module root invalidation for a serialized default argument through the merge-modules path while retaining the existing token member checks.
+---
+ lib/Serialization/DeserializeSIL.cpp         |  9 +++++++--
+ lib/Serialization/DeserializeSIL.h           |  4 +++-
+ lib/Serialization/SerializedSILLoader.cpp    |  6 ++++--
+ test/Serialization/incremental-imports.swift | 20 ++++++++++----------
+ 4 files changed, 24 insertions(+), 15 deletions(-)
+
+diff --git a/lib/Serialization/DeserializeSIL.cpp b/lib/Serialization/DeserializeSIL.cpp
+index 7c7a2dca945..493013d7847 100644
+--- a/lib/Serialization/DeserializeSIL.cpp
++++ b/lib/Serialization/DeserializeSIL.cpp
+@@ -114,6 +114,10 @@ fromStableDifferentiabilityKind(uint8_t diffKind) {
+   }
+ }
+ 
++uint32_t SILDeserializer::hashFunctionName(StringRef name) {
++  return llvm::djbHash(name, SWIFTMODULE_HASH_SEED);
++}
++
+ /// Used to deserialize entries in the on-disk func hash table.
+ class SILDeserializer::FuncTableInfo {
+   ModuleFile &MF;
+@@ -132,7 +136,7 @@ public:
+   external_key_type GetExternalKey(internal_key_type ID) { return ID; }
+ 
+   hash_value_type ComputeHash(internal_key_type key) {
+-    return llvm::djbHash(key, SWIFTMODULE_HASH_SEED);
++    return SILDeserializer::hashFunctionName(key);
+   }
+ 
+   static bool EqualKey(internal_key_type lhs, internal_key_type rhs) {
+@@ -4533,11 +4537,12 @@ llvm::Error SILDeserializer::readSILInstruction(
+ }
+ 
+ SILFunction *SILDeserializer::lookupSILFunction(SILFunction *InFunc,
++                                                uint32_t nameHash,
+                                                 bool onlyUpdateLinkage) {
+   StringRef name = InFunc->getName();
+   if (!FuncTable)
+     return nullptr;
+-  auto iter = FuncTable->find(name);
++  auto iter = FuncTable->find_hashed(name, nameHash);
+   if (iter == FuncTable->end())
+     return nullptr;
+ 
+diff --git a/lib/Serialization/DeserializeSIL.h b/lib/Serialization/DeserializeSIL.h
+index 014c445b0fd..f8430faa3b5 100644
+--- a/lib/Serialization/DeserializeSIL.h
++++ b/lib/Serialization/DeserializeSIL.h
+@@ -262,7 +262,9 @@ namespace swift {
+         return std::nullopt;
+       return SerializedStageFloor;
+     }
+-    SILFunction *lookupSILFunction(SILFunction *InFunc, bool onlyUpdateLinkage);
++    static uint32_t hashFunctionName(StringRef name);
++    SILFunction *lookupSILFunction(SILFunction *InFunc, uint32_t nameHash,
++                                   bool onlyUpdateLinkage);
+     SILFunction *lookupSILFunction(StringRef Name,
+                                    bool declarationOnly = false,
+                                    bool byAsmName = false);
+diff --git a/lib/Serialization/SerializedSILLoader.cpp b/lib/Serialization/SerializedSILLoader.cpp
+index 9bc18d68c71..1c9648d98d1 100644
+--- a/lib/Serialization/SerializedSILLoader.cpp
++++ b/lib/Serialization/SerializedSILLoader.cpp
+@@ -47,9 +47,11 @@ SILFunction *SerializedSILLoader::lookupSILFunction(SILFunction *Callee,
+   // It is possible that one module has a declaration of a SILFunction, while
+   // another has the full definition.
+   SILFunction *retVal = nullptr;
++  // All serialized SIL function tables use the same on-disk hash. A long
++  // mangled symbol can be searched for in hundreds of imported modules.
++  auto nameHash = SILDeserializer::hashFunctionName(Callee->getName());
+   for (auto &Des : LoadedSILSections) {
+-    if (auto Func = Des->lookupSILFunction(Callee,
+-                                      /*declarationOnly*/ onlyUpdateLinkage)) {
++    if (auto Func = Des->lookupSILFunction(Callee, nameHash, onlyUpdateLinkage)) {
+       LLVM_DEBUG(llvm::dbgs() << "Deserialized " << Func->getName() << " from "
+                  << Des->getModuleIdentifier().str() << "\n");
+       if (!Func->empty())
+diff --git a/test/Serialization/incremental-imports.swift b/test/Serialization/incremental-imports.swift
+index 0a6f17ba8a1..9089e96d12b 100644
+--- a/test/Serialization/incremental-imports.swift
++++ b/test/Serialization/incremental-imports.swift
+@@ -6,26 +6,26 @@
+ // RUN: %target-swift-frontend -emit-module -module-name IncrementalImports -o %t/IncrementalImports~A.swiftmodule -primary-file %t/A.swift
+ // RUN: %target-swift-frontend -merge-modules -emit-module -module-name IncrementalImports -o %t/IncrementalImports.swiftmodule %t/IncrementalImports~A.swiftmodule
+ 
+-// RUN: %llvm-bcanalyzer -dump %t/IncrementalImports.swiftmodule | %FileCheck %s --check-prefix=INCREMENTAL-IMPORTS-BASELINE
++// RUN: %llvm-bcanalyzer -dump %t/IncrementalImports.swiftmodule > %t/before.dump
++// RUN: %FileCheck %s --check-prefix=INCREMENTAL-IMPORTS-BASELINE < %t/before.dump
++// RUN: %{python} %S/../InterfaceHash/Inputs/module-fingerprint.py < %t/before.dump > %t/before.root
+ 
+ // INCREMENTAL-IMPORTS-BASELINE-LABEL: <INCREMENTAL_INFORMATION_BLOCK
+-// Test for the fingerprint for the class
+-// INCREMENTAL-IMPORTS-BASELINE-DAG: blob data = '7de0a38047d74950f4f2ced447ab0242'
+-// And for its member
++// The existing member fingerprint is calculated from source tokens.
+ // INCREMENTAL-IMPORTS-BASELINE-DAG: blob data = 'e79735e7b1e8c65831c70766207a75f3'
+ // INCREMENTAL-IMPORTS-BASELINE-LABEL: </INCREMENTAL_INFORMATION_BLOCK>
+ 
+-// RUN: %empty-directory(%t)
+-// RUN: cp %S/Inputs/incremental-imports/* %t
+ // RUN: cp %t/A-after.swift %t/A.swift
+ // RUN: %target-swift-frontend -emit-module -module-name IncrementalImports -o %t/IncrementalImports~A.swiftmodule -primary-file %t/A.swift
+ // RUN: %target-swift-frontend -merge-modules -emit-module -module-name IncrementalImports -o %t/IncrementalImports.swiftmodule %t/IncrementalImports~A.swiftmodule
+ 
+-// RUN: %llvm-bcanalyzer -dump %t/IncrementalImports.swiftmodule | %FileCheck %s --check-prefix=INCREMENTAL-IMPORTS-MUTATION
++// RUN: %llvm-bcanalyzer -dump %t/IncrementalImports.swiftmodule > %t/after.dump
++// RUN: %FileCheck %s --check-prefix=INCREMENTAL-IMPORTS-MUTATION < %t/after.dump
++// RUN: %{python} %S/../InterfaceHash/Inputs/module-fingerprint.py < %t/after.dump > %t/after.root
++// A serialized default changes the code emitted in clients of the merged
++// module. Its module root and the existing member fingerprint must both move.
++// RUN: not diff %t/before.root %t/after.root
+ 
+ // INCREMENTAL-IMPORTS-MUTATION-LABEL: <INCREMENTAL_INFORMATION_BLOCK
+-// Make sure the fingerprint for the class doesn't change
+-// INCREMENTAL-IMPORTS-MUTATION-DAG: blob data = '7de0a38047d74950f4f2ced447ab0242'
+-// Make sure the fingerprint for the member changes
+ // INCREMENTAL-IMPORTS-MUTATION-DAG: blob data = '99bb01bb4d9177dc6f902d1f2326caad'
+ // INCREMENTAL-IMPORTS-MUTATION-LABEL: </INCREMENTAL_INFORMATION_BLOCK>

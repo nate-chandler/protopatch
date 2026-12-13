@@ -1,0 +1,95 @@
+From c0726878e660a2adc12e8afa9518ef65d8d6140f Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 03:58:34 -0800
+Subject: [PATCH 092/108] [Incremental] Track a stored array getter by its
+ member name
+
+Keep its serialized element dependency on the getter so inferred element users are invalidated. Looking up another nested type does not call the getter or use its element layout.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 11 ++++
+ .../cross-module-nested-type-context.swift    | 54 +++++++++++++++++++
+ 2 files changed, 65 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-nested-type-context.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index e7edb2b3db2..c0839e03f5a 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -220,6 +220,17 @@ bool DependencyKey::Builder::hasNamedMemberFingerprint(const ValueDecl *decl) {
+   auto *context = decl->getDeclContext();
+   if (isa<ExtensionDecl>(context))
+     return true;
++  // The serialized getter of an Array can expose its element layout to
++  // the caller. The stored array in the enclosing struct is a buffer reference.
++  if (isa<StructDecl>(context)) {
++    auto *property = dyn_cast<VarDecl>(decl);
++    if (property && !property->isStatic() && property->hasStorage()) {
++      auto type = property->getInterfaceType();
++      if (auto object = type->getOptionalObjectType())
++        type = object;
++      return type->isArray();
++    }
++  }
+   auto *cls = dyn_cast<ClassDecl>(context);
+   // A caller can devirtualize an inherited vtable slot without ever looking
+   // the method up on this class. Witness tables record their selected
+diff --git a/test/InterfaceHash/cross-module-nested-type-context.swift b/test/InterfaceHash/cross-module-nested-type-context.swift
+new file mode 100644
+index 00000000000..7d993c5a57b
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-nested-type-context.swift
+@@ -0,0 +1,54 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -O -incremental -parse-as-library -I . -driver-show-incremental
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -o -
++// RUN: %{emit} && %{B} && %{C}
++// RUN: %{ir} -module-name B B.swift > before.ll
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{ir} -module-name B B.swift > after.ll && diff before.ll after.ll
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=LARGE
++// RUN: %{emit} -D WIDE -D RENAME
++// RUN: not %{B} 2>&1 | %FileCheck %s --check-prefix=MISSING
++// SKIP: Skipping input: {{.*}}B.swift
++// QUEUE: Queuing {{.*}}C.swift
++// SMALL: ret {{i[0-9]+}} 8
++// LARGE: ret {{i[0-9]+}} 16
++// MISSING: 'Note' is not a member type of struct 'A.Workspace'
++
++// Resolving Workspace.Note and emitting its layout do not use the enclosing
++// struct's array getter. Its callers can use the element type by inference.
++
++//--- A.swift
++public struct Workspace: Equatable {
++  public let panes: [Pane]
++}
++public extension Workspace {
++  struct Pane: Equatable {
++    public let first: Int64
++    #if WIDE
++    public let second: Int64
++    #endif
++  }
++  #if !RENAME
++  struct Note { public let value: Int64 }
++  #endif
++}
++
++//--- B.swift
++import A
++public func note(_ value: Workspace.Note) -> Int64 { value.value }
++
++//--- C.swift
++import A
++public func size(_ workspace: Workspace) -> Int {
++  MemoryLayout.size(ofValue: workspace.panes[0])
++}

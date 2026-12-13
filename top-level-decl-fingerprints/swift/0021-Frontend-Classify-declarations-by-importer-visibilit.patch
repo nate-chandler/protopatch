@@ -1,0 +1,905 @@
+From 5baca47a36c0ecee5845d69bd8a8b29bcc8fbe16 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 23:07:12 -0800
+Subject: [PATCH 021/108] [Frontend] Classify declarations by importer
+ visibility
+
+Share the export scope and fragile-body rules with serialization. Track the storage layouts a client can compute and use the SIL vtable visitor for dispatch entries. Model testable and file-specific private imports explicitly, and query their union for the existing whole-module fingerprint.
+---
+ include/swift/AST/DeclExportabilityVisitor.h  |  23 +-
+ include/swift/SIL/DeclVisibility.h            |  69 ++++
+ lib/FrontendTool/FrontendTool.cpp             |  57 ++++
+ lib/FrontendTool/ModuleFingerprint.cpp        |  30 +-
+ lib/SIL/Utils/CMakeLists.txt                  |   1 +
+ lib/SIL/Utils/DeclVisibility.cpp              | 295 ++++++++++++++++++
+ .../decl-visibility-fingerprint.swift         |  30 ++
+ .../InterfaceHash/decl-visibility-macro.swift |  18 ++
+ test/InterfaceHash/decl-visibility.swift      | 133 ++++++++
+ unittests/AST/CMakeLists.txt                  |   1 +
+ unittests/AST/DeclVisibilityTests.cpp         |  45 +++
+ 11 files changed, 674 insertions(+), 28 deletions(-)
+ create mode 100644 include/swift/SIL/DeclVisibility.h
+ create mode 100644 lib/SIL/Utils/DeclVisibility.cpp
+ create mode 100644 test/InterfaceHash/decl-visibility-fingerprint.swift
+ create mode 100644 test/InterfaceHash/decl-visibility-macro.swift
+ create mode 100644 test/InterfaceHash/decl-visibility.swift
+ create mode 100644 unittests/AST/DeclVisibilityTests.cpp
+
+diff --git a/include/swift/AST/DeclExportabilityVisitor.h b/include/swift/AST/DeclExportabilityVisitor.h
+index 1bc5d03c63b..89ee18f87c8 100644
+--- a/include/swift/AST/DeclExportabilityVisitor.h
++++ b/include/swift/AST/DeclExportabilityVisitor.h
+@@ -45,20 +45,23 @@ class DeclExportabilityVisitor
+ public:
+   DeclExportabilityVisitor(){};
+ 
++  static bool isInFragileContext(const Decl *D) {
++    return D->getDeclContext()->getFragileFunctionKind().kind !=
++           FragileFunctionKind::None;
++  }
++
++  static AccessScope getExportScope(const ValueDecl *value) {
++    return value->getFormalAccessScope(/*useDC=*/nullptr,
++                                       /*treatUsableFromInlineAsPublic=*/true);
++  }
++
+   bool visit(const Decl *D) {
+-    // Declarations nested in fragile functions are exported.
+-    if (D->getDeclContext()->getFragileFunctionKind().kind !=
+-        FragileFunctionKind::None)
++    if (isInFragileContext(D))
+       return true;
+ 
+-    if (auto value = dyn_cast<ValueDecl>(D)) {
+-      // A decl is exportable if it has a public access level.
+-      auto accessScope =
+-          value->getFormalAccessScope(/*useDC=*/nullptr,
+-                                      /*treatUsableFromInlineAsPublic=*/true);
+-      if (accessScope.isPublic() || accessScope.isPackage())
++    if (auto value = dyn_cast<ValueDecl>(D))
++      if (getExportScope(value).isPublicOrPackage())
+         return true;
+-    }
+ 
+     return DeclVisitor<DeclExportabilityVisitor, bool>::visit(
+         const_cast<Decl *>(D));
+diff --git a/include/swift/SIL/DeclVisibility.h b/include/swift/SIL/DeclVisibility.h
+new file mode 100644
+index 00000000000..d3e5bc2147b
+--- /dev/null
++++ b/include/swift/SIL/DeclVisibility.h
+@@ -0,0 +1,69 @@
++//===--- DeclVisibility.h - Importer visibility -----------------*- C++ -*-===//
++//
++// This source file is part of the Swift.org open source project
++//
++// Copyright (c) 2026 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0 with Runtime Library Exception
++//
++// See https://swift.org/LICENSE.txt for license information
++// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef SWIFT_SIL_DECLVISIBILITY_H
++#define SWIFT_SIL_DECLVISIBILITY_H
++
++#include "swift/Basic/LLVM.h"
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/StringRef.h"
++#include <cassert>
++
++namespace swift {
++class ClassDecl;
++class Decl;
++class ModuleDecl;
++class NominalTypeDecl;
++class ValueDecl;
++
++/// The declarations an import of a type-checked module can use for lookup or
++/// code generation. Reuse the query across declarations in that module.
++class DeclVisibility {
++public:
++  enum class Importer {
++    /// Includes same-package access and declarations needed for code generation.
++    Ordinary,
++    /// Adds internal access when the producer enables testing.
++    Testable,
++    /// Adds internal and file-specific access when the producer permits it.
++    Private,
++    /// A single module-wide fingerprint must cover every enabled import.
++    AllEnabled
++  };
++
++  /// For Private, sourceFile borrows the basename in @_private(sourceFile:).
++  DeclVisibility(ModuleDecl *module, Importer importer,
++                 StringRef sourceFile = {})
++      : module(module), importer(importer), sourceFile(sourceFile) {
++    assert((importer == Importer::Private) == !sourceFile.empty());
++  }
++
++  bool isVisible(Decl *decl);
++
++private:
++  class Visitor;
++  ModuleDecl *module;
++  Importer importer;
++  StringRef sourceFile;
++  llvm::SmallPtrSet<NominalTypeDecl *, 16> embeddedLayouts;
++  llvm::SmallPtrSet<ClassDecl *, 8> visitedVTables;
++  llvm::SmallPtrSet<ValueDecl *, 16> vtableMembers;
++  bool collectedLayouts = false;
++
++  bool hasVisibleAccess(ValueDecl *value) const;
++  bool occupiesVisibleSlot(ValueDecl *value);
++  bool hasVisibleLayout(NominalTypeDecl *nominal);
++  void collectEmbeddedLayouts();
++};
++} // namespace swift
++
++#endif
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index ec6ea147ecf..5637879cbe3 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -26,7 +26,10 @@
+ #include "swift/AST/ASTBridging.h"
+ #include "swift/AST/ASTDumper.h"
+ #include "swift/AST/ASTMangler.h"
++#include "swift/AST/ASTPrinter.h"
++#include "swift/AST/ASTWalker.h"
+ #include "swift/AST/AvailabilityScope.h"
++#include "swift/SIL/DeclVisibility.h"
+ #include "swift/AST/DiagnosticConsumer.h"
+ #include "swift/AST/DiagnosticsFrontend.h"
+ #include "swift/AST/DiagnosticsSema.h"
+@@ -124,6 +127,11 @@ static llvm::cl::opt<std::string> SaveSIL(
+     "save-sil", llvm::cl::Hidden,
+     llvm::cl::desc("Save SIL to a file after SIL optimizations"));
+ 
++static llvm::cl::opt<std::string> DumpDeclVisibility(
++    "dump-decl-visibility", llvm::cl::Hidden, llvm::cl::value_desc("source file"),
++    llvm::cl::desc("Dump ordinary, testable and private import visibility "
++                   "for each declaration in a type-checked AST"));
++
+ static std::vector<std::string>
+ collectSupplementaryOutputPaths(ArrayRef<const char *> Args,
+                                 options::ID OptionID);
+@@ -580,12 +588,61 @@ static bool dumpAndPrintScopeMap(const CompilerInstance &Instance,
+   return Instance.getASTContext().hadError();
+ }
+ 
++static void dumpDeclVisibility(SourceFile &file, raw_ostream &out) {
++  class Walker : public ASTWalker {
++    DeclVisibility ordinary, testable, privateImport;
++    raw_ostream &out;
++
++  public:
++    Walker(ModuleDecl *module, raw_ostream &out)
++        : ordinary(module, DeclVisibility::Importer::Ordinary),
++          testable(module, DeclVisibility::Importer::Testable),
++          privateImport(module, DeclVisibility::Importer::Private,
++                        DumpDeclVisibility.getValue()),
++          out(out) {}
++
++    bool shouldWalkIntoGenericParams() override { return true; }
++    MacroWalking getMacroWalkingBehavior() const override {
++      return MacroWalking::Expansion;
++    }
++    PreWalkAction walkToDeclPre(Decl *decl) override {
++      print(decl);
++      return Action::Continue();
++    }
++    void print(Decl *decl) {
++      out << Decl::getKindName(decl->getKind());
++      if (auto *acc = dyn_cast<AccessorDecl>(decl))
++        out << ' ' << getAccessorKindString(acc->getAccessorKind()) << ' '
++            << acc->getStorage()->getName();
++      else if (auto *opaque = dyn_cast<OpaqueTypeDecl>(decl))
++        out << ' ' << opaque->getNamingDecl()->getName();
++      else if (auto *value = dyn_cast<ValueDecl>(decl))
++        out << ' ' << value->getName();
++      if (decl->getLoc().isValid())
++        out << " @" << decl->getASTContext().SourceMgr
++                           .getLineAndColumnInBuffer(decl->getLoc()).first;
++      out << " ordinary=" << ordinary.isVisible(decl)
++          << " testable=" << testable.isVisible(decl)
++          << " private=" << privateImport.isVisible(decl) << '\n';
++    }
++  } walker(file.getParentModule(), out);
++  file.walk(walker);
++  SmallVector<OpaqueTypeDecl *, 4> opaqueTypes;
++  file.getOpaqueReturnTypeDecls(opaqueTypes);
++  for (auto *opaque : opaqueTypes)
++    walker.print(opaque);
++}
++
+ /// Dumps the AST of all available primary source files. If corresponding output
+ /// files were specified, use them; otherwise, dump the AST to stdout.
+ static bool dumpAST(CompilerInstance &Instance,
+                     ASTDumpMemberLoading memberLoading) {
+   const FrontendOptions &opts = Instance.getInvocation().getFrontendOptions();
+   auto dumpAST = [&](SourceFile *SF, llvm::raw_ostream &out) {
++    if (!DumpDeclVisibility.empty() &&
++        memberLoading == ASTDumpMemberLoading::TypeChecked &&
++        !Instance.getASTContext().hadError())
++      return dumpDeclVisibility(*SF, out);
+     switch (opts.DumpASTFormat) {
+     case FrontendOptions::ASTFormat::Default:
+       SF->dump(out, memberLoading);
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 4e63e0c730e..47d7c82e01f 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -15,6 +15,7 @@
+ #include "swift/AST/ASTPrinter.h"
+ #include "swift/AST/ActorIsolation.h"
+ #include "swift/AST/Decl.h"
++#include "swift/SIL/DeclVisibility.h"
+ #include "swift/AST/Expr.h"
+ #include "swift/AST/FileUnit.h"
+ #include "swift/AST/MacroDefinition.h"
+@@ -113,6 +114,7 @@ public:
+ 
+ class ModuleFingerprint {
+   ModuleDecl *module;
++  DeclVisibility visibility;
+   PrintOptions options;
+   llvm::DenseMap<CanType, Digest> types;
+   llvm::DenseMap<CanType, SmallString<32>> silTypeNames;
+@@ -189,15 +191,6 @@ class ModuleFingerprint {
+     return precedenceGroupName(root);
+   }
+ 
+-  bool importsCanSee(ValueDecl *decl) {
+-    auto access = decl->getFormalAccess();
+-    if (access >= AccessLevel::Package || decl->isUsableFromInline())
+-      return true;
+-    if (module->arePrivateImportsEnabled())
+-      return true;
+-    return module->isTestingEnabled() && access >= AccessLevel::Internal;
+-  }
+-
+   void attributes(FormHasher &hash, Decl *decl) {
+     SmallVector<Digest, 4> values;
+     for (auto *attr : decl->getAttrs()) {
+@@ -358,7 +351,7 @@ class ModuleFingerprint {
+   void addConformance(ProtocolConformance *conformance, Digest context) {
+     FormHasher hash;
+     auto *proto = conformance->getProtocol();
+-    if (!importsCanSee(proto))
++    if (!visibility.isVisible(proto))
+       return;
+     // Importers check the conformance's resolved global actor independently
+     // of the isolation of its type and witnesses.
+@@ -397,14 +390,14 @@ class ModuleFingerprint {
+   }
+ 
+   void visit(Decl *decl, Digest parent) {
+-    if (decl->isInvalid())
++    // Bindings and enum-case groups contribute through their value decls.
++    // Accessor interfaces are recorded with the corresponding storage.
++    if (isa<PatternBindingDecl, EnumCaseDecl, AccessorDecl>(decl) ||
++        !visibility.isVisible(decl))
+       return;
+     FormHasher hash;
+     hash.combine(parent, decl->getKind());
+     if (auto *ext = dyn_cast<ExtensionDecl>(decl)) {
+-      if (auto *nominal = ext->getExtendedNominal())
+-        if (!importsCanSee(nominal))
+-          return;
+       hash.combine(type(ext->getExtendedType()),
+                    signature(ext->getGenericSignature()));
+       attributes(hash, ext);
+@@ -416,7 +409,7 @@ class ModuleFingerprint {
+       return;
+     }
+     if (auto *imp = dyn_cast<ImportDecl>(decl)) {
+-      if (!imp->isExported() || !imp->getModule())
++      if (!imp->getModule())
+         return;
+       hash.combine(hashText(imp->getModule()->getNameStr()),
+                    imp->getImportKind());
+@@ -431,8 +424,6 @@ class ModuleFingerprint {
+       addPrecedenceGroup(group);
+       return;
+     } else if (auto *value = dyn_cast<ValueDecl>(decl)) {
+-      if (!importsCanSee(value) || isa<AccessorDecl>(value))
+-        return;
+       // getInterfaceType is a request, including for a property whose type
+       // has to be inferred from an initializer in an emit-module job.
+       auto interfaceType = value->getInterfaceType();
+@@ -474,6 +465,8 @@ class ModuleFingerprint {
+           hash.combine(storage->getSetterFormalAccess());
+         SmallVector<Digest, 4> accessors;
+         for (auto *acc : storage->getAllAccessors()) {
++          if (!visibility.isVisible(acc))
++            continue;
+           FormHasher accessor;
+           accessor.combine(acc->getAccessorKind());
+           // The storage type omits the getter's effects and receiver convention.
+@@ -581,7 +574,8 @@ class ModuleFingerprint {
+   }
+ 
+ public:
+-  explicit ModuleFingerprint(ModuleDecl *module) : module(module) {
++  explicit ModuleFingerprint(ModuleDecl *module)
++      : module(module), visibility(module, DeclVisibility::Importer::AllEnabled) {
+     options.FullyQualifiedTypes = true;
+     options.UseModuleSelectors = true;
+     options.PreferTypeRepr = false;
+diff --git a/lib/SIL/Utils/CMakeLists.txt b/lib/SIL/Utils/CMakeLists.txt
+index c04a6da4e77..79fd1e3a432 100644
+--- a/lib/SIL/Utils/CMakeLists.txt
++++ b/lib/SIL/Utils/CMakeLists.txt
+@@ -3,6 +3,7 @@ target_sources(swiftSIL PRIVATE
+   BitDataflow.cpp
+   CalleeCache.cpp
+   DebugUtils.cpp
++  DeclVisibility.cpp
+   Dominance.cpp
+   DynamicCasts.cpp
+   FieldSensitivePrunedLiveness.cpp
+diff --git a/lib/SIL/Utils/DeclVisibility.cpp b/lib/SIL/Utils/DeclVisibility.cpp
+new file mode 100644
+index 00000000000..76add95bc7e
+--- /dev/null
++++ b/lib/SIL/Utils/DeclVisibility.cpp
+@@ -0,0 +1,295 @@
++//===--- DeclVisibility.cpp - Declarations observable by importers --------===//
++//
++// This source file is part of the Swift.org open source project
++//
++// Copyright (c) 2026 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0 with Runtime Library Exception
++//
++// See https://swift.org/LICENSE.txt for license information
++// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
++//
++//===----------------------------------------------------------------------===//
++
++#include "swift/SIL/DeclVisibility.h"
++#include "swift/AST/DeclExportabilityVisitor.h"
++#include "swift/AST/Module.h"
++#include "swift/AST/Pattern.h"
++#include "swift/AST/SourceFile.h"
++#include "swift/AST/SubstitutionMap.h"
++#include "swift/SIL/SILDeclRef.h"
++#include "swift/SIL/SILVTableVisitor.h"
++#include "llvm/Support/Path.h"
++
++using namespace swift;
++
++bool DeclVisibility::hasVisibleAccess(ValueDecl *value) const {
++  auto scope = DeclExportabilityVisitor::getExportScope(value);
++  if (scope.isPublicOrPackage())
++    return true;
++  if (importer == Importer::Ordinary || value->getModuleContext() != module ||
++      value->getDeclContext()->getLocalContext())
++    return false;
++
++  bool privateImport =
++      module->arePrivateImportsEnabled() &&
++      (importer == Importer::Private || importer == Importer::AllEnabled);
++  if (scope.isInternal())
++    return privateImport ||
++           (module->isTestingEnabled() && (importer == Importer::Testable ||
++                                           importer == Importer::AllEnabled));
++  if (!privateImport)
++    return false;
++  if (importer == Importer::AllEnabled)
++    return true;
++
++  // The module records a basename for private declarations and for storage
++  // with a private setter. Use the same identity on either side of
++  // serialization.
++  for (; value; value = value->getDeclContext()->getSelfNominalTypeDecl()) {
++    if (value->getFormalAccess() > AccessLevel::FilePrivate)
++      continue;
++    if (auto *accessor = dyn_cast<AccessorDecl>(value))
++      value = accessor->getStorage();
++    auto *file = value->getDeclContext()->getModuleScopeContext();
++    StringRef filename;
++    if (auto *source = dyn_cast<SourceFile>(file))
++      filename = llvm::sys::path::filename(source->getFilename());
++    else if (auto *loaded = dyn_cast<LoadedFile>(file))
++      filename = loaded->getFilenameForPrivateDecl(value);
++    if (filename != sourceFile)
++      return false;
++  }
++  return true;
++}
++
++// Discover the private value types embedded in layouts clients compute.
++// Work with specialized types: a private type argument affects storage only
++// where the generic representation actually embeds it.
++void DeclVisibility::collectEmbeddedLayouts() {
++  SmallVector<Decl *, 32> decls;
++  module->getTopLevelDeclsWithAuxiliaryDecls(decls);
++  SmallVector<Type, 16> types;
++  while (!decls.empty()) {
++    auto *decl = decls.pop_back_val();
++    if (auto *nominal = dyn_cast<NominalTypeDecl>(decl)) {
++      if (!hasVisibleAccess(nominal))
++        continue;
++      if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
++        for (Type base = cls->getDeclaredInterfaceType(); base;
++             base = base->getSuperclass()) {
++          auto *baseClass = dyn_cast_or_null<ClassDecl>(base->getAnyNominal());
++          if (!baseClass || baseClass->isResilient())
++            break;
++          for (auto *field : baseClass->getStoredProperties())
++            types.push_back(base->getTypeOfMember(field));
++        }
++      } else {
++        types.push_back(nominal->getDeclaredInterfaceType());
++      }
++    }
++    if (auto *context = dyn_cast<IterableDeclContext>(decl))
++      for (auto *member : context->getMembers())
++        if (isa<NominalTypeDecl>(member))
++          decls.push_back(member);
++  }
++
++  llvm::SmallPtrSet<TypeBase *, 32> seen;
++  while (!types.empty()) {
++    auto type = types.pop_back_val()->getCanonicalType();
++    if (!seen.insert(type.getPointer()).second)
++      continue;
++    if (auto tuple = type->getAs<TupleType>()) {
++      for (auto element : tuple->getElements())
++        types.push_back(element.getType());
++    } else if (auto array = type->getAs<BuiltinFixedArrayType>()) {
++      if (array->getFixedInhabitedSize() != 0 && !array->isFixedNegativeSize())
++        types.push_back(array->getElementType());
++    } else if (auto *nominal = type->getAnyNominal()) {
++      if (nominal->isResilient() || !isa<StructDecl, EnumDecl>(nominal))
++        continue;
++      embeddedLayouts.insert(nominal);
++      if (auto *structure = dyn_cast<StructDecl>(nominal)) {
++        if (auto *raw = structure->getAttrs().getAttribute<RawLayoutAttr>()) {
++          if (!raw->getSizeAndAlignment())
++            types.push_back(raw->getResolvedLikeType(structure).subst(
++                type->getContextSubstitutionMap()));
++        }
++        for (auto *field : structure->getStoredProperties())
++          types.push_back(type->getTypeOfMember(field));
++      } else {
++        auto *enumeration = cast<EnumDecl>(nominal);
++        if (enumeration->isIndirect())
++          continue;
++        for (auto *element : enumeration->getAllElements())
++          if (!element->isIndirect())
++            if (auto payload = element->getPayloadInterfaceType())
++              types.push_back(payload.subst(type->getContextSubstitutionMap()));
++      }
++    }
++  }
++}
++
++bool DeclVisibility::hasVisibleLayout(NominalTypeDecl *nominal) {
++  if (!nominal || nominal->isResilient())
++    return false;
++  if (hasVisibleAccess(nominal))
++    return true;
++  if (!collectedLayouts) {
++    collectEmbeddedLayouts();
++    collectedLayouts = true;
++  }
++  return embeddedLayouts.contains(nominal);
++}
++
++bool DeclVisibility::occupiesVisibleSlot(ValueDecl *value) {
++  auto *cls =
++      dyn_cast<ClassDecl>(value->getDeclContext()->getImplementedObjCContext());
++  if (!cls || !hasVisibleAccess(cls))
++    return false;
++  if (visitedVTables.insert(cls).second) {
++    // Use the same entries SILGen emits, including inherited slots updated by
++    // final overrides, opaque accessors and derivative functions.
++    class Slots : public SILVTableVisitor<Slots> {
++      llvm::SmallPtrSetImpl<ValueDecl *> &members;
++
++    public:
++      explicit Slots(llvm::SmallPtrSetImpl<ValueDecl *> &members)
++          : members(members) {}
++      using SILVTableVisitor::addVTableEntries;
++      void addMethod(SILDeclRef method) {
++        auto *decl = method.getDecl();
++        members.insert(decl);
++        if (auto *accessor = dyn_cast<AccessorDecl>(decl))
++          members.insert(accessor->getStorage());
++      }
++      void addMethodOverride(SILDeclRef, SILDeclRef method) {
++        addMethod(method);
++      }
++      void addPlaceholder(MissingMemberDecl *) {}
++    };
++    Slots(vtableMembers).addVTableEntries(cls);
++  }
++  return vtableMembers.contains(value);
++}
++
++class DeclVisibility::Visitor {
++  DeclVisibility &view;
++
++  // The generated dispatch below calls this deleted overload for every new
++  // concrete Decl kind, including subclasses of kinds we already handle.
++  template <typename T>
++  bool classify(T *) = delete;
++
++  bool classify(StructDecl *d) { return view.hasVisibleAccess(d); }
++  bool classify(ClassDecl *d) { return view.hasVisibleAccess(d); }
++  bool classify(EnumDecl *d) { return view.hasVisibleAccess(d); }
++  bool classify(ProtocolDecl *d) { return view.hasVisibleAccess(d); }
++  bool classify(TypeAliasDecl *d) { return view.hasVisibleAccess(d); }
++  bool classify(MacroDecl *d) { return view.hasVisibleAccess(d); }
++  bool classify(AssociatedTypeDecl *d) { return visit(d->getProtocol()); }
++  bool classify(OpaqueTypeDecl *d) { return visit(d->getNamingDecl()); }
++
++  bool parameter(Decl *d) {
++    auto *owner = d->getDeclContext()->getAsDecl();
++    return owner && visit(owner);
++  }
++  bool classify(GenericTypeParamDecl *d) { return parameter(d); }
++  bool classify(ParamDecl *d) { return parameter(d); }
++
++  bool classify(FuncDecl *d) {
++    return view.hasVisibleAccess(d) || view.occupiesVisibleSlot(d);
++  }
++  bool classify(ConstructorDecl *d) {
++    return view.hasVisibleAccess(d) || view.occupiesVisibleSlot(d);
++  }
++  bool classify(DestructorDecl *d) {
++    // Destruction is part of a type's ABI, including the fixed class slot.
++    auto *nominal = d->getDeclContext()->getSelfNominalTypeDecl();
++    return nominal && (visit(nominal) || view.hasVisibleLayout(nominal));
++  }
++  bool classify(AccessorDecl *d) {
++    return !d->isObservingAccessor() &&
++           (view.hasVisibleAccess(d) || view.occupiesVisibleSlot(d));
++  }
++  bool storage(AbstractStorageDecl *d) {
++    return view.hasVisibleAccess(d) || view.occupiesVisibleSlot(d);
++  }
++  bool classify(SubscriptDecl *d) { return storage(d); }
++  bool classify(VarDecl *d) {
++    return storage(d) || (d->hasStorage() && !d->isStatic() &&
++                          view.hasVisibleLayout(
++                              dyn_cast<NominalTypeDecl>(d->getDeclContext())));
++  }
++  bool classify(EnumElementDecl *d) {
++    return view.hasVisibleAccess(d) ||
++           view.hasVisibleLayout(d->getParentEnum());
++  }
++  bool classify(EnumCaseDecl *d) {
++    return llvm::any_of(d->getElements(),
++                        [&](auto *elt) { return visit(elt); });
++  }
++  bool classify(PatternBindingDecl *d) {
++    bool visible = false;
++    for (unsigned i : range(d->getNumPatternEntries()))
++      d->getPattern(i)->forEachVariable(
++          [&](VarDecl *var) { visible |= visit(var); });
++    return visible;
++  }
++  bool classify(ExtensionDecl *d) {
++    auto *nominal = d->getExtendedNominal();
++    if (!nominal || !visit(nominal))
++      return false;
++    return llvm::any_of(d->getLocalProtocols(ConformanceLookupKind::All),
++                        [&](auto *proto) { return visit(proto); }) ||
++           llvm::any_of(d->getMembers(),
++                        [&](auto *member) { return visit(member); });
++  }
++  bool classify(ImportDecl *d) { return d->isExported(); }
++  bool classify(MacroExpansionDecl *d) {
++    bool visible = false;
++    d->forEachExpandedNode([&](ASTNode node) {
++      if (auto *decl = node.dyn_cast<Decl *>())
++        visible |= visit(decl);
++    });
++    return visible;
++  }
++  bool classify(MissingMemberDecl *d) {
++    auto *nominal = d->getDeclContext()->getSelfNominalTypeDecl();
++    return (d->getNumberOfVTableEntries() && nominal && visit(nominal)) ||
++           (d->getNumberOfFieldOffsetVectorEntries() &&
++            view.hasVisibleLayout(nominal));
++  }
++
++  bool classify(ModuleDecl *) { return true; }
++  bool classify(BuiltinTupleDecl *) { return true; }
++  bool classify(HiddenTypeLayoutInfoDecl *) { return true; }
++  bool classify(InfixOperatorDecl *) { return true; }
++  bool classify(PrefixOperatorDecl *) { return true; }
++  bool classify(PostfixOperatorDecl *) { return true; }
++  bool classify(PrecedenceGroupDecl *) { return true; }
++  bool classify(TopLevelCodeDecl *) { return false; }
++  bool classify(FileDefaultDecl *) { return false; }
++  bool classify(MissingDecl *) { return false; }
++
++public:
++  explicit Visitor(DeclVisibility &view) : view(view) {}
++
++  bool visit(Decl *decl) {
++    if (decl->isInvalid())
++      return false;
++    if (!isa<ModuleDecl>(decl) &&
++        DeclExportabilityVisitor::isInFragileContext(decl))
++      return true;
++    switch (decl->getKind()) {
++#define DECL(Id, Parent)                                                       \
++  case DeclKind::Id:                                                           \
++    return classify(cast<Id##Decl>(decl));
++#include "swift/AST/DeclNodes.def"
++    }
++    llvm_unreachable("unknown declaration kind");
++  }
++};
++
++bool DeclVisibility::isVisible(Decl *decl) {
++  return Visitor(*this).visit(decl);
++}
+diff --git a/test/InterfaceHash/decl-visibility-fingerprint.swift b/test/InterfaceHash/decl-visibility-fingerprint.swift
+new file mode 100644
+index 00000000000..16e9b9a2688
+--- /dev/null
++++ b/test/InterfaceHash/decl-visibility-fingerprint.swift
+@@ -0,0 +1,30 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Lib -o %t/Lib.swiftmodule %t/Lib.swift
++// DEFINE: %{root} = %llvm-bcanalyzer -dump %t/Lib.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++// RUN: cp %t/Original.swift %t/Lib.swift
++// RUN: %{emit}
++// RUN: %{root} > %t/base
++// Switching between observers changes the producer's setter implementation.
++// Both versions expose the same callable accessors and stored representation.
++// RUN: sed 's/willSet/didSet/' %t/Original.swift > %t/Lib.swift
++// RUN: %{emit}
++// RUN: %{root} > %t/observer
++// RUN: diff %t/base %t/observer
++// Removing all observers also changes the serialized accessor interface.
++// RUN: sed 's/ { willSet {} }//' %t/Original.swift > %t/Lib.swift
++// RUN: %{emit}
++// RUN: %{root} > %t/plain
++// RUN: not diff %t/base %t/plain
++// Changing the dispatch slots of a public class still changes the interface.
++// RUN: sed 's@// SLOT @@' %t/Original.swift > %t/Lib.swift
++// RUN: %{emit}
++// RUN: %{root} > %t/slot
++// RUN: not diff %t/base %t/slot
++
++//--- Original.swift
++public var value: Int = 0 { willSet {} }
++public class Base {
++  // SLOT internal func poll() {}
++  public func act() {}
++}
+diff --git a/test/InterfaceHash/decl-visibility-macro.swift b/test/InterfaceHash/decl-visibility-macro.swift
+new file mode 100644
+index 00000000000..6fd8f589247
+--- /dev/null
++++ b/test/InterfaceHash/decl-visibility-macro.swift
+@@ -0,0 +1,18 @@
++// REQUIRES: swift_swift_parser, executable_test
++// RUN: %empty-directory(%t)
++// RUN: %host-build-swift -swift-version 5 -parse-as-library -emit-library -o %t/%target-library-name(MacroDefinition) -module-name MacroDefinition %S/../Macros/Inputs/syntax_macro_definitions.swift -no-toolchain-stdlib-rpath
++// RUN: %target-swift-frontend -dump-ast -parse-as-library -enable-testing -load-plugin-library %t/%target-library-name(MacroDefinition) -Xllvm -dump-decl-visibility=Other.swift %s | %FileCheck %s
++
++@freestanding(declaration)
++public macro visibleMacro(public: Bool = false, _: () -> String) =
++  #externalMacro(module: "MacroDefinition", type: "DefineAnonymousTypesMacro")
++// CHECK-DAG: Macro visibleMacro(public:_:) {{.*}} ordinary=1 testable=1 private=1
++
++@freestanding(declaration)
++internal macro emptyMacro() =
++  #externalMacro(module: "MacroDefinition", type: "EmptyDeclarationMacro")
++// CHECK-DAG: Macro emptyMacro() {{.*}} ordinary=0 testable=1 private=0
++
++#visibleMacro(public: true) { "test" } // CHECK-DAG: MacroExpansion @[[@LINE]] ordinary=1 testable=1 private=1
++#visibleMacro { "test" } // CHECK-DAG: MacroExpansion @[[@LINE]] ordinary=0 testable=1 private=0
++#emptyMacro() // CHECK-DAG: MacroExpansion @[[@LINE]] ordinary=0 testable=0 private=0
+diff --git a/test/InterfaceHash/decl-visibility.swift b/test/InterfaceHash/decl-visibility.swift
+new file mode 100644
+index 00000000000..3072dd81f89
+--- /dev/null
++++ b/test/InterfaceHash/decl-visibility.swift
+@@ -0,0 +1,133 @@
++// RUN: %empty-directory(%t)
++// RUN: echo 'private func otherFile() {}' > %t/Other.swift
++// DEFINE: %{dump} = %target-swift-frontend -dump-ast -parse-as-library -module-name Surface -package-name Kit -primary-file %s %t/Other.swift
++// RUN: %{dump} -enable-testing -enable-private-imports -Xllvm -dump-decl-visibility=decl-visibility.swift | %FileCheck %s
++// RUN: %{dump} -enable-testing -enable-private-imports -Xllvm -dump-decl-visibility=Other.swift | %FileCheck %s --check-prefix=OTHER
++// RUN: %{dump} -Xllvm -dump-decl-visibility=decl-visibility.swift | %FileCheck %s --check-prefix=DISABLED
++// RUN: %{dump} -enable-testing -Xllvm -dump-decl-visibility=decl-visibility.swift | %FileCheck %s --check-prefix=TESTING
++// RUN: %{dump} -enable-private-imports -Xllvm -dump-decl-visibility=decl-visibility.swift | %FileCheck %s --check-prefix=PRIVATE
++// RUN: %{dump} -enable-library-evolution -Xllvm -dump-decl-visibility=Other.swift | %FileCheck %s --check-prefix=RESILIENT
++
++import Swift // CHECK-DAG: Import @[[@LINE]] ordinary=0 testable=0 private=0
++@_exported import SwiftShims // CHECK-DAG: Import @[[@LINE]] ordinary=1 testable=1 private=1
++
++public func api<T>(_ input: T) {} // CHECK-DAG: Func api(_:) @[[@LINE]] ordinary=1 testable=1 private=1
++// CHECK-DAG: GenericTypeParam T {{.*}} ordinary=1 testable=1 private=1
++// CHECK-DAG: Param input {{.*}} ordinary=1 testable=1 private=1
++private func hidden<U>(_ secret: U) {} // CHECK-DAG: Func hidden(_:) @[[@LINE]] ordinary=0 testable=0 private=1
++// CHECK-DAG: GenericTypeParam U {{.*}} ordinary=0 testable=0 private=1
++// CHECK-DAG: Param secret {{.*}} ordinary=0 testable=0 private=1
++internal func reset() {} // CHECK-DAG: Func reset() @[[@LINE]] ordinary=0 testable=1 private=1
++fileprivate func flush() {} // CHECK-DAG: Func flush() @[[@LINE]] ordinary=0 testable=0 private=1
++package func sync() {} // CHECK-DAG: Func sync() @[[@LINE]] ordinary=1 testable=1 private=1
++@usableFromInline internal func abiHelper() {} // CHECK-DAG: Func abiHelper() @[[@LINE]] ordinary=1 testable=1 private=1
++// OTHER-DAG: Func reset() {{.*}} ordinary=0 testable=1 private=1
++// OTHER-DAG: Func flush() {{.*}} ordinary=0 testable=0 private=0
++// DISABLED-DAG: Func reset() {{.*}} ordinary=0 testable=0 private=0
++// DISABLED-DAG: Func flush() {{.*}} ordinary=0 testable=0 private=0
++// TESTING-DAG: Func reset() {{.*}} ordinary=0 testable=1 private=0
++// TESTING-DAG: Func flush() {{.*}} ordinary=0 testable=0 private=0
++// PRIVATE-DAG: Func reset() {{.*}} ordinary=0 testable=0 private=1
++// PRIVATE-DAG: Func flush() {{.*}} ordinary=0 testable=0 private=1
++
++public struct Box { // CHECK-DAG: Struct Box @[[@LINE]] ordinary=1 testable=1 private=1
++  private var field: Bits // CHECK-DAG: Var field @[[@LINE]] ordinary=1 testable=1 private=1
++  // CHECK-DAG: PatternBinding @[[@LINE-1]] ordinary=1 testable=1 private=1
++  private static var count: Int { 0 } // CHECK-DAG: Var count @[[@LINE]] ordinary=0 testable=0 private=1
++  // CHECK-DAG: PatternBinding @[[@LINE-1]] ordinary=0 testable=0 private=1
++  private func helper() {} // CHECK-DAG: Func helper() @[[@LINE]] ordinary=0 testable=0 private=1
++  public private(set) var number: Int
++  // CHECK-DAG: Accessor get number {{.*}} ordinary=1 testable=1 private=1
++  // CHECK-DAG: Accessor set number {{.*}} ordinary=0 testable=0 private=1
++  public init() { field = Bits(); number = 0 } // CHECK-DAG: Constructor init() @[[@LINE]] ordinary=1 testable=1 private=1
++  private init(flag: Bool) { self.init() } // CHECK-DAG: Constructor init(flag:) @[[@LINE]] ordinary=0 testable=0 private=1
++  public subscript(index: Int) -> Int { number } // CHECK-DAG: Subscript subscript(_:) @[[@LINE]] ordinary=1 testable=1 private=1
++  private subscript(flag: Bool) -> Int { number } // CHECK-DAG: Subscript subscript(_:) @[[@LINE]] ordinary=0 testable=0 private=1
++}
++private struct Bits { // CHECK-DAG: Struct Bits @[[@LINE]] ordinary=0 testable=0 private=1
++  var payload: UInt8 = 0 // CHECK-DAG: Var payload @[[@LINE]] ordinary=1 testable=1 private=1
++}
++// RESILIENT-DAG: Var field {{.*}} ordinary=0 testable=0 private=0
++// RESILIENT-DAG: Var payload {{.*}} ordinary=0 testable=0 private=0
++@frozen public struct Frozen {
++  private var frozenField: UInt8 = 0 // RESILIENT-DAG: Var frozenField @[[@LINE]] ordinary=1 testable=1 private=1
++}
++private struct Unused {
++  var unrelated: UInt8 = 0 // CHECK-DAG: Var unrelated @[[@LINE]] ordinary=0 testable=0 private=1
++  public func insidePrivateType() {} // CHECK-DAG: Func insidePrivateType() @[[@LINE]] ordinary=0 testable=0 private=1
++  // OTHER-DAG: Func insidePrivateType() {{.*}} ordinary=0 testable=0 private=0
++}
++private enum Payload {
++  case byte(UInt8) // CHECK-DAG: EnumElement byte(_:) @[[@LINE]] ordinary=1 testable=1 private=1
++}
++private struct GenericStorage<T> { var item: T }
++public struct Container {
++  private let wrapped: GenericStorage<(Int, Payload?)>
++  private let link: Linked
++  private let reference: ReferenceOnly
++}
++private struct IndirectOnly {
++  var behindPointer: UInt8 // CHECK-DAG: Var behindPointer @[[@LINE]] ordinary=0 testable=0 private=1
++}
++private indirect enum Linked {
++  case next(IndirectOnly)
++}
++private final class ReferenceOnly {
++  var behindReference: UInt8 = 0 // CHECK-DAG: Var behindReference @[[@LINE]] ordinary=0 testable=0 private=1
++}
++
++public class Base { // CHECK-DAG: Class Base @[[@LINE]] ordinary=1 testable=1 private=1
++  internal func slot() {} // CHECK-DAG: Func slot() @[[@LINE]] ordinary=1 testable=1 private=1
++  internal final func direct() {} // CHECK-DAG: Func direct() @[[@LINE]] ordinary=0 testable=1 private=1
++  internal var dynamicProperty: Int { 1 } // CHECK-DAG: Var dynamicProperty @[[@LINE]] ordinary=1 testable=1 private=1
++  deinit {} // CHECK-DAG: Destructor deinit @[[@LINE]] ordinary=1 testable=1 private=1
++}
++public class Child: Base {
++  internal final override func slot() {} // CHECK-DAG: Func slot() @[[@LINE]] ordinary=1 testable=1 private=1
++}
++internal class HiddenClass { // CHECK-DAG: Class HiddenClass @[[@LINE]] ordinary=0 testable=1 private=1
++  internal func hiddenSlot() {} // CHECK-DAG: Func hiddenSlot() @[[@LINE]] ordinary=0 testable=1 private=1
++  deinit {} // CHECK-DAG: Destructor deinit @[[@LINE]] ordinary=0 testable=1 private=1
++}
++public enum Choice { // CHECK-DAG: Enum Choice @[[@LINE]] ordinary=1 testable=1 private=1
++  case yes // CHECK-DAG: EnumCase @[[@LINE]] ordinary=1 testable=1 private=1
++  // CHECK-DAG: EnumElement yes {{.*}} ordinary=1 testable=1 private=1
++}
++internal enum Other { // CHECK-DAG: Enum Other @[[@LINE]] ordinary=0 testable=1 private=1
++  case no // CHECK-DAG: EnumCase @[[@LINE]] ordinary=0 testable=1 private=1
++  // CHECK-DAG: EnumElement no {{.*}} ordinary=0 testable=1 private=1
++}
++
++public protocol Token { // CHECK-DAG: Protocol Token @[[@LINE]] ordinary=1 testable=1 private=1
++  associatedtype Item // CHECK-DAG: AssociatedType Item @[[@LINE]] ordinary=1 testable=1 private=1
++}
++internal protocol OtherToken { // CHECK-DAG: Protocol OtherToken @[[@LINE]] ordinary=0 testable=1 private=1
++  associatedtype Inner // CHECK-DAG: AssociatedType Inner @[[@LINE]] ordinary=0 testable=1 private=1
++}
++public typealias Word = Int // CHECK-DAG: TypeAlias Word @[[@LINE]] ordinary=1 testable=1 private=1
++private typealias Detail = Int // CHECK-DAG: TypeAlias Detail @[[@LINE]] ordinary=0 testable=0 private=1
++extension Box: Token { // CHECK-DAG: Extension @[[@LINE]] ordinary=1 testable=1 private=1
++  public typealias Item = Int
++}
++extension Box { private func onlyHere() {} } // CHECK-DAG: Extension @[[@LINE]] ordinary=0 testable=0 private=1
++extension Box {} // CHECK-DAG: Extension @[[@LINE]] ordinary=0 testable=0 private=0
++extension Int { public func foreign() {} } // CHECK-DAG: Extension @[[@LINE]] ordinary=1 testable=1 private=1
++public func token() -> some Token { Box() } // CHECK-DAG: OpaqueType token() ordinary=1 testable=1 private=1
++private func secretToken() -> some Token { Box() } // CHECK-DAG: OpaqueType secretToken() ordinary=0 testable=0 private=1
++
++@inlinable public func use() {
++  func inBody() {} // CHECK-DAG: Func inBody() @[[@LINE]] ordinary=1 testable=1 private=1
++  inBody()
++}
++public func ordinaryBody() {
++  func localOnly() {} // CHECK-DAG: Func localOnly() @[[@LINE]] ordinary=0 testable=0 private=0
++  localOnly()
++}
++@inlinable package func packageBody() {
++  func packageLocal() {} // CHECK-DAG: Func packageLocal() @[[@LINE]] ordinary=1 testable=1 private=1
++  packageLocal()
++}
++precedencegroup CustomOrder {} // CHECK-DAG: PrecedenceGroup @[[@LINE]] ordinary=1 testable=1 private=1
++infix operator <+>: CustomOrder // CHECK-DAG: InfixOperator @[[@LINE]] ordinary=1 testable=1 private=1
++prefix operator <+> // CHECK-DAG: PrefixOperator @[[@LINE]] ordinary=1 testable=1 private=1
++postfix operator <+> // CHECK-DAG: PostfixOperator @[[@LINE]] ordinary=1 testable=1 private=1
+diff --git a/unittests/AST/CMakeLists.txt b/unittests/AST/CMakeLists.txt
+index 271d7ca34f4..c81886900e5 100644
+--- a/unittests/AST/CMakeLists.txt
++++ b/unittests/AST/CMakeLists.txt
+@@ -4,6 +4,7 @@ add_swift_unittest(SwiftASTTests
+   ASTWalkerTests.cpp
+   AvailabilityContextTests.cpp
+   AvailabilityDomainTests.cpp
++  DeclVisibilityTests.cpp
+   IndexSubsetTests.cpp
+   DiagnosticBehaviorTests.cpp
+   DiagnosticConsumerTests.cpp
+diff --git a/unittests/AST/DeclVisibilityTests.cpp b/unittests/AST/DeclVisibilityTests.cpp
+new file mode 100644
+index 00000000000..648cd4a356a
+--- /dev/null
++++ b/unittests/AST/DeclVisibilityTests.cpp
+@@ -0,0 +1,45 @@
++//===--- DeclVisibilityTests.cpp - Importer visibility of AST nodes -------===//
++//
++// This source file is part of the Swift.org open source project
++//
++// Copyright (c) 2026 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0 with Runtime Library Exception
++//
++// See https://swift.org/LICENSE.txt for license information
++// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
++//
++//===----------------------------------------------------------------------===//
++
++#include "TestContext.h"
++#include "swift/SIL/DeclVisibility.h"
++#include "gtest/gtest.h"
++
++using namespace swift;
++using namespace swift::unittest;
++
++TEST(DeclVisibility, SerializedPlaceholders) {
++  TestContext context;
++  auto *cls = context.makeNominal<ClassDecl>("InternalClass");
++  auto *module = cls->getModuleContext();
++  module->setTestingEnabled();
++  DeclVisibility ordinary(module, DeclVisibility::Importer::Ordinary);
++  DeclVisibility testable(module, DeclVisibility::Importer::Testable);
++  auto *slot = MissingMemberDecl::create(context.Ctx, cls, {}, 1, false);
++  auto *field = MissingMemberDecl::create(context.Ctx, cls, {}, 0, true);
++  auto *empty = MissingMemberDecl::create(context.Ctx, cls, {}, 0, false);
++  EXPECT_FALSE(ordinary.isVisible(slot));
++  EXPECT_TRUE(testable.isVisible(slot));
++  EXPECT_FALSE(ordinary.isVisible(field));
++  EXPECT_TRUE(testable.isVisible(field));
++  EXPECT_FALSE(testable.isVisible(empty));
++
++  auto *file = cls->getDeclContext();
++  EXPECT_TRUE(ordinary.isVisible(module));
++  EXPECT_TRUE(ordinary.isVisible(context.Ctx.getBuiltinTupleDecl()));
++  EXPECT_TRUE(
++      ordinary.isVisible(HiddenTypeLayoutInfoDecl::create(context.Ctx, file)));
++  EXPECT_FALSE(ordinary.isVisible(MissingDecl::create(context.Ctx, file, {})));
++  EXPECT_FALSE(
++      ordinary.isVisible(FileDefaultDecl::create(context.Ctx, {}, {}, file)));
++  EXPECT_FALSE(ordinary.isVisible(new (context.Ctx) TopLevelCodeDecl(file)));
++}

@@ -1,0 +1,93 @@
+From 6a8db6e076a8b7d831dda314f639a2a1648b47a4 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 10 Dec 2026 01:29:12 -0800
+Subject: [PATCH 078/108] [Incremental] Keep producer-only once thunks off
+ imported globals
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  7 ++-
+ .../cross-module-once-reabstraction.swift     | 57 +++++++++++++++++++
+ 2 files changed, 63 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-once-reabstraction.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 209d5d96ee5..614b19b8909 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1512,7 +1512,12 @@ public:
+               bindings.insert(var);
+           } else if (auto *ref = dyn_cast<FunctionRefBaseInst>(&inst)) {
+             auto *callee = ref->getInitiallyReferencedFunction();
+-            if (sharedBodies.contains(callee))
++            // A local conversion used only in the producer's once function
++            // executes there. If a serialized caller or static initializer
++            // uses the same thunk, that entry already records its body.
++            if (sharedBodies.contains(callee) &&
++                (function.isAnySerialized() ||
++                 callee->isThunk() != IsReabstractionThunk))
+               callees.insert(callee);
+           }
+         }
+diff --git a/test/InterfaceHash/cross-module-once-reabstraction.swift b/test/InterfaceHash/cross-module-once-reabstraction.swift
+new file mode 100644
+index 00000000000..cba982c14e9
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-once-reabstraction.swift
+@@ -0,0 +1,57 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{U} = %target-swift-frontend -parse-as-library -module-name U U.swift
++// DEFINE: %{module} = %{U} -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -o U.swiftmodule
++// DEFINE: %{obj} = %{U} -emit-object -o U.o
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -O -incremental -enable-batch-mode -emit-module -driver-show-incremental -I .
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -module-name B -I . B.swift -o -
++// DEFINE: %{run} = %target-swiftc_driver -I . main.swift U.o B.o C.o -o client && %target-run %t/client
++// RUN: %{module} && %{obj} && %{B} && %{C}
++// RUN: %{ir} > before.ll && %{run} | %FileCheck %s --check-prefix=ORIGINAL
++// RUN: %{module} -D INSERT && %{obj} -D INSERT
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{ir} > after.ll && cmp before.ll after.ll
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{run} | %FileCheck %s --check-prefix=INSERTED
++// RUN: %{module} && %{obj} && %{B} && %{C} && %{run} | %FileCheck %s --check-prefix=ORIGINAL
++// SKIP-NOT: Queuing {{.*}}B.swift
++// SKIP: Skipping input: {{.*}}B.swift
++// QUEUE: Queuing {{.*}}C.swift
++// ORIGINAL: {{^17 3 1$}}
++// INSERTED: {{^17 4 2$}}
++
++//--- U.swift
++public enum Action: CaseIterable {
++  case first
++  #if INSERT
++  case inserted
++  #endif
++  case selected, last
++}
++public func tag(_ a: Action) -> UInt8 { unsafeBitCast(a, to: UInt8.self) }
++public enum Catalog {
++  public static let tags = Action.allCases.map(tag)
++}
++extension Catalog {
++  public static var title: Int { 17 }
++}
++
++//--- B.swift
++import U
++public func title() -> Int { Catalog.title }
++
++//--- C.swift
++import U
++public func count() -> Int { Catalog.tags.count }
++public func selected() -> UInt8 { unsafeBitCast(Action.selected, to: UInt8.self) }
++
++//--- main.swift
++import B
++import C
++print(title(), count(), selected())

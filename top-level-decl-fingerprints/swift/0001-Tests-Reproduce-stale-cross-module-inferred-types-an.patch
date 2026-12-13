@@ -1,0 +1,120 @@
+From b9ae5b353ea380c9468265edac8742731e694ce7 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 14:12:43 -0800
+Subject: [PATCH 001/108] [Tests] Reproduce stale cross-module inferred types
+ and inlinable calls
+
+Compare an incremental C against a clean consumer after A changes the meaning of unchanged source in B. Check both the inferred-type diagnostic and the optimized runtime result. Mark the two existing failures until module fingerprints account for the resolved interface.
+---
+ .../Inputs/meaning-change-output-maps.py      |  9 ++++
+ .../cross-module-inferred-property.swift      | 33 +++++++++++++++
+ .../cross-module-inlinable-overload.swift     | 42 +++++++++++++++++++
+ 3 files changed, 84 insertions(+)
+ create mode 100644 test/InterfaceHash/Inputs/meaning-change-output-maps.py
+ create mode 100644 test/InterfaceHash/cross-module-inferred-property.swift
+ create mode 100644 test/InterfaceHash/cross-module-inlinable-overload.swift
+
+diff --git a/test/InterfaceHash/Inputs/meaning-change-output-maps.py b/test/InterfaceHash/Inputs/meaning-change-output-maps.py
+new file mode 100644
+index 00000000000..a3a006c0a99
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/meaning-change-output-maps.py
+@@ -0,0 +1,9 @@
++import json
++from pathlib import Path
++
++for module in ("A", "B", "C"):
++    entries = {
++        "": {"swift-dependencies": f"{module}-master.swiftdeps"},
++        f"{module}.swift": {"object": f"{module}.o", "swift-dependencies": f"{module}.swiftdeps"},
++    }
++    Path(f"{module}.json").write_text(json.dumps(entries))
+diff --git a/test/InterfaceHash/cross-module-inferred-property.swift b/test/InterfaceHash/cross-module-inferred-property.swift
+new file mode 100644
+index 00000000000..c325edbc7ed
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-inferred-property.swift
+@@ -0,0 +1,33 @@
++// UNSUPPORTED: legacy_swift_driver
++// XFAIL: *
++// B's source fingerprint currently hides a change in its inferred interface.
++
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -I .
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// RUN: %{A} && %{B} && %{C}
++// RUN: cp after.swift A.swift
++// RUN: %{A} && %{B}
++// RUN: not %target-swiftc_driver -I . -typecheck C.swift > clean.log 2>&1
++// RUN: %FileCheck %s < clean.log
++// RUN: not %{C} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %FileCheck %s < incremental.log
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// CHECK: error: cannot convert value of type 'String' to expected argument type 'Int'
++// REBUILT: Starting Compiling C.swift
++
++//--- A.swift
++public func make() -> Int { 1 }
++//--- after.swift
++public func make() -> String { "one" }
++//--- B.swift
++import A
++public let value = make()
++//--- C.swift
++import B
++public func use() -> Int { value + 1 }
+diff --git a/test/InterfaceHash/cross-module-inlinable-overload.swift b/test/InterfaceHash/cross-module-inlinable-overload.swift
+new file mode 100644
+index 00000000000..f09f176924f
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-inlinable-overload.swift
+@@ -0,0 +1,42 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// XFAIL: *
++// B's inlinable call resolves to a new overload, but C keeps the old call.
++
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{build} = %target-swiftc_driver -O -c -parse-as-library -emit-module -incremental -enable-batch-mode -I .
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{link} = %target-swiftc_driver -I . main.swift A.o B.o
++// RUN: %{A} && %{B} && %{C}
++// RUN: %{link} C.o -o initial && %target-run %t/initial > initial.txt
++// RUN: %FileCheck %s --check-prefix=INITIAL < initial.txt
++// RUN: cat overload.swift >> A.swift
++// RUN: %{A} && %{B} && %{C} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %target-swiftc_driver -O -I . -parse-as-library -module-name C -c C.swift -o clean.o
++// RUN: %{link} clean.o -o clean && %target-run %t/clean > clean.txt
++// RUN: %FileCheck %s --check-prefix=EDITED < clean.txt
++// RUN: %{link} C.o -o incremental && %target-run %t/incremental > incremental.txt
++// RUN: %FileCheck %s --check-prefix=EDITED < incremental.txt
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// INITIAL: {{^1$}}
++// EDITED: {{^2$}}
++// REBUILT: Starting Compiling C.swift
++
++//--- A.swift
++public func pick<T>(_ value: T) -> Int { 1 }
++//--- overload.swift
++public func pick(_ value: Int) -> Int { 2 }
++//--- B.swift
++import A
++@inlinable @inline(__always) public func answer() -> Int { pick(0) }
++//--- C.swift
++import B
++public func use() -> Int { answer() }
++//--- main.swift
++import C
++print(use())
+
+base-commit: 6bbbba45b8b4b40caa76cda0dea8d85b8b96e0d9

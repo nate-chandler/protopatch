@@ -1,0 +1,128 @@
+From ae5bcef624702fec9a00763cafab7835b2546720 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 23:53:07 -0800
+Subject: [PATCH 106/108] [Incremental] Include expanded macro declarations in
+ member fingerprints
+
+Visit the same semantic member lists the serializer writes. Attached peer and freestanding declaration macros can introduce a more specific overload without supplying any serialized body.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 10 +--
+ ...s-module-macro-overload-declarations.swift | 62 +++++++++++++++++++
+ 2 files changed, 67 insertions(+), 5 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-macro-overload-declarations.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 928d97611ed..cd85d4a12a7 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -739,13 +739,13 @@ class ModuleFingerprint {
+       addLookupFacts(decl, fact);
+       if (auto *type = dyn_cast<NominalTypeDecl>(decl)) {
+         // Operators and dynamic members are also visible outside the type.
+-        llvm::append_range(pending, type->getMembers());
++        llvm::append_range(pending, type->getAllMembers());
+       } else if (auto *ext = dyn_cast<ExtensionDecl>(decl)) {
+         auto &type = typeContributions[ext->getExtendedNominal()];
+         type.extensions.push_back(fact);
+         if (!ext->getLocalConformances().empty())
+           type.extensionConformances.push_back(fact);
+-        for (auto *member : ext->getMembers()) {
++        for (auto *member : ext->getAllMembers()) {
+           pending.push_back(member);
+           if (auto *value = dyn_cast<ValueDecl>(member)) {
+             if (value->hasName() && exposed.isVisible(value)) {
+@@ -874,7 +874,7 @@ class ModuleFingerprint {
+       llvm::append_range(typeContributions[ext->getExtendedNominal()]
+                              .extensionConformances,
+                          ArrayRef(contributions).drop_front(start));
+-    for (auto *member : ext->getMembers())
++    for (auto *member : ext->getAllMembers())
+       visit(member, context);
+   }
+ 
+@@ -1116,7 +1116,7 @@ class ModuleFingerprint {
+         storage.combine(classLayout(cls));
+       } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
+         protocolRequirements(storage, proto);
+-        for (auto *member : proto->getMembers())
++        for (auto *member : proto->getAllMembers())
+           if (auto *req = dyn_cast<ValueDecl>(member))
+             storage.combine(name(req), type(req->getInterfaceType()));
+       } else {
+@@ -1128,7 +1128,7 @@ class ModuleFingerprint {
+         representation.combine(layoutFacts);
+         typeContributions[nominal].representation = representation.finish();
+       }
+-      for (auto *member : nominal->getMembers()) {
++      for (auto *member : nominal->getAllMembers()) {
+         auto before = contributions.size();
+         visit(member, context);
+         if (!collectProviders || before == contributions.size())
+diff --git a/test/InterfaceHash/cross-module-macro-overload-declarations.swift b/test/InterfaceHash/cross-module-macro-overload-declarations.swift
+new file mode 100644
+index 00000000000..f29842ec9f4
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-macro-overload-declarations.swift
+@@ -0,0 +1,62 @@
++// REQUIRES: swift_swift_parser, executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %host-build-swift -parse-as-library -emit-library -module-name Members Members.swift -o %t/%target-library-name(Members) -no-toolchain-stdlib-rpath
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -load-plugin-library %t/%target-library-name(Members) -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -O -c -incremental -parse-as-library -I . -module-name B -output-file-map map.json -driver-show-incremental B.swift
++// DEFINE: %{symbols} = llvm-nm -u B.o
++// RUN: %{emit} && %{client} > initial.log 2>&1 && %{symbols} > initial
++// RUN: %{emit} -D PEER && %{client} > peer.log 2>&1 && %{symbols} > incremental-peer
++// RUN: rm B.priors B.o && %{client} > clean-peer.log 2>&1 && %{symbols} > clean-peer
++// RUN: %{emit} && rm B.priors B.o && %{client} > initial-standalone.log 2>&1
++// RUN: %{symbols} | %FileCheck %s --check-prefix=FALLBACK
++// RUN: %{emit} -D FREESTANDING && %{client} > standalone.log 2>&1 && %{symbols} > incremental-standalone
++// RUN: rm B.priors B.o && %{client} > clean-standalone.log 2>&1 && %{symbols} > clean-standalone
++// RUN: %FileCheck %s --check-prefix=FALLBACK < initial
++// RUN: %FileCheck %s --check-prefix=CONCRETE < clean-peer && %FileCheck %s --check-prefix=CONCRETE < clean-standalone
++// RUN: diff clean-peer incremental-peer && diff clean-standalone incremental-standalone
++// RUN: %FileCheck %s < peer.log && %FileCheck %s < standalone.log
++// CHECK: Queuing {{.*}}B.swift
++// FALLBACK: {{.*}}1A5SizedPAAE4sizeSiyF
++// CONCRETE: {{.*}}1A5OwnerV4sizeSiyF
++
++// Neither generated member is inlinable. The client observes the selected
++// declaration through an ordinary lookup even without any serialized body.
++
++//--- Members.swift
++import SwiftSyntax
++import SwiftSyntaxMacros
++public struct SizePeer: PeerMacro {
++  public static func expansion(
++    of node: AttributeSyntax, providingPeersOf declaration: some DeclSyntaxProtocol,
++    in context: some MacroExpansionContext
++  ) throws -> [DeclSyntax] { ["public func size() -> Int { 8 }"] }
++}
++public struct SizeDecl: DeclarationMacro {
++  public static func expansion(
++    of node: some FreestandingMacroExpansionSyntax, in context: some MacroExpansionContext
++  ) throws -> [DeclSyntax] { ["public func size() -> Int { 8 }"] }
++}
++//--- A.swift
++@attached(peer, names: named(size))
++macro withSize() = #externalMacro(module: "Members", type: "SizePeer")
++@freestanding(declaration, names: named(size))
++macro makeSize() = #externalMacro(module: "Members", type: "SizeDecl")
++public protocol Sized {}
++extension Sized { public func size() -> Int { 0 } }
++public struct Owner: Sized {
++  #if PEER
++  @withSize
++  #endif
++  public init() {}
++  #if FREESTANDING
++  #makeSize()
++  #endif
++}
++//--- B.swift
++import A
++public func read(_ value: Owner) -> Int { value.size() }
++//--- map.json
++{"":{"swift-dependencies":"B.priors"},"B.swift":{"object":"B.o","swift-dependencies":"B.swiftdeps"}}

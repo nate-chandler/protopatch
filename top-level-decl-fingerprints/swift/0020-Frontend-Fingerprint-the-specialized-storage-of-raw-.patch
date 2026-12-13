@@ -1,0 +1,135 @@
+From c3c9d420d3e238d0cae12cf3074e5577a5ed9919 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 21:25:11 -0800
+Subject: [PATCH 020/108] [Frontend] Fingerprint the specialized storage of raw
+ layouts
+
+A raw-layout struct can take its representation from a generic argument whose name stays the same when its private fields change. Follow the resolved storage type and count so the module fingerprint changes with the layout an optimizing client sees.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 22 +++++--
+ .../cross-module-raw-layout.swift             | 65 +++++++++++++++++++
+ 2 files changed, 83 insertions(+), 4 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-raw-layout.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index e75d6c5e265..4e63e0c730e 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -232,12 +232,26 @@ class ModuleFingerprint {
+     combineSet(hash, values);
+   }
+ 
+-  void layoutAttributes(FormHasher &hash, NominalTypeDecl *nominal) {
++  void layoutAttributes(FormHasher &hash, NominalTypeDecl *nominal,
++                        Type instance) {
+     for (auto *attr : nominal->getAttrs()) {
+-      if (isa<AlignmentAttr, RawLayoutAttr>(attr))
++      if (isa<AlignmentAttr>(attr)) {
+         hash.combine(attr->getKind(), hashPrinted([&](raw_ostream &out) {
+                        attr->print(out, nominal);
+                      }));
++      } else if (auto *raw = dyn_cast<RawLayoutAttr>(attr)) {
++        hash.combine(raw->getKind(), raw->shouldMoveAsLikeType());
++        if (auto fixed = raw->getSizeAndAlignment()) {
++          hash.combine(fixed->first, fixed->second);
++          continue;
++        }
++        // Use the same specialized storage type and count that IRGen uses.
++        auto *structure = cast<StructDecl>(nominal);
++        auto subs = instance->getContextSubstitutionMap();
++        hash.combine(layout(raw->getResolvedLikeType(structure).subst(subs)));
++        if (raw->getArrayLikeTypeAndCount())
++          hash.combine(type(raw->getResolvedCountType(structure).subst(subs)));
++      }
+     }
+   }
+ 
+@@ -267,7 +281,7 @@ class ModuleFingerprint {
+     } else if (auto nominal = t->getAnyNominal()) {
+       if (nominal->isResilient(module, ResilienceExpansion::Minimal))
+         return fingerprint;
+-      layoutAttributes(hash, nominal);
++      layoutAttributes(hash, nominal, t);
+       if (isa<StructDecl>(nominal)) {
+         for (auto *field : nominal->getStoredProperties())
+           hash.combine(name(field), layout(t->getTypeOfMember(field)));
+@@ -297,7 +311,7 @@ class ModuleFingerprint {
+     if (found != classLayouts.end())
+       return found->second;
+     FormHasher hash;
+-    layoutAttributes(hash, cls);
++    layoutAttributes(hash, cls, cls->getDeclaredInterfaceType());
+     hash.combine(type(cls->getSuperclass()));
+     if (auto *base = cls->getSuperclassDecl())
+       if (!base->hasClangNode() &&
+diff --git a/test/InterfaceHash/cross-module-raw-layout.swift b/test/InterfaceHash/cross-module-raw-layout.swift
+new file mode 100644
+index 00000000000..fc4fedd085f
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-raw-layout.swift
+@@ -0,0 +1,65 @@
++// REQUIRES: executable_test, swift_feature_RawLayout, stdlib_6_2_runtime
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{flags} = -target %target-has-inline-array-triple -enable-experimental-feature RawLayout -O -I .
++// DEFINE: %{emit} = %target-swift-frontend %{flags} -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types
++// DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{B} = %{emit} -module-name B -o B.swiftmodule B.swift
++// DEFINE: %{object} = %target-swift-frontend %{flags} -emit-object -parse-as-library -module-name A -o A.o A.swift
++// DEFINE: %{client} = %target-swiftc_driver %{flags} -parse-as-library -module-name C
++// DEFINE: %{incremental} = %{client} -c -emit-module -incremental -enable-batch-mode -driver-show-job-lifecycle -output-file-map C.json C.swift
++// DEFINE: %{link} = %target-swiftc_driver %{flags} main.swift A.o
++// DEFINE: %{root} = %{python} %S/Inputs/module-fingerprint.py
++// DEFINE: %{rootA} = %llvm-bcanalyzer -dump A.swiftmodule | %{root}
++// DEFINE: %{rootB} = %llvm-bcanalyzer -dump B.swiftmodule | %{root}
++
++// Frame embeds raw storage whose size and alignment come from its generic
++// argument. Grid in B uses Frame as the element of a raw array layout.
++// RUN: cp Narrow.swift A.swift
++// RUN: %{A} && %{rootA} > initial.root
++// RUN: cp Array.swift B.swift && %{B} && %{rootB} > nested-initial.root
++// RUN: cp Fixed.swift B.swift && %{B} && %{rootB} > fixed-initial.root
++// RUN: %{object} && %{incremental}
++// RUN: %{link} C.o -o initial && %target-run %t/initial > initial.txt
++// RUN: sed 's/UInt8/UInt64/' Narrow.swift > A.swift
++// RUN: %{A} && %{rootA} > changed.root
++// RUN: cp Array.swift B.swift && %{B} && %{rootB} > nested-changed.root
++// RUN: cp Fixed.swift B.swift && %{B} && %{rootB} > fixed-changed.root
++// RUN: %{object} && %{incremental} > incremental.log 2>&1
++// RUN: %{link} C.o -o incremental && %target-run %t/incremental > incremental.txt
++// RUN: %{client} -c C.swift -o clean.o
++// RUN: %{link} clean.o -o clean && %target-run %t/clean > clean.txt
++// RUN: %FileCheck %s --check-prefix=NARROW < initial.txt
++// RUN: %FileCheck %s --check-prefix=WIDE < clean.txt
++// RUN: diff clean.txt incremental.txt
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: not diff initial.root changed.root
++// RUN: not diff nested-initial.root nested-changed.root
++// RUN: diff fixed-initial.root fixed-changed.root
++// NARROW: {{^1$}}
++// WIDE: {{^8$}}
++// REBUILT: Starting Compiling C.swift
++
++//--- Narrow.swift
++private struct Cell { var bits: UInt8 }
++@_rawLayout(like: Element)
++private struct Storage<Element>: ~Copyable {}
++public struct Frame: ~Copyable { private var storage: Storage<Cell> }
++//--- Array.swift
++import A
++@_rawLayout(likeArrayOf: Element, count: count)
++private struct Storage<let count: Int, Element: ~Copyable>: ~Copyable {}
++public struct Grid: ~Copyable { private var storage: Storage<3, Frame> }
++//--- Fixed.swift
++import A
++@_rawLayout(size: 4, alignment: 4)
++public struct Grid: ~Copyable {}
++//--- C.swift
++import A
++@inline(never) public func footprint() -> Int { MemoryLayout<Frame>.size }
++//--- main.swift
++import C
++print(footprint())

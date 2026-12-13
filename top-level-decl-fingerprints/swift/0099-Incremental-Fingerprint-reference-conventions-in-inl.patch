@@ -1,0 +1,117 @@
+From 654c573ed5df5da9e23c404b28ec71555303103d Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 23:53:07 -0800
+Subject: [PATCH 099/108] [Incremental] Fingerprint reference conventions in
+ inline storage
+
+Importers can copy private fields of a public value. Include the reference-counting convention of a class field or its unowned referent and the witness-table requirements of an existential. Exercise both ordinary and testing-enabled producers.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 15 ++++-
+ ...oss-module-hidden-reference-counting.swift | 58 +++++++++++++++++++
+ 2 files changed, 72 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-hidden-reference-counting.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index b7534cc4acb..33cff19fe5c 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -16,6 +16,7 @@
+ #include "swift/AST/ASTPrinter.h"
+ #include "swift/AST/ActorIsolation.h"
+ #include "swift/AST/Decl.h"
++#include "swift/AST/ExistentialLayout.h"
+ #include "swift/AST/Expr.h"
+ #include "swift/AST/FileUnit.h"
+ #include "swift/AST/FineGrainedDependencies.h"
+@@ -38,6 +39,7 @@
+ #include "swift/SIL/SILModule.h"
+ #include "swift/SIL/SILSymbolVisitor.h"
+ #include "swift/SIL/SILVTableVisitor.h"
++#include "swift/SIL/TypeLowering.h"
+ #include "swift/Serialization/SerializationOptions.h"
+ #include "llvm/ADT/MapVector.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+@@ -535,7 +537,18 @@ class ModuleFingerprint {
+     layouts.try_emplace(t, fingerprint);
+     FormHasher hash;
+     hash.combine(fingerprint);
+-    if (auto tuple = t->getAs<TupleType>()) {
++    if (auto storage = t->getAs<ReferenceStorageType>()) {
++      hash.combine(layout(storage->getReferentType()));
++    } else if (t->getClassDecl()) {
++      // A class field has a fixed size, but value witnesses must retain and
++      // release it using the convention of the concrete class.
++      hash.combine(t->getReferenceCounting());
++    } else if (t->isExistentialType()) {
++      auto existential = t->getExistentialLayout();
++      hash.combine(existential.getKind(), existential.isObjC());
++      for (auto *protocol : existential.getProtocols())
++        hash.combine(Lowering::TypeConverter::protocolRequiresWitnessTable(protocol));
++    } else if (auto tuple = t->getAs<TupleType>()) {
+       for (auto elt : tuple->getElements())
+         hash.combine(layout(elt.getType()));
+     } else if (auto array = t->getAs<BuiltinFixedArrayType>()) {
+diff --git a/test/InterfaceHash/cross-module-hidden-reference-counting.swift b/test/InterfaceHash/cross-module-hidden-reference-counting.swift
+new file mode 100644
+index 00000000000..f86c6f12e06
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-reference-counting.swift
+@@ -0,0 +1,58 @@
++// REQUIRES: OS=macosx, objc_interop, PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -O -c -incremental -parse-as-library -I . -module-name B -output-file-map map.json -driver-show-incremental Strong.swift Unowned.swift Existential.swift
++// DEFINE: %{dump} = llvm-objdump -dr Strong.o Unowned.o Existential.o
++// RUN: %{emit} && %{client} > first.log 2>&1 && %{dump} > native
++// RUN: %{emit} -D OBJC && %{client} > edit.log 2>&1 && %{dump} > incremental
++// RUN: rm Strong.o Unowned.o Existential.o B.priors && %{client} > clean.log 2>&1 && %{dump} > clean
++// RUN: %FileCheck %s --check-prefix=NATIVE < native && %FileCheck %s --check-prefix=OBJC < clean
++// RUN: diff clean incremental && %FileCheck %s --check-prefix=QUEUED < edit.log
++// NATIVE: _swift_retain
++// OBJC: _objc_retain
++// QUEUED-DAG: Queuing {{.*}}Strong.swift
++// QUEUED-DAG: Queuing {{.*}}Unowned.swift
++// QUEUED-DAG: Queuing {{.*}}Existential.swift
++
++// Each primary observes one property of a hidden field through a public value.
++
++//--- A.swift
++import Foundation
++#if OBJC
++final class State: NSObject { init(token: Int) { super.init() } }
++@objc protocol HiddenProtocol: AnyObject {}
++#else
++final class State { init(token: Int) {} }
++protocol HiddenProtocol: AnyObject {}
++#endif
++public struct Owner {
++  private let state = State(token: 1)
++  public init() {}
++}
++public struct Unowned {
++  private unowned let state: State
++  init(_ state: State) { self.state = state }
++}
++public struct Existential {
++  private var value: (any HiddenProtocol)?
++  public var tail: Int
++  public init() { tail = 7 }
++}
++
++//--- Strong.swift
++import A
++public func dup(_ owner: Owner) -> (Owner, Owner) { (owner, owner) }
++
++//--- Unowned.swift
++import A
++public func dupUnowned(_ owner: Unowned) -> (Unowned, Unowned) { (owner, owner) }
++
++//--- Existential.swift
++import A
++public func tail(_ value: Existential) -> Int { value.tail }
++
++//--- map.json
++{"":{"swift-dependencies":"B.priors"},"Strong.swift":{"object":"Strong.o","swift-dependencies":"Strong.swiftdeps"},"Unowned.swift":{"object":"Unowned.o","swift-dependencies":"Unowned.swiftdeps"},"Existential.swift":{"object":"Existential.o","swift-dependencies":"Existential.swiftdeps"}}

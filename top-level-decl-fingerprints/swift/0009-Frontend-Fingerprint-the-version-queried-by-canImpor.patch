@@ -1,0 +1,102 @@
+From 5a79ce95c57f4dff15aa4691ce4cfd8aa98fade8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 17:07:23 -0800
+Subject: [PATCH 009/108] [Frontend] Fingerprint the version queried by
+ canImport
+
+Use the five numeric components serialized in a binary module. This rebuilds clients that conditionally compile against the new version while giving equivalent versions the same root.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  4 ++
+ lib/Serialization/Serialization.cpp           | 19 +---------
+ .../cross-module-import-version.swift         | 37 +++++++++++++++++++
+ 3 files changed, 43 insertions(+), 17 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-import-version.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index b0bcb46da09..169d7d12f5e 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -506,6 +506,10 @@ public:
+         module->arePrivateImportsEnabled(), module->isImplicitDynamicEnabled(),
+         module->getASTContext().LangOpts.DefaultIsolationBehavior,
+         opts.StaticLibrary);
++    // canImport compares the numeric version with omitted components set to zero.
++    auto [major, minor, subminor, build, subbuild] =
++        opts.UserModuleVersion.asTuple();
++    hash.combine(major, minor, subminor, build, subbuild);
+     SmallVector<Decl *, 32> decls;
+     module->getTopLevelDeclsWithAuxiliaryDecls(decls);
+     for (auto *decl : decls)
+diff --git a/lib/Serialization/Serialization.cpp b/lib/Serialization/Serialization.cpp
+index ce99d0544fa..f45e141bfa8 100644
+--- a/lib/Serialization/Serialization.cpp
++++ b/lib/Serialization/Serialization.cpp
+@@ -1062,23 +1062,8 @@ void Serializer::writeHeader() {
+     size_t compatibilityVersionStringLength =
+         versionString.tell() - shortVersionStringLength - 1;
+     versionString << ")/" << version::getSwiftFullVersion();
+-    auto userModuleMajor = Options.UserModuleVersion.getMajor();
+-    auto userModuleMinor = 0;
+-    if (auto minor = Options.UserModuleVersion.getMinor()) {
+-      userModuleMinor = *minor;
+-    }
+-    auto userModuleSubminor = 0;
+-    if (auto subMinor = Options.UserModuleVersion.getSubminor()) {
+-      userModuleSubminor = *subMinor;
+-    }
+-    auto userModuleBuild = 0;
+-    if (auto build = Options.UserModuleVersion.getBuild()) {
+-      userModuleBuild = *build;
+-    }
+-    auto userModuleSubbuild = 0;
+-    if (auto subbuild = Options.UserModuleVersion.getSubbuild()) {
+-      userModuleSubbuild = *subbuild;
+-    }
++    auto [userModuleMajor, userModuleMinor, userModuleSubminor,
++          userModuleBuild, userModuleSubbuild] = Options.UserModuleVersion.asTuple();
+     Metadata.emit(ScratchRecord,
+                   SWIFTMODULE_VERSION_MAJOR, SWIFTMODULE_VERSION_MINOR,
+                   shortVersionStringLength,
+diff --git a/test/InterfaceHash/cross-module-import-version.swift b/test/InterfaceHash/cross-module-import-version.swift
+new file mode 100644
+index 00000000000..b7046a90fb3
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-import-version.swift
+@@ -0,0 +1,37 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{A} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -module-name C -I . -output-file-map C.json C.swift
++// DEFINE: %{clean} = %target-swiftc_driver -typecheck -parse-as-library -module-name C -I . C.swift
++// DEFINE: %{root} = %llvm-bcanalyzer -dump A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++
++// The serialized producer version selects a conditional compilation branch
++// in an unchanged client.
++// RUN: %{A} -user-module-version 1.0
++// RUN: %{root} > initial.root
++// RUN: %{C}
++// RUN: %{A} -user-module-version 2.0
++// RUN: %{root} > changed.root
++// RUN: not %{clean} > clean.log 2>&1
++// RUN: %FileCheck %s < clean.log
++// RUN: not %{C} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %FileCheck %s < incremental.log
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: not diff initial.root changed.root
++// RUN: %{A} -user-module-version 2
++// RUN: %{root} > equivalent.root
++// RUN: diff changed.root equivalent.root
++// CHECK: error: client sees A 2.0
++// REBUILT: Starting Compiling C.swift
++
++//--- A.swift
++public func answer() -> Int { 1 }
++//--- C.swift
++import A
++public func client() -> Int { answer() }
++#if canImport(A, _version: 2.0)
++#error("client sees A 2.0")
++#endif

@@ -1,0 +1,69 @@
+From 7aafd8311f4356352de6363a71ad9d5a83582f69 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 08:47:11 -0800
+Subject: [PATCH 057/108] [Incremental] Keep autolink records out of widened
+ declaration fingerprints
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  5 ++-
+ .../cross-module-testable-autolink.swift      | 35 +++++++++++++++++++
+ 2 files changed, 39 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-testable-autolink.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index a018b18d3e6..e1e4fae4bd2 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1350,7 +1350,10 @@ public:
+     std::optional<Fingerprint> privileged;
+     if (privilegedDecls) {
+       FormHasher combined;
+-      combined.combine(ordinary, *privilegedDecls);
++      // Widened imports observe ordinary declarations and hidden ones.
++      // Tracking the object's linker options is independent of that access.
++      combined.combine(scope, *privilegedDecls);
++      combineSet(combined, providers);
+       // A widened importer can reach the remaining bodies. Their lowered
+       // types and selected callees affect only that import view.
+       // Visiting these bodies also assigns sequence numbers to newly used
+diff --git a/test/InterfaceHash/cross-module-testable-autolink.swift b/test/InterfaceHash/cross-module-testable-autolink.swift
+new file mode 100644
+index 00000000000..128770cd365
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-testable-autolink.swift
+@@ -0,0 +1,35 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{A} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -I . -module-name C -output-file-map C.json -driver-show-job-lifecycle C.swift
++// RUN: %{A} -module-link-name First
++// RUN: %{C}
++// RUN: cp C.o original.o
++// RUN: %{A} -module-link-name Second
++// RUN: %{C} > rename.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < rename.log
++// RUN: cmp C.o original.o
++// SKIP: Skipped Compiling C.swift
++//
++// The testable importer still observes a changed internal declaration.
++// RUN: sed 's/arg: Int/arg: Int64/g' A.swift > edited
++// RUN: mv edited A.swift
++// RUN: %{A} -module-link-name Second
++// RUN: %{C} > changed.log 2>&1
++// RUN: %FileCheck %s --check-prefix=BUILD < changed.log
++// BUILD: Starting Compiling C.swift
++//
++// Clients relying on exact records get the library change through its own key.
++// RUN: %{C} -enable-incremental-autolink
++// RUN: %{A} -module-link-name First
++// RUN: %{C} -enable-incremental-autolink > tracked.log 2>&1
++// RUN: %FileCheck %s --check-prefix=BUILD < tracked.log
++//
++//--- A.swift
++internal func internalValue(_ arg: Int) -> Int { Int(arg) }
++//--- C.swift
++@testable import A
++public func read() -> Int { internalValue(1) }

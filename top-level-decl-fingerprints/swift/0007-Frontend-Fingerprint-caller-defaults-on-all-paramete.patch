@@ -1,0 +1,81 @@
+From a303149c4a19d150e47804d3a7c678f356d1b8e4 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 16:35:48 -0800
+Subject: [PATCH 007/108] [Frontend] Fingerprint caller defaults on all
+ parameter lists
+
+Use the declaration parameter list for default argument kinds, ownership and attributes. A subscript changing its default from #line to #column changes code emitted at the call site and must change the module fingerprint.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  5 +-
+ .../cross-module-subscript-default.swift      | 46 +++++++++++++++++++
+ 2 files changed, 50 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-subscript-default.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index e8c35e5facd..1247b4deadf 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -372,7 +372,10 @@ class ModuleFingerprint {
+           SmallString<64> buffer;
+           hash.combine(hashText(fn->getObjCSelector().getString(buffer)));
+         }
+-        for (auto *param : *fn->getParameters()) {
++      }
++      // Subscripts, enum cases and macros can also supply defaults to callers.
++      if (auto *params = value->getParameterList()) {
++        for (auto *param : *params) {
+           hash.combine(param->getDefaultArgumentKind(),
+                        param->getValueOwnership());
+           attributes(hash, param);
+diff --git a/test/InterfaceHash/cross-module-subscript-default.swift b/test/InterfaceHash/cross-module-subscript-default.swift
+new file mode 100644
+index 00000000000..6708d3699fa
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-subscript-default.swift
+@@ -0,0 +1,46 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// A caller supplies a magic default at the subscript expression.
++
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -I .
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{link} = %target-swiftc_driver -I . main.swift A.o
++// DEFINE: %{root} = %llvm-bcanalyzer -dump A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++// RUN: %{A} && %{C}
++// RUN: %{root} > initial.root
++// RUN: %{link} C.o -o initial && %target-run %t/initial > initial.txt
++// RUN: %FileCheck %s --check-prefix=INITIAL < initial.txt
++// RUN: sed 's/#line/#column/' A.swift > changed.swift
++// RUN: cp changed.swift A.swift
++// RUN: %{A} && %{C} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %target-swiftc_driver -I . -parse-as-library -module-name C -c C.swift -o clean.o
++// RUN: %{link} clean.o -o clean && %target-run %t/clean > clean.txt
++// RUN: %{link} C.o -o incremental && %target-run %t/incremental > incremental.txt
++// RUN: not diff initial.txt clean.txt
++// RUN: diff clean.txt incremental.txt
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: %{root} > changed.root
++// RUN: not diff initial.root changed.root
++// INITIAL: {{^200$}}
++// REBUILT: Starting Compiling C.swift
++
++//--- A.swift
++public struct Location {
++  public init() {}
++  public subscript(_ index: Int, site site: Int = #line) -> Int { site }
++}
++//--- C.swift
++import A
++public func site() -> Int {
++#sourceLocation(file: "Caller.swift", line: 200)
++  return Location()[0]
++#sourceLocation()
++}
++//--- main.swift
++import C
++print(site())

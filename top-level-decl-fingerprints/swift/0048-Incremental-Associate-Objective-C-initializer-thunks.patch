@@ -1,0 +1,158 @@
+From 684d06fcabc4021482ff11db3105ff3002fb9049 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 18:33:31 -0800
+Subject: [PATCH 048/108] [Incremental] Associate Objective-C initializer
+ thunks with their class
+
+Match serialized initializing, allocating and Objective-C dispatch entry points to their constructor. This preserves the dependency on the class for callers and avoids attaching hidden required initializers to every user of the module. Exercise direct and merged modules with an enum edit and a clean client.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 41 +++++++++-
+ .../cross-module-objc-initializer-scope.swift | 78 +++++++++++++++++++
+ 2 files changed, 115 insertions(+), 4 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-objc-initializer-scope.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 250e9112bb5..def48b2fc38 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -180,12 +180,37 @@ public:
+       if (file->getKind() == FileUnitKind::SerializedAST)
+         visitFile(file, ctx);
+ 
++    llvm::SmallPtrSet<ClassDecl *, 16> indexedClasses;
+     for (auto &function : sil.getFunctions()) {
+-      if (!function.isClosure() || !function.isAnySerialized() ||
+-          function.isExternalDeclaration() || get(&function))
++      if (!function.isAnySerialized() || function.isExternalDeclaration() ||
++          get(&function))
++        continue;
++      if (function.isClosure()) {
++        if (auto *owner = getDefaultArgumentOwner(function))
++          decls.try_emplace(&function, owner);
++        continue;
++      }
++      if (!function.hasSelfParam())
+         continue;
+-      if (auto *owner = getDefaultArgumentOwner(function))
+-        decls.try_emplace(&function, owner);
++      auto self = function.getLoweredFunctionType()->getSelfInstanceType(
++          sil, function.getTypeExpansionContext());
++      auto *cls = self->getClassDecl();
++      if (!cls || cls->getModuleContext() != module ||
++          !indexedClasses.insert(cls).second || !visibility.isVisible(cls))
++        continue;
++      // An Objective-C initializer can have a shared dispatch thunk, even
++      // when the initializer is unavailable. Record all of its entry points
++      // so that both their bodies and calls to them refer to the constructor.
++      for (auto *member : cls->getMembers()) {
++        auto *ctor = dyn_cast<ConstructorDecl>(member);
++        if (!ctor)
++          continue;
++        addFunction(SILDeclRef(ctor, SILDeclRef::Kind::Allocator));
++        SILDeclRef init(ctor, SILDeclRef::Kind::Initializer);
++        addFunction(init);
++        if (ctor->shouldUseObjCDispatch())
++          addFunction(init.mangle(SILDeclRef::ManglingKind::DynamicThunk), init);
++      }
+     }
+   }
+ 
+@@ -880,6 +905,14 @@ class ModuleFingerprint {
+       if (nominal && typeContributions.count(nominal))
+         return {nominal, conformance.getConcrete()->getDeclContext()};
+     }
++    // Required and synthesized class initializers can be hidden from
++    // source lookup while their entry points are serialized for dispatch.
++    if (auto *ctor = dyn_cast_or_null<ConstructorDecl>(entry)) {
++      auto *cls = ctor->getDeclContext()->getSelfClassDecl();
++      if (cls && cls->getModuleContext() == module &&
++          typeContributions.count(cls))
++        return {cls, cls};
++    }
+     return {};
+   }
+ 
+diff --git a/test/InterfaceHash/cross-module-objc-initializer-scope.swift b/test/InterfaceHash/cross-module-objc-initializer-scope.swift
+new file mode 100644
+index 00000000000..dfdbd4c607d
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-objc-initializer-scope.swift
+@@ -0,0 +1,78 @@
++// REQUIRES: OS=macosx
++// REQUIRES: objc_interop, executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -emit-module -enable-testing -incremental -enable-batch-mode -driver-show-incremental -I .
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{link} = %target-swiftc_driver -parse-as-library -I . main.swift A.o B.o
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -module-name A
++// DEFINE: %{partial} = %{emit} -primary-file A.swift Other.swift -o merged/class.swiftmodule
++// DEFINE: %{merge} = %{emit} -merge-modules merged/class.swiftmodule merged/other.swiftmodule -o merged/A.swiftmodule
++// RUN: mkdir merged
++// RUN: cp B.swift C.swift B.json C.json merged
++// RUN: %{A} && %{B} && %{C}
++// RUN: %{emit} A.swift -primary-file Other.swift -o merged/other.swiftmodule
++// RUN: %{partial} && %{merge}
++// RUN: cd merged && %{B} && %{C}
++// RUN: cd ..
++// RUN: %{link} -o initial && %target-run %t/initial | %FileCheck %s --check-prefix=INITIAL
++// RUN: sed 's/case first, selected/case inserted, first, selected/' A.swift > next && mv next A.swift
++// RUN: %{A}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=USE
++// RUN: %{link} -o incremental && %target-run %t/incremental | %FileCheck %s --check-prefix=EDITED
++// RUN: %target-swiftc_driver -c -parse-as-library -I . -module-name B B.swift -o clean.o
++// RUN: %target-swiftc_driver -parse-as-library -I . main.swift A.o clean.o -o clean && %target-run %t/clean | %FileCheck %s --check-prefix=EDITED
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=UNRELATED
++// RUN: %{partial} && %{merge}
++// RUN: cd merged
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=USE
++// RUN: %target-swiftc_driver -parse-as-library -I . ../main.swift ../A.o B.o -o incremental && %target-run %t/merged/incremental | %FileCheck %s --check-prefix=EDITED
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=UNRELATED
++
++// Objective-C initializer dispatch thunks and the required allocator use
++// Controller itself. They must follow its changed enum representation, even
++// after a partial-module merge has discarded the original SILDeclRefs.
++// An unrelated top-level function can still be used without the class.
++// INITIAL: {{^1$}}
++// EDITED: {{^2$}}
++// USE: Queuing {{.*}}B.swift
++// UNRELATED-NOT: Queuing {{.*}}C.swift
++// UNRELATED: Skipping input: {{.*}}C.swift
++
++//--- A.swift
++import AppKit
++public enum Mode: Int {
++  case first, selected
++}
++public final class Controller: NSViewController {
++  public let mode: Mode
++  public init(_ mode: Mode) {
++    self.mode = mode
++    super.init(nibName: nil, bundle: nil)
++  }
++  @available(*, unavailable)
++  required init?(coder: NSCoder) { fatalError() }
++}
++public func unrelated() -> Int { 7 }
++
++//--- Other.swift
++public func otherMemberOfA() {}
++
++//--- B.swift
++import A
++@MainActor public func selected() -> Int { Controller(.selected).mode.rawValue }
++
++//--- C.swift
++import A
++public func unrelatedClient() -> Int { unrelated() }
++
++//--- main.swift
++import B
++@main struct Run {
++  @MainActor static func main() { print(selected()) }
++}

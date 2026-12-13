@@ -1,0 +1,98 @@
+From 65df72fe4a6e78408a04ea40a969345cfe0a189b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 9 Dec 2026 23:46:24 -0800
+Subject: [PATCH 071/108] [Incremental] Attach imported initializer bodies to
+ their global
+
+A global initializer can materialize a client-emitted function without itself being serialized. Track the referenced body and its callees on each visible global initialized by the once function. Keep unrelated lookups independent when an imported helper changes.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 40 ++++++++++++++++---
+ .../deserialized-opaque-parameter.swift       |  5 +++
+ 2 files changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 5e60dc6a7cc..01c63e6d9e6 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1353,12 +1353,9 @@ public:
+       // Each fact now belongs to its name, its enclosing type or the module.
+       contributions.clear();
+     }
+-    // Hash reachable serialized bodies. Printing a body can reach another
+-    // type and enqueue the bodies that an importer could specialize.
+-    while (!pendingBodies.empty()) {
+-      auto *function = pendingBodies.pop_back_val();
+-      auto [entry, context] = entryPoint(*function, functionDecls);
+-      auto body = functionBody(*function, functionDecls, entry);
++    auto addBody = [&](SILFunction &function, ValueDecl *entry,
++                       DeclContext *context) {
++      auto body = functionBody(function, functionDecls, entry);
+       if (!entry) {
+         moduleScope.push_back(body);
+       } else {
+@@ -1380,6 +1377,37 @@ public:
+           }
+         }
+       }
++    };
++    // The once function of a public global need not be serialized, even
++    // when its initializer materializes an imported client-emitted body.
++    // Record those copies on the global that exposes their result.
++    for (auto &function : sil.getFunctions()) {
++      if (!function.isGlobalInitOnceFunction())
++        continue;
++      llvm::SmallSetVector<VarDecl *, 2> bindings;
++      llvm::SmallSetVector<SILFunction *, 4> callees;
++      for (auto &block : function)
++        for (auto &inst : block) {
++          if (auto *alloc = dyn_cast<AllocGlobalInst>(&inst)) {
++            auto *var = alloc->getReferencedGlobal()->getDecl();
++            if (var && var->hasName() && visibility.isVisible(var))
++              bindings.insert(var);
++          } else if (auto *ref = dyn_cast<FunctionRefBaseInst>(&inst)) {
++            auto *callee = ref->getInitiallyReferencedFunction();
++            if (sharedBodies.contains(callee))
++              callees.insert(callee);
++          }
++        }
++      for (auto *var : bindings)
++        for (auto *callee : callees)
++          addBody(*callee, var, var->getDeclContext());
++    }
++    // Hash reachable serialized bodies. Printing a body can reach another
++    // type and enqueue the bodies that an importer could specialize.
++    while (!pendingBodies.empty()) {
++      auto *function = pendingBodies.pop_back_val();
++      auto [entry, context] = entryPoint(*function, functionDecls);
++      addBody(*function, entry, context);
+     }
+     combineSet(hash, moduleScope);
+     const auto scope = hash.finish();
+diff --git a/test/InterfaceHash/deserialized-opaque-parameter.swift b/test/InterfaceHash/deserialized-opaque-parameter.swift
+index 18e3cdbf7c3..a59f9acf734 100644
+--- a/test/InterfaceHash/deserialized-opaque-parameter.swift
++++ b/test/InterfaceHash/deserialized-opaque-parameter.swift
+@@ -6,7 +6,9 @@
+ // DEFINE: %{root} = %llvm-bcanalyzer -dump %t/Client.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
+ // RUN: %{library}
+ // RUN: %{client}
++// DEFINE: %{lookup} = %{python} %S/Inputs/named-fingerprints.py dump %swift-dependency-tool %t/Client.swiftmodule
+ // RUN: %{root} > %t/before
++// RUN: %{lookup} > %t/before.json
+ // RUN: %{client}
+ // RUN: %{root} > %t/repeated
+ // RUN: diff %t/before %t/repeated
+@@ -16,6 +18,8 @@
+ // RUN: %{client}
+ // RUN: %{root} > %t/after
+ // RUN: not diff %t/before %t/after
++// RUN: %{lookup} > %t/after.json
++// RUN: %{python} %S/Inputs/named-fingerprints.py %t/before.json %t/after.json topLevel//value
+ 
+ //--- Library.swift
+ public protocol P {}
+@@ -32,3 +36,4 @@ import Library
+ 
+ // The client's serialized SIL contains the imported helper's block arguments.
+ public let value = use(Item())
++public func unrelated() -> Int { 17 }

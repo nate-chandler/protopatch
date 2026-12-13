@@ -1,0 +1,870 @@
+From 7f031d37cc9f1202c9333fee595b542f7fa4ce6b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 05:19:36 -0800
+Subject: [PATCH 030/108] [Frontend] Fingerprint module providers by lookup
+ name
+
+Group importer-visible declaration forms and serialized bodies by base name, including member operators, synthesized witnesses and Objective-C lookup. Separate nominal headers from type bodies and derive the ordinary module root from its keyed providers and shared facts.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  18 +-
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 117 +++++----
+ lib/FrontendTool/ModuleFingerprint.cpp        | 248 ++++++++++++------
+ .../Inputs/named-fingerprints.py              |  50 ++++
+ .../cross-module-dynamic-fingerprints.swift   |  33 +++
+ .../cross-module-name-fingerprints.swift      |  93 +++++++
+ .../cross-module-operator-fingerprints.swift  |  49 ++++
+ 7 files changed, 467 insertions(+), 141 deletions(-)
+ create mode 100644 test/InterfaceHash/Inputs/named-fingerprints.py
+ create mode 100644 test/InterfaceHash/cross-module-dynamic-fingerprints.swift
+ create mode 100644 test/InterfaceHash/cross-module-name-fingerprints.swift
+ create mode 100644 test/InterfaceHash/cross-module-operator-fingerprints.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 324cf44edac..29e2d20efcf 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -311,13 +311,16 @@ struct ModuleDependencyInfo {
+   Fingerprint fingerprint;
+   /// Present when the producer permits testable or private imports.
+   std::optional<Fingerprint> privilegedFingerprint;
+-  /// Changes outside a type body still apply to all of the module's providers.
++  /// Import options, re-exports and shared serialized code affect all lookups.
+   Fingerprint moduleScopeFingerprint;
+-  SmallVector<Decl *, 32> visibleDecls;
++  using NamedFingerprints = SmallVector<std::pair<StringRef, Fingerprint>, 16>;
++  NamedFingerprints topLevelFingerprints;
++  NamedFingerprints dynamicLookupFingerprints;
++  SmallVector<ValueDecl *, 16> extensionMembers;
+   SmallVector<std::pair<NominalTypeDecl *, Fingerprint>, 16> typeFingerprints;
+-  /// A serialized entry point can use a type its caller never names. A null
+-  /// entry point denotes serialized code shared across the module.
+-  SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 16> serializedUses;
++  /// A serialized entry point can use a declaration its caller never names. A
++  /// null entry point denotes serialized code shared across the module.
++  SmallVector<std::pair<ValueDecl *, ValueDecl *>, 16> serializedUses;
+ };
+ 
+ bool withReferenceDependencies(const ModuleDecl *module,
+@@ -433,6 +436,11 @@ public:
+     Builder withName(std::pair<const NominalTypeDecl *, const ValueDecl *>
+                          holderAndMember) &&;
+ 
++    /// Names under which a visible declaration participates in global lookup.
++    static void
++    forEachLookupName(const Decl *decl,
++                      llvm::function_ref<void(NodeKind, StringRef)> visit);
++
+   private:
+     static StringRef getTopLevelName(const Decl *decl);
+   };
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 90b5f9107e8..eb5280fcda2 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -170,6 +170,30 @@ DependencyKey::Builder DependencyKey::Builder::withName(
+       holderAndMember.second->getBaseName().userFacingName());
+ }
+ 
++void DependencyKey::Builder::forEachLookupName(
++    const Decl *decl, llvm::function_ref<void(NodeKind, StringRef)> visit) {
++  if (isa<OperatorDecl, PrecedenceGroupDecl>(decl)) {
++    visit(NodeKind::topLevel, getTopLevelName(decl));
++    return;
++  }
++  auto *value = dyn_cast<ValueDecl>(decl);
++  if (!value || !value->hasName() || isa<AccessorDecl>(value))
++    return;
++  auto base = value->getBaseName().userFacingName();
++  if (value->getDeclContext()->isModuleScopeContext() || value->isOperator())
++    visit(NodeKind::topLevel, base);
++  // A synthesized Equatable witness may be called __derived_struct_equals.
++  // Member lookup also indexes it under its @_implements requirement name.
++  if (auto *attr = value->getAttrs().getAttribute<ImplementsAttr>()) {
++    auto requirement = attr->getMemberName();
++    if (requirement.isOperator() &&
++        requirement.getBaseName() != value->getBaseName())
++      visit(NodeKind::topLevel, requirement.getBaseName().userFacingName());
++  }
++  if (value->canBeAccessedByDynamicLookup() && value->isObjC())
++    visit(NodeKind::dynamicLookup, base);
++}
++
+ StringRef DependencyKey::Builder::getTopLevelName(const Decl *decl) {
+   switch (decl->getKind()) {
+   case DeclKind::PrecedenceGroup:
+@@ -628,15 +652,25 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+   if (info.privilegedFingerprint)
+     provide(privilegedImportKey(Mod), info.privilegedFingerprint);
+ 
++  auto namedKey = [](NodeKind kind, StringRef name) {
++    return DependencyKey::Builder(kind, DeclAspect::interface)
++        .withName(name)
++        .build();
++  };
++  auto nominalKey = [](NominalTypeDecl *nominal) {
++    return DependencyKey::Builder(NodeKind::nominal, DeclAspect::interface)
++        .withContext(nominal)
++        .build();
++  };
++  for (auto &[name, fp] : info.topLevelFingerprints)
++    provide(namedKey(NodeKind::topLevel, name), fp);
++  for (auto &[name, fp] : info.dynamicLookupFingerprints)
++    provide(namedKey(NodeKind::dynamicLookup, name), fp);
+   for (auto &[nominal, fingerprint] : info.typeFingerprints) {
+     // Clients of an extension already record the extended nominal's key.
+     // In particular, no parser fingerprint is needed to identify the
+     // extension across two versions of a binary module.
+-    auto *body =
+-        provide(DependencyKey::Builder(NodeKind::nominal, DeclAspect::interface)
+-                    .withContext(nominal)
+-                    .build(),
+-                fingerprint);
++    auto *body = provide(nominalKey(nominal), fingerprint);
+     provide(
+         DependencyKey::Builder(NodeKind::potentialMember, DeclAspect::interface)
+             .withContext(nominal)
+@@ -644,60 +678,43 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+         fingerprint);
+     if (nominal->getModuleContext() == Mod &&
+         nominal->getDeclContext()->isModuleScopeContext()) {
+-      auto *name = provide(
+-          DependencyKey::Builder(NodeKind::topLevel, DeclAspect::interface)
+-              .withName(nominal)
+-              .build());
+-      g.addArc(body, name);
++      if (auto name = g.findExistingNode(
++              namedKey(NodeKind::topLevel, nominal->getNameStr())))
++        g.addArc(body, name.get());
+     }
+   }
+ 
+-  for (auto *decl : info.visibleDecls) {
+-    auto *value = dyn_cast<ValueDecl>(decl);
+-    if (isa<OperatorDecl, PrecedenceGroupDecl>(decl) ||
+-        (value && value->hasName() &&
+-         !isa<NominalTypeDecl, AccessorDecl>(value) &&
+-         (value->getDeclContext()->isModuleScopeContext() ||
+-          value->isOperator())))
+-      provide(DependencyKey::Builder(NodeKind::topLevel, DeclAspect::interface)
+-                  .withName(decl)
++  for (auto *value : info.extensionMembers) {
++    if (auto *nominal = value->getDeclContext()->getSelfNominalTypeDecl())
++      provide(DependencyKey::Builder(NodeKind::member, DeclAspect::interface)
++                  .withContext(nominal)
++                  .withName(value->getBaseName().userFacingName())
+                   .build());
+-    if (!value || !value->hasName())
+-      continue;
+-    if (auto *ext = dyn_cast<ExtensionDecl>(value->getDeclContext()))
+-      if (auto *nominal = ext->getExtendedNominal())
+-        provide(DependencyKey::Builder(NodeKind::member, DeclAspect::interface)
+-                    .withContext(nominal)
+-                    .withName(value->getBaseName().userFacingName())
+-                    .build());
+-    if (value->canBeAccessedByDynamicLookup() && value->isObjC())
+-      provide(
+-          DependencyKey::Builder(NodeKind::dynamicLookup, DeclAspect::interface)
+-              .withName(value)
+-              .build());
+   }
+ 
+   // Importers compile serialized SIL without necessarily doing a source-level
+-  // lookup of the types it uses. Trace those uses through the entry point.
++  // lookup of the names or types it uses. A global operator or dynamic member
++  // is also reachable without a lookup on its declaring type.
+   for (auto [used, entry] : info.serializedUses) {
+-    auto use = scope->getKey();
+-    if (entry) {
++    auto def = isa<NominalTypeDecl>(used)
++                   ? nominalKey(cast<NominalTypeDecl>(used))
++                   : namedKey(NodeKind::topLevel,
++                              used->getBaseName().userFacingName());
++    auto connect = [&](const DependencyKey &use) {
++      if (def != use)
++        addAUsedDecl(def, use);
++    };
++    if (!entry) {
++      connect(scope->getKey());
++    } else if (auto *nominal = dyn_cast<NominalTypeDecl>(entry)) {
++      connect(nominalKey(nominal));
++    } else {
+       if (auto *owner = entry->getDeclContext()->getSelfNominalTypeDecl())
+-        use = DependencyKey::Builder(NodeKind::nominal, DeclAspect::interface)
+-                  .withContext(owner)
+-                  .build();
+-      else
+-        use = DependencyKey::Builder(NodeKind::topLevel, DeclAspect::interface)
+-                  .withName(entry)
+-                  .build();
++        connect(nominalKey(owner));
++      DependencyKey::Builder::forEachLookupName(
++          entry, [&](NodeKind kind, StringRef name) {
++            connect(namedKey(kind, name));
++          });
+     }
+-    auto def = DependencyKey::Builder(NodeKind::nominal, DeclAspect::interface)
+-                   .withContext(used)
+-                   .build();
+-    auto node = g.findExistingNode(use);
+-    if (!node || !node.get()->getIsProvides())
+-      use = scope->getKey();
+-    if (def != use)
+-      addAUsedDecl(def, use);
+   }
+ }
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 127d4c79de8..de11e390c43 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include "ModuleFingerprint.h"
+ #include "swift/AST/ASTContext.h"
++#include "swift/AST/ASTMangler.h"
+ #include "swift/AST/ASTPrinter.h"
+ #include "swift/AST/ActorIsolation.h"
+ #include "swift/AST/Decl.h"
+@@ -42,6 +43,7 @@ using namespace swift;
+ namespace {
+ 
+ using Digest = Fingerprint::Core;
++using namespace fine_grained_dependencies;
+ 
+ Digest hashBytes(ArrayRef<uint8_t> bytes) {
+   auto result = llvm::xxh3_128bits(bytes.data(), bytes.size());
+@@ -162,15 +164,15 @@ class ModuleFingerprint {
+   llvm::DenseMap<CanType, Digest> layouts;
+   llvm::DenseMap<ClassDecl *, Digest> classLayouts;
+   llvm::DenseMap<GenericSignature, Digest> signatures;
+-  llvm::SmallPtrSet<const PrecedenceGroupDecl *, 8> seenPrecedenceGroups;
++  llvm::DenseMap<const PrecedenceGroupDecl *, Digest> precedenceGroups;
+   SmallVector<Digest, 32> contributions;
+-  // Keep the complete form for the serialized root. Also collect the same
+-  // facts by lookup scope for the nodes an incremental importer actually uses.
+   SmallVector<Digest, 32> moduleScope;
++  using NameMap = llvm::MapVector<StringRef, SmallVector<Digest, 2>>;
++  NameMap topLevelNames, dynamicNames;
+   llvm::MapVector<NominalTypeDecl *, SmallVector<Digest, 4>> typeBodies;
+-  SmallVector<Decl *, 32> visibleDecls;
++  SmallVector<ValueDecl *, 16> extensionMembers;
+   bool collectProviders;
+-  llvm::SetVector<std::pair<NominalTypeDecl *, ValueDecl *>> serializedUses;
++  llvm::SetVector<std::pair<ValueDecl *, ValueDecl *>> serializedUses;
+   SmallVector<SILFunction *, 32> pendingBodies;
+   llvm::DenseMap<NominalTypeDecl *, SmallVector<SILFunction *, 4>>
+       hiddenWitnesses;
+@@ -230,15 +232,20 @@ class ModuleFingerprint {
+   }
+ 
+   // Clients compare group identities and follow precedence relations across
+-  // module boundaries. Record each reachable definition once, with separate
+-  // unordered sets for its higherThan and lowerThan edges.
+-  Digest addPrecedenceGroup(const PrecedenceGroupDecl *root) {
++  // module boundaries. The closure belongs to every name that uses it,
++  // independently of which operator or group is visited first.
++  Digest precedenceGroup(const PrecedenceGroupDecl *root) {
+     if (!root)
+       return {};
++    auto cached = precedenceGroups.find(root);
++    if (cached != precedenceGroups.end())
++      return cached->second;
++    llvm::SmallPtrSet<const PrecedenceGroupDecl *, 8> seen;
++    SmallVector<Digest, 8> definitions;
+     SmallVector<const PrecedenceGroupDecl *, 8> worklist{root};
+     while (!worklist.empty()) {
+       auto *group = worklist.pop_back_val();
+-      if (!seenPrecedenceGroups.insert(group).second)
++      if (!seen.insert(group).second)
+         continue;
+       FormHasher definition;
+       definition.combine(DeclKind::PrecedenceGroup, precedenceGroupName(group),
+@@ -253,9 +260,12 @@ class ModuleFingerprint {
+         }
+         combineSet(definition, targets);
+       }
+-      contributions.push_back(definition.finish());
++      definitions.push_back(definition.finish());
+     }
+-    return precedenceGroupName(root);
++    FormHasher hash;
++    hash.combine(precedenceGroupName(root));
++    combineSet(hash, definitions);
++    return precedenceGroups.try_emplace(root, hash.finish()).first->second;
+   }
+ 
+   void attributes(FormHasher &hash, Decl *decl) {
+@@ -405,17 +415,10 @@ class ModuleFingerprint {
+       aliases.push_back(item.finish());
+     }
+     combineSet(hash, aliases);
+-
+-    // The arguments of a constrained existential bind to these associated
+-    // types by position. The declaration may belong to an inherited protocol.
+-    auto primaryTypes = proto->getPrimaryAssociatedTypes();
+-    hash.combine(uint64_t(primaryTypes.size()));
+-    for (auto *assoc : primaryTypes)
+-      hash.combine(type(assoc->getProtocol()->getDeclaredInterfaceType()),
+-                   name(assoc));
+   }
+ 
+-  void addConformance(ProtocolConformance *conformance, Digest context) {
++  void addConformance(ProtocolConformance *conformance, Digest context,
++                      SmallVectorImpl<Digest> *declared = nullptr) {
+     FormHasher hash;
+     auto *proto = conformance->getProtocol();
+     if (!visibility.isVisible(proto))
+@@ -430,6 +433,8 @@ class ModuleFingerprint {
+     for (const auto &req : conformance->getConditionalRequirements())
+       requirements.push_back(requirement(req));
+     combineSet(hash, requirements);
++    if (declared)
++      declared->push_back(hash.finish());
+     conformance->forEachTypeWitness(
+         [&](AssociatedTypeDecl *req, Type t, TypeDecl *) {
+           hash.combine(name(req), type(t));
+@@ -456,6 +461,17 @@ class ModuleFingerprint {
+     contributions.push_back(hash.finish());
+   }
+ 
++  bool addLookupFacts(Decl *decl, ArrayRef<Digest> facts) {
++    bool named = false;
++    DependencyKey::Builder::forEachLookupName(decl, [&](NodeKind kind,
++                                                        StringRef name) {
++      auto &names = kind == NodeKind::topLevel ? topLevelNames : dynamicNames;
++      llvm::append_range(names[name], facts);
++      named = true;
++    });
++    return named;
++  }
++
+   void visit(Decl *decl, Digest parent) {
+     if (!visibility.isVisible(decl))
+       return;
+@@ -468,21 +484,16 @@ class ModuleFingerprint {
+     auto *nominal = dyn_cast<NominalTypeDecl>(decl);
+     if (auto *ext = dyn_cast<ExtensionDecl>(decl))
+       nominal = ext->getExtendedNominal();
+-    if (nominal)
++    if (nominal) {
+       llvm::append_range(typeBodies[nominal], facts);
+-
+-    auto *value = dyn_cast<ValueDecl>(decl);
+-    bool topLevel = decl->getDeclContext()->isModuleScopeContext();
+-    bool globalLookup =
+-        value && (value->isOperator() ||
+-                  (value->canBeAccessedByDynamicLookup() && value->isObjC()));
+-    if ((topLevel && !nominal) || globalLookup)
++      // The nominal name was recorded before entering the body.
++    } else if (!addLookupFacts(decl, facts) &&
++               decl->getDeclContext()->isModuleScopeContext()) {
+       llvm::append_range(moduleScope, facts);
+-    if (topLevel && isa<NominalTypeDecl>(decl))
+-      moduleScope.push_back(type(nominal->getDeclaredInterfaceType()));
+-    if (topLevel || globalLookup ||
+-        (value && isa<ExtensionDecl>(decl->getDeclContext())))
+-      visibleDecls.push_back(decl);
++    }
++    if (auto *value = dyn_cast<ValueDecl>(decl))
++      if (value->hasName() && isa<ExtensionDecl>(value->getDeclContext()))
++        extensionMembers.push_back(value);
+   }
+ 
+   void visitVisible(Decl *decl, Digest parent) {
+@@ -514,10 +525,9 @@ class ModuleFingerprint {
+     } else if (auto *op = dyn_cast<OperatorDecl>(decl)) {
+       hash.combine(hashText(op->getName().str()));
+       if (auto *infix = dyn_cast<InfixOperatorDecl>(op))
+-        hash.combine(addPrecedenceGroup(infix->getPrecedenceGroup()));
++        hash.combine(precedenceGroup(infix->getPrecedenceGroup()));
+     } else if (auto *group = dyn_cast<PrecedenceGroupDecl>(decl)) {
+-      addPrecedenceGroup(group);
+-      return;
++      hash.combine(precedenceGroup(group));
+     } else if (auto *value = dyn_cast<ValueDecl>(decl)) {
+       // getInterfaceType is a request, including for a property whose type
+       // has to be inferred from an initializer in an emit-module job.
+@@ -634,29 +644,44 @@ class ModuleFingerprint {
+         auto declared = nominal->getDeclaredInterfaceType();
+         auto context = type(declared);
+         hash.combine(signature(nominal->getGenericSignature()));
++        SmallVector<Digest, 4> conformances;
+         if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
+-          hash.combine(classLayout(cls));
++          hash.combine(type(cls->getSuperclass()));
+           if (cls->getSuperclass())
+             for (auto *conf : cls->getAllConformances())
+               if (isa<InheritedProtocolConformance>(conf))
+-                addConformance(conf, context);
++                addConformance(conf, context, &conformances);
+         } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
+-          protocolRequirements(hash, proto);
+           SmallVector<Digest, 4> inherited;
+           for (auto *p : proto->getInheritedProtocols())
+             inherited.push_back(type(p->getDeclaredInterfaceType()));
+           combineSet(hash, inherited);
++          // The arguments of a constrained existential bind by position.
++          auto primaryTypes = proto->getPrimaryAssociatedTypes();
++          hash.combine(uint64_t(primaryTypes.size()));
++          for (auto *assoc : primaryTypes)
++            hash.combine(type(assoc->getProtocol()->getDeclaredInterfaceType()),
++                         name(assoc));
++        } else if (auto *enumeration = dyn_cast<EnumDecl>(nominal)) {
++          hash.combine(type(enumeration->getRawType()),
++                       enumeration->isIndirect());
++        }
++        for (auto *conf : nominal->getLocalConformances())
++          addConformance(conf, context, &conformances);
++        combineSet(hash, conformances);
++        if (collectProviders)
++          addLookupFacts(nominal, hash.finish());
++
++        if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
++          hash.combine(classLayout(cls));
++        } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
++          protocolRequirements(hash, proto);
+           for (auto *member : proto->getMembers())
+             if (auto *req = dyn_cast<ValueDecl>(member))
+               hash.combine(name(req), type(req->getInterfaceType()));
+         } else {
+-          if (auto *enumeration = dyn_cast<EnumDecl>(nominal))
+-            hash.combine(type(enumeration->getRawType()),
+-                         enumeration->isIndirect());
+           hash.combine(layout(declared));
+         }
+-        for (auto *conf : nominal->getLocalConformances())
+-          addConformance(conf, context);
+         for (auto *member : nominal->getMembers())
+           visit(member, context);
+       }
+@@ -699,22 +724,36 @@ class ModuleFingerprint {
+     }
+   }
+ 
+-  Digest functionBody(SILFunction &function, const MergedFunctionDecls &decls,
+-                      bool trackUses = false) {
++  ValueDecl *entryPoint(SILFunction &function,
++                        const MergedFunctionDecls &decls) {
+     auto *entry = decls.get(&function);
+     if (auto *acc = dyn_cast_or_null<AccessorDecl>(entry))
+       entry = acc->getStorage();
+-    if (entry && (!visibility.isVisible(entry) || !entry->hasName() ||
+-                  entry->isOperator() ||
+-                  (entry->canBeAccessedByDynamicLookup() && entry->isObjC())))
+-      entry = nullptr;
+-    auto *owner =
+-        entry ? entry->getDeclContext()->getSelfNominalTypeDecl() : nullptr;
+-    if (entry && !typeBodies.count(owner) &&
+-        !entry->getDeclContext()->isModuleScopeContext())
+-      entry = nullptr;
+-    auto recordUse = [&](NominalTypeDecl *used) {
+-      if (used && used != owner)
++    if (entry && entry->getModuleContext() == module && entry->hasName() &&
++        visibility.isVisible(entry) &&
++        (entry->getDeclContext()->isModuleScopeContext() ||
++         typeBodies.count(entry->getDeclContext()->getSelfNominalTypeDecl())))
++      return entry;
++
++    // A serialized witness thunk has a conformance even when it has no
++    // SILDeclRef. Clients reach it through the conforming type.
++    auto conformance = function.getLoweredFunctionType()
++                           ->getWitnessMethodConformanceOrInvalid();
++    if (conformance.isConcrete()) {
++      auto *nominal = conformance.getConcrete()->getType()->getAnyNominal();
++      if (nominal && typeBodies.count(nominal))
++        return nominal;
++    }
++    return nullptr;
++  }
++
++  Digest functionBody(SILFunction &function, const MergedFunctionDecls &decls,
++                      ValueDecl *entry, bool trackUses) {
++    auto *owner = dyn_cast_or_null<NominalTypeDecl>(entry);
++    if (!owner && entry)
++      owner = entry->getDeclContext()->getSelfNominalTypeDecl();
++    auto recordUse = [&](ValueDecl *used) {
++      if (used && used != owner && used != entry)
+         serializedUses.insert({used, entry});
+     };
+     // Record both the types in the serialized instructions and the owner of
+@@ -732,8 +771,16 @@ class ModuleFingerprint {
+       for (auto &block : function)
+         for (auto &inst : block)
+           if (auto *ref = dyn_cast<FunctionRefBaseInst>(&inst))
+-            if (auto *decl = decls.get(ref->getInitiallyReferencedFunction()))
+-              recordUse(decl->getDeclContext()->getSelfNominalTypeDecl());
++            if (auto *decl = decls.get(ref->getInitiallyReferencedFunction())) {
++              if (auto *accessor = dyn_cast<AccessorDecl>(decl))
++                decl = accessor->getStorage();
++              if (auto *nominal =
++                      decl->getDeclContext()->getSelfNominalTypeDecl())
++                recordUse(nominal);
++              else if (decl->getDeclContext()->isModuleScopeContext() &&
++                       decl->hasName() && visibility.isVisible(decl))
++                recordUse(decl);
++            }
+     }
+     FormHasher body;
+     body.combine(hashText(function.getName()),
+@@ -807,38 +854,69 @@ public:
+       privilegedDecls = declarations.finish();
+     }
+ 
+-    for (auto *decl : decls)
++    for (auto *decl : decls) {
+       visit(decl, Digest{});
++      // Each fact now belongs to its name, its enclosing type or the module.
++      contributions.clear();
++    }
+     MergedFunctionDecls functionDecls(sil, visibility);
+     // Hash reachable serialized bodies. Printing a body can reach another
+     // type and enqueue the witnesses that an importer could specialize.
+     while (!pendingBodies.empty()) {
+       auto *function = pendingBodies.pop_back_val();
+-      auto body = functionBody(*function, functionDecls, /*trackUses=*/true);
+-      contributions.push_back(body);
+-      auto *decl = functionDecls.get(function);
+-      auto *owner =
+-          decl ? decl->getDeclContext()->getSelfNominalTypeDecl() : nullptr;
+-      auto it = typeBodies.find(owner);
+-      if (it != typeBodies.end())
+-        it->second.push_back(body);
+-      // Thunks without a visible owner and globally looked-up operations may
+-      // be used without recording a dependency on the declaring type.
+-      if (it == typeBodies.end() || decl->isOperator() ||
+-          (decl->canBeAccessedByDynamicLookup() && decl->isObjC()))
++      auto *entry = entryPoint(*function, functionDecls);
++      auto body =
++          functionBody(*function, functionDecls, entry, /*trackUses=*/true);
++      if (!entry) {
+         moduleScope.push_back(body);
++      } else if (auto *nominal = dyn_cast<NominalTypeDecl>(entry)) {
++        typeBodies[nominal].push_back(body);
++      } else {
++        addLookupFacts(entry, body);
++        if (auto *owner = entry->getDeclContext()->getSelfNominalTypeDecl())
++          typeBodies[owner].push_back(body);
++      }
+     }
+-    FormHasher scope = hash;
+-    combineSet(scope, moduleScope);
+-    combineSet(hash, contributions);
++    combineSet(hash, moduleScope);
+     // Importers emit linker options and force-load references into their own
+     // objects. Use the same ordered records as the module serializer.
+     opts.forEachAutolinkLibrary([&](StringRef name, bool isStatic,
+                                     bool forceLoad) {
+       hash.combine(hashText(name), isStatic, forceLoad);
+-      scope.combine(hashText(name), isStatic, forceLoad);
+     });
+-    auto ordinary = hash.finish();
++    const auto scope = hash.finish();
++    // Build the root from exactly the keyed forms installed in the graph.
++    // Domain-separate the lookup kinds and retain their keys even for an
++    // empty set of members. Neither a file ID nor discovery order is a key.
++    SmallVector<Digest, 32> providers;
++    auto finishNode = [&](NodeKind kind, StringRef key,
++                          SmallVectorImpl<Digest> &facts) {
++      FormHasher node;
++      node.combine(kind, hashText(key));
++      combineSet(node, facts);
++      auto digest = node.finish();
++      providers.push_back(digest);
++      return Fingerprint(digest);
++    };
++    auto finishNames = [&](NodeKind kind, NameMap &groups) {
++      ModuleDependencyInfo::NamedFingerprints names;
++      for (auto &[name, facts] : groups)
++        names.emplace_back(name, finishNode(kind, name, facts));
++      return names;
++    };
++    auto topLevel = finishNames(NodeKind::topLevel, topLevelNames);
++    auto dynamic = finishNames(NodeKind::dynamicLookup, dynamicNames);
++    decltype(ModuleDependencyInfo::typeFingerprints) typeFingerprints;
++    for (auto &[nominal, facts] : typeBodies) {
++      Mangle::ASTMangler mangler(module->getASTContext());
++      auto key = mangler.mangleTypeAsContextUSR(nominal);
++      typeFingerprints.emplace_back(nominal,
++                                    finishNode(NodeKind::nominal, key, facts));
++    }
++    FormHasher root;
++    root.combine(scope);
++    combineSet(root, providers);
++    auto ordinary = root.finish();
+     std::optional<Fingerprint> privileged;
+     if (privilegedDecls) {
+       FormHasher combined;
+@@ -849,18 +927,16 @@ public:
+       SmallVector<Digest, 16> witnesses;
+       for (auto &entry : remaining)
+         for (auto *function : entry.second)
+-          witnesses.push_back(functionBody(*function, functionDecls));
++          witnesses.push_back(functionBody(*function, functionDecls, nullptr,
++                                           /*trackUses=*/false));
+       combineSet(combined, witnesses);
+       privileged.emplace(combined.finish());
+     }
+-    fine_grained_dependencies::ModuleDependencyInfo info{
+-        Fingerprint(ordinary),   privileged, Fingerprint(scope.finish()),
+-        std::move(visibleDecls), {},         {}};
+-    for (auto &[nominal, facts] : typeBodies) {
+-      FormHasher body;
+-      combineSet(body, facts);
+-      info.typeFingerprints.emplace_back(nominal, Fingerprint(body.finish()));
+-    }
++    ModuleDependencyInfo info{
++        Fingerprint(ordinary),       privileged,
++        Fingerprint(scope),          std::move(topLevel),
++        std::move(dynamic),          std::move(extensionMembers),
++        std::move(typeFingerprints), {}};
+     llvm::append_range(info.serializedUses, serializedUses);
+     return info;
+   }
+diff --git a/test/InterfaceHash/Inputs/named-fingerprints.py b/test/InterfaceHash/Inputs/named-fingerprints.py
+new file mode 100644
+index 00000000000..490d00da006
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/named-fingerprints.py
+@@ -0,0 +1,50 @@
++"""Compare the actual interface providers in two serialized module graphs."""
++
++import argparse
++import json
++import re
++import subprocess
++import sys
++
++
++def dump(tool, module):
++    output = subprocess.check_output(
++        [tool, "--to-yaml", "--input-filename=" + module, "--output-filename=-"],
++        text=True)
++    result = {}
++    for record in output.split("  - key:")[1:]:
++        fields = dict(re.findall(r"^\s*(\w+):[ \t]*(.*?)\s*$", record, re.M))
++        if fields["aspect"] != "interface" or fields["isProvides"] != "true":
++            continue
++        kind = fields["kind"]
++        key = "/".join([kind, fields["context"].strip("'"), fields["name"].strip("'")])
++        fp = fields.get("fingerprint")
++        if kind in ("topLevel", "dynamicLookup"):
++            assert fp and re.fullmatch("[0-9a-f]{32}", fp), f"missing fingerprint on {key}"
++        result[key] = fp
++    assert any(k.startswith("sourceFileProvide/") for k in result), "missing module root"
++    print(json.dumps(result, sort_keys=True, indent=2))
++
++
++def compare(before, after, names, body=False, scope=False):
++    with open(before) as old, open(after) as new:
++        a, b = json.load(old), json.load(new)
++    changed = {k for k in a.keys() | b.keys() if a.get(k) != b.get(k) or k not in a or k not in b}
++    lookup = {k for k in changed if k.startswith(("topLevel/", "dynamicLookup/"))}
++    assert lookup == set(names), f"lookup changes: {sorted(lookup)}, expected {names}"
++    assert any(k.startswith("nominal/") for k in changed) == body, sorted(changed)
++    assert any(k.startswith("potentialMember/module scope ") for k in changed) == scope, sorted(changed)
++    root = {k for k in changed if k.startswith("sourceFileProvide/")}
++    assert bool(root) == bool(changed - root), f"root and providers disagree: {sorted(changed)}"
++
++
++if sys.argv[1] == "dump":
++    dump(*sys.argv[2:])
++else:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("before")
++    parser.add_argument("after")
++    parser.add_argument("names", nargs="*")
++    parser.add_argument("--body", action="store_true")
++    parser.add_argument("--scope", action="store_true")
++    compare(**vars(parser.parse_args()))
+diff --git a/test/InterfaceHash/cross-module-dynamic-fingerprints.swift b/test/InterfaceHash/cross-module-dynamic-fingerprints.swift
+new file mode 100644
+index 00000000000..d15e677ecfe
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-dynamic-fingerprints.swift
+@@ -0,0 +1,33 @@
++// REQUIRES: objc_interop
++// RUN: %empty-directory(%t)
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -o A.swiftmodule %s
++// DEFINE: %{check} = %{python} %S/Inputs/named-fingerprints.py
++// DEFINE: %{dump} = %{check} dump %swift-dependency-tool A.swiftmodule
++// RUN: %{emit} && %{dump} > base
++// RUN: %FileCheck %s < base
++// CHECK-DAG: "dynamicLookup//ping":
++// CHECK-DAG: "dynamicLookup//count":
++// RUN: %{emit} -D SELECTOR && %{dump} > selector
++// RUN: %{check} base selector dynamicLookup//ping --body
++// RUN: %{emit} -D SECOND && %{dump} > second
++// RUN: %{check} base second dynamicLookup//ping --body
++// RUN: %{emit} -D HIDDEN && %{dump} > hidden && diff base hidden
++
++import Foundation
++public final class First: NSObject {
++  #if SELECTOR
++  @objc(renamed) public func ping() {}
++  #else
++  @objc public func ping() {}
++  #endif
++  @objc public var count: Int { 0 }
++}
++public final class Second: NSObject {
++  #if SECOND
++  @objc public func ping() {}
++  #endif
++  #if HIDDEN
++  private func invisible() {}
++  #endif
++}
+diff --git a/test/InterfaceHash/cross-module-name-fingerprints.swift b/test/InterfaceHash/cross-module-name-fingerprints.swift
+new file mode 100644
+index 00000000000..5df0ff463e7
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-name-fingerprints.swift
+@@ -0,0 +1,93 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -o A.swiftmodule
++// DEFINE: %{check} = %{python} %S/Inputs/named-fingerprints.py
++// DEFINE: %{dump} = %{check} dump %swift-dependency-tool A.swiftmodule
++// RUN: %{emit} One.swift Two.swift && %{dump} > base
++// RUN: %FileCheck %s < base
++// CHECK-DAG: "topLevel//choose":
++// CHECK-DAG: "topLevel//Pick":
++// CHECK-DAG: "topLevel//value":
++// CHECK-DAG: "topLevel//Box":
++// CHECK-DAG: "topLevel//sampleMacro":
++// RUN: %{emit} Two.swift One.swift && %{dump} > reversed && diff base reversed
++// RUN: %{emit} Moved.swift Other.swift && %{dump} > moved && diff base moved
++// RUN: %{emit} -D SIGNATURE One.swift Two.swift && %{dump} > sig
++// RUN: %{check} base sig topLevel//choose
++// RUN: %{emit} -D OVERLOAD One.swift Two.swift && %{dump} > overload
++// RUN: %{check} base overload topLevel//choose
++// RUN: %{emit} -D BODY One.swift Two.swift && %{dump} > body
++// RUN: %{check} base body --body
++// RUN: %{emit} -D HEADER One.swift Two.swift && %{dump} > header
++// RUN: %{check} base header topLevel//Box --body
++// RUN: %{emit} -D SERIALIZED One.swift Two.swift && %{dump} > serialized
++// RUN: %{check} base serialized topLevel//use
++// RUN: %{emit} -D DEFAULT One.swift Two.swift && %{dump} > changed-default
++// RUN: %{check} base changed-default topLevel//defaulted
++// RUN: %{emit} -D ALIAS One.swift Two.swift && %{dump} > changed-alias
++// RUN: %{check} base changed-alias topLevel//Pick
++// RUN: %{emit} -D VARIABLE One.swift Two.swift && %{dump} > changed-var
++// RUN: %{check} base changed-var topLevel//value
++// RUN: %{emit} -user-module-version 2 One.swift Two.swift && %{dump} > setting
++// RUN: %{check} base setting --scope
++
++//--- One.swift
++public protocol P {}
++#if HEADER
++public struct Box: P {}
++#else
++public struct Box {}
++#endif
++#if BODY
++extension Box { public func newMember() {} }
++#endif
++#if ALIAS
++public typealias Pick = Int
++#else
++public typealias Pick = Box
++#endif
++#if VARIABLE
++public let value = "Swift"
++#else
++public let value = 17
++#endif
++#if SIGNATURE
++public func choose(_ x: Int) -> String { "" }
++#else
++public func choose(_ x: Int) -> Int { x }
++#endif
++#if OVERLOAD
++public func choose(_ x: Bool) -> Bool { x }
++#endif
++
++//--- Two.swift
++public func choose(_ x: String) -> String { x }
++#if DEFAULT
++public func defaulted(_ x: Int = 42) {}
++#else
++public func defaulted(_ x: Int = 1) {}
++#endif
++@freestanding(expression) public macro sampleMacro() -> Int =
++  #externalMacro(module: "Plugin", type: "Sample")
++@inlinable public func use() -> Int {
++  #if SERIALIZED
++  return 2
++  #else
++  return 1
++  #endif
++}
++
++//--- Moved.swift
++@inlinable public func use() -> Int { return 1 }
++public func choose(_ x: String) -> String { x }
++public func choose(_ x: Int) -> Int { x }
++public let value = 17
++//--- Other.swift
++private func ignored() {}
++public func defaulted(_ x: Int = 1) {}
++public typealias Pick = Box
++public struct Box {}
++public protocol P {}
++@freestanding(expression) public macro sampleMacro() -> Int =
++  #externalMacro(module: "Plugin", type: "Sample")
+diff --git a/test/InterfaceHash/cross-module-operator-fingerprints.swift b/test/InterfaceHash/cross-module-operator-fingerprints.swift
+new file mode 100644
+index 00000000000..b1b663443fc
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-operator-fingerprints.swift
+@@ -0,0 +1,49 @@
++// RUN: %empty-directory(%t)
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -o A.swiftmodule %s
++// DEFINE: %{check} = %{python} %S/Inputs/named-fingerprints.py
++// DEFINE: %{dump} = %{check} dump %swift-dependency-tool A.swiftmodule
++// RUN: %{emit} && %{dump} > base
++// RUN: %{emit} -D MEMBER && %{dump} > member
++// RUN: %{check} base member topLevel//== --body
++// RUN: %{emit} -D DERIVED && %{dump} > derived
++// RUN: %{check} base derived topLevel//== topLevel//Other --body
++// RUN: %{emit} -D NEW_TYPE && %{dump} > new-type
++// RUN: %{check} base new-type topLevel//== topLevel//NewType --body
++// RUN: %{emit} -D UNRELATED && %{dump} > unrelated
++// RUN: %{check} base unrelated topLevel//read
++// RUN: %{emit} -D PRECEDENCE && %{dump} > precedence
++// RUN: %{check} base precedence topLevel//Chain 'topLevel//<+>' 'topLevel//<*>'
++
++#if PRECEDENCE
++precedencegroup Chain { associativity: left }
++#else
++precedencegroup Chain { associativity: right }
++#endif
++infix operator <+>: Chain
++public func <+>(_ a: Int, _ b: Int) -> Int { a }
++infix operator <*>: Chain
++public func <*>(_ a: Int, _ b: Int) -> Int { b }
++public struct First {
++  public static func ==(_ lhs: Self, _ rhs: Self) -> Bool { true }
++}
++#if DERIVED
++public struct Other: Equatable {}
++#else
++public struct Other {}
++#endif
++#if MEMBER
++extension Other {
++  public static func ==(_ lhs: Self, _ rhs: Self) -> Bool { true }
++}
++#endif
++#if NEW_TYPE
++public struct NewType {
++  public static func ==(_ lhs: Self, _ rhs: Self) -> Bool { false }
++}
++#endif
++#if UNRELATED
++public func read() -> Int { 0 }
++#else
++public func read() {}
++#endif

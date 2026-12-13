@@ -1,0 +1,603 @@
+From b5c2abb51c099094bc76bd58feca0bd6d75103fe Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 03:58:29 -0800
+Subject: [PATCH 091/108] [Sema] Record property wrapper storage dependencies
+ for field layout
+
+Synthesize backing storage and check the wrapper initializer at the
+usual point. Field projection records the layout it uses, including
+inline arguments. Ordinary queries keep the dependencies needed for
+Codable synthesis.
+---
+ include/swift/AST/Evaluator.h                 |  23 ++++
+ include/swift/AST/EvaluatorDependencies.h     |   5 +
+ include/swift/AST/TypeCheckRequests.h         |  19 +++-
+ include/swift/AST/TypeCheckerTypeIDZone.def   |   2 +-
+ lib/AST/Decl.cpp                              |   9 +-
+ lib/AST/Evaluator.cpp                         |  18 +++
+ lib/SIL/IR/SILModule.cpp                      |   6 +-
+ lib/Sema/TypeCheckStorage.cpp                 | 104 ++++++++++++++----
+ .../cross-module-wrapped-field-offset.swift   |  49 +++++++++
+ .../cross-module-wrapped-sibling-field.swift  |  65 +++++++++++
+ .../deferred-wrapper-codable.swift            |  50 +++++++++
+ .../stored-property-request-cache.swift       |  18 +++
+ 12 files changed, 334 insertions(+), 34 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-wrapped-field-offset.swift
+ create mode 100644 test/InterfaceHash/cross-module-wrapped-sibling-field.swift
+ create mode 100644 test/InterfaceHash/deferred-wrapper-codable.swift
+ create mode 100644 test/InterfaceHash/stored-property-request-cache.swift
+
+diff --git a/include/swift/AST/Evaluator.h b/include/swift/AST/Evaluator.h
+index 8741b02083a..7ae1bf4b35f 100644
+--- a/include/swift/AST/Evaluator.h
++++ b/include/swift/AST/Evaluator.h
+@@ -209,6 +209,29 @@ public:
+   void registerRequestFunctions(Zone zone,
+                                 ArrayRef<AbstractRequestFunction *> functions);
+ 
++  bool isRecordingDependencies() const { return recorder.isRecordingEnabled(); }
++
++  /// Map dependencies as they propagate to this caller. The evaluated
++  /// requests keep their original dependencies for other callers.
++  void withMappedDependencies(
++      llvm::function_ref<void()> evaluate,
++      llvm::function_ref<evaluator::DependencyCollector::Reference(
++          const evaluator::DependencyCollector::Reference &)> map) {
++    recorder.withMappedDependencies(evaluate, map);
++  }
++
++  /// Cache each nested request's references without propagating them to this
++  /// caller. A caller can replay the dependencies of that request separately.
++  void withoutPropagatingDependencies(llvm::function_ref<void()> evaluate) {
++    recorder.withMappedDependencies(evaluate, nullptr);
++  }
++
++  /// Propagate an already evaluated request's references to the current caller.
++  template <typename Request>
++  void replayDependenciesOf(const Request &request) {
++    recorder.replayCachedRequest(request);
++  }
++
+   void enumerateReferencesInFile(
+       const SourceFile *SF,
+       evaluator::DependencyRecorder::ReferenceEnumerator f) const {
+diff --git a/include/swift/AST/EvaluatorDependencies.h b/include/swift/AST/EvaluatorDependencies.h
+index 91fcf8cd9d1..0dc789cc2cc 100644
+--- a/include/swift/AST/EvaluatorDependencies.h
++++ b/include/swift/AST/EvaluatorDependencies.h
+@@ -128,6 +128,11 @@ private:
+   void recordDependency(const DependencyCollector::Reference &ref);
+ 
+ public:
++  void withMappedDependencies(
++      llvm::function_ref<void()> evaluate,
++      llvm::function_ref<DependencyCollector::Reference(
++          const DependencyCollector::Reference &)> map);
++
+   using ReferenceEnumerator =
+       llvm::function_ref<void(const DependencyCollector::Reference &)>;
+ 
+diff --git a/include/swift/AST/TypeCheckRequests.h b/include/swift/AST/TypeCheckRequests.h
+index 05c596d948d..a37d5f19a2a 100644
+--- a/include/swift/AST/TypeCheckRequests.h
++++ b/include/swift/AST/TypeCheckRequests.h
+@@ -1993,23 +1993,34 @@ private:
+                 SourceLoc Loc) const;
+ };
+ 
++/// The fields only need to be enumerated once. A caller that projects a field
++/// can replay the initializer dependencies for layout, while an ordinary caller
++/// gets all of the dependencies of the same initializers.
++struct StoredPropertyList {
++  ArrayRef<VarDecl *> fields;
++  ArrayRef<VarDecl *> wrapperInitializers;
++};
++
+ /// Request to obtain a list of stored properties in a nominal type.
+ ///
+ /// This will include backing storage for lazy properties and
+-/// property wrappers, synthesizing them if necessary.
++/// property wrappers, synthesizing them if necessary. A layout query records
++/// dependencies on their storage.
+ class StoredPropertiesRequest :
+     public SimpleRequest<StoredPropertiesRequest,
+-                         ArrayRef<VarDecl *>(NominalTypeDecl *),
++                         StoredPropertyList(NominalTypeDecl *),
+                          RequestFlags::Cached> {
+ public:
+   using SimpleRequest::SimpleRequest;
+ 
++  static ArrayRef<VarDecl *> getForFieldLayout(NominalTypeDecl *decl);
++
+ private:
+   friend SimpleRequest;
+ 
+   // Evaluation.
+-  ArrayRef<VarDecl *>
+-  evaluate(Evaluator &evaluator, NominalTypeDecl *decl) const;
++  StoredPropertyList evaluate(Evaluator &evaluator,
++                              NominalTypeDecl *decl) const;
+ 
+ public:
+   bool isCached() const { return true; }
+diff --git a/include/swift/AST/TypeCheckerTypeIDZone.def b/include/swift/AST/TypeCheckerTypeIDZone.def
+index 818af13df89..d93ec31bb5e 100644
+--- a/include/swift/AST/TypeCheckerTypeIDZone.def
++++ b/include/swift/AST/TypeCheckerTypeIDZone.def
+@@ -346,7 +346,7 @@ SWIFT_REQUEST(TypeChecker, HasStorageRequest,
+ SWIFT_REQUEST(TypeChecker, StoredPropertiesAndMissingMembersRequest,
+               ArrayRef<Decl *>(NominalTypeDecl *), Cached, NoLocationInfo)
+ SWIFT_REQUEST(TypeChecker, StoredPropertiesRequest,
+-              ArrayRef<VarDecl *>(NominalTypeDecl *), Cached, NoLocationInfo)
++              StoredPropertyList(NominalTypeDecl *), Cached, NoLocationInfo)
+ SWIFT_REQUEST(TypeChecker, InitializablePropertiesRequest,
+               ArrayRef<VarDecl *>(NominalTypeDecl *), Cached, NoLocationInfo)
+ SWIFT_REQUEST(TypeChecker, InitAccessorPropertiesRequest,
+diff --git a/lib/AST/Decl.cpp b/lib/AST/Decl.cpp
+index d0006d5e2c2..3b6d3f5a898 100644
+--- a/lib/AST/Decl.cpp
++++ b/lib/AST/Decl.cpp
+@@ -6820,10 +6820,11 @@ void NominalTypeDecl::addExtension(ExtensionDecl *extension) {
+ ArrayRef<VarDecl *> NominalTypeDecl::getStoredProperties() const {
+   auto &ctx = getASTContext();
+   auto mutableThis = const_cast<NominalTypeDecl *>(this);
+-  return evaluateOrDefault(
+-      ctx.evaluator,
+-      StoredPropertiesRequest{mutableThis},
+-      {});
++  auto properties = evaluateOrDefault(ctx.evaluator,
++                                      StoredPropertiesRequest{mutableThis}, {});
++  for (auto *var : properties.wrapperInitializers)
++    ctx.evaluator.replayDependenciesOf(PropertyWrapperInitializerInfoRequest{var});
++  return properties.fields;
+ }
+ 
+ ArrayRef<VarDecl *>
+diff --git a/lib/AST/Evaluator.cpp b/lib/AST/Evaluator.cpp
+index 37a7baae3c5..112834cb00e 100644
+--- a/lib/AST/Evaluator.cpp
++++ b/lib/AST/Evaluator.cpp
+@@ -172,6 +172,24 @@ void evaluator::DependencyRecorder::recordDependency(
+   activeRequestReferences.back().insert(ref);
+ }
+ 
++void evaluator::DependencyRecorder::withMappedDependencies(
++    llvm::function_ref<void()> evaluate,
++    llvm::function_ref<DependencyCollector::Reference(
++        const DependencyCollector::Reference &)> map) {
++  if (!shouldRecord || activeRequestReferences.empty()) {
++    evaluate();
++    return;
++  }
++
++  activeRequestReferences.emplace_back();
++  evaluate();
++  auto references = std::move(activeRequestReferences.back());
++  activeRequestReferences.pop_back();
++  if (map)
++    for (const auto &ref : references)
++      recordDependency(map(ref));
++}
++
+ evaluator::DependencyCollector::DependencyCollector(
+     evaluator::DependencyRecorder &parent) : parent(parent) {
+ #ifndef NDEBUG
+diff --git a/lib/SIL/IR/SILModule.cpp b/lib/SIL/IR/SILModule.cpp
+index 1b7bedb5fd1..5839a22f2aa 100644
+--- a/lib/SIL/IR/SILModule.cpp
++++ b/lib/SIL/IR/SILModule.cpp
+@@ -18,6 +18,7 @@
+ #include "swift/AST/Decl.h"
+ #include "swift/AST/GenericEnvironment.h"
+ #include "swift/AST/ProtocolConformance.h"
++#include "swift/AST/TypeCheckRequests.h"
+ #include "swift/Basic/Assertions.h"
+ #include "swift/ClangImporter/ClangModule.h"
+ #include "swift/SIL/FormalLinkage.h"
+@@ -909,17 +910,18 @@ unsigned SILModule::getFieldIndex(NominalTypeDecl *decl, VarDecl *field) {
+   if (iter != fieldIndices.end())
+     return iter->second;
+ 
++  // Exclusivity analysis depends on field layout.
+   unsigned index = 0;
+   if (auto *classDecl = dyn_cast<ClassDecl>(decl)) {
+     for (auto *superDecl = classDecl->getSuperclassDecl(); superDecl != nullptr;
+          superDecl = superDecl->getSuperclassDecl()) {
+       if (!superDecl->isResilient(getSwiftModule(),
+                                   ResilienceExpansion::Maximal)) {
+-        index += superDecl->getStoredProperties().size();
++        index += StoredPropertiesRequest::getForFieldLayout(superDecl).size();
+       }
+     }
+   }
+-  for (VarDecl *property : decl->getStoredProperties()) {
++  for (VarDecl *property : StoredPropertiesRequest::getForFieldLayout(decl)) {
+     if (field == property) {
+       fieldIndices[{decl, field}] = index;
+       return index;
+diff --git a/lib/Sema/TypeCheckStorage.cpp b/lib/Sema/TypeCheckStorage.cpp
+index 4c6d8099b9a..1f1701e2a18 100644
+--- a/lib/Sema/TypeCheckStorage.cpp
++++ b/lib/Sema/TypeCheckStorage.cpp
+@@ -114,16 +114,55 @@ static bool hasStoredProperties(NominalTypeDecl *decl,
+                 || (decl != implDecl))));
+ }
+ 
+-namespace {
+-  enum class LoweredPropertiesReason {
+-    Stored,
+-    Memberwise
+-  };
++/// A field's layout can require inferring a wrapper's type from its
++/// initializer. If the wrapper does not store its generic arguments inline,
++/// validating their conformances does not make their witnesses part of the
++/// layout. A change to the wrapper's own representation must still reach us.
++static void recordWrapperForFieldLayout(Evaluator &evaluator, VarDecl *var,
++                                        llvm::function_ref<void()> initializer) {
++  using Reference = evaluator::DependencyCollector::Reference;
++  StructDecl *wrapper = nullptr;
++  llvm::SmallPtrSet<NominalTypeDecl *, 2> indirectArguments;
++  evaluator.withMappedDependencies([&] {
++    initializer();
++    if (!evaluator.isRecordingDependencies())
++      return;
++    auto *storage = var->getPropertyWrapperBackingProperty();
++    if (!storage || !storage->hasInterfaceType())
++      return;
++    auto bound = storage->getInterfaceType()->getAs<StructType>();
++    if (!bound || bound->getGenericArgs().empty())
++      return;
++    wrapper = bound->getDecl();
++    auto *module = var->getDeclContext()->getParentModule();
++    if (wrapper->getModuleContext() == module ||
++        !wrapper->getModuleContext()->hasIncrementalInfo() ||
++        !wrapper->getDeclContext()->isModuleScopeContext() ||
++        wrapper->isResilient(module, ResilienceExpansion::Minimal))
++      return;
++    for (auto *field : wrapper->getStoredProperties()) {
++      auto type = field->getInterfaceType()->getCanonicalType();
++      if (type->is<AnyFunctionType>() || type->getClassDecl())
++        continue;
++      if (type->hasTypeParameter() || type->hasArchetype())
++        return;
++    }
++    for (auto arg : bound->getGenericArgs())
++      if (auto *nominal = arg->getAnyNominal())
++        indirectArguments.insert(nominal);
++  }, [&](const Reference &ref) {
++    if (ref.kind == Reference::Kind::UsedConformance &&
++        indirectArguments.contains(ref.subject->getSelfNominalTypeDecl()))
++      return Reference::topLevel(wrapper->getBaseName());
++    return ref;
++  });
+ }
+ 
+-static void computeLoweredProperties(NominalTypeDecl *decl,
+-                                     IterableDeclContext *implDecl,
+-                                     LoweredPropertiesReason reason) {
++/// For memberwise initialization only expand member macros. Stored layout also
++/// needs synthesized backing storage, wrapper initializers and actor storage.
++static void computeLoweredProperties(
++    NominalTypeDecl *decl, IterableDeclContext *implDecl,
++    llvm::function_ref<void(VarDecl *)> initializeStoredWrapper) {
+   // Expand synthesized member macros.
+   auto &ctx = decl->getASTContext();
+   (void)evaluateOrDefault(ctx.evaluator,
+@@ -144,18 +183,18 @@ static void computeLoweredProperties(NominalTypeDecl *decl,
+     if (!var || var->isStatic())
+       continue;
+ 
+-    if (reason == LoweredPropertiesReason::Stored) {
++    if (initializeStoredWrapper) {
+       if (var->getAttrs().hasAttribute<LazyAttr>())
+         (void) var->getLazyStorageProperty();
+ 
+       if (var->hasAttachedPropertyWrapper()) {
+-        (void) var->getPropertyWrapperAuxiliaryVariables();
+-        (void) var->getPropertyWrapperInitializerInfo();
++        (void)var->getPropertyWrapperAuxiliaryVariables();
++        initializeStoredWrapper(var);
+       }
+     }
+   }
+ 
+-  if (reason != LoweredPropertiesReason::Stored)
++  if (!initializeStoredWrapper)
+     return;
+ 
+   // If this is an actor, check conformance to the Actor protocol to
+@@ -193,11 +232,6 @@ static void computeLoweredProperties(NominalTypeDecl *decl,
+   }
+ }
+ 
+-static void computeLoweredStoredProperties(NominalTypeDecl *decl,
+-                                           IterableDeclContext *implDecl) {
+-  computeLoweredProperties(decl, implDecl, LoweredPropertiesReason::Stored);
+-}
+-
+ /// Enumerate both the stored properties and missing members,
+ /// in a deterministic order.
+ static void enumerateStoredPropertiesAndMissing(
+@@ -242,7 +276,7 @@ static bool isInSourceFile(IterableDeclContext *idc) {
+   return isa<SourceFile>(dc->getModuleScopeContext());
+ }
+ 
+-ArrayRef<VarDecl *>
++StoredPropertyList
+ StoredPropertiesRequest::evaluate(Evaluator &evaluator,
+                                   NominalTypeDecl *decl) const {
+   // If this is an imported class with an @_objcImplementation extension, get
+@@ -250,14 +284,21 @@ StoredPropertiesRequest::evaluate(Evaluator &evaluator,
+   IterableDeclContext *implDecl = decl->getImplementationContext();
+ 
+   if (!hasStoredProperties(decl, implDecl))
+-    return ArrayRef<VarDecl *>();
++    return {};
+ 
+   SmallVector<VarDecl *, 4> results;
++  SmallVector<VarDecl *, 2> wrapperInitializers;
+ 
+   // Unless we're in a source file we don't have to do anything
+   // special to lower lazy properties and property wrappers.
+   if (isInSourceFile(implDecl))
+-    computeLoweredStoredProperties(decl, implDecl);
++    computeLoweredProperties(decl, implDecl, [&](VarDecl *var) {
++      evaluator.withoutPropagatingDependencies([&] {
++        (void)var->getPropertyWrapperInitializerInfo();
++      });
++      if (evaluator.isRecordingDependencies())
++        wrapperInitializers.push_back(var);
++    });
+ 
+   enumerateStoredPropertiesAndMissing(decl, implDecl,
+     [&](VarDecl *var) {
+@@ -265,7 +306,20 @@ StoredPropertiesRequest::evaluate(Evaluator &evaluator,
+     },
+     [](MissingMemberDecl *missing) { });
+ 
+-  return decl->getASTContext().AllocateCopy(results);
++  auto &ctx = decl->getASTContext();
++  return {ctx.AllocateCopy(results), ctx.AllocateCopy(wrapperInitializers)};
++}
++
++ArrayRef<VarDecl *>
++StoredPropertiesRequest::getForFieldLayout(NominalTypeDecl *decl) {
++  auto &evaluator = decl->getASTContext().evaluator;
++  auto properties = evaluateOrDefault(evaluator, StoredPropertiesRequest{decl}, {});
++  for (auto *var : properties.wrapperInitializers) {
++    recordWrapperForFieldLayout(evaluator, var, [&] {
++      evaluator.replayDependenciesOf(PropertyWrapperInitializerInfoRequest{var});
++    });
++  }
++  return properties.fields;
+ }
+ 
+ ArrayRef<Decl *>
+@@ -283,7 +337,11 @@ StoredPropertiesAndMissingMembersRequest::evaluate(Evaluator &evaluator,
+   // Unless we're in a source file we don't have to do anything
+   // special to lower lazy properties and property wrappers.
+   if (isInSourceFile(implDecl))
+-    computeLoweredStoredProperties(decl, implDecl);
++    computeLoweredProperties(decl, implDecl, [&](VarDecl *var) {
++      recordWrapperForFieldLayout(evaluator, var, [&] {
++        (void)var->getPropertyWrapperInitializerInfo();
++      });
++    });
+ 
+   enumerateStoredPropertiesAndMissing(decl, implDecl,
+     [&](VarDecl *var) {
+@@ -334,7 +392,7 @@ InitializablePropertiesRequest::evaluate(Evaluator &evaluator,
+     return ArrayRef<VarDecl *>();
+ 
+   SmallVector<VarDecl *, 4> results;
+-  computeLoweredProperties(decl, implDecl, LoweredPropertiesReason::Memberwise);
++  computeLoweredProperties(decl, implDecl, /*initializeStoredWrapper=*/nullptr);
+ 
+   auto maybeAddProperty = [&](VarDecl *var) {
+     if (!var->getDeclContext()->isTypeContext() || var->isStatic())
+diff --git a/test/InterfaceHash/cross-module-wrapped-field-offset.swift b/test/InterfaceHash/cross-module-wrapped-field-offset.swift
+new file mode 100644
+index 00000000000..f5d3f154a7b
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-wrapped-field-offset.swift
+@@ -0,0 +1,49 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -parse-as-library -enable-batch-mode -driver-batch-count 1 -I . -module-name Client -output-file-map map.json -driver-show-incremental Controller.swift Edit.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name Client Controller.swift -primary-file Edit.swift -o -
++// RUN: %{emit} && %{client}
++// RUN: %{ir} | %FileCheck %s --check-prefix=NARROW
++// RUN: %{emit} -D WIDE
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{ir} | %FileCheck %s --check-prefix=WIDE
++// QUEUE-DAG: Queuing {{.*}}Controller.swift
++// QUEUE-DAG: Queuing {{.*}}Edit.swift
++// NARROW: getelementptr inbounds {{.*}}i8, ptr {{.*}}, i64 24
++// WIDE: getelementptr inbounds {{.*}}i8, ptr {{.*}}, i64 32
++
++// The preceding wrapper stores its argument inline. A primary that only
++// accesses count still needs the concrete backing field and its new size.
++
++//--- U.swift
++public protocol PayloadProtocol { static func make() -> Self }
++public struct Payload: PayloadProtocol {
++  public let first: Int64 = 4
++  #if WIDE
++  public let second: Int64 = 8
++  #endif
++  public static func make() -> Self { .init() }
++}
++public struct Values { public var payload: Payload { .make() } }
++@propertyWrapper public struct Inline<Value: PayloadProtocol> {
++  public var wrappedValue: Value
++  public init(_ path: KeyPath<Values, Value>) { wrappedValue = .make() }
++}
++
++//--- Controller.swift
++import U
++public final class Controller {
++  @Inline(\.payload) private var payload
++  var count = 0
++  public init() {}
++}
++
++//--- Edit.swift
++public func increment(_ controller: Controller) { controller.count += 1 }
++
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"Controller.swift":{"object":"Controller.o","swift-dependencies":"Controller.swiftdeps"},"Edit.swift":{"object":"Edit.o","swift-dependencies":"Edit.swiftdeps"}}
+diff --git a/test/InterfaceHash/cross-module-wrapped-sibling-field.swift b/test/InterfaceHash/cross-module-wrapped-sibling-field.swift
+new file mode 100644
+index 00000000000..a0dd86affc8
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-wrapped-sibling-field.swift
+@@ -0,0 +1,65 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -parse-as-library -enable-batch-mode -driver-batch-count 1 -I . -module-name Client -output-file-map map.json -driver-show-incremental Controller.swift Edit.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -I . -module-name Client -o -
++// RUN: %{emit} && %{client}
++// RUN: %{ir} Controller.swift -primary-file Edit.swift > before.ll
++// RUN: %{ir} -O -primary-file Controller.swift Edit.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE
++// RUN: %{client} 2>&1 | %FileCheck %s
++// RUN: %{ir} Controller.swift -primary-file Edit.swift > after.ll && diff before.ll after.ll
++// RUN: %{ir} -O -primary-file Controller.swift Edit.swift | %FileCheck %s --check-prefix=LARGE
++// RUN: %{emit} -D WIDE -D CLOSURE && %{client} 2>&1 | %FileCheck %s --check-prefix=STORAGE
++// RUN: %{ir} Controller.swift -primary-file Edit.swift > closure.ll && not diff before.ll closure.ll
++// RUN: %{emit} -D CLOSURE && %{client} 2>&1 | %FileCheck %s
++// RUN: %{ir} Controller.swift -primary-file Edit.swift > narrow-closure.ll && diff closure.ll narrow-closure.ll
++// STORAGE-DAG: Queuing {{.*}}Controller.swift
++// STORAGE-DAG: Queuing {{.*}}Edit.swift
++// CHECK-DAG: Skipping input: {{.*}}Edit.swift
++// CHECK-DAG: Queuing {{.*}}Controller.swift
++// SMALL: ret {{i[0-9]+}} 8
++// LARGE: ret {{i[0-9]+}} 16
++
++// Adding storage to an adjacent wrapper changes the offset of count. The
++// result type of a stored closure does not affect the offset.
++
++//--- U.swift
++public protocol ServiceProtocol { static func make() -> Self }
++public struct Service: ServiceProtocol {
++  public let first: Int64 = 4
++  #if WIDE
++  public let second: Int64 = 8
++  #endif
++  public static func make() -> Self { .init() }
++}
++public struct Values {
++  public var service: Service { .make() }
++}
++@propertyWrapper public struct Dependency<Value: ServiceProtocol> {
++  #if CLOSURE
++  private let makeValue: () -> Value
++  public init(_ path: KeyPath<Values, Value>) { makeValue = Value.make }
++  public var wrappedValue: Value { makeValue() }
++  #else
++  public init(_ path: KeyPath<Values, Value>) {}
++  public var wrappedValue: Value { .make() }
++  #endif
++}
++
++//--- Controller.swift
++import U
++public final class Controller {
++  @Dependency(\.service) private var service
++  var count = 0
++  public init() {}
++  public func size() -> Int { MemoryLayout.size(ofValue: service) }
++}
++
++//--- Edit.swift
++public func increment(_ control: Controller) { control.count += 1 }
++
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"Controller.swift":{"object":"Controller.o","swift-dependencies":"Controller.swiftdeps"},"Edit.swift":{"object":"Edit.o","swift-dependencies":"Edit.swiftdeps"}}
+diff --git a/test/InterfaceHash/deferred-wrapper-codable.swift b/test/InterfaceHash/deferred-wrapper-codable.swift
+new file mode 100644
+index 00000000000..1c8d23228ba
+--- /dev/null
++++ b/test/InterfaceHash/deferred-wrapper-codable.swift
+@@ -0,0 +1,50 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: %target-swift-frontend -emit-sil -parse-as-library -module-name Client -primary-file %t/Use.swift %t/Model.swift -o /dev/null
++// RUN: %target-swift-frontend -emit-sil -parse-as-library -module-name Client %t/Use.swift -primary-file %t/Model.swift -o /dev/null
++// RUN: %target-swift-frontend -emit-sil -O -parse-as-library -module-name Client %t/Use.swift %t/Model.swift -o /dev/null
++
++// Checking conformance from another primary can ask for the synthesized
++// backing field's type before the wrapped declaration has been checked.
++// A field omitted from CodingKeys must still have its default initializer.
++
++//--- Use.swift
++public func encode<T: Encodable>(_ value: T, to encoder: any Encoder) throws {
++  try value.encode(to: encoder)
++}
++public func write(_ model: Model, to encoder: any Encoder) throws {
++  try encode(model, to: encoder)
++}
++public func read(from decoder: any Decoder) throws -> Model {
++  try Model(from: decoder)
++}
++
++//--- Model.swift
++public protocol Coder: Codable {
++  associatedtype Value
++  var value: Value { get }
++  init(value: Value)
++}
++public struct IntegerCoder: Coder {
++  public var value: Int
++  public init(value: Int) { self.value = value }
++}
++
++@propertyWrapper
++public struct Encoded<C: Coder>: Codable {
++  public var wrappedValue: C.Value
++  public init(wrappedValue: C.Value) { self.wrappedValue = wrappedValue }
++  public init(from decoder: any Decoder) throws {
++    wrappedValue = try C(from: decoder).value
++  }
++  public func encode(to encoder: any Encoder) throws {
++    try C(value: wrappedValue).encode(to: encoder)
++  }
++}
++
++public struct Model: Codable {
++  private enum CodingKeys: String, CodingKey { case value }
++  @Encoded<IntegerCoder> private var fallback: Int = 2
++  @Encoded<IntegerCoder> public var value: Int
++  public init(value: Int) { self.value = value }
++}
+diff --git a/test/InterfaceHash/stored-property-request-cache.swift b/test/InterfaceHash/stored-property-request-cache.swift
+new file mode 100644
+index 00000000000..4f59d5bcc04
+--- /dev/null
++++ b/test/InterfaceHash/stored-property-request-cache.swift
+@@ -0,0 +1,18 @@
++// RUN: %empty-directory(%t)
++// RUN: %target-swift-frontend -emit-ir -parse-as-library -module-name Fields %s -o %t/out.ll -stats-output-dir %t -trace-stats-events -fine-grained-timers
++// RUN: %{python} -c "import csv,sys; print(len({row[0] for row in csv.reader(open(sys.argv[1])) if row[2:4] == ['entry', 'StoredPropertiesRequest'] and row[7] == 'CacheFields'}))" %t/*.csv | %FileCheck %s
++
++// A layout query and an ordinary semantic query share one enumeration of the
++// stored properties, including the synthesized backing storage.
++// CHECK: {{^1$}}
++
++@propertyWrapper struct Cell<T> {
++  var wrappedValue: T
++}
++
++struct CacheFields {
++  @Cell var a = 0
++  var b: Int
++}
++
++func read(_ value: inout CacheFields) { value.b += 1 }

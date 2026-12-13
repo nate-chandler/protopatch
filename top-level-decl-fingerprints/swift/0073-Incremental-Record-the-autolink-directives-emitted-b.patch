@@ -1,0 +1,254 @@
+From 77fe3f10b89d456f6816a4d2059b879b295906ef Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 10 Dec 2026 00:10:28 -0800
+Subject: [PATCH 073/108] [Incremental] Record the autolink directives emitted
+ by a Darwin consumer
+
+Record the same private fingerprint in a primary's dependency graph and a separate module emission. Include the consumer's filtering policy and import roots, and hash Darwin linker directives and force-load references in first-use order.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  7 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 66 +++++++++++++++++++
+ lib/FrontendTool/FrontendTool.cpp             |  8 ++-
+ .../Inputs/module-fingerprint-dependencies.py |  9 ++-
+ .../object-autolink-fingerprint.swift         | 38 +++++++++++
+ 5 files changed, 124 insertions(+), 4 deletions(-)
+ create mode 100644 test/InterfaceHash/object-autolink-fingerprint.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 50ae191acc7..619e28959a9 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -301,10 +301,16 @@ private:
+ /// for the batch, including direct imports from its non-primary files.
+ struct AutolinkDependencies {
+   std::optional<Fingerprint> objectFingerprint;
++  std::optional<Fingerprint> emittedFingerprint;
+   SmallVector<const ModuleDecl *, 16> imports;
+   AutolinkDependencies(const ModuleDecl *module, const IRGenOptions &opts);
+ };
+ 
++/// The ordered Darwin link directives and force-load references emitted by
++/// this invocation after applying its autolink options.
++std::optional<Fingerprint>
++getEmittedAutolinkFingerprint(const ModuleDecl *module, const IRGenOptions &opts);
++
+ /// Uses the provided module or source file to construct a dependency graph,
+ /// which is provided back to the caller in the continuation callback.
+ ///
+@@ -350,6 +356,7 @@ struct ModuleDependencyInfo {
+   SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 4> forwardedClassUses;
+   /// Concrete value layouts used by clients of a named extension member.
+   SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 8> memberSignatureUses;
++  std::optional<Fingerprint> emittedAutolinkFingerprint = std::nullopt;
+ };
+ 
+ bool withReferenceDependencies(const ModuleDecl *module,
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 0af807e2a17..2d4b4673761 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -27,6 +27,7 @@
+ #include "swift/AST/Expr.h"
+ #include "swift/AST/FineGrainedDependencies.h"
+ #include "swift/AST/FineGrainedDependencyFormat.h"
++#include "swift/AST/IRGenOptions.h"
+ #include "swift/AST/Import.h"
+ #include "swift/AST/LinkLibrary.h"
+ #include "swift/AST/Module.h"
+@@ -39,6 +40,7 @@
+ #include "swift/Basic/ReferenceDependencyKeys.h"
+ #include "llvm/ADT/DenseSet.h"
+ #include "llvm/ADT/SetVector.h"
++#include "llvm/ADT/StringSet.h"
+ #include "llvm/Support/VirtualOutputBackend.h"
+ #include "llvm/Support/YAMLParser.h"
+ 
+@@ -82,6 +84,16 @@ static DependencyKey autolinkKey(const ModuleDecl *module, bool local = false) {
+           (prefix + module->getRealName().str()).str(), ""};
+ }
+ 
++static void recordEmittedAutolink(SourceFileDepGraph &graph,
++                                 const ModuleDecl *module,
++                                 std::optional<Fingerprint> fingerprint) {
++  if (fingerprint)
++    graph.findExistingNodeOrCreateIfNew(
++        {NodeKind::potentialMember, DeclAspect::implementation,
++         ("emitted autolink " + module->getRealName().str()).str(), ""},
++        fingerprint, /*isProvides=*/true);
++}
++
+ static DependencyKey nominalKey(const Decl *decl) {
+   return DependencyKey::Builder(NodeKind::nominal, DeclAspect::interface)
+       .withContext(decl)
+@@ -335,6 +347,57 @@ fingerprintLinkLibraries(const ModuleDecl *module, const IRGenOptions &opts,
+   return Fingerprint(std::move(hasher));
+ }
+ 
++std::optional<Fingerprint>
++fine_grained_dependencies::getEmittedAutolinkFingerprint(
++    const ModuleDecl *module, const IRGenOptions &opts) {
++  const auto &lang = module->getASTContext().LangOpts;
++  if (!lang.Target.isOSBinFormatMachO() || lang.DebuggerSupport ||
++      lang.hasFeature(Feature::Embedded) ||
++      (!opts.DisableAllAutolinking && !opts.DisableFrameworkAutolinking &&
++       opts.DisableAutolinkLibraries.empty() &&
++       opts.DisableAutolinkFrameworks.empty()))
++    return std::nullopt;
++
++  auto hash = StableHasher::defaultHasher();
++  // A separate module emission can predict an object's records only with the
++  // same filtering policy and the same ordered roots of IRGen's traversal.
++  hash.combine(StringRef("emitted autolink"), lang.Target.str(),
++               bool(opts.DisableAllAutolinking),
++               bool(opts.DisableFrameworkAutolinking),
++               bool(opts.DisableForceLoadSymbols));
++  for (const auto &library : opts.DisableAutolinkLibraries)
++    hash.combine(StringRef("disable library"), library);
++  for (const auto &framework : opts.DisableAutolinkFrameworks)
++    hash.combine(StringRef("disable framework"), framework);
++  auto addRoots = [&](ModuleDecl::ImportFilter filter) {
++    SmallVector<ImportedModule, 16> roots;
++    module->getImportedModules(roots, filter);
++    hash.combine(uint64_t(roots.size()));
++    for (auto &root : roots) {
++      SmallString<64> name;
++      llvm::raw_svector_ostream stream(name);
++      root.importedModule->getReverseFullModuleName().printForward(stream);
++      hash.combine(StringRef(name));
++    }
++  };
++  using Kind = ModuleDecl::ImportFilterKind;
++  addRoots(ModuleDecl::getImportFilterLocal());
++  addRoots({Kind::Exported, Kind::Default});
++
++  // Darwin uses the first occurrence of each -l or -framework directive.
++  // A force-load reference is a distinct symbol even for a suppressed directive.
++  llvm::StringSet<> libraries, frameworks, forceLoads;
++  module->collectLinkLibraries([&](LinkLibrary lib) {
++    auto emission = getLinkLibraryEmission(lib, opts);
++    auto &seen = lib.getKind() == LibraryKind::Framework ? frameworks : libraries;
++    if (emission.directive && seen.insert(lib.getName()).second)
++      hash.combine(StringRef("directive"), lib.getKind(), lib.getName());
++    if (emission.forceLoad && forceLoads.insert(lib.getName()).second)
++      hash.combine(StringRef("force load"), lib.getName());
++  });
++  return Fingerprint(std::move(hash));
++}
++
+ static std::optional<Fingerprint>
+ getSharedObjectAutolinkFingerprint(const ModuleDecl *module,
+                                   const IRGenOptions &opts) {
+@@ -364,6 +427,7 @@ AutolinkDependencies::AutolinkDependencies(const ModuleDecl *module,
+   if (module->getASTContext().hadError())
+     return;
+   objectFingerprint = getSharedObjectAutolinkFingerprint(module, opts);
++  emittedFingerprint = getEmittedAutolinkFingerprint(module, opts);
+   SmallVector<ImportedModule, 16> direct;
+   module->getImportedModules(direct, ModuleDecl::getImportFilterLocal());
+   llvm::SmallPtrSet<const ModuleDecl *, 16> seen;
+@@ -559,6 +623,7 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
+   // emits into every primary. Keep this definition independent of the
+   // source-file interface so an unrelated declaration edit stays local.
+   auto *module = SF->getParentModule();
++  recordEmittedAutolink(g, module, autolink.emittedFingerprint);
+   if (autolink.objectFingerprint)
+     g.findExistingNodePairOrCreateAndAddIfNew(
+         autolinkKey(module, /*local=*/true), autolink.objectFingerprint);
+@@ -804,6 +869,7 @@ ModuleDepGraphFactory::ModuleDepGraphFactory(
+       Mod(Mod), info(info) {}
+ 
+ void ModuleDepGraphFactory::addAllDefinedDecls() {
++  recordEmittedAutolink(g, Mod, info.emittedAutolinkFingerprint);
+   g.findExistingNodePairOrCreateAndAddIfNew(autolinkKey(Mod),
+                                             info.autolinkFingerprint);
+   // The serialized root includes every type body. Use a separate definition
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index 44c1d10d5ab..12f576dcfe0 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -2703,9 +2703,13 @@ static bool performCompileStepsPostSILGen(
+ 
+       using SourceFileDepGraph = fine_grained_dependencies::SourceFileDepGraph;
+       auto *Mod = cast<ModuleDecl *>(MSF);
++      auto info = computeModuleDependencyInfo(Mod, *SM, serializationOpts);
++      if (isEmitModuleSeparately)
++        info.emittedAutolinkFingerprint =
++            fine_grained_dependencies::getEmittedAutolinkFingerprint(
++                Mod, Invocation.getIRGenOptions());
+       fine_grained_dependencies::withReferenceDependencies(
+-          Mod, computeModuleDependencyInfo(Mod, *SM, serializationOpts),
+-          Instance.getOutputBackend(), alsoEmitDotFile,
++          Mod, info, Instance.getOutputBackend(), alsoEmitDotFile,
+           [&](SourceFileDepGraph &&g) {
+             serialize(MSF, serializationOpts, Invocation.getSymbolGraphOptions(),
+                       SM.get(), hasCompleteModuleFingerprints(Mod, g) ? &g : nullptr);
+diff --git a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+index 592d7179c6a..567e0c712ce 100644
+--- a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
++++ b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+@@ -7,14 +7,19 @@ tool, module, provider, *options = sys.argv[1:]
+ graph = subprocess.check_output(
+     [tool, "--to-yaml", "--input-filename=" + module, "--output-filename=-"], text=True)
+ nodes = {}
+-providers = set()
++providers = {}
+ for block in graph.split("  - key:")[1:]:
+     fields = dict(re.findall(r"^\s*(\w+):[ \t]*(.*?)$", block, re.MULTILINE))
+     key = "/".join(fields[k].strip("'") for k in ("kind", "aspect", "context", "name"))
+     if fields["isProvides"] == "true":
+-        providers.add(key)
++        providers[key] = fields.get("fingerprint", "").strip("'")
+     nodes[int(fields["sequenceNumber"])] = key, re.findall(r"\d+", fields["defsIDependUpon"])
+ 
++if options == ["--fingerprint"]:
++    fingerprint = providers.get(provider)
++    assert fingerprint and re.fullmatch(r"[0-9a-f]{32}", fingerprint), provider
++    print(fingerprint)
++    sys.exit(0)
+ if options == ["--not-provided"]:
+     sys.exit(int(provider in providers))
+ assert not options
+diff --git a/test/InterfaceHash/object-autolink-fingerprint.swift b/test/InterfaceHash/object-autolink-fingerprint.swift
+new file mode 100644
+index 00000000000..4171942e3c7
+--- /dev/null
++++ b/test/InterfaceHash/object-autolink-fingerprint.swift
+@@ -0,0 +1,38 @@
++// REQUIRES: OS=macosx
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{module} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -I .
++// DEFINE: %{P} = %{module} -module-name P P.swift -o P.swiftmodule -module-link-name
++// DEFINE: %{compile} = %target-swift-frontend -emit-object -parse-as-library -I . -module-name C -disable-autolink-library Ignored -emit-reference-dependencies-path C.swiftdeps -primary-file C.swift -o C.o
++// DEFINE: %{emit} = %{module} -module-name C -disable-autolink-library Ignored C.swift -o C.swiftmodule
++// DEFINE: %{digest} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// DEFINE: %{key} = potentialMember/implementation/emitted\ autolink\ C/
++// DEFINE: %{pair} = %{digest} C.swiftdeps %{key} --fingerprint > object.fp && %{digest} C.swiftmodule %{key} --fingerprint > module.fp && cmp object.fp module.fp
++// DEFINE: %{options} = llvm-objdump --macho --private-headers C.o | grep 'string #'
++// RUN: %{module} -module-name Q Q.swift -o Q.swiftmodule -module-link-name Kept
++// RUN: %{P} Ignored && %{compile} && %{emit} && %{pair}
++// RUN: cp object.fp original.fp && %{options} > original.options
++// RUN: %{P} Kept && %{compile} && %{emit} && %{pair}
++// RUN: cmp original.fp object.fp && %{options} > masked.options && cmp original.options masked.options
++// RUN: %{P} Other && %{compile} && %{emit} && %{pair}
++// RUN: not cmp original.fp object.fp
++// RUN: %{options} > changed.options && not cmp original.options changed.options
++// RUN: %FileCheck %s < changed.options
++// CHECK: -lKept
++// CHECK: -lOther
++
++// Both imported modules can request the same archive. Darwin writes the
++// first directive for it. Adding the second request changes the producer's
++// link records without changing the consumer's object.
++
++//--- P.swift
++public struct X {}
++
++//--- Q.swift
++public struct Y {}
++
++//--- C.swift
++import P
++import Q
++public func value() -> Int { 1 }

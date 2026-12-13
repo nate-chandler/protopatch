@@ -1,0 +1,433 @@
+From 81a31b297fd6b904cd5e9f3b9e5df926ea6f9e0c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 15:19:34 -0800
+Subject: [PATCH 037/108] [Serialization] Publish ordinary module fingerprints
+ for build systems
+
+Read the semantic interface root from the completed module. Give build systems a versioned, write-if-changed dependency and explicitly fall back to a digest of the whole file when the graph cannot supply that root.
+---
+ docs/Driver.md                                |  27 +++++
+ include/swift/Serialization/Validation.h      |   6 +
+ lib/DriverTool/swift_dependency_tool_main.cpp |  75 ++++++++++++-
+ lib/Serialization/ModuleFileSharedCore.cpp    |  65 ++++++++---
+ .../publish-module-fingerprint.swift          | 106 ++++++++++++++++++
+ 5 files changed, 261 insertions(+), 18 deletions(-)
+ create mode 100644 test/InterfaceHash/publish-module-fingerprint.swift
+
+diff --git a/docs/Driver.md b/docs/Driver.md
+index d63e634d2eb..5a62d1075e0 100644
+--- a/docs/Driver.md
++++ b/docs/Driver.md
+@@ -246,6 +246,33 @@ The format of the "swiftdeps" files used to track cross-file dependencies
+ should be considered fragile and opaque; it is not guaranteed to remain stable
+ across compiler versions.
+ 
++### Publishing an ordinary module fingerprint ###
++
++After the producer successfully writes its full binary module, a build system
++can publish a separate file for ordinary import dependencies:
++
++```sh
++swift-frontend -swift-dependency-tool -emit-module-fingerprint \
++  -input-filename Products/Shapes.swiftmodule \
++  -output-filename Products/Shapes.ordinary.fingerprint
++```
++
++The output is one ASCII line ending in LF. A compatible module with an
++ordinary semantic root yields `swift-module-fingerprint-v1 ordinary <hex>`,
++with the 32 lowercase hex digits from its embedded dependency graph.
++A valid module without a compatible root yields
++`swift-module-fingerprint-v1 full-sha256 <hex>` with the 64 lowercase hex
++digits of the complete input. The tool diagnoses this fallback. Both forms
++return success and keep an existing output's timestamp when its bytes match.
++Compare the entire line, including its version and kind.
++
++An unreadable, truncated or incompatible module, or a failure to publish,
++produces a diagnostic and a nonzero exit. The tool removes a stale stamp when
++possible. The build must propagate failure or depend on the full module.
++The input and output must be distinct files. Deleting the stamp only requires
++rerunning this command on the finished module. All clients still load the
++original module at its original path. Debuggers and clients with widened
++visibility, such as `@testable import`, continue to depend on that full file.
+ 
+ ## `-embed-bitcode` ##
+ 
+diff --git a/include/swift/Serialization/Validation.h b/include/swift/Serialization/Validation.h
+index 9be5cb3b52e..6d883768694 100644
+--- a/include/swift/Serialization/Validation.h
++++ b/include/swift/Serialization/Validation.h
+@@ -15,6 +15,7 @@
+ 
+ #include "swift/AST/Identifier.h"
+ #include "swift/Basic/CXXStdlibKind.h"
++#include "swift/Basic/Fingerprint.h"
+ #include "swift/Basic/LLVM.h"
+ #include "swift/Basic/LangOptions.h"
+ #include "swift/Basic/SourceLoc.h"
+@@ -112,8 +113,13 @@ struct ValidationInfo {
+   StringRef problematicRevision = {};
+   StringRef problematicChannel = {};
+   size_t bytes = 0;
++  uint64_t incrementalInfoOffset = 0;
+   Status status = Status::Malformed;
+   std::vector<StringRef> allowableClients;
++
++  /// Read the ordinary root written by this compiler, without deserializing
++  /// declarations. Pass the same complete module buffer used for validation.
++  std::optional<Fingerprint> getOrdinaryModuleFingerprint(StringRef data) const;
+ };
+ 
+ /// A collection of options that can be used to set up a new AST context
+diff --git a/lib/DriverTool/swift_dependency_tool_main.cpp b/lib/DriverTool/swift_dependency_tool_main.cpp
+index 9f306da012c..fd6f1ee4594 100644
+--- a/lib/DriverTool/swift_dependency_tool_main.cpp
++++ b/lib/DriverTool/swift_dependency_tool_main.cpp
+@@ -1,4 +1,4 @@
+-//===--- swift-dependency-tool.cpp - Convert binary swiftdeps to YAML -----===//
++//===--- swift-dependency-tool.cpp - Inspect Swift dependency data --------===//
+ //
+ // This source file is part of the Swift.org open source project
+ //
+@@ -14,10 +14,14 @@
+ #include "swift/AST/FineGrainedDependencies.h"
+ #include "swift/AST/DiagnosticEngine.h"
+ #include "swift/AST/FineGrainedDependencyFormat.h"
+-#include "swift/Basic/SourceManager.h"
+ #include "swift/Basic/LLVMInitialize.h"
++#include "swift/Basic/SourceManager.h"
++#include "swift/Serialization/Validation.h"
++#include "llvm/ADT/StringExtras.h"
+ #include "llvm/Support/CommandLine.h"
++#include "llvm/Support/FileSystem.h"
+ #include "llvm/Support/MemoryBuffer.h"
++#include "llvm/Support/SHA256.h"
+ #include "llvm/Support/VirtualFileSystem.h"
+ #include "llvm/Support/VirtualOutputBackends.h"
+ #include "llvm/Support/YAMLParser.h"
+@@ -173,9 +177,66 @@ void MappingTraits<SourceFileDepGraph>::mapping(IO &io, SourceFileDepGraph &g) {
+ enum class ActionType : unsigned {
+   None,
+   BinaryToYAML,
+-  YAMLToBinary
++  YAMLToBinary,
++  EmitModuleFingerprint
+ };
+ 
++static int emitModuleFingerprint(StringRef input, StringRef output,
++                                 llvm::vfs::OutputBackend &backend) {
++  namespace fs = llvm::sys::fs;
++  if (input.empty() || output.empty() || input == "-" || output == "-") {
++    llvm::errs() << "expected module input and fingerprint output file paths\n";
++    return 1;
++  }
++  if (input == output || fs::equivalent(input, output)) {
++    llvm::errs() << "fingerprint output must be distinct from the input module\n";
++    return 1;
++  }
++  fs::file_status status;
++  auto ec = fs::status(output, status);
++  if ((ec && ec != std::errc::no_such_file_or_directory) ||
++      (!ec && !fs::is_regular_file(status))) {
++    llvm::errs() << "cannot publish to fingerprint output '" << output << "'\n";
++    return 1;
++  }
++  auto fail = [&](const Twine &message) {
++    llvm::errs() << message << "\n";
++    if (auto ec = fs::remove(output))
++      llvm::errs() << "cannot remove old fingerprint '" << output
++                   << "': " << ec.message() << "\n";
++    return 1;
++  };
++
++  auto buffer = llvm::MemoryBuffer::getFile(input);
++  if (!buffer)
++    return fail("cannot read module '" + input + "': " +
++                buffer.getError().message());
++  StringRef data = (*buffer)->getBuffer();
++  auto info = serialization::validateSerializedAST(data, /*requiredSDK=*/{});
++  if (info.status != serialization::Status::Valid || info.bytes != data.size())
++    return fail("invalid or incompatible Swift module '" + input + "'");
++
++  auto out = backend.createFile(
++      output, llvm::vfs::OutputConfig().setAtomicWrite().setOnlyIfDifferent());
++  if (!out)
++    return fail("cannot create fingerprint '" + output + "': " +
++                llvm::toString(out.takeError()));
++  out->getOS() << "swift-module-fingerprint-v1 ";
++  if (auto fingerprint = info.getOrdinaryModuleFingerprint(data)) {
++    out->getOS() << "ordinary " << fingerprint->getRawValue() << "\n";
++  } else {
++    llvm::errs() << "no compatible ordinary fingerprint in '" << input
++                 << "', using full-module SHA-256\n";
++    auto digest = llvm::SHA256::hash(llvm::arrayRefFromStringRef(data));
++    out->getOS() << "full-sha256 " << llvm::toHex(digest, /*LowerCase=*/true)
++                 << "\n";
++  }
++  if (auto err = out->keep())
++    return fail("cannot publish fingerprint '" + output + "': " +
++                llvm::toString(std::move(err)));
++  return 0;
++}
++
+ int swift_dependency_tool_main(ArrayRef<const char *> argv, void *MainAddr) {
+   INITIALIZE_LLVM();
+ 
+@@ -198,7 +259,10 @@ int swift_dependency_tool_main(ArrayRef<const char *> argv, void *MainAddr) {
+              clEnumValN(ActionType::BinaryToYAML,
+                         "to-yaml", "Convert new binary .swiftdeps format to YAML"),
+              clEnumValN(ActionType::YAMLToBinary,
+-                        "from-yaml", "Convert YAML to new binary .swiftdeps format")));
++                        "from-yaml", "Convert YAML to new binary .swiftdeps format"),
++             clEnumValN(ActionType::EmitModuleFingerprint,
++                        "emit-module-fingerprint",
++                        "Publish a Swift module's ordinary fingerprint or full-content digest")));
+ 
+   llvm::cl::HideUnrelatedOptions(Category);
+   llvm::cl::ParseCommandLineOptions(argv.size(), argv.data(), "Swift Dependency Tool\n");
+@@ -208,6 +272,9 @@ int swift_dependency_tool_main(ArrayRef<const char *> argv, void *MainAddr) {
+   llvm::vfs::OnDiskOutputBackend outputBackend;
+ 
+   switch (Action) {
++  case ActionType::EmitModuleFingerprint:
++    return emitModuleFingerprint(InputFilename, OutputFilename, outputBackend);
++
+   case ActionType::None: {
+     llvm::errs() << "action required\n";
+     llvm::cl::PrintHelpMessage();
+diff --git a/lib/Serialization/ModuleFileSharedCore.cpp b/lib/Serialization/ModuleFileSharedCore.cpp
+index cf6deb227f8..8e237bd11f7 100644
+--- a/lib/Serialization/ModuleFileSharedCore.cpp
++++ b/lib/Serialization/ModuleFileSharedCore.cpp
+@@ -70,9 +70,8 @@ static bool enterTopLevelModuleBlock(llvm::BitstreamCursor &cursor,
+     if (shouldReadBlockInfo) {
+       if (!cursor.ReadBlockInfoBlock())
+         return false;
+-    } else {
+-      if (cursor.SkipBlock())
+-        return false;
++    } else if (llvm::errorToBool(cursor.SkipBlock())) {
++      return false;
+     }
+     return enterTopLevelModuleBlock(cursor, ID, false);
+   }
+@@ -734,7 +733,7 @@ ValidationInfo serialization::validateSerializedAST(
+       !enterTopLevelModuleBlock(cursor, MODULE_BLOCK_ID, false))
+     return result;
+ 
+-  llvm::BitstreamEntry topLevelEntry;
++  auto topLevelEntry = llvm::BitstreamEntry::getError();
+ 
+   while (!cursor.AtEndOfStream()) {
+     Expected<llvm::BitstreamEntry> maybeEntry =
+@@ -780,7 +779,9 @@ ValidationInfo serialization::validateSerializedAST(
+         return result;
+       }
+     } else {
+-      if (cursor.SkipBlock()) {
++      if (topLevelEntry.ID == INCREMENTAL_INFORMATION_BLOCK_ID)
++        result.incrementalInfoOffset = cursor.GetCurrentBitNo();
++      if (llvm::errorToBool(cursor.SkipBlock())) {
+         result.status = Status::Malformed;
+         return result;
+       }
+@@ -955,23 +956,28 @@ ModuleFileSharedCore::readDerivativeFunctionConfigTable(
+       base + tableOffset, base + sizeof(uint32_t), base));
+ }
+ 
+-/// The driver and the importing frontend must observe the same fingerprint.
+-/// Read the interface root of the embedded graph without loading declarations
+-/// or requiring a companion .swiftsourceinfo file.
+-std::optional<Fingerprint>
+-ModuleFileSharedCore::getIncrementalFingerprint() const {
++/// Read the same interface root for imports and for build-system publication.
++/// Legacy graphs can have a token hash in this position. For publication,
++/// require our producer and the semantic module-scope identifier as well.
++static std::optional<Fingerprint> readIncrementalFingerprint(
++    StringRef data, uint64_t offset, StringRef ordinaryModule = {}) {
+   using namespace fine_grained_dependencies;
+   using namespace fine_grained_dependencies::record_block;
+-  if (!hasIncrementalInfo())
++  if (!offset)
+     return std::nullopt;
+ 
+-  llvm::BitstreamCursor cursor(ModuleInputBuffer->getBuffer());
+-  if (llvm::errorToBool(cursor.JumpToBit(IncrementalInfoOffset)) ||
++  llvm::BitstreamCursor cursor(data);
++  if (llvm::errorToBool(cursor.JumpToBit(offset)) ||
+       llvm::errorToBool(cursor.EnterSubBlock(
+           fine_grained_dependencies::INCREMENTAL_INFORMATION_BLOCK_ID)))
+     return std::nullopt;
+ 
+   SmallVector<uint64_t, 8> fields;
++  std::string scope;
++  if (!ordinaryModule.empty())
++    scope = ("module scope " + ordinaryModule).str();
++  bool sawScope = false, sawMetadata = false;
++  unsigned numIdentifiers = 0, moduleID = 0;
+   bool foundRoot = false;
+   while (!cursor.AtEndOfStream()) {
+     auto entry = llvm::expectedToOptional(cursor.advance());
+@@ -993,19 +999,50 @@ ModuleFileSharedCore::getIncrementalFingerprint() const {
+           fields[0] != FINE_GRAINED_DEPENDENCY_FORMAT_VERSION_MAJOR ||
+           fields[1] != FINE_GRAINED_DEPENDENCY_FORMAT_VERSION_MINOR)
+         break;
++      if (!ordinaryModule.empty() && (sawMetadata || numIdentifiers ||
++                                      blob != version::getSwiftFullVersion()))
++        break;
++      sawMetadata = true;
++    } else if (*id == IDENTIFIER_NODE) {
++      if (!ordinaryModule.empty()) {
++        ++numIdentifiers;
++        if (blob == ordinaryModule)
++          moduleID = numIdentifiers;
++        if (blob == scope)
++          sawScope = true;
++      }
+     } else if (*id == SOURCE_FILE_DEP_GRAPH_NODE) {
+       if (fields.size() != 5 ||
+           fields[0] != unsigned(NodeKind::sourceFileProvide) ||
+           fields[1] != unsigned(DeclAspect::interface) || !fields[4])
+         break;
++      if (!ordinaryModule.empty() &&
++          (!sawMetadata || !sawScope || !moduleID ||
++           fields[2] != 0 || fields[3] != moduleID))
++        break;
+       foundRoot = true;
+-    } else if (*id != IDENTIFIER_NODE) {
++    } else {
+       break;
+     }
+   }
+   return std::nullopt;
+ }
+ 
++std::optional<Fingerprint>
++ModuleFileSharedCore::getIncrementalFingerprint() const {
++  if (!hasIncrementalInfo())
++    return std::nullopt;
++  return readIncrementalFingerprint(ModuleInputBuffer->getBuffer(),
++                                    IncrementalInfoOffset);
++}
++
++std::optional<Fingerprint>
++ValidationInfo::getOrdinaryModuleFingerprint(StringRef data) const {
++  if (status != Status::Valid || bytes != data.size() || name.empty())
++    return std::nullopt;
++  return readIncrementalFingerprint(data, incrementalInfoOffset, name);
++}
++
+ bool ModuleFileSharedCore::readIndexBlock(llvm::BitstreamCursor &cursor) {
+   if (llvm::Error Err = cursor.EnterSubBlock(INDEX_BLOCK_ID)) {
+     // FIXME this drops the error on the floor.
+diff --git a/test/InterfaceHash/publish-module-fingerprint.swift b/test/InterfaceHash/publish-module-fingerprint.swift
+new file mode 100644
+index 00000000000..fb8320cbba3
+--- /dev/null
++++ b/test/InterfaceHash/publish-module-fingerprint.swift
+@@ -0,0 +1,106 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -module-name Shapes -parse-as-library -enable-testing
++// DEFINE: %{separate} = %{emit} -experimental-skip-non-inlinable-function-bodies-without-types Shapes.swift -o Shapes.swiftmodule
++// DEFINE: %{publish} = %swift_frontend_plain -swift-dependency-tool -emit-module-fingerprint
++// DEFINE: %{stamp} = %{publish} -input-filename Shapes.swiftmodule -output-filename stamp
++// DEFINE: %{embedded} = %llvm-bcanalyzer -dump Shapes.swiftmodule | %{python} %S/Inputs/module-fingerprint.py | sed 's/^/swift-module-fingerprint-v1 ordinary /'
++// DEFINE: %{client} = %target-swift-frontend -emit-ir -g -module-name Client -I . Client.swift -o client.ll
++// DEFINE: %{testable} = %target-swift-frontend -emit-ir -g -module-name Tests -I . Tests.swift -o tests.ll
++// RUN: %{separate}
++// RUN: cp Shapes.swiftmodule original
++// RUN: %{client} && cp client.ll control.ll
++// RUN: %{testable} && cp tests.ll tests-control.ll
++// RUN: %{stamp} && %{embedded} > expected && diff expected stamp
++// RUN: cp stamp base && rm stamp
++// RUN: %{stamp} && diff base stamp && cmp original Shapes.swiftmodule
++// RUN: %{client} && diff control.ll client.ll
++// RUN: %{testable} && diff tests-control.ll tests.ll
++// RUN: not %{publish} -input-filename Shapes.swiftmodule -output-filename ./Shapes.swiftmodule 2>&1 | %FileCheck %s --check-prefix=ALIAS
++// ALIAS: fingerprint output must be distinct
++// RUN: cmp original Shapes.swiftmodule
++
++// RUN: %{separate} -D SIGNATURE && %{stamp} && %{embedded} > expected
++// RUN: diff expected stamp && not diff base stamp
++// RUN: %{separate} -D LAYOUT && %{stamp} && %{embedded} > expected
++// RUN: diff expected stamp && not diff base stamp
++// DEFINE: %{first} = %{emit} -primary-file Shapes.swift Other.swift -o first~partial.swiftmodule
++// DEFINE: %{merge} = %{emit} -merge-modules first~partial.swiftmodule second~partial.swiftmodule -o Shapes.swiftmodule
++// RUN: %{first}
++// RUN: %{emit} Shapes.swift -primary-file Other.swift -o second~partial.swiftmodule
++// RUN: %{merge}
++// RUN: %{stamp} && %{embedded} > expected && diff expected stamp
++// RUN: %{client} && cp stamp merged
++// RUN: %{first} -D SIGNATURE && %{merge} && %{stamp} && %{embedded} > expected
++// RUN: diff expected stamp && not diff merged stamp
++// RUN: %{first} -D LAYOUT && %{merge} && %{stamp} && %{embedded} > expected
++// RUN: diff expected stamp && not diff merged stamp
++
++// An importable module without a current semantic root replaces the ordinary
++// stamp with a tagged digest of the complete binary, including hidden code.
++// RUN: %{separate} -disable-incremental-imports
++// RUN: %{stamp} 2>&1 | %FileCheck %s --check-prefix=FULL
++// FULL: no compatible ordinary fingerprint{{.*}}using full-module SHA-256
++// DEFINE: %{full} = %{python} -c "import hashlib; print('swift-module-fingerprint-v1 full-sha256', hashlib.sha256(open('Shapes.swiftmodule','rb').read()).hexdigest())"
++// RUN: %{full} > expected && diff expected stamp && %{client}
++// RUN: cp original Shapes.swiftmodule && %{stamp} && diff base stamp
++// RUN: %{python} mutate.py producer
++// RUN: %{stamp} 2>&1 | %FileCheck %s --check-prefix=FULL
++// RUN: %{full} > expected && diff expected stamp
++// RUN: %{python} mutate.py legacy
++// RUN: %{stamp} 2>&1 | %FileCheck %s --check-prefix=FULL
++// RUN: %{full} > expected && diff expected stamp
++// RUN: %{python} mutate.py root
++// RUN: %{stamp} 2>&1 | %FileCheck %s --check-prefix=FULL
++// RUN: %{full} > expected && diff expected stamp
++
++// A failed read invalidates the preceding successful output. A truncation
++// after the root is just as invalid as a short header.
++// RUN: cp original Shapes.swiftmodule && %{stamp}
++// RUN: %{python} mutate.py truncate
++// RUN: not %{stamp} 2>&1 | %FileCheck %s --check-prefix=INVALID
++// INVALID: invalid or incompatible Swift module
++// RUN: test ! -e stamp
++// RUN: cp original Shapes.swiftmodule && %{stamp} && rm Shapes.swiftmodule
++// RUN: not %{stamp} 2>&1 | %FileCheck %s --check-prefix=MISSING
++// MISSING: cannot read module
++// RUN: test ! -e stamp
++
++//--- Shapes.swift
++public struct Shape {
++#if LAYOUT
++  private var storage: Int64 = 0
++#else
++  private var storage: UInt8 = 0
++#endif
++  public init() {}
++}
++#if SIGNATURE
++public func value(_ input: Int64) -> Int64 { input }
++#else
++public func value(_ input: Int) -> Int { input }
++#endif
++func testSupport() -> Int { 42 }
++//--- Other.swift
++private func other() {}
++//--- Client.swift
++import Shapes
++public func size() -> Int { value(MemoryLayout<Shape>.size) }
++//--- Tests.swift
++@testable import Shapes
++public func readInternal() -> Int { testSupport() }
++//--- mutate.py
++import sys
++from pathlib import Path
++
++data = Path("original").read_bytes()
++if sys.argv[1] == "truncate":
++    data = data[:-4]
++else:
++    metadata = data.rindex(b"Swift version ")
++    fields = {"producer": b"Swift version ", "legacy": b"module scope Shapes",
++              "root": Path("base").read_bytes().split()[2]}
++    index = data.index(fields[sys.argv[1]], metadata)
++    data = data[:index] + b"!" + data[index + 1:]
++Path("Shapes.swiftmodule").write_bytes(data)

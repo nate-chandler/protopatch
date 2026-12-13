@@ -1,0 +1,134 @@
+From 6876d2388e2b8fe58143c21c4aba291ae0c0df91 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 17:50:44 -0800
+Subject: [PATCH 047/108] [Incremental] Qualify references to local serialized
+ callees
+
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 23 ++++++-
+ ...ross-module-serialized-global-lookup.swift | 60 +++++++++++++++++++
+ 2 files changed, 82 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-serialized-global-lookup.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 72de16de639..e2d44e72976 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -35,6 +35,7 @@
+ #include "swift/Basic/FileSystem.h"
+ #include "swift/Basic/LLVM.h"
+ #include "swift/Basic/ReferenceDependencyKeys.h"
++#include "llvm/ADT/DenseSet.h"
+ #include "llvm/Support/VirtualOutputBackend.h"
+ #include "llvm/Support/YAMLParser.h"
+ 
+@@ -777,8 +778,24 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+         .withName(name)
+         .build();
+   };
+-  for (auto &[name, fp] : info.topLevelFingerprints)
++  // A call resolved in this module cannot pick an overload from a
++  // separately imported module. Keep the lookup provider for source users
++  // and give local serialized callees a provider in their own module.
++  llvm::SmallDenseSet<StringRef, 16> localCallees;
++  for (auto [used, entry] : info.serializedUses)
++    if (used->getModuleContext() == Mod &&
++        used->getDeclContext()->isModuleScopeContext() &&
++        !isa<NominalTypeDecl>(used))
++      localCallees.insert(used->getBaseName().userFacingName());
++  auto localCalleeKey = [&](StringRef name) -> DependencyKey {
++    return {NodeKind::member, DeclAspect::interface,
++            scope->getKey().getContext().str(), name.str()};
++  };
++  for (auto &[name, fp] : info.topLevelFingerprints) {
+     provide(namedKey(NodeKind::topLevel, name), fp);
++    if (localCallees.contains(name))
++      provide(localCalleeKey(name), fp);
++  }
+   for (auto &[name, fp] : info.dynamicLookupFingerprints)
+     provide(namedKey(NodeKind::dynamicLookup, name), fp);
+   for (auto &[nominal, bodyFingerprint, representation, extensions, resolved,
+@@ -839,6 +856,8 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+       DependencyKey::Builder::forEachLookupName(
+           entry, [&](NodeKind kind, StringRef name) {
+             connect(namedKey(kind, name));
++            if (kind == NodeKind::topLevel && localCallees.contains(name))
++              connect(localCalleeKey(name));
+           });
+     }
+   };
+@@ -848,6 +867,8 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     auto name = decl->getBaseName().userFacingName();
+     if (auto *ext = dyn_cast<ExtensionDecl>(decl->getDeclContext()))
+       return memberKey(ext->getExtendedNominal(), name);
++    if (decl->getModuleContext() == Mod && localCallees.contains(name))
++      return localCalleeKey(name);
+     return namedKey(NodeKind::topLevel, name);
+   };
+   for (auto [used, entry] : info.serializedUses)
+diff --git a/test/InterfaceHash/cross-module-serialized-global-lookup.swift b/test/InterfaceHash/cross-module-serialized-global-lookup.swift
+new file mode 100644
+index 00000000000..552936f36a5
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-serialized-global-lookup.swift
+@@ -0,0 +1,60 @@
++// UNSUPPORTED: legacy_swift_driver
++// REQUIRES: executable_test
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// RUN: sed 's/B/E/g' B.json > E.json
++// DEFINE: %{build} = %target-swiftc_driver -O -parse-as-library -c -incremental -enable-batch-mode -emit-module -I . -driver-show-incremental
++// DEFINE: %{E} = %{build} -Onone -module-name E -output-file-map E.json E.swift
++// DEFINE: %{A} = %{build} -Onone -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -Onone -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{link} = %target-swiftc_driver -I . main.swift E.o A.o B.o
++// DEFINE: %{clean} = %target-swiftc_driver -O -parse-as-library -c -module-name C C.swift -I . -o clean.o
++// RUN: %{E} && %{A} && %{B} && %{C}
++// RUN: %{link} C.o -o initial && %target-run %t/initial | %FileCheck %s --check-prefix=INITIAL
++// RUN: sed 's/{ 33 }/{ 44 }/' B.swift > next && mv next B.swift
++// RUN: %{B}
++// RUN: %{C} > after-unrelated.log 2>&1
++// RUN: sed 's/11 +/22 +/' A.swift > next && mv next A.swift
++// RUN: %{A}
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=USED
++// RUN: %{link} C.o -o changed && %target-run %t/changed | %FileCheck %s --check-prefix=CHANGED
++// RUN: %{clean} && %{link} clean.o -o clean && %target-run %t/clean | %FileCheck %s --check-prefix=CHANGED
++// RUN: sed 's/{ 0 }/{ 5 }/' E.swift > next && mv next E.swift
++// RUN: %{E}
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=USED
++// RUN: %{link} C.o -o transitive && %target-run %t/transitive | %FileCheck %s --check-prefix=TRANSITIVE
++// RUN: %{clean} && %{link} clean.o -o clean && %target-run %t/clean | %FileCheck %s --check-prefix=TRANSITIVE
++// RUN: %FileCheck %s --check-prefix=SKIP < after-unrelated.log
++//
++// A serialized call binds to A.rank. Importing B cannot introduce its
++// overload into A's body. Changes to A.rank or its own callee in E still
++// propagate through the precompiled module to its optimized client.
++// INITIAL: {{^11$}}
++// CHANGED: {{^22$}}
++// TRANSITIVE: {{^27$}}
++// USED: Queuing {{.*}}C.swift
++// SKIP-NOT: Queuing {{.*}}C.swift
++// SKIP: Skipping input: {{.*}}C.swift
++
++//--- E.swift
++@inlinable @inline(__always) public func offset() -> Int { 0 }
++
++//--- A.swift
++import E
++@inlinable @inline(__always) public func rank(_ n: Int) -> Int { 11 + offset() }
++@inlinable @inline(__always) public func fromA() -> Int { rank(0) }
++
++//--- B.swift
++@inlinable public func rank(_ value: String) -> Int { 33 }
++
++//--- C.swift
++import A
++import B
++public func result() -> Int { fromA() }
++
++//--- main.swift
++import C
++print(result())

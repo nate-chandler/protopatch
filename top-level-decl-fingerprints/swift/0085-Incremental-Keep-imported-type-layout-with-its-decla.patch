@@ -1,0 +1,65 @@
+From bc19a0c6b9ecee75452032dfa6b174740a3e67d4 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 01:46:55 -0800
+Subject: [PATCH 085/108] [Incremental] Keep imported type layout with its
+ declaring module
+
+A source extension can affect lookup but cannot supply the stored layout used by an imported serialized function. Publish its nominal lookup without also publishing the binary representation in the extending primary.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 14 ++++++++++++-
+ ...gn-extension-representation-provider.swift | 21 +++++++++++++++++++
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/foreign-extension-representation-provider.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 57849a7d758..1f62c593629 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -661,7 +661,19 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
+   addAllDefinedDeclsOfAGivenType<NodeKind::topLevel>(declFinder.operators);
+   addAllDefinedDeclsOfAGivenType<NodeKind::topLevel>(declFinder.topNominals);
+   addAllDefinedDeclsOfAGivenType<NodeKind::topLevel>(declFinder.topValues);
+-  addAllDefinedDeclsOfAGivenType<NodeKind::nominal>(declFinder.allNominals);
++  for (auto *nominal : declFinder.allNominals) {
++    auto key = nominalKey(nominal);
++    auto fingerprint = getFingerprintIfAny(nominal);
++    if (nominal->getModuleContext() == module) {
++      addADefinedDecl(key, fingerprint);
++    } else {
++      // An extension contributes to lookups on the imported type. Its
++      // source file cannot define the type's stored representation.
++      auto *lookup = g.findExistingNodeOrCreateIfNew(key, fingerprint,
++                                                     /*isProvides=*/true);
++      g.addArc(g.getSourceFileNodePair().getInterface(), lookup);
++    }
++  }
+   addAllDefinedDeclsOfAGivenType<NodeKind::nominal>(declFinder.extensions);
+   addAllDefinedDeclsOfAGivenType<NodeKind::potentialMember>(
+       declFinder.potentialMemberHolders);
+diff --git a/test/InterfaceHash/foreign-extension-representation-provider.swift b/test/InterfaceHash/foreign-extension-representation-provider.swift
+new file mode 100644
+index 00000000000..f9cc9329b2d
+--- /dev/null
++++ b/test/InterfaceHash/foreign-extension-representation-provider.swift
+@@ -0,0 +1,21 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %target-swift-frontend -emit-module -parse-as-library -module-name Core Core.swift -o Core.swiftmodule
++// RUN: %target-swift-frontend -c -parse-as-library -module-name Client -I . -primary-file Client.swift -emit-reference-dependencies-path Client.swiftdeps -o Client.o
++// RUN: %{python} %S/../Inputs/process_fine_grained_swiftdeps_with_fingerprints.py %swift-dependency-tool Client.swiftdeps > nodes
++// RUN: grep '^nominal interface 4Core6ValuesV .* true ' nodes
++// RUN: grep '^member interface 4Core6ValuesV tool true ' nodes
++// RUN: grep '^nominal implementation 6Client4ToolV .* true ' nodes
++// RUN: not grep '^nominal implementation 4Core6ValuesV .* true ' nodes
++
++// A source extending a type from another module can add a lookup candidate
++// but cannot define the stored representation used by imported serialized SIL.
++
++//--- Core.swift
++public struct Values { public init() {} }
++
++//--- Client.swift
++import Core
++public struct Tool { public var enabled: Bool }
++extension Values { public var tool: Tool { Tool(enabled: true) } }

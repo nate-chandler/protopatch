@@ -1,0 +1,158 @@
+From 425cc342f87633d2f502a89d7994e8227368edc9 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 10 Dec 2026 01:26:43 -0800
+Subject: [PATCH 077/108] [Incremental] Keep nested declarations on their own
+ member lookups
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 38 +++++++++++-
+ .../cross-module-nested-member-lookup.swift   | 62 +++++++++++++++++++
+ 2 files changed, 98 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-nested-member-lookup.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index e9bbd0f66f2..209d5d96ee5 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -294,6 +294,7 @@ class ModuleFingerprint {
+   llvm::DenseSet<Digest> reexportLookups;
+   struct TypeContributions {
+     SmallVector<Digest, 4> declaration;
++    std::optional<SmallVector<Digest, 4>> resolvedDeclaration;
+     SmallVector<Digest, 4> extensions;
+     SmallVector<Digest, 2> extensionConformances;
+     NameMap members;
+@@ -987,6 +988,7 @@ class ModuleFingerprint {
+       }
+     }
+     if (auto *nominal = dyn_cast<NominalTypeDecl>(value)) {
++      auto directStart = contributions.size();
+       auto declared = nominal->getDeclaredInterfaceType();
+       auto context = type(declared);
+       hash.combine(signature(nominal->getGenericSignature()));
+@@ -1039,8 +1041,36 @@ class ModuleFingerprint {
+         representation.combine(layoutFacts);
+         typeContributions[nominal].representation = representation.finish();
+       }
+-      for (auto *member : nominal->getMembers())
++      for (auto *member : nominal->getMembers()) {
++        auto before = contributions.size();
+         visit(member, context);
++        auto *nested = dyn_cast<NominalTypeDecl>(member);
++        if (!collectProviders || !nested || before == contributions.size())
++          continue;
++        // A lookup on the enclosing type can see the nested type's name.
++        // Its members and layout affect a lookup of that name, or a use of
++        // the nested type itself. Preserve the full nominal view for clients
++        // that depend on all its members.
++        auto facts = ArrayRef(contributions);
++        auto &owner = typeContributions[nominal];
++        llvm::append_range(owner.members[nested->getNameStr()],
++                           facts.drop_front(before));
++        if (!owner.resolvedDeclaration)
++          owner.resolvedDeclaration.emplace();
++        llvm::append_range(*owner.resolvedDeclaration,
++                           facts.slice(directStart, before - directStart));
++        owner.resolvedDeclaration->push_back(
++            type(nested->getDeclaredInterfaceType()));
++        directStart = contributions.size();
++      }
++      if (collectProviders) {
++        auto &direct = typeContributions[nominal].resolvedDeclaration;
++        if (direct) {
++          llvm::append_range(*direct,
++                             ArrayRef(contributions).drop_front(directStart));
++          direct->push_back(hash.finish());
++        }
++      }
+     }
+     contributions.push_back(hash.finish());
+   }
+@@ -1460,6 +1490,8 @@ public:
+               facts.extensionConformances.push_back(body);
+           } else {
+             facts.declaration.push_back(body);
++            if (facts.resolvedDeclaration)
++              facts.resolvedDeclaration->push_back(body);
+           }
+         }
+       }
+@@ -1558,7 +1590,9 @@ public:
+       if (local || !facts.extensionConformances.empty()) {
+         FormHasher resolved;
+         resolved.combine(hashText("resolved nominal"), hashText(key));
+-        combineSet(resolved, facts.declaration);
++        combineSet(resolved, facts.resolvedDeclaration
++                                 ? *facts.resolvedDeclaration
++                                 : facts.declaration);
+         combineSet(resolved, facts.extensionConformances);
+         auto digest = resolved.finish();
+         providers.push_back(digest);
+diff --git a/test/InterfaceHash/cross-module-nested-member-lookup.swift b/test/InterfaceHash/cross-module-nested-member-lookup.swift
+new file mode 100644
+index 00000000000..d251dac5711
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-nested-member-lookup.swift
+@@ -0,0 +1,62 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{U} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -driver-show-incremental -I .
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
++// RUN: %{U} && %{B} && %{C}
++// RUN: %{ir} -module-name B B.swift -o - > before.ll
++// RUN: %FileCheck %s --check-prefix=SMALL < before.ll
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=ONE
++// RUN: %{U} -D INSERT
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{ir} -module-name B B.swift -o - > after.ll && cmp before.ll after.ll
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=NESTED
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=TWO
++// RUN: %{U} -D WIDE
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=OUTER
++// RUN: %{ir} -module-name B B.swift -o - | %FileCheck %s --check-prefix=WIDE
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=NESTED
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=ONE
++// SKIP-NOT: Queuing {{.*}}B.swift
++// SKIP: Skipping input: {{.*}}B.swift
++// NESTED: Queuing {{.*}}C.swift
++// OUTER: Queuing {{.*}}B.swift
++// SMALL: ret {{i[0-9]+}} 1
++// WIDE: ret {{i[0-9]+}} 8
++// ONE: ret i8 1
++// TWO: ret i8 2
++
++//--- U.swift
++public struct Menu {
++  public enum Action {
++    case first
++    #if INSERT
++    case inserted
++    #endif
++    case selected, last
++  }
++  #if WIDE
++  public let id: UInt64
++  #else
++  public let id: UInt8
++  #endif
++}
++extension Menu {
++  public var title: String { "Menu" }
++}
++
++//--- B.swift
++import U
++public func title(_ menu: Menu) -> String { menu.title }
++public func size() -> Int { MemoryLayout<Menu>.size }
++
++//--- C.swift
++import U
++public func selected() -> UInt8 {
++  unsafeBitCast(Menu.Action.selected, to: UInt8.self)
++}

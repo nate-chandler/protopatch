@@ -1,0 +1,215 @@
+From 9b9f922d312588efc9f9025c042b50c0c232a509 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 05:39:36 -0800
+Subject: [PATCH 096/108] [Incremental] Record storage dependencies for
+ imported class fields
+
+Lowering a generic stored field looks up the conformances in its substitution map. When the enclosing class is laid out for an importer and the stored struct has fixed representation independent of its arguments, charge those lookups to the struct layout. Keep the original lookups for witness users and inline storage.
+---
+ include/swift/AST/Decl.h                      |  4 ++
+ lib/AST/Decl.cpp                              | 20 ++++++
+ lib/IRGen/GenClass.cpp                        | 42 ++++++++++++-
+ lib/Sema/TypeCheckStorage.cpp                 | 12 +---
+ ...s-module-imported-class-field-layout.swift | 63 +++++++++++++++++++
+ 5 files changed, 129 insertions(+), 12 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-imported-class-field-layout.swift
+
+diff --git a/include/swift/AST/Decl.h b/include/swift/AST/Decl.h
+index 7c4b7b710a3..72c4e711b84 100644
+--- a/include/swift/AST/Decl.h
++++ b/include/swift/AST/Decl.h
+@@ -5425,6 +5425,10 @@ public:
+     return NTD && classof(NTD);
+   }
+ 
++  /// Whether a client can compute this struct's storage layout independently
++  /// of all of its generic arguments and their conformances.
++  bool hasLayoutIndependentOfGenericArguments(ModuleDecl *client) const;
++
+   /// Does this struct contain unreferenceable storage, such as C fields that
+   /// cannot be represented in Swift?
+   bool hasUnreferenceableStorage() const {
+diff --git a/lib/AST/Decl.cpp b/lib/AST/Decl.cpp
+index 3b6d3f5a898..4ef69ae7e24 100644
+--- a/lib/AST/Decl.cpp
++++ b/lib/AST/Decl.cpp
+@@ -7274,6 +7274,26 @@ StructDecl::StructDecl(SourceLoc StructLoc, Identifier Name, SourceLoc NameLoc,
+   Bits.StructDecl.IsCxxNonTrivial = false;
+ }
+ 
++bool StructDecl::hasLayoutIndependentOfGenericArguments(ModuleDecl *client) const {
++  if (!getGenericParams() || !getDeclContext()->isModuleScopeContext() ||
++      getModuleContext() == client || !getModuleContext()->hasIncrementalInfo() ||
++      isResilient(client, ResilienceExpansion::Minimal) || hasClangNode() ||
++      getAttrs().hasAttribute<RawLayoutAttr>())
++    return false;
++
++  for (auto *decl : getStoredPropertiesAndMissingMemberPlaceholders()) {
++    auto *field = dyn_cast<VarDecl>(decl);
++    if (!field)
++      return false;
++    auto type = field->getInterfaceType()->getCanonicalType();
++    if (type->is<AnyFunctionType>() || type->getClassDecl())
++      continue;
++    if (type->hasTypeParameter() || type->hasArchetype())
++      return false;
++  }
++  return true;
++}
++
+ bool NominalTypeDecl::hasMemberwiseInitializer(
+     MemberwiseInitKind initKind) const {
+   // Currently only structs can have memberwise initializers.
+diff --git a/lib/IRGen/GenClass.cpp b/lib/IRGen/GenClass.cpp
+index 2d072283ec1..0d860671958 100644
+--- a/lib/IRGen/GenClass.cpp
++++ b/lib/IRGen/GenClass.cpp
+@@ -346,6 +346,46 @@ namespace {
+       }
+     }
+ 
++    SILType getFieldTypeForLayout(Field field, ClassDecl *owner,
++                                  SILType classType) {
++      auto &evaluator = IGM.Context.evaluator;
++      auto *module = IGM.getSwiftModule();
++      if (!evaluator.isRecordingDependencies() ||
++          owner->getModuleContext() == module || field.getKind() != Field::Var)
++        return field.getType(IGM, classType);
++
++      auto fieldType = field.getVarDecl()->getInterfaceType();
++      auto *bound = fieldType->getAs<StructType>();
++      if (!bound || bound->getGenericArgs().empty() ||
++          fieldType->hasTypeParameter() || fieldType->hasArchetype())
++        return field.getType(IGM, classType);
++
++      // Lowering a stored generic struct constructs its substitution map, even
++      // when the representation contains only references to its arguments.
++      // A client projecting some other field needs the layout of the struct.
++      // A call using a witness retains the original request dependencies.
++      using Reference = evaluator::DependencyCollector::Reference;
++      std::optional<bool> independent;
++      SILType result;
++      evaluator.withMappedDependencies([&] {
++        result = field.getType(IGM, classType);
++      }, [&](const Reference &ref) {
++        if (ref.kind == Reference::Kind::UsedConformance &&
++            llvm::any_of(bound->getGenericArgs(), [&](Type arg) {
++              return arg->getAnyNominal() ==
++                     ref.subject->getSelfNominalTypeDecl();
++            })) {
++          if (!independent.has_value())
++            independent =
++                bound->getDecl()->hasLayoutIndependentOfGenericArguments(module);
++          if (*independent)
++            return Reference::topLevel(bound->getDecl()->getBaseName());
++        }
++        return ref;
++      });
++      return result;
++    }
++
+     void addDirectFieldsFromClass(ClassDecl *rootClass, SILType rootClassType,
+                                   ClassDecl *theClass, SILType classType,
+                                   bool superclass) {
+@@ -366,7 +406,7 @@ namespace {
+         }
+ 
+         // Lower the field type.
+-        SILType type = field.getType(IGM, classType);
++        SILType type = getFieldTypeForLayout(field, theClass, classType);
+         auto *eltType = &IGM.getTypeInfo(type);
+         if (CompletelyFragileLayout && !eltType->isFixedSize()) {
+           LoweringModeScope scope(IGM, TypeConverter::Mode::Legacy);
+diff --git a/lib/Sema/TypeCheckStorage.cpp b/lib/Sema/TypeCheckStorage.cpp
+index e2d3b65cdb0..4de46691a29 100644
+--- a/lib/Sema/TypeCheckStorage.cpp
++++ b/lib/Sema/TypeCheckStorage.cpp
+@@ -136,18 +136,8 @@ static void recordWrapperForFieldLayout(Evaluator &evaluator, VarDecl *var,
+       return;
+     wrapper = bound->getDecl();
+     auto *module = var->getDeclContext()->getParentModule();
+-    if (wrapper->getModuleContext() == module ||
+-        !wrapper->getModuleContext()->hasIncrementalInfo() ||
+-        !wrapper->getDeclContext()->isModuleScopeContext() ||
+-        wrapper->isResilient(module, ResilienceExpansion::Minimal))
++    if (!wrapper->hasLayoutIndependentOfGenericArguments(module))
+       return;
+-    for (auto *field : wrapper->getStoredProperties()) {
+-      auto type = field->getInterfaceType()->getCanonicalType();
+-      if (type->is<AnyFunctionType>() || type->getClassDecl())
+-        continue;
+-      if (type->hasTypeParameter() || type->hasArchetype())
+-        return;
+-    }
+     for (auto arg : bound->getGenericArgs())
+       if (auto *nominal = arg->getAnyNominal())
+         indirectArguments.insert(nominal);
+diff --git a/test/InterfaceHash/cross-module-imported-class-field-layout.swift b/test/InterfaceHash/cross-module-imported-class-field-layout.swift
+new file mode 100644
+index 00000000000..5575643cfb4
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-imported-class-field-layout.swift
+@@ -0,0 +1,63 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -parse-as-library -enable-batch-mode -driver-batch-count 1 -I . -module-name Client -output-file-map map.json -driver-show-incremental Field.swift Value.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name Client -o -
++// RUN: %{emit} && %{client}
++// RUN: %{ir} -primary-file Field.swift Value.swift > before.ll && %FileCheck %s --check-prefix=FIELD < before.ll
++// RUN: %{ir} Field.swift -primary-file Value.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE_VALUE
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=VALUE-EDIT
++// RUN: %{ir} -primary-file Field.swift Value.swift > after.ll && diff before.ll after.ll
++// RUN: %{ir} Field.swift -primary-file Value.swift | %FileCheck %s --check-prefix=WIDE
++// RUN: %{emit} -D WIDE_VALUE -D WIDE_BOX
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=BOX-EDIT
++// RUN: %{ir} -primary-file Field.swift Value.swift | %FileCheck %s --check-prefix=WIDE-FIELD
++// VALUE-EDIT-DAG: Skipping input: {{.*}}Field.swift
++// VALUE-EDIT-DAG: Queuing {{.*}}Value.swift
++// BOX-EDIT: Queuing {{.*}}Field.swift
++// FIELD: getelementptr inbounds {{.*}}i8, ptr {{.*}}, i64 32
++// WIDE-FIELD: getelementptr inbounds {{.*}}i8, ptr {{.*}}, i64 40
++// SMALL: ret {{i[0-9]+}} 1
++// WIDE: ret {{i[0-9]+}} 2
++
++// A client can project a public let directly from an imported class. The
++// preceding field stores a closure. Looking up the result type's conformance
++// while lowering that field does not make the field offset depend on it.
++
++//--- U.swift
++public protocol ServiceProtocol {}
++public struct Service: ServiceProtocol {
++  public var first: UInt8 = 0
++  #if WIDE_VALUE
++  public var second: UInt8 = 0
++  #endif
++}
++public struct Lookup<Value: ServiceProtocol> {
++  let read: () -> Value
++  #if WIDE_BOX
++  let padding: UInt64 = 0
++  #endif
++}
++public final class Session {
++  private let lookup: Lookup<Service>
++  public let count: UInt64
++  public init(_ count: UInt64) {
++    self.lookup = Lookup(read: { Service() })
++    self.count = count
++  }
++}
++
++//--- Field.swift
++import U
++public func count(_ session: Session) -> UInt64 { session.count }
++
++//--- Value.swift
++import U
++public func size(_ value: Service) -> Int { MemoryLayout.size(ofValue: value) }
++
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"Field.swift":{"object":"Field.o","swift-dependencies":"Field.swiftdeps"},"Value.swift":{"object":"Value.o","swift-dependencies":"Value.swiftdeps"}}

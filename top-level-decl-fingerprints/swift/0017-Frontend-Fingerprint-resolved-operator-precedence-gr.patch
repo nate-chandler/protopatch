@@ -1,0 +1,226 @@
+From 053c757a68d246e464e7bb3355c1e470dc1b7db0 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 20:37:15 -0800
+Subject: [PATCH 017/108] [Frontend] Fingerprint resolved operator precedence
+ groups
+
+Identify a precedence group by its defining module and name. Include
+its associativity, assignment behavior and qualified relations so an
+unchanged operator can expose a change in an imported group.
+
+Check the incremental client against clean compilation after rebinding
+an operator or a transitive precedence relation. Equivalent defaults
+and reordered relations preserve the fingerprint.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  48 ++++++-
+ .../cross-module-operator-precedence.swift    | 121 ++++++++++++++++++
+ 2 files changed, 166 insertions(+), 3 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-operator-precedence.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 3888bed03db..acab793aa81 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -29,6 +29,7 @@
+ #include "swift/SIL/SILModule.h"
+ #include "swift/SIL/SILVTableVisitor.h"
+ #include "swift/Serialization/SerializationOptions.h"
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/Support/xxhash.h"
+ 
+ using namespace swift;
+@@ -118,6 +119,7 @@ class ModuleFingerprint {
+   llvm::DenseMap<CanType, Digest> layouts;
+   llvm::DenseMap<ClassDecl *, Digest> classLayouts;
+   llvm::DenseMap<GenericSignature, Digest> signatures;
++  llvm::SmallPtrSet<const PrecedenceGroupDecl *, 8> seenPrecedenceGroups;
+   SmallVector<Digest, 32> contributions;
+ 
+   Digest type(Type t) {
+@@ -151,6 +153,42 @@ class ModuleFingerprint {
+     return hashText(decl->getName().getString(scratch));
+   }
+ 
++  static Digest precedenceGroupName(const PrecedenceGroupDecl *group) {
++    FormHasher name;
++    name.combine(hashText(group->getModuleContext()->getNameStr()),
++                 hashText(group->getName().str()));
++    return name.finish();
++  }
++
++  // Clients compare group identities and follow precedence relations across
++  // module boundaries. Record each reachable definition once, with separate
++  // unordered sets for its higherThan and lowerThan edges.
++  Digest addPrecedenceGroup(const PrecedenceGroupDecl *root) {
++    if (!root)
++      return {};
++    SmallVector<const PrecedenceGroupDecl *, 8> worklist{root};
++    while (!worklist.empty()) {
++      auto *group = worklist.pop_back_val();
++      if (!seenPrecedenceGroups.insert(group).second)
++        continue;
++      FormHasher definition;
++      definition.combine(DeclKind::PrecedenceGroup, precedenceGroupName(group),
++                         group->getAssociativity(), group->isAssignment());
++      for (auto relations : {group->getHigherThan(), group->getLowerThan()}) {
++        SmallVector<Digest, 4> targets;
++        for (const auto &relation : relations) {
++          if (auto *target = relation.Group) {
++            targets.push_back(precedenceGroupName(target));
++            worklist.push_back(target);
++          }
++        }
++        combineSet(definition, targets);
++      }
++      contributions.push_back(definition.finish());
++    }
++    return precedenceGroupName(root);
++  }
++
+   bool importsCanSee(ValueDecl *decl) {
+     auto access = decl->getFormalAccess();
+     if (access >= AccessLevel::Package || decl->isUsableFromInline())
+@@ -356,9 +394,13 @@ class ModuleFingerprint {
+       for (auto component : imp->getAccessPath())
+         hash.combine(hashText(component.Item.str()));
+       attributes(hash, imp);
+-    } else if (isa<OperatorDecl, PrecedenceGroupDecl>(decl)) {
+-      hash.combine(
+-          hashPrinted([&](raw_ostream &out) { decl->print(out, options); }));
++    } else if (auto *op = dyn_cast<OperatorDecl>(decl)) {
++      hash.combine(hashText(op->getName().str()));
++      if (auto *infix = dyn_cast<InfixOperatorDecl>(op))
++        hash.combine(addPrecedenceGroup(infix->getPrecedenceGroup()));
++    } else if (auto *group = dyn_cast<PrecedenceGroupDecl>(decl)) {
++      addPrecedenceGroup(group);
++      return;
+     } else if (auto *value = dyn_cast<ValueDecl>(decl)) {
+       if (!importsCanSee(value) || isa<AccessorDecl>(value))
+         return;
+diff --git a/test/InterfaceHash/cross-module-operator-precedence.swift b/test/InterfaceHash/cross-module-operator-precedence.swift
+new file mode 100644
+index 00000000000..e739a1afa29
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-operator-precedence.swift
+@@ -0,0 +1,121 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -swift-version 6 -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{left} = %{emit} -module-name LeftRules -o LeftRules.swiftmodule LeftRules.swift
++// DEFINE: %{middle} = %{emit} -module-name Middle -o Middle.swiftmodule Middle.swift
++// DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{C} = %target-swiftc_driver -swift-version 6 -parse-as-library -module-name C -I .
++// DEFINE: %{incremental} = %{C} -c -emit-module -incremental -enable-batch-mode -driver-show-job-lifecycle -output-file-map C.json C.swift
++// DEFINE: %{maps} = %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{root} = %{python} %S/Inputs/module-fingerprint.py
++// DEFINE: %{rootA} = %llvm-bcanalyzer -dump A.swiftmodule | %{root}
++
++// Changing the import binds the same operator declaration to a different Chain.
++// RUN: %{maps}
++// RUN: %{left}
++// RUN: %{emit} -module-name NonassocRules -o NonassocRules.swiftmodule NonassocRules.swift
++// RUN: cp initial.swift A.swift
++// RUN: %{A} && %{incremental}
++// RUN: %{rootA} > initial.root
++// RUN: cp changed.swift A.swift
++// RUN: %{A}
++// RUN: %{rootA} > changed.root
++// RUN: not %{C} -typecheck C.swift > clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=NONASSOC < clean.log
++// RUN: not %{incremental} > incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: %FileCheck %s --check-prefix=NONASSOC < incremental.log
++// RUN: not diff initial.root changed.root
++// NONASSOC: error: adjacent operators are in non-associative precedence group 'Chain'
++// REBUILT: Starting Compiling C.swift
++
++// Changing Chain's associativity in place leaves A's source untouched.
++// RUN: mkdir upstream && cd upstream
++// RUN: cp ../LeftRules.swift ../C.swift .
++// RUN: cp ../initial.swift A.swift
++// RUN: %{maps} && %{left} && %{A} && %{incremental}
++// RUN: %{rootA} > upstream-initial.root
++// RUN: cp ../NonassocRules.swift LeftRules.swift
++// RUN: %{left} && %{A}
++// RUN: %{rootA} > upstream-changed.root
++// RUN: not %{C} -typecheck C.swift > upstream-clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=NONASSOC < upstream-clean.log
++// RUN: not %{incremental} > upstream-incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < upstream-incremental.log
++// RUN: %FileCheck %s --check-prefix=NONASSOC < upstream-incremental.log
++// RUN: not diff upstream-initial.root upstream-changed.root
++
++// Both anchor modules define an identical Chain. Changing the target of a
++// higherThan edge two groups away changes how a client can mix the operators.
++// RUN: cd ../relations
++// RUN: cp ../LeftRules.swift . && cp LeftRules.swift TwinRules.swift
++// RUN: %{maps} && %{left}
++// RUN: %{emit} -module-name TwinRules -o TwinRules.swiftmodule TwinRules.swift
++// RUN: %{emit} -module-name Other -o Other.swiftmodule Other.swift
++// RUN: cp Original.swift Middle.swift && cp Top.swift A.swift
++// RUN: %{middle} && %{A} && %{incremental}
++// RUN: %llvm-bcanalyzer -dump Middle.swiftmodule | %{root} > middle-initial.root
++// RUN: %{rootA} > relations-initial.root
++// RUN: sed 's/import LeftRules/import TwinRules/' Original.swift > Middle.swift
++// RUN: %{middle} && %{A}
++// RUN: %llvm-bcanalyzer -dump Middle.swiftmodule | %{root} > middle-changed.root
++// RUN: %{rootA} > relations-changed.root
++// RUN: not %{C} -typecheck C.swift > relations-clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=UNORDERED < relations-clean.log
++// RUN: not %{incremental} > relations-incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < relations-incremental.log
++// RUN: %FileCheck %s --check-prefix=UNORDERED < relations-incremental.log
++// RUN: not diff middle-initial.root middle-changed.root
++// RUN: not diff relations-initial.root relations-changed.root
++// UNORDERED: error: adjacent operators are in unordered precedence groups 'Top' and 'Chain'
++
++// Relation direction and optional-chaining assignment behavior matter.
++// Reordering a set of relations or spelling out defaults preserves the root.
++// RUN: sed 's/higherThan/lowerThan/' Original.swift > Middle.swift
++// RUN: %{middle} && %{A} && %{rootA} > lower.root
++// RUN: not diff relations-initial.root lower.root
++// RUN: cp Original.swift Middle.swift && %{middle}
++// RUN: sed 's/assignment: false/assignment: true/' Top.swift > A.swift
++// RUN: %{A} && %{rootA} > assignment.root
++// RUN: not diff relations-initial.root assignment.root
++// RUN: sed -e '/assignment: false/d' -e '/associativity: none/d' -e 's/Bridge, AdditionPrecedence/AdditionPrecedence, Bridge/' Top.swift > A.swift
++// RUN: %{A} && %{rootA} > equivalent.root
++// RUN: diff relations-initial.root equivalent.root
++
++//--- LeftRules.swift
++precedencegroup Chain { associativity: left }
++//--- NonassocRules.swift
++precedencegroup Chain { associativity: none }
++//--- initial.swift
++import LeftRules
++infix operator <~>: Chain
++public func <~> (lhs: Int, rhs: Int) -> Int { lhs - rhs }
++//--- changed.swift
++import NonassocRules
++infix operator <~>: Chain
++public func <~> (lhs: Int, rhs: Int) -> Int { lhs - rhs }
++//--- C.swift
++import A
++public func value() -> Int { 10 <~> 3 <~> 1 }
++//--- relations/Original.swift
++import LeftRules
++precedencegroup Bridge { higherThan: Chain }
++//--- relations/Other.swift
++import LeftRules
++infix operator <^>: Chain
++public func <^> (lhs: Int, rhs: Int) -> Int { lhs + rhs }
++//--- relations/Top.swift
++import Middle
++precedencegroup Top {
++  associativity: none
++  assignment: false
++  higherThan: Bridge, AdditionPrecedence
++}
++infix operator <~>: Top
++public func <~> (lhs: Int, rhs: Int) -> Int { lhs - rhs }
++//--- relations/C.swift
++import A
++import Other
++public func value() -> Int { 10 <~> 3 <^> 1 }

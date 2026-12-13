@@ -1,0 +1,82 @@
+From 086b5575f2076211d581eb6ba0f4e8a0232fb4a9 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 16:35:11 -0800
+Subject: [PATCH 006/108] [Frontend] Fingerprint the order of primary
+ associated types
+
+An existential binds its arguments to the primary associated types by position. Include each resolved declaration and its defining protocol so a change of binding invalidates importing clients.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  8 ++++
+ ...ross-module-primary-associated-types.swift | 44 +++++++++++++++++++
+ 2 files changed, 52 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-primary-associated-types.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index c28611cd66a..e8c35e5facd 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -271,6 +271,14 @@ class ModuleFingerprint {
+       aliases.push_back(item.finish());
+     }
+     combineSet(hash, aliases);
++
++    // The arguments of a constrained existential bind to these associated
++    // types by position. The declaration may belong to an inherited protocol.
++    auto primaryTypes = proto->getPrimaryAssociatedTypes();
++    hash.combine(uint64_t(primaryTypes.size()));
++    for (auto *assoc : primaryTypes)
++      hash.combine(type(assoc->getProtocol()->getDeclaredInterfaceType()),
++                   name(assoc));
+   }
+ 
+   void addConformance(ProtocolConformance *conformance, Digest context) {
+diff --git a/test/InterfaceHash/cross-module-primary-associated-types.swift b/test/InterfaceHash/cross-module-primary-associated-types.swift
+new file mode 100644
+index 00000000000..7dc69e34e84
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-primary-associated-types.swift
+@@ -0,0 +1,44 @@
++// UNSUPPORTED: legacy_swift_driver
++// The order of primary associated types determines how existential arguments
++// bind, even when the associated types are inherited from another protocol.
++
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -I .
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{root} = %llvm-bcanalyzer -dump A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++// RUN: %{A} && %{C}
++// RUN: sed 's/Pair<First, Second>/Pair<Second, First>/' A.swift > swapped.swift
++// RUN: cp swapped.swift A.swift
++// RUN: %{A}
++// RUN: not %target-swiftc_driver -I . -typecheck C.swift > clean.log 2>&1
++// RUN: %FileCheck %s < clean.log
++// RUN: not %{C} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %FileCheck %s < incremental.log
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// CHECK: error: cannot convert
++// REBUILT: Starting Compiling C.swift
++
++// Qualifying the same base leaves the resolved primary types unchanged.
++// RUN: %{root} > original.root
++// RUN: sed 's/: Base {}/: A.Base {}/' swapped.swift > A.swift
++// RUN: %{A}
++// RUN: %{root} > qualified.root
++// RUN: diff original.root qualified.root
++
++//--- A.swift
++public protocol Base {
++  associatedtype First
++  associatedtype Second
++}
++public protocol Pair<First, Second>: Base {}
++//--- C.swift
++import A
++struct Candidate: Pair {
++  typealias First = Int
++  typealias Second = String
++}
++func accept(_ value: Candidate) -> any Pair<Int, String> { value }

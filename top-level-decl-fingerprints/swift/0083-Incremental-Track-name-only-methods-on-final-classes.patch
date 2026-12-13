@@ -1,0 +1,532 @@
+From 85be035c8d642c50fbbc978529a8b692d2821a2c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 01:41:40 -0800
+Subject: [PATCH 083/108] [Incremental] Track name-only methods on final
+ classes by member
+
+Keep dispatched overrides and witnesses on their reachable declarations.
+Publish serialized peer methods and keep nested conformances on their
+nominal owner.
+---
+ include/swift/AST/FineGrainedDependencies.h   |   4 +
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  32 +++++-
+ lib/FrontendTool/ModuleFingerprint.cpp        |  33 ++++--
+ ...ross-module-extension-nested-witness.swift |  43 ++++++++
+ .../cross-module-final-class-dispatch.swift   | 102 ++++++++++++++++++
+ ...oss-module-final-class-method-lookup.swift |  60 +++++++++++
+ ...dule-hidden-extension-witness-lookup.swift |  75 +++++++++++++
+ .../cross-module-serialized-peer-member.swift |  51 +++++++++
+ 8 files changed, 386 insertions(+), 14 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-extension-nested-witness.swift
+ create mode 100644 test/InterfaceHash/cross-module-final-class-dispatch.swift
+ create mode 100644 test/InterfaceHash/cross-module-final-class-method-lookup.swift
+ create mode 100644 test/InterfaceHash/cross-module-hidden-extension-witness-lookup.swift
+ create mode 100644 test/InterfaceHash/cross-module-serialized-peer-member.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 8cd96514566..9e9a5b4420a 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -474,6 +474,10 @@ public:
+     Builder withName(std::pair<const NominalTypeDecl *, const ValueDecl *>
+                          holderAndMember) &&;
+ 
++    /// Whether a selected member is fingerprinted independently of other
++    /// members on its nominal type.
++    static bool hasNamedMemberFingerprint(const ValueDecl *decl);
++
+     /// Names under which a visible declaration participates in global lookup.
+     static void
+     forEachLookupName(const Decl *decl,
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 158cfc26df3..57849a7d758 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -214,6 +214,21 @@ DependencyKey::Builder DependencyKey::Builder::withName(
+       holderAndMember.second->getBaseName().userFacingName());
+ }
+ 
++bool DependencyKey::Builder::hasNamedMemberFingerprint(const ValueDecl *decl) {
++  if (!decl->hasName())
++    return false;
++  auto *context = decl->getDeclContext();
++  if (isa<ExtensionDecl>(context))
++    return true;
++  auto *cls = dyn_cast<ClassDecl>(context);
++  // A caller can devirtualize an inherited vtable slot without ever looking
++  // the method up on this class. Witness tables record their selected
++  // implementations separately when fingerprinting the conformance.
++  return cls && cls->isFinal() && isa<FuncDecl>(decl) &&
++         !isa<AccessorDecl>(decl) && !decl->isOperator() &&
++         !decl->isObjC() && !decl->isDynamic() && !decl->getOverriddenDecl();
++}
++
+ void DependencyKey::Builder::forEachLookupName(
+     const Decl *decl, llvm::function_ref<void(NodeKind, StringRef)> visit) {
+   if (isa<OperatorDecl, PrecedenceGroupDecl>(decl)) {
+@@ -1003,7 +1018,7 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+       auto *context = entry->getDeclContext();
+       if (auto *owner = context->getSelfNominalTypeDecl()) {
+         connect(nominalKey(owner));
+-        if (isa<ExtensionDecl>(context) && entry->hasName())
++        if (DependencyKey::Builder::hasNamedMemberFingerprint(entry))
+           connect(memberKey(owner, entry->getBaseName().userFacingName()));
+         else
+           connectResolved(owner);
+@@ -1020,8 +1035,19 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     if (auto *nominal = dyn_cast<NominalTypeDecl>(decl))
+       return resolvedKey(nominal);
+     auto name = decl->getBaseName().userFacingName();
+-    if (auto *ext = dyn_cast<ExtensionDecl>(decl->getDeclContext()))
+-      return memberKey(ext->getExtendedNominal(), name);
++    if (DependencyKey::Builder::hasNamedMemberFingerprint(decl)) {
++      auto key = memberKey(decl->getDeclContext()->getSelfNominalTypeDecl(),
++                           name);
++      if (decl->getModuleContext() == Mod) {
++        // A witness thunk can call a local extension member that this module
++        // does not publish for lookup. Its serialized body is already part
++        // of this module. An overload from another module cannot supply it.
++        auto node = g.findExistingNode(key);
++        if (!node || !node.get()->getIsProvides())
++          return scope->getKey();
++      }
++      return key;
++    }
+     if (decl->getModuleContext() == Mod && localCallees.contains(name))
+       return localCalleeKey(name);
+     return namedKey(NodeKind::topLevel, name);
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index a3172fc7a5b..de6294e7099 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -626,7 +626,8 @@ class ModuleFingerprint {
+             auto *dc = impl->getDeclContext();
+             // A conformance can select an inlinable witness from another
+             // extension, including a default implementation on a protocol.
+-            if (collectProviders && impl->hasName() && isa<ExtensionDecl>(dc))
++            if (collectProviders &&
++                DependencyKey::Builder::hasNamedMemberFingerprint(impl))
+               if (auto *nominal = conformance->getType()->getAnyNominal())
+                 serializedUses.insert({impl, nominal});
+             hash.combine(
+@@ -1044,23 +1045,28 @@ class ModuleFingerprint {
+       for (auto *member : nominal->getMembers()) {
+         auto before = contributions.size();
+         visit(member, context);
++        if (!collectProviders || before == contributions.size())
++          continue;
++        auto *value = dyn_cast<ValueDecl>(member);
+         auto *nested = dyn_cast<NominalTypeDecl>(member);
+-        if (!collectProviders || !nested || before == contributions.size())
++        if (!value || (!nested &&
++                       !DependencyKey::Builder::hasNamedMemberFingerprint(value)))
+           continue;
+-        // A lookup on the enclosing type can see the nested type's name.
+-        // Its members and layout affect a lookup of that name, or a use of
+-        // the nested type itself. Preserve the full nominal view for clients
+-        // that depend on all its members.
++        // Members of a nested type and methods of a final class have their
++        // own lookup keys. Neither changes the meaning of a resolved call
++        // to a differently named method. Keep the full nominal view for
++        // lookups that depend on all members.
+         auto facts = ArrayRef(contributions);
+         auto &owner = typeContributions[nominal];
+-        llvm::append_range(owner.members[nested->getNameStr()],
++        llvm::append_range(owner.members[value->getBaseName().userFacingName()],
+                            facts.drop_front(before));
+         if (!owner.resolvedDeclaration)
+           owner.resolvedDeclaration.emplace();
+         llvm::append_range(*owner.resolvedDeclaration,
+                            facts.slice(directStart, before - directStart));
+-        owner.resolvedDeclaration->push_back(
+-            type(nested->getDeclaredInterfaceType()));
++        if (nested)
++          owner.resolvedDeclaration->push_back(
++              type(nested->getDeclaredInterfaceType()));
+         directStart = contributions.size();
+       }
+       if (collectProviders) {
+@@ -1338,7 +1344,7 @@ class ModuleFingerprint {
+       auto *context = decl->getDeclContext();
+       if (auto *nominal = context->getSelfNominalTypeDecl()) {
+         recordUse(nominal);
+-        if (isa<ExtensionDecl>(context) && decl->hasName())
++        if (DependencyKey::Builder::hasNamedMemberFingerprint(decl))
+           recordUse(decl);
+       } else if (context->isModuleScopeContext() && decl->hasName() &&
+                  visibility.isVisible(decl)) {
+@@ -1533,7 +1539,12 @@ public:
+               facts.extensionConformances.push_back(body);
+           } else {
+             facts.declaration.push_back(body);
+-            if (facts.resolvedDeclaration)
++            // A peer macro can supply the only serialized method of this
++            // type. Its body still provides a lookup target for its uses.
++            if (entry != owner &&
++                DependencyKey::Builder::hasNamedMemberFingerprint(entry))
++              facts.members[entry->getBaseName().userFacingName()].push_back(body);
++            else if (facts.resolvedDeclaration)
+               facts.resolvedDeclaration->push_back(body);
+           }
+         }
+diff --git a/test/InterfaceHash/cross-module-extension-nested-witness.swift b/test/InterfaceHash/cross-module-extension-nested-witness.swift
+new file mode 100644
+index 00000000000..0d500a5a06b
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-extension-nested-witness.swift
+@@ -0,0 +1,43 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{A} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{B} = %target-swiftc_driver -c -O -parse-as-library -incremental -driver-show-incremental -I . -module-name B -output-file-map B.json B.swift
++// DEFINE: %{ir} = %target-swift-frontend -O -emit-ir -parse-as-library -I . -module-name B B.swift -o -
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule
++// RUN: %{A} && %{B}
++// RUN: %{ir} | %FileCheck %s --check-prefix=BEFORE
++// RUN: %{A} -D EDIT
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=USE
++// RUN: %{ir} | %FileCheck %s --check-prefix=AFTER
++// RUN: %{graph} "member/interface/1A5OuterV5InnerV/Inner" --not-provided
++// BEFORE: ret {{i[0-9]+}} 1
++// AFTER: ret {{i[0-9]+}} 2
++// USE: Queuing {{.*}}B.swift
++
++// A witness thunk belongs to the conforming type even when an extension
++// introduced that type. No lookup of Inner.Inner can reach this thunk.
++// The stored array gives Inner its own resolved-declaration provider.
++
++//--- A.swift
++public protocol Measured { func measure() -> Int }
++public struct Outer {}
++extension Outer {
++  public struct Inner: Hashable, Measured {
++    public var items: [Int]
++    public init() { items = [] }
++    @inlinable public func measure() -> Int {
++      #if EDIT
++      return 2
++      #else
++      return 1
++      #endif
++    }
++  }
++}
++//--- B.swift
++import A
++@inline(__always) private func read<T: Measured>(_ x: T) -> Int { x.measure() }
++public func nested() -> Int { read(Outer.Inner()) }
+diff --git a/test/InterfaceHash/cross-module-final-class-dispatch.swift b/test/InterfaceHash/cross-module-final-class-dispatch.swift
+new file mode 100644
+index 00000000000..4db79d76176
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-final-class-dispatch.swift
+@@ -0,0 +1,102 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{object} = %target-swift-frontend -O -parse-as-library -c -module-name A A.swift -o A.o
++// DEFINE: %{producer} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{relay} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I . -module-name Relay Relay.swift -o Relay.swiftmodule
++// DEFINE: %{relay-object} = %target-swift-frontend -O -parse-as-library -c -I . -module-name Relay Relay.swift -o Relay.o
++// DEFINE: %{client} = %target-swiftc_driver -O -parse-as-library -c -emit-module -incremental -driver-show-incremental -I .
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{D} = %{client} -module-name D -output-file-map D.json D.swift
++// DEFINE: %{ir} = %target-swift-frontend -O -emit-ir -parse-as-library -I . -o -
++// DEFINE: %{run} = %target-swiftc_driver -I . main.swift A.o Relay.o B.o C.o D.o -o program && %target-run %t/program
++// RUN: %{object} && %{producer} && %{relay} && %{relay-object} && %{B} && %{C} && %{D}
++// RUN: %{ir} -module-name B B.swift | %FileCheck %s --check-prefix=INLINED
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=INLINED
++// RUN: %{ir} -module-name D D.swift | %FileCheck %s --check-prefix=INLINED
++// RUN: %{run} | %FileCheck %s --check-prefix=BEFORE
++// RUN: %{object} -D EDIT && %{producer} -D EDIT && %{relay} && %{relay-object}
++// RUN: %{B} && %{C} && %{D}
++// RUN: %{run} | %FileCheck %s --check-prefix=AFTER
++// RUN: %{object} -D EDIT -D WITNESS && %{producer} -D EDIT -D WITNESS && %{relay} && %{relay-object}
++// RUN: %{B} && %{C} && %{D}
++// RUN: %{run} | %FileCheck %s --check-prefix=WITNESS
++// RUN: %{object} -D WITNESS -D REMOVE_OVERRIDE && %{producer} -D WITNESS -D REMOVE_OVERRIDE && %{relay} && %{relay-object}
++// RUN: %{B} && %{C} && %{D}
++// RUN: %{run} | %FileCheck %s --check-prefix=REMOVED
++// INLINED: ret {{i[0-9]+}} 1
++// BEFORE: {{^1 1 1 1$}}
++// AFTER: {{^2 1 2 1$}}
++// WITNESS: {{^2 2 2 2$}}
++// REMOVED: {{^7 2 7 2$}}
++
++// Calls can select an override or witness without looking up its name on C.
++// Verify the values in the previously built optimized clients after relinking.
++
++//--- A.swift
++open class Base {
++  public init() {}
++  @inlinable open func foo() -> Int { 7 }
++}
++public protocol Requirement { func answer() -> Int }
++public final class C: Base, Requirement {
++  #if !REMOVE_OVERRIDE
++  @inlinable public override func foo() -> Int {
++    #if EDIT
++    return 2
++    #else
++    return 1
++    #endif
++  }
++  #endif
++  @inlinable public func answer() -> Int {
++    #if WITNESS
++    return 2
++    #else
++    return 1
++    #endif
++  }
++}
++
++//--- Relay.swift
++import A
++@inlinable public func baseCall() -> Int {
++  let value: Base = A.C()
++  return value.foo()
++}
++@inlinable public func witnessCall<T: Requirement>(_ value: T) -> Int {
++  value.answer()
++}
++@inlinable public func relayWitness() -> Int { witnessCall(A.C()) }
++
++//--- B.swift
++import A
++public func viaBase() -> Int {
++  let value: Base = A.C()
++  return value.foo()
++}
++
++//--- C.swift
++import A
++@inline(__always) private func call<T: Requirement>(_ value: T) -> Int {
++  value.answer()
++}
++public func viaWitness() -> Int { call(A.C()) }
++
++//--- D.swift
++import Relay
++public func indirectBase() -> Int { baseCall() }
++public func indirectWitness() -> Int { relayWitness() }
++
++//--- D.json
++{"":{"swift-dependencies":"D.priors"},"D.swift":{"object":"D.o","swift-dependencies":"D.swiftdeps"}}
++
++//--- main.swift
++import B
++import C
++import D
++print(viaBase(), viaWitness(), indirectBase(), indirectWitness())
+diff --git a/test/InterfaceHash/cross-module-final-class-method-lookup.swift b/test/InterfaceHash/cross-module-final-class-method-lookup.swift
+new file mode 100644
+index 00000000000..760dbf4e4c8
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-final-class-method-lookup.swift
+@@ -0,0 +1,60 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{producer} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Window Window.swift -o Window.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -parse-as-library -c -incremental -enable-batch-mode -O -I . -driver-show-incremental
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
++// RUN: %{producer} && %{B} && %{C}
++// RUN: %{ir} -module-name B B.swift -o - > before.ll
++// RUN: %{ir} -module-name C C.swift -o - | %FileCheck %s --check-prefix=OLD
++// RUN: %{producer} -D ADD
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{ir} -module-name B B.swift -o - > after.ll && cmp before.ll after.ll
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=OVERLOAD
++// RUN: %{ir} -module-name C C.swift -o - | %FileCheck %s --check-prefix=NEW
++// RUN: %{producer} -D ADD -D CHANGE_BODY
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=OVERLOAD
++// RUN: %{ir} -module-name C C.swift -o - | %FileCheck %s --check-prefix=BODY
++// SKIP-NOT: Queuing {{.*}}B.swift
++// SKIP: Skipping input: {{.*}}B.swift
++// OVERLOAD: Queuing {{.*}}C.swift
++// OLD: ret {{i[0-9]+}} 1
++// NEW: ret {{i[0-9]+}} 2
++// BODY: ret {{i[0-9]+}} 3
++
++// Adding a nested presenter requirement and its forwarding method on a final
++// class leaves unrelated lookups intact. Callers of the added overload must
++// still resolve it and observe subsequent changes to its inlinable body.
++
++//--- Window.swift
++public final class Model {
++  public protocol Presenter: AnyObject {
++    func show()
++    #if ADD
++    func prepare(_ flag: Bool) -> Int
++    #endif
++  }
++  public var state: Int { 7 }
++  @inlinable public func prepare(_ flag: Any) -> Int { 1 }
++  #if ADD
++  @inlinable public func prepare(_ flag: Bool) -> Int {
++    #if CHANGE_BODY
++    return 3
++    #else
++    return 2
++    #endif
++  }
++  #endif
++}
++
++//--- B.swift
++import Window
++public func snapshot(_ model: Model) -> Int { model.state }
++
++//--- C.swift
++import Window
++public func prepare(_ model: Model) -> Int { model.prepare(true) }
+diff --git a/test/InterfaceHash/cross-module-hidden-extension-witness-lookup.swift b/test/InterfaceHash/cross-module-hidden-extension-witness-lookup.swift
+new file mode 100644
+index 00000000000..49f5327b6ba
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-extension-witness-lookup.swift
+@@ -0,0 +1,75 @@
++// REQUIRES: OS=macosx, objc_interop
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{client} = %target-swiftc_driver -c -O -parse-as-library -incremental -I . -driver-show-incremental
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -o -
++// DEFINE: %{deps} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Library.swiftmodule
++// RUN: %{emit} -module-name Kit Kit.swift -o Kit.swiftmodule
++// RUN: %{emit} -module-name Additions Additions.swift -o Additions.swiftmodule
++// RUN: %{emit} -module-name Library Library.swift -o Library.swiftmodule
++// RUN: %{B} && %{C}
++// RUN: %{ir} -module-name B B.swift > before.ll
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE -module-name Kit Kit.swift -o Kit.swiftmodule
++// RUN: %{emit} -module-name Additions Additions.swift -o Additions.swiftmodule
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=USED
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=LARGE
++// RUN: %{ir} -module-name B B.swift > after.ll && diff before.ll after.ll
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{deps} "potentialMember/interface/module scope Library/" | %FileCheck %s --check-prefix=SCOPE --allow-empty
++// USED: Queuing {{.*}}C.swift
++// SKIP-NOT: Queuing {{.*}}B.swift
++// SKIP: Skipping input: {{.*}}B.swift
++// SCOPE-NOT: member/interface/So14NSUserDefaultsC/set
++// SMALL: ret {{i[0-9]+}} 1
++// LARGE: ret {{i[0-9]+}} 2
++
++// Library's witness binds to its own internal UserDefaults.set. A client may
++// separately import Additions, whose overload takes a changing value type.
++// Only callers of that overload need the new layout.
++
++//--- Kit.swift
++public struct Payload {
++  public var first: UInt8 = 0
++  #if WIDE
++  public var second: UInt8 = 0
++  #endif
++  @inlinable public init() {}
++}
++
++//--- Additions.swift
++import Foundation
++import Kit
++extension UserDefaults {
++  @inlinable public func set(_ value: Payload) -> Int { MemoryLayout.size(ofValue: value) }
++}
++
++//--- Library.swift
++import Foundation
++protocol Writing { func set(_ value: Data, forKey key: String) }
++extension UserDefaults: Writing {
++  func set(_ value: Data, forKey key: String) { set(value as Any?, forKey: key) }
++}
++public struct Storage {
++  let writer: any Writing
++  public init(_ defaults: UserDefaults) { writer = defaults }
++  public func put(_ value: Data) { writer.set(value, forKey: "key") }
++}
++public func number() -> Int { 17 }
++
++//--- B.swift
++import Additions
++import Library
++public func read() -> Int { number() }
++
++//--- C.swift
++import Foundation
++import Additions
++import Kit
++public func size(_ defaults: UserDefaults) -> Int { defaults.set(Payload()) }
+diff --git a/test/InterfaceHash/cross-module-serialized-peer-member.swift b/test/InterfaceHash/cross-module-serialized-peer-member.swift
+new file mode 100644
+index 00000000000..6c426adf02d
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-serialized-peer-member.swift
+@@ -0,0 +1,51 @@
++// REQUIRES: swift_swift_parser, executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// RUN: %host-build-swift -parse-as-library -emit-library -module-name Peer Peer.swift -o %t/%target-library-name(Peer) -no-toolchain-stdlib-rpath
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{A} = %{emit} -load-plugin-library %t/%target-library-name(Peer) -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{B} = %target-swiftc_driver -O -c -incremental -parse-as-library -I . -driver-show-incremental -module-name B -output-file-map B.json B.swift
++// DEFINE: %{ir} = %target-swift-frontend -O -emit-ir -parse-as-library -I . B.swift -o -
++// RUN: %{emit} -module-name Kit Kit.swift -o Kit.swiftmodule && %{A} && %{B}
++// RUN: %{ir} | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE -module-name Kit Kit.swift -o Kit.swiftmodule && %{A}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=USE
++// RUN: %{ir} | %FileCheck %s --check-prefix=WIDE
++// SMALL: ret {{i[0-9]+}} 1
++// WIDE: ret {{i[0-9]+}} 2
++// USE: Queuing {{.*}}B.swift
++
++// The only named method comes from a peer macro. Its serialized body uses
++// a type from another module and must have a provider in the emitted graph.
++
++//--- Peer.swift
++import SwiftSyntax
++import SwiftSyntaxMacros
++public struct SizeMacro: PeerMacro {
++  public static func expansion(
++    of node: AttributeSyntax, providingPeersOf declaration: some DeclSyntaxProtocol,
++    in context: some MacroExpansionContext
++  ) throws -> [DeclSyntax] {
++    ["@inlinable public func size() -> Int { MemoryLayout<Payload>.size }"]
++  }
++}
++//--- Kit.swift
++public struct Payload {
++  public var first: UInt8
++  #if WIDE
++  public var second: UInt8
++  #endif
++}
++//--- A.swift
++import Kit
++@attached(peer, names: named(size))
++macro withSize() = #externalMacro(module: "Peer", type: "SizeMacro")
++public final class Owner {
++  @withSize public init() {}
++}
++//--- B.swift
++import A
++public func read(_ owner: Owner) -> Int { owner.size() }

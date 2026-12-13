@@ -1,0 +1,229 @@
+From f8767fafd327eb3539114918deeba021d03462dd Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 09:01:06 -0800
+Subject: [PATCH 058/108] [Incremental] Require autolinked archives to match a
+ clean link
+
+---
+ include/swift/Option/Options.td               |  5 --
+ test/InterfaceHash/autolink-add-input.swift   |  2 +-
+ .../autolink-link-neutral-import.swift        |  2 +-
+ .../autolink-primary-files.swift              |  2 +-
+ .../autolink-static-archives.swift            | 82 +++++++++++++++++++
+ .../InterfaceHash/cross-module-autolink.swift | 13 +--
+ .../cross-module-testable-autolink.swift      | 11 +--
+ .../cross-module-transitive-autolink.swift    |  2 +-
+ 8 files changed, 88 insertions(+), 31 deletions(-)
+ create mode 100644 test/InterfaceHash/autolink-static-archives.swift
+
+diff --git a/include/swift/Option/Options.td b/include/swift/Option/Options.td
+index 77230185289..3ba225e51de 100644
+--- a/include/swift/Option/Options.td
++++ b/include/swift/Option/Options.td
+@@ -1826,11 +1826,6 @@ def disable_incremental_imports :
+   HelpText<"Disable cross-module incremental build metadata and "
+            "driver scheduling for Swift modules">;
+ 
+-def enable_incremental_autolink :
+-  Flag<["-"], "enable-incremental-autolink">,
+-  Flags<[NewDriverOnlyOption]>,
+-  HelpText<"Recompile incremental build inputs when their embedded autolink options change">;
+-
+ def enable_incremental_file_hashing :
+   Flag<["-"], "enable-incremental-file-hashing">,
+   Flags<[NewDriverOnlyOption]>,
+diff --git a/test/InterfaceHash/autolink-add-input.swift b/test/InterfaceHash/autolink-add-input.swift
+index 1e55f3a7332..e7777315cab 100644
+--- a/test/InterfaceHash/autolink-add-input.swift
++++ b/test/InterfaceHash/autolink-add-input.swift
+@@ -4,7 +4,7 @@
+ // RUN: split-file %s %t
+ // RUN: cd %t
+ // DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name Client -I . -output-file-map Client.json
+-// DEFINE: %{inc} = %{driver} -emit-module -incremental -enable-incremental-autolink -driver-show-job-lifecycle
++// DEFINE: %{inc} = %{driver} -emit-module -incremental -driver-show-job-lifecycle
+ // DEFINE: %{links} = llvm-objdump --macho --private-headers
+ // RUN: %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Leaf -module-link-name HistoricalLeaf Leaf.swift -o Leaf.swiftmodule
+ // RUN: %{inc} Main.swift Other.swift
+diff --git a/test/InterfaceHash/autolink-link-neutral-import.swift b/test/InterfaceHash/autolink-link-neutral-import.swift
+index 88965099055..26064b0a6df 100644
+--- a/test/InterfaceHash/autolink-link-neutral-import.swift
++++ b/test/InterfaceHash/autolink-link-neutral-import.swift
+@@ -6,7 +6,7 @@
+ // DEFINE: %{imports} = -disable-implicit-concurrency-module-import -disable-implicit-string-processing-module-import
+ // DEFINE: %{leaf} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Leaf %{imports} Leaf.swift -o Leaf.swiftmodule
+ // DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name Client -I . -Xfrontend -disable-implicit-concurrency-module-import -Xfrontend -disable-implicit-string-processing-module-import Main.swift Other.swift
+-// DEFINE: %{inc} = %{driver} -emit-module -incremental -enable-incremental-autolink -driver-show-job-lifecycle -output-file-map Client.json
++// DEFINE: %{inc} = %{driver} -emit-module -incremental -driver-show-job-lifecycle -output-file-map Client.json
+ // DEFINE: %{clean} = %{driver} -output-file-map Clean.json
+ // DEFINE: %{dump} = llvm-objdump --macho --private-headers
+ // RUN: %{leaf}
+diff --git a/test/InterfaceHash/autolink-primary-files.swift b/test/InterfaceHash/autolink-primary-files.swift
+index ad63eb0a5e4..7a10bfeefca 100644
+--- a/test/InterfaceHash/autolink-primary-files.swift
++++ b/test/InterfaceHash/autolink-primary-files.swift
+@@ -5,7 +5,7 @@
+ // RUN: cd %t
+ // DEFINE: %{leaf} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types Leaf.swift
+ // DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name C -I . C.swift Other.swift
+-// DEFINE: %{incremental} = %{driver} -emit-module -incremental -enable-incremental-autolink -driver-show-job-lifecycle -output-file-map C.json
++// DEFINE: %{incremental} = %{driver} -emit-module -incremental -driver-show-job-lifecycle -output-file-map C.json
+ // DEFINE: %{links} = grep 'string #1 -lHistorical'
+ // DEFINE: %{dump} = llvm-objdump --macho --private-headers
+ // RUN: %{leaf} -module-name First -module-link-name HistoricalFirst -o First.swiftmodule
+diff --git a/test/InterfaceHash/autolink-static-archives.swift b/test/InterfaceHash/autolink-static-archives.swift
+new file mode 100644
+index 00000000000..2f0627762af
+--- /dev/null
++++ b/test/InterfaceHash/autolink-static-archives.swift
+@@ -0,0 +1,82 @@
++// REQUIRES: OS=macosx, executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{module} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types
++// DEFINE: %{provider} = %{module} -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -parse-as-library -I . -module-name C C.swift
++// DEFINE: %{inc} = %{client} -emit-module -incremental -enable-batch-mode -output-file-map C.json
++// DEFINE: %{link} = %target-swiftc_driver main.o -L . -Xlinker -fatal_warnings -o app
++// DEFINE: %{archive} = llvm-ar crs libTestClient.a C.o
++// DEFINE: %{compare} = mv app incremental && %{client} -o C.o && %{archive} && %{link} && cmp incremental app
++// Main imports a module with no Swift dependencies to discover libTestClient.
++// Only the object pulled from that archive imports A and can request its libraries.
++// RUN: %{module} -module-name Anchor -module-link-name TestClient A.swift -o Anchor.swiftmodule
++// RUN: %target-swiftc_driver -c -I . main.swift -o main.o
++// RUN: %target-clang -x c -c one.c -o one.o
++// RUN: %target-clang -x c -c two.c -o two.o
++// RUN: %target-clang -x c -c delegate.c -o delegate.o
++// RUN: %target-clang -x c -c extra.c -o extra.o
++// RUN: llvm-ar crs libFirstChoice.a one.o
++// RUN: llvm-ar crs libSecondChoice.a two.o
++// RUN: llvm-ar crs libCalledExtra.a extra.o
++//
++// Adding a library can be essential even though the unchanged Swift client
++// itself calls no symbol in it. A different member needs that library.
++// RUN: %{provider} -public-autolink-library FirstChoice
++// RUN: %{inc} && %{archive} && %{link}
++// RUN: %target-run %t/app | %FileCheck %s --check-prefix=ONE
++// RUN: rm libFirstChoice.a && llvm-ar crs libFirstChoice.a delegate.o
++// RUN: %{provider} -public-autolink-library FirstChoice -public-autolink-library CalledExtra
++// RUN: %{inc} && %{archive} && %{link}
++// RUN: %target-run %t/app | %FileCheck %s --check-prefix=EXTRA
++// RUN: %{compare}
++//
++// Removing a library must also retire its option. The removed library no
++// longer exists in the search path. Treat unresolved autolink requests as errors.
++// RUN: rm libCalledExtra.a libFirstChoice.a && llvm-ar crs libFirstChoice.a one.o
++// RUN: %{provider} -public-autolink-library FirstChoice
++// RUN: %{inc} && %{archive} && %{link}
++// RUN: %target-run %t/app | %FileCheck %s --check-prefix=ONE
++// RUN: %{compare}
++//
++// Both archives define the same symbol. Preserve their order in the object and
++// compare the linker's choice and the entire executable with a clean build.
++// RUN: %{provider} -public-autolink-library FirstChoice -public-autolink-library SecondChoice
++// RUN: %{inc} && %{archive} && %{link}
++// RUN: %target-run %t/app | %FileCheck %s --check-prefix=ONE
++// RUN: %{provider} -public-autolink-library SecondChoice -public-autolink-library FirstChoice
++// RUN: %{inc} && %{archive} && %{link}
++// RUN: llvm-objdump --macho --private-headers C.o | %FileCheck %s --check-prefix=ORDER
++// RUN: %target-run %t/app > incremental-answer
++// RUN: %{compare}
++// RUN: %target-run %t/app > clean-answer && diff incremental-answer clean-answer
++// ONE: {{^11$}}
++// EXTRA: {{^33$}}
++// ORDER: string #1 -lSecondChoice
++// ORDER: string #1 -lFirstChoice
++
++//--- A.swift
++public struct Marker {}
++
++//--- C.swift
++import A
++@_silgen_name("choice") func choice() -> Int32
++@_cdecl("client_entry") public func client() -> Int32 { choice() }
++
++//--- main.swift
++import Anchor
++@_silgen_name("client_entry") func client() -> Int32
++print(client())
++
++//--- one.c
++int choice(void) { return 11; }
++//--- two.c
++int choice(void) { return 22; }
++//--- delegate.c
++extern int extra(void);
++int choice(void) { return extra(); }
++//--- extra.c
++int extra(void) { return 33; }
+diff --git a/test/InterfaceHash/cross-module-autolink.swift b/test/InterfaceHash/cross-module-autolink.swift
+index d411cc9be8b..9b01dcc5c15 100644
+--- a/test/InterfaceHash/cross-module-autolink.swift
++++ b/test/InterfaceHash/cross-module-autolink.swift
+@@ -14,18 +14,7 @@
+ // RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers C.o | %FileCheck %s --check-prefix=OLD %}
+ // RUN: %{A} -module-link-name FingerprintNew
+ // RUN: %{root} > renamed.root
+-// RUN: %{C} -driver-show-job-lifecycle > default.log 2>&1
+-// RUN: %FileCheck %s --check-prefix=SKIP < default.log
+-// RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers C.o | %FileCheck %s --check-prefix=OLD %}
+-// SKIP: Skipped Compiling C.swift
+-//
+-// Opting into exact object link records must also refresh existing objects.
+-// RUN: %{C} -enable-incremental-autolink
+-// RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers C.o | %FileCheck %s --check-prefix=NEW %}
+-// RUN: %{A} -module-link-name FingerprintOld
+-// RUN: %{C} -enable-incremental-autolink
+-// RUN: %{A} -module-link-name FingerprintNew
+-// RUN: %{C} -enable-incremental-autolink -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %{C} -driver-show-job-lifecycle > incremental.log 2>&1
+ // RUN: %target-swiftc_driver -c -parse-as-library -I . -module-name C C.swift -o clean.o
+ // RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers C.o | grep 'string #1 -lFingerprint' > incremental.links %}
+ // RUN: %if OS=macosx %{ llvm-objdump --macho --private-headers clean.o | grep 'string #1 -lFingerprint' > clean.links %}
+diff --git a/test/InterfaceHash/cross-module-testable-autolink.swift b/test/InterfaceHash/cross-module-testable-autolink.swift
+index 128770cd365..d7edff905e3 100644
+--- a/test/InterfaceHash/cross-module-testable-autolink.swift
++++ b/test/InterfaceHash/cross-module-testable-autolink.swift
+@@ -7,12 +7,9 @@
+ // DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -I . -module-name C -output-file-map C.json -driver-show-job-lifecycle C.swift
+ // RUN: %{A} -module-link-name First
+ // RUN: %{C}
+-// RUN: cp C.o original.o
+ // RUN: %{A} -module-link-name Second
+ // RUN: %{C} > rename.log 2>&1
+-// RUN: %FileCheck %s --check-prefix=SKIP < rename.log
+-// RUN: cmp C.o original.o
+-// SKIP: Skipped Compiling C.swift
++// RUN: %FileCheck %s --check-prefix=BUILD < rename.log
+ //
+ // The testable importer still observes a changed internal declaration.
+ // RUN: sed 's/arg: Int/arg: Int64/g' A.swift > edited
+@@ -22,12 +19,6 @@
+ // RUN: %FileCheck %s --check-prefix=BUILD < changed.log
+ // BUILD: Starting Compiling C.swift
+ //
+-// Clients relying on exact records get the library change through its own key.
+-// RUN: %{C} -enable-incremental-autolink
+-// RUN: %{A} -module-link-name First
+-// RUN: %{C} -enable-incremental-autolink > tracked.log 2>&1
+-// RUN: %FileCheck %s --check-prefix=BUILD < tracked.log
+-//
+ //--- A.swift
+ internal func internalValue(_ arg: Int) -> Int { Int(arg) }
+ //--- C.swift
+diff --git a/test/InterfaceHash/cross-module-transitive-autolink.swift b/test/InterfaceHash/cross-module-transitive-autolink.swift
+index be40aa3c44a..3b36b2dda7c 100644
+--- a/test/InterfaceHash/cross-module-transitive-autolink.swift
++++ b/test/InterfaceHash/cross-module-transitive-autolink.swift
+@@ -7,7 +7,7 @@
+ // DEFINE: %{branch} = %{module} -module-name ZBranch ZBranch.swift -o ZBranch.swiftmodule
+ // DEFINE: %{wrapper} = %{module} -module-name A A.swift -o A.swiftmodule
+ // DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name C -I . -output-file-map C.json C.swift Other.swift
+-// DEFINE: %{incremental} = %{driver} -emit-module -incremental -enable-incremental-autolink -driver-show-job-lifecycle
++// DEFINE: %{incremental} = %{driver} -emit-module -incremental -driver-show-job-lifecycle
+ // DEFINE: %{dump} = llvm-objdump --macho --private-headers
+ // DEFINE: %{links} = grep 'string #1 -lHistorical'
+ // RUN: %{module} -module-name First -module-link-name HistoricalFirst Leaf.swift -o First.swiftmodule

@@ -1,0 +1,208 @@
+From 6d76f8f65c2dbce63acb142713a4b81caa986b15 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 00:06:01 -0800
+Subject: [PATCH 024/108] [Frontend] Fingerprint serialized witnesses reachable
+ from the importer
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 103 +++++++++++++-----
+ .../cross-module-invisible-conformance.swift  |  41 +++++++
+ 2 files changed, 119 insertions(+), 25 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-invisible-conformance.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 8a1357d46fe..9503164a9b0 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -124,6 +124,9 @@ class ModuleFingerprint {
+   llvm::DenseMap<GenericSignature, Digest> signatures;
+   llvm::SmallPtrSet<const PrecedenceGroupDecl *, 8> seenPrecedenceGroups;
+   SmallVector<Digest, 32> contributions;
++  SmallVector<SILFunction *, 32> pendingBodies;
++  llvm::DenseMap<NominalTypeDecl *, SmallVector<SILFunction *, 4>>
++      hiddenWitnesses;
+ 
+   Digest type(Type t) {
+     if (!t)
+@@ -132,6 +135,16 @@ class ModuleFingerprint {
+     auto found = types.find(canonical);
+     if (found != types.end())
+       return found->second;
++    if (!hiddenWitnesses.empty()) {
++      canonical.findIf([&](CanType part) {
++        auto found = hiddenWitnesses.find(part.getAnyNominal());
++        if (found != hiddenWitnesses.end()) {
++          llvm::append_range(pendingBodies, found->second);
++          hiddenWitnesses.erase(found);
++        }
++        return hiddenWitnesses.empty();
++      });
++    }
+     auto fingerprint =
+         hashPrinted([&](raw_ostream &out) { canonical->print(out, options); });
+     types.try_emplace(canonical, fingerprint);
+@@ -578,6 +591,56 @@ class ModuleFingerprint {
+     contributions.push_back(hash.finish());
+   }
+ 
++  // Testing can serialize a conformance whose type or protocol is hidden.
++  // Its witness bodies matter if that type is exposed in an opaque result,
++  // in a visible layout, or in other serialized SIL.
++  NominalTypeDecl *hiddenWitnessOwner(SILFunction &function) {
++    auto conformance = function.getLoweredFunctionType()
++                           ->getWitnessMethodConformanceOrInvalid();
++    if (!conformance.isConcrete())
++      return nullptr;
++    auto *concrete = conformance.getConcrete();
++    NominalTypeDecl *owners[] = {concrete->getType()->getAnyNominal(),
++                                 concrete->getProtocol()};
++    for (auto *decl : owners)
++      if (decl && decl->getModuleContext() == module &&
++          !visibility.isVisible(decl))
++        return decl;
++    return nullptr;
++  }
++
++  void collectSerializedBodies(SILModule &sil) {
++    for (auto &function : sil.getFunctions()) {
++      if (!function.isAnySerialized() || function.isExternalDeclaration() ||
++          function.isAvailableExternally() || function.isNeverEmitIntoClient())
++        continue;
++      if (auto *owner = hiddenWitnessOwner(function)) {
++        hiddenWitnesses[owner].push_back(&function);
++        continue;
++      }
++      pendingBodies.push_back(&function);
++    }
++  }
++
++  Digest functionBody(SILFunction &function) {
++    FormHasher body;
++    body.combine(hashText(function.getName()),
++                 type(function.getLoweredFunctionType()),
++                 function.getLinkage(), function.getInlineStrategy(),
++                 function.getEffectsKind());
++    body.combine(hashPrinted([&](raw_ostream &out) {
++      function.writeEffects(out);
++      printSILBodyForFingerprint(
++          out, function, [&](raw_ostream &out, CanType t) {
++            auto found = silTypeNames.try_emplace(t);
++            if (found.second)
++              found.first->second = Fingerprint(type(t)).getRawValue();
++            out << found.first->second;
++          });
++    }));
++    return body.finish();
++  }
++
+ public:
+   ModuleFingerprint(ModuleDecl *module, DeclVisibility::Importer importer)
+       : module(module), visibility(module, importer) {
+@@ -619,8 +682,8 @@ public:
+       hash.combine(hashText(client));
+     SmallVector<Decl *, 32> decls;
+     module->getTopLevelDeclsWithAuxiliaryDecls(decls);
+-    // Both kinds of import see the same module options and serialized SIL.
+-    // Only declarations need a second traversal for a widened import.
++    collectSerializedBodies(sil);
++    // Both views share module options and the bodies reachable from them.
+     std::optional<Digest> privilegedDecls;
+     if (module->isTestingEnabled() || module->arePrivateImportsEnabled()) {
+       ModuleFingerprint widened(module, DeclVisibility::Importer::AllEnabled);
+@@ -635,29 +698,11 @@ public:
+                    [&](Decl *decl) { return !visibility.isVisible(decl); });
+     for (auto *decl : decls)
+       visitVisible(decl, Digest{});
+-    // Serialized SIL contains the selected overload, substitutions, literal
+-    // values and control flow, including synthesized default generators.
+-    for (auto &function : sil.getFunctions()) {
+-      if (!function.isAnySerialized() || function.isExternalDeclaration() ||
+-          function.isAvailableExternally() || function.isNeverEmitIntoClient())
+-        continue;
+-      FormHasher body;
+-      body.combine(hashText(function.getName()),
+-                   type(function.getLoweredFunctionType()),
+-                   function.getLinkage(), function.getInlineStrategy(),
+-                   function.getEffectsKind());
+-      body.combine(hashPrinted([&](raw_ostream &out) {
+-        function.writeEffects(out);
+-        printSILBodyForFingerprint(
+-            out, function, [&](raw_ostream &out, CanType t) {
+-              auto found = silTypeNames.try_emplace(t);
+-              if (found.second)
+-                found.first->second = Fingerprint(type(t)).getRawValue();
+-              out << found.first->second;
+-            });
+-      }));
+-      contributions.push_back(body.finish());
+-    }
++    // Hash reachable serialized bodies. Printing a body can reach another
++    // type and enqueue the witnesses that an importer could specialize.
++    while (!pendingBodies.empty())
++      contributions.push_back(functionBody(*pendingBodies.pop_back_val()));
++
+     combineSet(hash, contributions);
+     // Importers emit linker options and force-load references into their own
+     // objects. Use the same ordered records as the module serializer.
+@@ -670,6 +715,14 @@ public:
+     if (privilegedDecls) {
+       FormHasher combined;
+       combined.combine(ordinary, *privilegedDecls);
++      // A widened importer may also see the remaining conformances.
++      decltype(hiddenWitnesses) remaining;
++      remaining.swap(hiddenWitnesses);
++      SmallVector<Digest, 16> witnesses;
++      for (auto &entry : remaining)
++        for (auto *function : entry.second)
++          witnesses.push_back(functionBody(*function));
++      combineSet(combined, witnesses);
+       privileged.emplace(combined.finish());
+     }
+     return {Fingerprint(ordinary), std::move(decls), privileged};
+diff --git a/test/InterfaceHash/cross-module-invisible-conformance.swift b/test/InterfaceHash/cross-module-invisible-conformance.swift
+new file mode 100644
+index 00000000000..91de6977096
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-invisible-conformance.swift
+@@ -0,0 +1,41 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -o %t/A.swiftmodule %t/A.swift
++// DEFINE: %{root} = %llvm-bcanalyzer -dump %t/A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++// RUN: cp %t/Base.swift %t/A.swift
++// RUN: %{emit}
++// RUN: %{root} > %t/base.root
++
++// Enabling testing can serialize a witness thunk even for a type an
++// ordinary client cannot name. Its synthesized witnesses belong to that type.
++// RUN: cat %t/Hidden.swift >> %t/A.swift
++// RUN: %{emit}
++// RUN: %{root} > %t/hidden.root
++// RUN: diff %t/base.root %t/hidden.root
++
++// An ordinary client's inlinable call still depends on a public witness.
++// RUN: sed 's/lhs.id == rhs.id/lhs.id != rhs.id/' %t/A.swift > %t/edit
++// RUN: mv %t/edit %t/A.swift
++// RUN: %{emit}
++// RUN: %{root} > %t/visible.root
++// RUN: not diff %t/base.root %t/visible.root
++
++// The opaque result exposes its underlying conformance to specialization.
++// RUN: sed 's/struct Implementation: Readable {}/struct Implementation: Readable { func read() -> Int { 1 } }/' %t/Base.swift > %t/A.swift
++// RUN: %{emit}
++// RUN: %{root} > %t/opaque.root
++// RUN: not diff %t/base.root %t/opaque.root
++
++//--- Base.swift
++public protocol Readable { func read() -> Int }
++public extension Readable { func read() -> Int { 0 } }
++internal struct Implementation: Readable {}
++public let exposed: some Readable = Implementation()
++
++public struct Key: Equatable {
++  public var id: Int
++  @inlinable public static func == (lhs: Key, rhs: Key) -> Bool { lhs.id == rhs.id }
++}
++//--- Hidden.swift
++internal enum Color: Int { case red = 1 }
++internal struct Token: Equatable { var id: Int }

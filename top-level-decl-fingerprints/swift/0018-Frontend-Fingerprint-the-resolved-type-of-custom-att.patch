@@ -1,0 +1,158 @@
+From d60c73087e8008068e9b912e9da12fcec58fc098 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 20:58:01 -0800
+Subject: [PATCH 018/108] [Frontend] Fingerprint the resolved type of custom
+ attributes
+
+Use the canonical type that the module serializes for a custom
+attribute. An unchanged builder annotation can resolve to a different
+module or generic specialization and change how a client closure is
+type-checked.
+
+Cover the client of an annotated parameter and a witness that inherits
+its builder from a protocol requirement. Check that an equivalent
+typealias preserves the module fingerprint.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  10 ++
+ .../cross-module-result-builder.swift         | 111 ++++++++++++++++++
+ 2 files changed, 121 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-result-builder.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index acab793aa81..c81dc8ea1f2 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -212,6 +212,16 @@ class ModuleFingerprint {
+ #define SIMPLE_DECL_ATTR(NAME, CLASS, ...) case DeclAttrKind::CLASS:
+ #include "swift/AST/DeclAttr.def"
+         break; // The kind is the entire payload.
++      case DeclAttrKind::Custom: {
++        auto *custom = cast<CustomAttr>(attr);
++        // The serializer records a builder, wrapper or global actor by type.
++        // Attached macros contribute their expansions instead.
++        if (custom->getResolvedMacro())
++          continue;
++        item.combine(type(decl->getResolvedCustomAttrType(custom)),
++                     custom->isArgUnsafe());
++        break;
++      }
+       default:
+         item.combine(
+             hashPrinted([&](raw_ostream &out) { attr->print(out, decl); }));
+diff --git a/test/InterfaceHash/cross-module-result-builder.swift b/test/InterfaceHash/cross-module-result-builder.swift
+new file mode 100644
+index 00000000000..a592b35c2bb
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-result-builder.swift
+@@ -0,0 +1,111 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -swift-version 6 -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{C} = %target-swiftc_driver -swift-version 6 -parse-as-library -module-name C -I .
++// DEFINE: %{incremental} = %{C} -c -emit-module -incremental -enable-batch-mode -driver-show-job-lifecycle -output-file-map C.json C.swift
++// DEFINE: %{maps} = %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{root} = %llvm-bcanalyzer -dump A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++
++// Only A's import changes. The two identically named result builders accept
++// different numbers of expressions in the closure passed by C.
++// RUN: %{maps}
++// RUN: %{emit} -module-name TwoRules -o TwoRules.swiftmodule TwoRules.swift
++// RUN: %{emit} -module-name OneRules -o OneRules.swiftmodule OneRules.swift
++// RUN: cp initial.swift A.swift && %{A} && %{incremental}
++// RUN: %{root} > initial.root
++// RUN: cp changed.swift A.swift && %{A} && %{root} > changed.root
++// RUN: not %{C} -typecheck C.swift > clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=EXTRA < clean.log
++// RUN: not %{incremental} > incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: %FileCheck %s --check-prefix=EXTRA < incremental.log
++// RUN: not diff initial.root changed.root
++// REBUILT: Starting Compiling C.swift
++// EXTRA: error: extra argument in call
++
++// A stays unchanged as Facade switches which specialization its alias names.
++// Changing only the spelling of that alias preserves the same fingerprint.
++// RUN: cd generic
++// RUN: %{maps} && %{emit} -module-name Rules -o Rules.swiftmodule Rules.swift
++// DEFINE: %{facade} = %{emit} -module-name Facade -o Facade.swiftmodule Facade.swift
++// RUN: cp Int.swift Facade.swift && %{facade} && %{A} && %{incremental}
++// RUN: %{root} > generic-initial.root
++// RUN: sed 's/Rules.Builder<Int>/Rules.Builder<String>/' Int.swift > Facade.swift
++// RUN: %{facade} && %{A} && %{root} > generic-changed.root
++// RUN: not %{C} -typecheck C.swift > generic-clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=ARGTYPE < generic-clean.log
++// RUN: not %{incremental} > generic-incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < generic-incremental.log
++// RUN: %FileCheck %s --check-prefix=ARGTYPE < generic-incremental.log
++// RUN: not diff generic-initial.root generic-changed.root
++// RUN: sed 's/@Selected/@Facade.Synonym/' A.swift > equivalent.swift
++// RUN: %{emit} -module-name A -o A.swiftmodule equivalent.swift && %{root} > equivalent.root
++// RUN: diff generic-changed.root equivalent.root
++// ARGTYPE: error: cannot convert value of type 'Int' to expected argument type 'String'
++
++// A result builder on a protocol requirement is inherited by the witness in C.
++// RUN: cd ../requirement
++// RUN: cp ../TwoRules.swiftmodule ../OneRules.swiftmodule .
++// RUN: %{maps} && cp Original.swift A.swift && %{A} && %{incremental}
++// RUN: %{root} > requirement-initial.root
++// RUN: sed 's/import TwoRules/import OneRules/' Original.swift > A.swift
++// RUN: %{A} && %{root} > requirement-changed.root
++// RUN: not %{C} -typecheck C.swift > requirement-clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=EXTRA < requirement-clean.log
++// RUN: not %{incremental} > requirement-incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < requirement-incremental.log
++// RUN: %FileCheck %s --check-prefix=EXTRA < requirement-incremental.log
++// RUN: not diff requirement-initial.root requirement-changed.root
++
++//--- TwoRules.swift
++@resultBuilder public enum Builder {
++  public static func buildBlock(_ x: Int, _ y: Int) -> Int { x + y }
++}
++//--- OneRules.swift
++@resultBuilder public enum Builder {
++  public static func buildBlock(_ x: Int) -> Int { x }
++}
++//--- initial.swift
++import TwoRules
++public func evaluate(@Builder _ body: () -> Int) -> Int { body() }
++//--- changed.swift
++import OneRules
++public func evaluate(@Builder _ body: () -> Int) -> Int { body() }
++//--- C.swift
++import A
++public func value() -> Int {
++  evaluate {
++    1
++    2
++  }
++}
++//--- generic/Rules.swift
++@resultBuilder public enum Builder<Element> {
++  public static func buildBlock(_ x: Element) -> Int { 1 }
++}
++//--- generic/Int.swift
++import Rules
++public typealias Selected = Rules.Builder<Int>
++public typealias Synonym = Selected
++//--- generic/A.swift
++import Facade
++public func evaluate(@Selected _ body: () -> Int) -> Int { body() }
++//--- generic/C.swift
++import A
++public func value(_ x: Int) -> Int { evaluate { x } }
++//--- requirement/Original.swift
++import TwoRules
++public protocol Computation {
++  @Builder func compute() -> Int
++}
++//--- requirement/C.swift
++import A
++struct Answer: Computation {
++  func compute() -> Int {
++    1
++    2
++  }
++}

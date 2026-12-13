@@ -1,0 +1,199 @@
+From 0de4d02d0ba0f202a4164427ea0d62591a2bd628 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 9 Dec 2026 23:03:51 -0800
+Subject: [PATCH 064/108] [Incremental] Distinguish nested values from their
+ enclosing types
+
+Walk the lowered nominal and its generic substitutions when recording a serialized representation use. Qualifying a nested type with its parent does not pass an instance of the parent. Keep tracking the layout of generic arguments inherited from enclosing contexts.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 55 ++++++++++----
+ .../Inputs/module-fingerprint-dependencies.py | 17 +++++
+ .../cross-module-nested-representation.swift  | 74 +++++++++++++++++++
+ 3 files changed, 133 insertions(+), 13 deletions(-)
+ create mode 100644 test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+ create mode 100644 test/InterfaceHash/cross-module-nested-representation.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index ab16edc0855..fbf89ac969b 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -26,6 +26,7 @@
+ #include "swift/AST/ProtocolConformance.h"
+ #include "swift/AST/SubstitutionMap.h"
+ #include "swift/AST/Type.h"
++#include "swift/AST/TypeWalker.h"
+ #include "swift/Basic/Fingerprint.h"
+ #include "swift/Basic/Platform.h"
+ #include "swift/Demangling/Demangler.h"
+@@ -229,6 +230,39 @@ public:
+   }
+ };
+ 
++// A lowered Outer<T>.Inner contains Inner's value, not Outer's. Walk the
++// substitutions from every enclosing context without treating the context
++// itself as an operand. An explicit Outer elsewhere is still visited.
++class LoweredTypeWalker : public TypeWalker {
++  llvm::function_ref<void(NominalTypeDecl *)> record;
++  llvm::SmallPtrSet<TypeBase *, 16> visited;
++
++public:
++  explicit LoweredTypeWalker(llvm::function_ref<void(NominalTypeDecl *)> record)
++      : record(record) {}
++
++  Action walkToTypePre(Type type) override {
++    if (!visited.insert(type.getPointer()).second)
++      return Action::SkipNode;
++    if (auto *decl = type->getAnyNominal())
++      record(decl);
++    auto *nominal = type->getAs<NominalType>();
++    if (!nominal)
++      return Action::Continue;
++    while (nominal) {
++      for (auto arg : nominal->getGenericArgs())
++        arg.walk(*this);
++      Type parent = nominal->getParent();
++      if (!parent)
++        break;
++      nominal = parent->getAs<NominalType>();
++      if (!nominal)
++        parent.walk(*this);
++    }
++    return Action::SkipNode;
++  }
++};
++
+ class ModuleFingerprint {
+   ModuleDecl *module;
+   DeclVisibility visibility;
+@@ -1103,20 +1137,15 @@ class ModuleFingerprint {
+     };
+     llvm::SmallPtrSet<NominalTypeDecl *, 4> forwarded;
+     findForwardedClasses(function, decls, forwarded);
+-    llvm::SmallPtrSet<TypeBase *, 16> seenTypes;
+-    auto recordType = [&](CanType t) {
+-      if (seenTypes.insert(t.getPointer()).second)
+-        t.findIf([&](CanType part) {
+-          if (auto *nominal = part->getAnyNominal()) {
+-            if (forwarded.contains(nominal))
+-              forwardedClassUses.insert({nominal, entry});
+-            else if (nominal != owner || nominal->getModuleContext() != module ||
+-                     isa_and_nonnull<ExtensionDecl>(context))
+-              serializedTypeUses.insert({nominal, entry});
+-          }
+-          return false;
+-        });
++    auto recordNominal = [&](NominalTypeDecl *nominal) {
++      if (forwarded.contains(nominal))
++        forwardedClassUses.insert({nominal, entry});
++      else if (nominal != owner || nominal->getModuleContext() != module ||
++               isa_and_nonnull<ExtensionDecl>(context))
++        serializedTypeUses.insert({nominal, entry});
+     };
++    LoweredTypeWalker loweredTypes(recordNominal);
++    auto recordType = [&](CanType t) { t.walk(loweredTypes); };
+     recordType(function.getLoweredFunctionType());
+     for (auto &block : function)
+       for (auto &inst : block) {
+diff --git a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+new file mode 100644
+index 00000000000..b526850979d
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+@@ -0,0 +1,17 @@
++"""Print the direct dependencies of one provider in a binary module graph."""
++import re
++import subprocess
++import sys
++
++tool, module, provider = sys.argv[1:]
++graph = subprocess.check_output(
++    [tool, "--to-yaml", "--input-filename=" + module, "--output-filename=-"], text=True)
++nodes = {}
++for block in graph.split("  - key:")[1:]:
++    fields = dict(re.findall(r"^\s*(\w+):[ \t]*(.*?)$", block, re.MULTILINE))
++    key = "/".join(fields[k].strip("'") for k in ("kind", "aspect", "context", "name"))
++    nodes[int(fields["sequenceNumber"])] = key, re.findall(r"\d+", fields["defsIDependUpon"])
++
++dependencies, = (edges for key, edges in nodes.values() if key == provider)
++for key in sorted(nodes[int(number)][0] for number in dependencies):
++    print(key)
+diff --git a/test/InterfaceHash/cross-module-nested-representation.swift b/test/InterfaceHash/cross-module-nested-representation.swift
+new file mode 100644
+index 00000000000..fabb6f8da38
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-nested-representation.swift
+@@ -0,0 +1,74 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// RUN: sed 's/B/U/g' B.json > U.json
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -emit-module -enable-testing -I . -driver-show-incremental
++// DEFINE: %{U} = %{build} -module-name U -output-file-map U.json U.swift
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -O -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -O -module-name C -output-file-map C.json C.swift
++// DEFINE: %{run} = %target-swiftc_driver -I . main.swift U.o A.o B.o C.o -o client && %target-run %t/client
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -module-name B -I . B.swift -o -
++// RUN: %{U} && %{A} && %{B} && %{C}
++// RUN: %{run} | %FileCheck %s --check-prefix=INITIAL
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule topLevel/interface//pass > pass.edges
++// RUN: %FileCheck %s --check-prefix=LAYOUT < pass.edges
++// RUN: not grep -F nominal/implementation/1U5OuterV/ pass.edges
++// RUN: %{ir} > original.ll
++// RUN: sed 's/outer: UInt8/outer: UInt64/' U.swift > next && mv next U.swift
++// RUN: %{U} && %{A} && %{C} && %{ir} > child.ll && diff original.ll child.ll
++// RUN: %{B} > unchanged.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < unchanged.log
++// RUN: %{run} | %FileCheck %s --check-prefix=OUTER
++// RUN: sed 's/value: UInt8/value: UInt16/' U.swift > next && mv next U.swift
++// RUN: %{U} && %{A} && %{B} && %{C}
++// RUN: %{run} | %FileCheck %s --check-prefix=ARG
++// RUN: sed 's/var nested: T/var nested: (T, T)/' U.swift > next && mv next U.swift
++// RUN: %{U} && %{A} && %{B} && %{C}
++// RUN: %{run} | %FileCheck %s --check-prefix=INNER
++//
++// A nested type contains its own fields. Its enclosing generic parameters
++// can supply storage even when it contains no instance of its enclosing type.
++// LAYOUT-DAG: nominal/implementation/1U3RawV/
++// LAYOUT-DAG: nominal/implementation/1U5OuterV5InnerV/
++// INITIAL: {{^1 1$}}
++// OUTER: {{^1 8$}}
++// ARG: {{^2 8$}}
++// INNER: {{^4 8$}}
++// SKIP-NOT: Queuing {{.*}}B.swift
++// SKIP: Skipping input: {{.*}}B.swift
++
++//--- U.swift
++public struct Raw {
++  public var value: UInt8
++}
++public struct Outer<T> {
++  public var outer: UInt8
++  public struct Inner {
++    public var nested: T
++  }
++}
++
++//--- A.swift
++import U
++@inlinable public func pass(_ value: Outer<Raw>.Inner) -> Outer<Raw>.Inner { value }
++@inlinable @inline(__always)
++public func nestedSize() -> Int { MemoryLayout<Outer<Raw>.Inner>.size }
++@inlinable @inline(__always)
++public func outerSize() -> Int { MemoryLayout<Outer<Raw>>.size }
++
++//--- B.swift
++import A
++public func inner() -> Int { nestedSize() }
++
++//--- C.swift
++import A
++public func outer() -> Int { outerSize() }
++
++//--- main.swift
++import B
++import C
++print(inner(), outer())

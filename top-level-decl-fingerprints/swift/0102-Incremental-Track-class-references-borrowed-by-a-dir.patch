@@ -1,0 +1,234 @@
+From 5f62074354115b81ac9d09f752d5d35d8dde3bc6 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 16:34:38 -0800
+Subject: [PATCH 102/108] [Incremental] Track class references borrowed by a
+ direct witness call
+
+A serialized witness that passes a guaranteed native class reference to
+an out-of-line method does not use the instance's field offsets. Record
+the existing declaration dependency when the call forwards that argument
+unchanged. Keep layout uses from other lowered parameters and the result.
+
+Exercise both a value and a void witness with an inherited class. Change
+the size of an imported field and check the queue, optimized IR, and
+linked behavior of a forwarding client and a field reader.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 90 ++++++++++++++-----
+ ...ss-module-forwarded-witness-argument.swift | 88 ++++++++++++++++++
+ 2 files changed, 154 insertions(+), 24 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-forwarded-witness-argument.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 2c6856b218a..74767bafcc5 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1314,40 +1314,83 @@ class ModuleFingerprint {
+            cls->getModuleContext() != module;
+   }
+ 
+-  // A witness which returns the result of a direct method call unchanged
+-  // passes the reference, even when Optional uses a spare bit for nil.
+-  // Access to the instance belongs to the method or to a caller that opens it.
+-  ClassDecl *forwardedWitnessResult(SILFunction &function) {
++  // A direct witness adapter can forward its arguments unchanged, returning
++  // the callee's result or the empty tuple. The implementation owns any field
++  // access. A serialized callee could expose that access through the adapter.
++  void findForwardedWitnessClasses(
++      SILFunction &function, llvm::SmallPtrSetImpl<NominalTypeDecl *> &classes) {
+     auto type = function.getLoweredFunctionType();
+     if (!type->getWitnessMethodConformanceOrInvalid().isConcrete() ||
+-        type->isPolymorphic() || type->isAsync() || type->getNumResults() != 1 ||
+-        type->getSingleResult().getConvention() != ResultConvention::Owned ||
++        type->isPolymorphic() || type->isAsync() ||
+         !llvm::hasSingleElement(function))
+-      return nullptr;
++      return;
+     auto &block = function.front();
+-    if (!llvm::hasNItems(block, 3))
+-      return nullptr;
++    auto *ref = dyn_cast<FunctionRefInst>(&block.front());
++    auto *apply = ref ? dyn_cast_or_null<ApplyInst>(ref->getNextInstruction())
++                      : nullptr;
+     auto *ret = dyn_cast<ReturnInst>(block.getTerminator());
+-    auto *apply = ret ? dyn_cast<ApplyInst>(ret->getOperand()) : nullptr;
+-    if (!apply || !isa<FunctionRefInst>(apply->getCallee()) ||
++    if (!apply || !ret || apply->getCallee() != ref ||
+         !apply->getSubstitutionMap().empty() ||
+         !llvm::equal(block.getArguments(), apply->getArguments()))
+-      return nullptr;
+-    auto *callee = apply->getReferencedFunctionOrNull();
+-    if (!callee || callee->isAnySerialized() ||
++      return;
++    if (apply->getNextInstruction() == ret) {
++      if (ret->getOperand() != apply)
++        return;
++    } else {
++      auto *empty = dyn_cast_or_null<TupleInst>(apply->getNextInstruction());
++      if (!empty || empty->getNumOperands() ||
++          empty->getNextInstruction() != ret || ret->getOperand() != empty ||
++          !apply->getType().isVoid())
++        return;
++    }
++    auto *callee = ref->getReferencedFunction();
++    if (callee->isAnySerialized() ||
+         callee->getLoweredFunctionType()->isPolymorphic())
+-      return nullptr;
++      return;
++
++    // The caller lends the callee the identical class reference. Its
++    // declaration and native reference representation suffice, including
++    // when the class inherits instance storage from a superclass.
++    SmallVector<CanType, 4> otherTypes;
++    ApplySite site(apply);
++    for (auto &operand : site.getArgumentOperands()) {
++      auto *arg = cast<SILFunctionArgument>(operand.get());
++      auto argType = arg->getType().getASTType();
++      auto *cls = argType.getClassDecl();
++      if (cls && arg->hasConvention(SILArgumentConvention::Direct_Guaranteed) &&
++          site.getArgumentConvention(operand) ==
++              SILArgumentConvention::Direct_Guaranteed &&
++          cls->getDeclContext()->isModuleScopeContext() &&
++          cls->getFormalAccess() >= AccessLevel::Public &&
++          !cls->isGenericContext() && !cls->hasClangNode() &&
++          cls->getObjectModel() == ReferenceCounting::Native)
++        classes.insert(cls);
++      else
++        otherTypes.push_back(argType);
++    }
+     auto result = apply->getType().getASTType();
++    if (!classes.empty()) {
++      auto retain = [&](NominalTypeDecl *decl) { classes.erase(decl); };
++      LoweredTypeWalker keepLayout(retain);
++      for (auto t : otherTypes)
++        t.walk(keepLayout);
++      result.walk(keepLayout);
++    }
++
++    // An owned result passed straight back can likewise be a class reference
++    // or its Optional. Keep the full layout if an argument also uses it.
++    if (type->getNumResults() != 1 ||
++        type->getSingleResult().getConvention() != ResultConvention::Owned)
++      return;
+     if (auto object = result.getOptionalObjectType())
+       result = object;
+     auto *cls = result.getClassDecl();
+-    if (!isForwardedClass(cls))
+-      return nullptr;
+-    for (auto *argument : block.getArguments())
+-      if (argument->getType().getASTType().findIf(
+-              [&](CanType part) { return part.getClassDecl() == cls; }))
+-        return nullptr;
+-    return cls;
++    if (isForwardedClass(cls) &&
++        llvm::none_of(block.getArguments(), [&](SILArgument *arg) {
++          return arg->getType().getASTType().findIf(
++              [&](CanType part) { return part.getClassDecl() == cls; });
++        }))
++      classes.insert(cls);
+   }
+ 
+   // A native allocator can pass an owned class reference straight to its
+@@ -1457,8 +1500,7 @@ class ModuleFingerprint {
+         recordSelectedDecl(method.getDecl());
+     };
+     llvm::SmallPtrSet<NominalTypeDecl *, 4> forwarded;
+-    if (auto *result = forwardedWitnessResult(function))
+-      forwarded.insert(result);
++    findForwardedWitnessClasses(function, forwarded);
+     auto *receiver = findForwardedClasses(function, decls, forwarded);
+     // This allocator only passes the allocated object to its initializer.
+     // Seeing its own metatype and return type does not select its witnesses.
+diff --git a/test/InterfaceHash/cross-module-forwarded-witness-argument.swift b/test/InterfaceHash/cross-module-forwarded-witness-argument.swift
+new file mode 100644
+index 00000000000..786478dabcc
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-forwarded-witness-argument.swift
+@@ -0,0 +1,88 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{kit} = %{emit} -module-name Kit Kit.swift -o Kit.swiftmodule
++// DEFINE: %{A} = %{emit} -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{deps} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -emit-module -parse-as-library -O -I . -driver-show-incremental
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -o -
++// DEFINE: %{obj} = %target-swift-frontend -emit-object -parse-as-library -I .
++// DEFINE: %{run} = %target-swiftc_driver -I . main.swift Kit.o A.o B.o C.o -o client && %target-run %t/client
++// RUN: %{kit} && %{A} && %{B} && %{C}
++// RUN: %{ir} -module-name B B.swift > old-B.ll && %{ir} -module-name C C.swift > old-C.ll
++// RUN: %{obj} -module-name Kit Kit.swift -o Kit.o && %{obj} -module-name A A.swift -o A.o
++// RUN: %{run} | %FileCheck %s --check-prefix=VALUE
++// RUN: %{kit} -D WIDE && %{A}
++// RUN: %{deps} 'potentialMember/interface/module scope A/' | %FileCheck %s --check-prefix=FORWARD
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=FIELD
++// RUN: %{ir} -module-name B B.swift > new-B.ll && cmp old-B.ll new-B.ll
++// RUN: %{ir} -module-name C C.swift > new-C.ll && not diff old-C.ll new-C.ll
++// RUN: %{obj} -D WIDE -module-name Kit Kit.swift -o Kit.o && %{obj} -module-name A A.swift -o A.o
++// RUN: %{run} | %FileCheck %s --check-prefix=VALUE
++// FORWARD-NOT: nominal/implementation/1A5ModelC/
++// FORWARD: topLevel/implementation//Model
++// FORWARD-NOT: nominal/implementation/1A5ModelC/
++// SKIP-NOT: Queuing {{.*}}B.swift
++// SKIP: Skipping input: {{.*}}B.swift
++// FIELD: Queuing {{.*}}C.swift
++// VALUE: {{^17 61 true$}}
++
++//--- Kit.swift
++public struct Payload {
++  public let first: Int64 = 1
++  #if WIDE
++  public let second: Int64 = 2
++  #endif
++  public init() {}
++}
++
++// Model exposes the hidden conformer through its stored aggregate. Both
++// serialized witnesses only lend their Model argument to an out-of-line
++// method. The nested Event is a separate value. The field reader in C
++// still embeds the offset of byte after the imported payload.
++
++//--- A.swift
++import Kit
++public class Base {}
++public final class Model: Base {
++  public enum Event { case seen }
++  private let payload = Payload()
++  private var pending: (Hidden, Int)?
++  public let byte: UInt8
++  public init(_ byte: UInt8) { self.byte = byte }
++}
++public protocol Host: AnyObject {
++  func visit(_ value: Model, _ event: Model.Event)
++  func accepts(_ value: Model) -> Bool
++}
++final class Hidden: Host {
++  func visit(_ value: Model, _ event: Model.Event) {}
++  func accepts(_ value: Model) -> Bool { value.byte == 61 }
++}
++public func host() -> some Host { Hidden() }
++public func visible() -> Int { 17 }
++@inlinable public func read(_ value: Model) -> UInt8 { value.byte }
++
++//--- B.swift
++import A
++public func ordinary() -> Int { visible() }
++
++//--- C.swift
++import A
++public func field(_ value: Model) -> UInt8 { read(value) }
++
++//--- main.swift
++import A
++import B
++import C
++let value = Model(61)
++let target = host()
++target.visit(value, .seen)
++print(ordinary(), field(value), target.accepts(value))

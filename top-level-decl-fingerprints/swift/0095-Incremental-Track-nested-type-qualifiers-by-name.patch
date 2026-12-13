@@ -1,0 +1,873 @@
+From 408d7a92327f76e31afa4858a97ea863203c5338 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 05:39:28 -0800
+Subject: [PATCH 095/108] [Incremental] Track nested type qualifiers by name
+
+Distinguish a direct lookup of a nested type from a use of its enclosing value. Preserve the member lookup and the visible set of top-level declarations, including competing typealiases in other imports. A primary that actually materializes the enclosing value still depends on its layout.
+
+Follow stored values in sibling sources for each primary in a batch. An
+unbound generic alias has no instance storage to substitute. Record the
+layout when the primary uses a concrete instance through the alias.
+---
+ include/swift/AST/DependencyCollector.h       |   9 +
+ include/swift/AST/FineGrainedDependencies.h   |   2 +
+ include/swift/AST/TypeWalker.h                |   5 +
+ lib/AST/Evaluator.cpp                         |   7 +
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 208 ++++++++++++++----
+ lib/AST/NameLookupRequests.cpp                |   8 +
+ lib/AST/TypeWalker.cpp                        |  18 ++
+ lib/Frontend/DependencyVerifier.cpp           |   1 +
+ lib/FrontendTool/FrontendTool.cpp             |   1 +
+ lib/FrontendTool/ModuleFingerprint.cpp        |  24 +-
+ .../cross-module-batch-sibling-storage.swift  |  45 ++++
+ .../cross-module-batch-unnamed-storage.swift  |  24 ++
+ .../cross-module-nested-type-qualifier.swift  |  72 ++++++
+ .../cross-module-qualifier-reexport.swift     |  32 +++
+ ...oss-module-sibling-generic-typealias.swift |  51 +++++
+ 15 files changed, 450 insertions(+), 57 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-batch-sibling-storage.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-unnamed-storage.swift
+ create mode 100644 test/InterfaceHash/cross-module-nested-type-qualifier.swift
+ create mode 100644 test/InterfaceHash/cross-module-qualifier-reexport.swift
+ create mode 100644 test/InterfaceHash/cross-module-sibling-generic-typealias.swift
+
+diff --git a/include/swift/AST/DependencyCollector.h b/include/swift/AST/DependencyCollector.h
+index 25128841282..7914e11396c 100644
+--- a/include/swift/AST/DependencyCollector.h
++++ b/include/swift/AST/DependencyCollector.h
+@@ -49,6 +49,7 @@ struct DependencyCollector {
+       UsedConformance,
+       TopLevel,
+       Dynamic,
++      NestedTypeName,
+     } kind;
+ 
+     DeclContext *subject;
+@@ -63,6 +64,10 @@ struct DependencyCollector {
+       return {Kind::UsedMember, subject, name};
+     }
+ 
++    static Reference nestedTypeName(DeclContext *subject, DeclBaseName name) {
++      return {Kind::NestedTypeName, subject, name};
++    }
++
+     static Reference potentialMember(DeclContext *subject) {
+       return {Kind::PotentialMember, subject, DeclBaseName()};
+     }
+@@ -109,6 +114,10 @@ public:
+   /// definition of that member changes in any way - via
+   /// deletion, addition, or mutation of a member with that same name.
+   void addUsedMember(DeclContext *subject, DeclBaseName name);
++
++  /// A direct lookup found only nominal types declared in this context.
++  void addNestedTypeName(DeclContext *subject, DeclBaseName name);
++
+   /// Registers a reference from the current dependency scope to a
+   /// "potential member" of the given \p subject type.
+   ///
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 9e9a5b4420a..ad01d53057f 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -331,6 +331,8 @@ struct ModuleDependencyInfo {
+   Fingerprint moduleOptionsFingerprint;
+   /// Import options, re-exports and shared serialized code affect all lookups.
+   Fingerprint moduleScopeFingerprint;
++  /// Lookup can gain names through re-exports without enumerable providers.
++  Fingerprint unenumeratedLookupFingerprint;
+   /// Ordered link-library records that an importer emits in each object.
+   Fingerprint autolinkFingerprint;
+   using NamedFingerprints = SmallVector<std::pair<StringRef, Fingerprint>, 16>;
+diff --git a/include/swift/AST/TypeWalker.h b/include/swift/AST/TypeWalker.h
+index a5bd6eb73dd..207e7a6f94f 100644
+--- a/include/swift/AST/TypeWalker.h
++++ b/include/swift/AST/TypeWalker.h
+@@ -34,6 +34,11 @@ public:
+   virtual Action walkToTypePost(Type ty) { return Action::Continue; }
+ 
+ protected:
++  /// Walk the substitutions of a nominal type, including those captured from
++  /// lexical parents. A parent's name qualifies the type without using the
++  /// parent's representation. Other types use the walker's normal traversal.
++  Action walkNominalTypeArguments(Type type);
++
+   TypeWalker() = default;
+   TypeWalker(const TypeWalker &) = default;
+   virtual ~TypeWalker() = default;
+diff --git a/lib/AST/Evaluator.cpp b/lib/AST/Evaluator.cpp
+index 112834cb00e..8da8c8cfadb 100644
+--- a/lib/AST/Evaluator.cpp
++++ b/lib/AST/Evaluator.cpp
+@@ -213,6 +213,12 @@ void evaluator::DependencyCollector::addUsedMember(DeclContext *subject,
+   return parent.recordDependency(Reference::usedMember(subject, name));
+ }
+ 
++void evaluator::DependencyCollector::addNestedTypeName(DeclContext *subject,
++                                                       DeclBaseName name) {
++  assert(subject->isTypeContext());
++  parent.recordDependency(Reference::nestedTypeName(subject, name));
++}
++
+ void evaluator::DependencyCollector::addPotentialMember(DeclContext *subject) {
+   assert(subject->isTypeContext());
+   return parent.recordDependency(Reference::potentialMember(subject));
+@@ -243,6 +249,7 @@ void evaluator::DependencyRecorder::enumerateReferencesInFile(
+     case DependencyCollector::Reference::Kind::Empty:
+     case DependencyCollector::Reference::Kind::Tombstone:
+       llvm_unreachable("Cannot enumerate dead reference!");
++    case DependencyCollector::Reference::Kind::NestedTypeName:
+     case DependencyCollector::Reference::Kind::UsedMember:
+     case DependencyCollector::Reference::Kind::PotentialMember:
+     case DependencyCollector::Reference::Kind::UsedConformance:
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index c0839e03f5a..0f0bd1be6a5 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -29,11 +29,14 @@
+ #include "swift/AST/FineGrainedDependencyFormat.h"
+ #include "swift/AST/IRGenOptions.h"
+ #include "swift/AST/Import.h"
++#include "swift/AST/ImportCache.h"
+ #include "swift/AST/LinkLibrary.h"
+ #include "swift/AST/Module.h"
+ #include "swift/AST/ModuleLoader.h"
+ #include "swift/AST/NameLookup.h"
+ #include "swift/AST/SourceFile.h"
++#include "swift/AST/SubstitutionMap.h"
++#include "swift/AST/TypeWalker.h"
+ #include "swift/AST/Types.h"
+ #include "swift/Basic/FileSystem.h"
+ #include "swift/Basic/LLVM.h"
+@@ -41,6 +44,7 @@
+ #include "llvm/ADT/DenseSet.h"
+ #include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/StringSet.h"
++#include "llvm/Support/SaveAndRestore.h"
+ #include "llvm/Support/VirtualOutputBackend.h"
+ #include "llvm/Support/YAMLParser.h"
+ 
+@@ -78,6 +82,11 @@ static DependencyKey privilegedImportKey(const ModuleDecl *module) {
+           ("module " + module->getRealName().str()).str(), ""};
+ }
+ 
++static DependencyKey moduleScopeKey(const ModuleDecl *module) {
++  return {NodeKind::potentialMember, DeclAspect::interface,
++          ("module scope " + module->getRealName().str()).str(), ""};
++}
++
+ static DependencyKey autolinkKey(const ModuleDecl *module, bool local = false) {
+   StringRef prefix = local ? "object autolink " : "module autolink ";
+   return {NodeKind::potentialMember, DeclAspect::interface,
+@@ -142,6 +151,7 @@ DependencyKey::Builder DependencyKey::Builder::fromReference(
+   case Kind::TopLevel:
+   case Kind::Dynamic:
+     return Builder{kind, aspect, nullptr, ref.name.userFacingName()};
++  case Kind::NestedTypeName:
+   case Kind::UsedMember:
+     return Builder{kind, aspect, nullptr, ref.name.userFacingName()}
+         .withContext(ref.subject->getAsDecl());
+@@ -699,52 +709,128 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
+ //==============================================================================
+ 
+ namespace {
++/// Record imported values physically stored in a type. Stop at reference,
++/// function and indirect storage; a generic argument matters only if the
++/// instantiated value stores it. A module without dependency information
++/// cannot describe its storage, so conservatively visit its generic arguments.
++class InlineLayoutUses {
++  ModuleDecl *module;
++  llvm::SmallPtrSet<TypeBase *, 16> seen;
++
++public:
++  llvm::SmallSetVector<NominalTypeDecl *, 8> imports;
++
++  explicit InlineLayoutUses(ModuleDecl *module) : module(module) {}
++
++  void record(Type type) {
++    if (!type || type->hasError())
++      return;
++    CanType t = type->getCanonicalType();
++    if (!seen.insert(t.getPointer()).second)
++      return;
++    if (auto tuple = t->getAs<TupleType>()) {
++      for (auto element : tuple->getElements())
++        record(element.getType());
++      return;
++    }
++    if (auto array = t->getAs<BuiltinFixedArrayType>()) {
++      if (array->getFixedInhabitedSize() != 0 && !array->isFixedNegativeSize())
++        record(array->getElementType());
++      return;
++    }
++    // A typealias can name an unbound generic declaration. Only an instance
++    // has the substitutions needed to describe its stored representation.
++    auto *instance = t->getAs<NominalType>();
++    if (!instance)
++      return;
++    auto *nominal = instance->getDecl();
++    if (!isa<StructDecl, EnumDecl>(nominal))
++      return;
++    if (nominal->getModuleContext() != module) {
++      if (!nominal->getModuleContext()->hasIncrementalInfo()) {
++        for (auto arg : instance->getGenericArgs())
++          record(arg);
++        return;
++      }
++      imports.insert(nominal);
++      if (nominal->isResilient(module, ResilienceExpansion::Minimal))
++        return;
++    }
++    if (auto *structure = dyn_cast<StructDecl>(nominal)) {
++      for (auto *field : structure->getStoredProperties())
++        record(instance->getTypeOfMember(field));
++      return;
++    }
++    auto *enumeration = cast<EnumDecl>(nominal);
++    if (enumeration->isIndirect())
++      return;
++    for (auto *element : enumeration->getAllElements())
++      if (!element->isIndirect())
++        if (auto payload = element->getPayloadInterfaceType())
++          record(payload.subst(instance->getContextSubstitutionMap()));
++  }
++};
++
+ /// The types of selected expressions and declarations belong to this primary.
+ /// Looking up a candidate in a sibling's signature can resolve other names
+ /// without using their representations here.
+-class PrimaryTypeUses : public ASTWalker {
++class PrimaryTypeUses : public ASTWalker, private TypeWalker {
+   const SourceFile *file;
+   llvm::SmallPtrSet<TypeBase *, 16> seenTypes;
+   llvm::SmallPtrSet<TypeBase *, 16> seenSiblingTypes;
++  bool fromSibling = false;
+ 
+-  void record(Type type, bool fromSibling = false) {
++  void record(Type type, bool sibling = false) {
+     if (!type || type->hasError())
+       return;
+-    auto canonical = type->getCanonicalType();
++    llvm::SaveAndRestore<bool> recordingSibling(fromSibling, sibling);
++    type->getCanonicalType().walk(static_cast<TypeWalker &>(*this));
++  }
++
++  TypeWalker::Action walkToTypePre(Type type) override {
+     auto &seen = fromSibling ? seenSiblingTypes : seenTypes;
+-    if (!seen.insert(canonical.getPointer()).second)
+-      return;
+-    canonical.visit([&](CanType part) {
+-      auto *nominal = part->getAnyNominal();
+-      if (!nominal || !isa<StructDecl, EnumDecl>(nominal))
+-        return;
++    if (!seen.insert(type.getPointer()).second)
++      return TypeWalker::Action::SkipNode;
++    auto *nominal = type->getAnyNominal();
++    if (!nominal)
++      return TypeWalker::Action::Continue;
++
++    if (nominal->getDeclContext()->isModuleScopeContext())
++      valueTypeNames.insert(nominal->getBaseName());
++    if (isa<StructDecl, EnumDecl>(nominal)) {
+       if (nominal->getModuleContext() != file->getParentModule()) {
+-        if (!nominal->getModuleContext()->hasIncrementalInfo())
+-          return;
+-        if (isa<NominalTypeDecl>(nominal->getDeclContext()))
+-          nestedValueTypes.insert(nominal);
++        if (nominal->getModuleContext()->hasIncrementalInfo()) {
++          if (isa<NominalTypeDecl>(nominal->getDeclContext()))
++            nestedValueTypes.insert(nominal);
++          if (fromSibling)
++            importedLayouts.insert(nominal);
++        }
++      } else if (nominal->getParentSourceFile() != file) {
++        siblingStorage.record(type);
+         if (fromSibling)
+-          importedLayouts.insert(nominal);
+-      } else if (fromSibling) {
+-        if (auto *enumeration = dyn_cast<EnumDecl>(nominal))
+-          if (enumeration->getParentSourceFile() != file)
++          if (auto *enumeration = dyn_cast<EnumDecl>(nominal))
+             localEnums.insert(enumeration);
+       }
+-    });
++    }
++
++    return walkNominalTypeArguments(type);
+   }
+ 
+ public:
++  llvm::SmallDenseSet<DeclBaseName, 8> valueTypeNames;
+   llvm::SmallSetVector<NominalTypeDecl *, 8> importedLayouts;
+   llvm::SmallSetVector<EnumDecl *, 8> localEnums;
+   llvm::SmallSetVector<NominalTypeDecl *, 8> nestedValueTypes;
+ 
+-  explicit PrimaryTypeUses(const SourceFile *file) : file(file) {}
++  InlineLayoutUses siblingStorage;
++  explicit PrimaryTypeUses(const SourceFile *file)
++      : file(file), siblingStorage(file->getParentModule()) {}
+ 
+   PreWalkAction walkToDeclPre(Decl *decl) override {
+     if (auto *value = dyn_cast<ValueDecl>(decl))
+       if (value->hasInterfaceType())
+         record(value->getInterfaceType());
+-    return Action::Continue();
++    return ASTWalker::Action::Continue();
+   }
+ 
+   PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
+@@ -754,7 +840,7 @@ public:
+     bool fromSibling = scope && scope != file &&
+                        scope->getParentModule() == file->getParentModule();
+     record(expr->getType(), fromSibling);
+-    return Action::Continue(expr);
++    return ASTWalker::Action::Continue(expr);
+   }
+ };
+ 
+@@ -765,6 +851,10 @@ class UsedDeclEnumerator {
+ 
+   /// Cache these for efficiency
+   const DependencyKey sourceFileImplementation;
++  using Reference = evaluator::DependencyCollector::Reference;
++  using ReferenceKind = Reference::Kind;
++  llvm::SmallDenseSet<DeclBaseName, 4> qualifiers;
++  llvm::SmallPtrSet<const NominalTypeDecl *, 4> qualifierTypes;
+ 
+ public:
+   UsedDeclEnumerator(const SourceFile *SF, StringRef swiftDeps)
+@@ -777,13 +867,36 @@ public:
+       llvm::function_ref<void(const DependencyKey &, const DependencyKey &)>;
+   void enumerateAllUses(UseEnumerator enumerator) {
+     auto &Ctx = SF->getASTContext();
+-    Ctx.evaluator.enumerateReferencesInFile(SF, [&](const auto &ref) {
+-      enumerateReference(ref, enumerator);
+-    });
+     if (SF->ASTStage == SourceFile::TypeChecked) {
+       PrimaryTypeUses uses(SF);
+       for (auto *decl : SF->getTopLevelDecls())
+         decl->walk(uses);
++      Ctx.evaluator.enumerateReferencesInFile(SF, [&](const Reference &ref) {
++        if (ref.kind != ReferenceKind::NestedTypeName)
++          return;
++        auto *owner = cast<StructDecl>(ref.subject);
++        if (owner->getModuleContext() == SF->getParentModule() ||
++            !owner->getModuleContext()->hasIncrementalInfo() ||
++            !owner->getDeclContext()->isModuleScopeContext() ||
++            owner->getGenericParams() ||
++            uses.valueTypeNames.contains(owner->getBaseName()))
++          return;
++        qualifiers.insert(owner->getBaseName());
++        qualifierTypes.insert(owner);
++      });
++      // A re-export can introduce a competing qualifier even in a module
++      // that previously supplied no provider for this name.
++      if (!qualifiers.empty()) {
++        for (auto import : namelookup::getAllImports(SF)) {
++          auto *module = import.importedModule;
++          if (module != SF->getParentModule() && module->hasIncrementalInfo())
++            enumerateUse(moduleScopeKey(module).correspondingImplementation(),
++                         enumerator);
++        }
++      }
++      for (auto *nominal : uses.siblingStorage.imports)
++        enumerateUse(nominalKey(nominal).correspondingImplementation(),
++                     enumerator);
+       for (auto *nominal : uses.importedLayouts)
+         enumerateUse(nominalKey(nominal).correspondingImplementation(),
+                      enumerator);
+@@ -792,6 +905,9 @@ public:
+       for (auto *nested : uses.nestedValueTypes)
+         enumerateUse(resolvedKey(nested), enumerator);
+     }
++    Ctx.evaluator.enumerateReferencesInFile(SF, [&](const auto &ref) {
++      enumerateReference(ref, enumerator);
++    });
+     if (SF->hasImports()) {
+       for (const auto &import : SF->getImports()) {
+         if (import.options.contains(ImportFlags::Testable) ||
+@@ -808,7 +924,6 @@ private:
+     createDefUse(key, sourceFileImplementation);
+   }
+ 
+-  using ReferenceKind = evaluator::DependencyCollector::Reference::Kind;
+   void enumerateReference(const evaluator::DependencyCollector::Reference &ref,
+                           UseEnumerator enumerator) {
+     auto *subject = ref.subject;
+@@ -817,6 +932,7 @@ private:
+         nominal && nominal->getModuleContext() != SF->getParentModule() &&
+         subject->getParentModule() != SF->getParentModule() &&
+         (ref.kind == ReferenceKind::UsedMember ||
++         ref.kind == ReferenceKind::NestedTypeName ||
+          ref.kind == ReferenceKind::UsedConformance);
+ 
+     // A named lookup still sees new overloads from any visible extension.
+@@ -826,8 +942,18 @@ private:
+           DependencyKey::Builder(translateKind(ref.kind), DeclAspect::interface)
+               .fromReference(ref)
+               .build();
++      if (ref.kind == ReferenceKind::TopLevel && qualifiers.contains(ref.name))
++        key = key.correspondingImplementation();
+       enumerateUse(key, enumerator);
+     }
++    if (ref.kind == ReferenceKind::NestedTypeName &&
++        qualifierTypes.contains(nominal)) {
++      // The named member records removal or replacement of the nested type.
++      // Its qualifier must still be the same visible declaration.
++      enumerateUse({NodeKind::topLevel, DeclAspect::implementation, "",
++                    nominal->getNameStr().str()}, enumerator);
++      return;
++    }
+     if (!nominal)
+       return;
+     // A copyable value cannot declare a destructor. Lowering its storage
+@@ -858,6 +984,7 @@ private:
+ 
+   static NodeKind translateKind(ReferenceKind kind) {
+     switch (kind) {
++    case ReferenceKind::NestedTypeName:
+     case ReferenceKind::UsedMember:
+       return NodeKind::member;
+     case ReferenceKind::UsedConformance:
+@@ -959,11 +1086,11 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+   // for facts that can affect every lookup, so a change confined to one type
+   // follows only the edges from that type. Per-file graphs keep their usual
+   // source-file edges and parser fingerprints.
+-  auto *scope = g.findExistingNodePairOrCreateAndAddIfNew(
+-                     {NodeKind::potentialMember, DeclAspect::interface,
+-                      ("module scope " + Mod->getRealName().str()).str(), ""},
+-                     info.moduleScopeFingerprint)
+-                    .getInterface();
++  auto scopeNodes = g.findExistingNodePairOrCreateAndAddIfNew(
++      moduleScopeKey(Mod), info.moduleScopeFingerprint);
++  scopeNodes.getImplementation()->setFingerprint(
++      info.unenumeratedLookupFingerprint);
++  auto *scope = scopeNodes.getInterface();
+   auto provide = [&](DependencyKey key, Fingerprint fp) {
+     auto *node =
+         g.findExistingNodePairOrCreateAndAddIfNew(key, fp).getInterface();
+@@ -992,7 +1119,15 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+             scope->getKey().getContext().str(), name.str()};
+   };
+   for (auto &[name, fp] : info.topLevelFingerprints) {
+-    provide(namedKey(NodeKind::topLevel, name), fp);
++    auto *lookup = provide(namedKey(NodeKind::topLevel, name), fp);
++    // A nested type qualifier and a forwarded class reference both observe
++    // the visible declaration and module options. Publish that fingerprint
++    // once per name. The ordinary lookup below also observes representation.
++    auto *qualifier = g.findExistingNode(
++        lookup->getKey().correspondingImplementation()).get();
++    auto hash = StableHasher::defaultHasher();
++    hash.combine(StringRef("type qualifier"), info.moduleOptionsFingerprint, fp);
++    qualifier->setFingerprint(Fingerprint(std::move(hash)));
+     if (localCallees.contains(name))
+       provide(localCalleeKey(name), fp);
+   }
+@@ -1035,17 +1170,6 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+         // without looking up any members. It still needs representation
+         // changes, even when it recorded only the unqualified name.
+         g.addArc(loweredType, name.get());
+-        // A forwarded reference already names its class. It depends on the
+-        // declaration and module options, without performing another lookup.
+-        if (isa<ClassDecl>(nominal)) {
+-          auto hash = StableHasher::defaultHasher();
+-          hash.combine(StringRef("forwarded class"),
+-                       info.moduleOptionsFingerprint,
+-                       *name.get()->getFingerprint());
+-          auto *reference = g.findExistingNode(
+-              name.get()->getKey().correspondingImplementation()).get();
+-          reference->setFingerprint(Fingerprint(std::move(hash)));
+-        }
+       }
+     }
+     for (auto &[name, fp] : memberNames)
+diff --git a/lib/AST/NameLookupRequests.cpp b/lib/AST/NameLookupRequests.cpp
+index 46e5008052f..51098f1821e 100644
+--- a/lib/AST/NameLookupRequests.cpp
++++ b/lib/AST/NameLookupRequests.cpp
+@@ -363,6 +363,14 @@ void DirectLookupRequest::writeDependencySink(
+     evaluator::DependencyCollector &tracker,
+     const TinyPtrVector<ValueDecl *> &result) const {
+   auto &desc = std::get<0>(getStorage());
++  if (isa<StructDecl>(desc.DC) && !result.empty() &&
++      llvm::all_of(result, [&](const ValueDecl *member) {
++        return isa<NominalTypeDecl>(member) &&
++               member->getDeclContext() == desc.DC;
++      })) {
++    tracker.addNestedTypeName(desc.DC, desc.Name.getBaseName());
++    return;
++  }
+   // Add used members from the perspective of
+   // 1) The decl context they are found in
+   // 2) The decl context of the request
+diff --git a/lib/AST/TypeWalker.cpp b/lib/AST/TypeWalker.cpp
+index cd5c97aae64..0a5c58c40f1 100644
+--- a/lib/AST/TypeWalker.cpp
++++ b/lib/AST/TypeWalker.cpp
+@@ -23,6 +23,24 @@ using namespace swift;
+ 
+ void TypeWalker::anchor() {}
+ 
++TypeWalker::Action TypeWalker::walkNominalTypeArguments(Type type) {
++  auto *nominal = type->getAs<NominalType>();
++  if (!nominal)
++    return Action::Continue;
++  while (nominal) {
++    for (Type argument : nominal->getGenericArgs())
++      if (argument.walk(*this))
++        return Action::Stop;
++    Type parent = nominal->getParent();
++    if (!parent)
++      break;
++    nominal = parent->getAs<NominalType>();
++    if (!nominal && parent.walk(*this))
++      return Action::Stop;
++  }
++  return Action::SkipNode;
++}
++
+ namespace {
+ 
+ /// This class implements a simple type recursive traverser which queries a
+diff --git a/lib/Frontend/DependencyVerifier.cpp b/lib/Frontend/DependencyVerifier.cpp
+index 5219ee05ef2..b07366c0e8f 100644
+--- a/lib/Frontend/DependencyVerifier.cpp
++++ b/lib/Frontend/DependencyVerifier.cpp
+@@ -386,6 +386,7 @@ bool DependencyVerifier::constructObligations(const SourceFile *SF,
+       Obligations.insert({Obligation::Key::forPotentialMember(key),
+                           {"", Expectation::Kind::PotentialMember}});
+     } break;
++    case NodeKind::NestedTypeName:
+     case NodeKind::UsedMember: {
+       auto demContext = copyQualifiedTypeName(Ctx, reference.subject->getSelfNominalTypeDecl());
+       auto name = reference.name.userFacingName();
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index 12f576dcfe0..8e2d1c050cb 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -384,6 +384,7 @@ static void countASTStats(UnifiedStatsReporter &Stats,
+         return;
+       case NodeKind::PotentialMember:
+       case NodeKind::UsedConformance:
++      case NodeKind::NestedTypeName:
+       case NodeKind::UsedMember:
+         C.NumReferencedMemberNames += 1;
+         return;
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 91945f174b8..b7534cc4acb 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -260,20 +260,7 @@ public:
+       return Action::SkipNode;
+     if (auto *decl = type->getAnyNominal())
+       record(decl);
+-    auto *nominal = type->getAs<NominalType>();
+-    if (!nominal)
+-      return Action::Continue;
+-    while (nominal) {
+-      for (auto arg : nominal->getGenericArgs())
+-        arg.walk(*this);
+-      Type parent = nominal->getParent();
+-      if (!parent)
+-        break;
+-      nominal = parent->getAs<NominalType>();
+-      if (!nominal)
+-        parent.walk(*this);
+-    }
+-    return Action::SkipNode;
++    return walkNominalTypeArguments(type);
+   }
+ };
+ 
+@@ -289,6 +276,7 @@ class ModuleFingerprint {
+   llvm::DenseMap<const PrecedenceGroupDecl *, Digest> precedenceGroups;
+   SmallVector<Digest, 32> contributions;
+   SmallVector<Digest, 32> moduleScope;
++  SmallVector<Digest, 4> unenumeratedImports;
+   using NameMap = llvm::MapVector<StringRef, SmallVector<Digest, 2>>;
+   NameMap topLevelNames, dynamicNames;
+   llvm::DenseSet<Digest> reexportLookups;
+@@ -801,9 +789,11 @@ class ModuleFingerprint {
+       return;
+ 
+     auto facts = ArrayRef(contributions).drop_front(start);
+-    if (auto *imp = dyn_cast<ImportDecl>(decl))
++    if (auto *imp = dyn_cast<ImportDecl>(decl)) {
+       if (addReexportLookups(imp))
+         return;
++      llvm::append_range(unenumeratedImports, facts);
++    }
+     if (auto *ext = dyn_cast<ExtensionDecl>(decl)) {
+       auto *nominal = ext->getExtendedNominal();
+       llvm::append_range(typeContributions[nominal].extensions, facts);
+@@ -1678,6 +1668,9 @@ public:
+     }
+     combineSet(hash, moduleScope);
+     const auto scope = hash.finish();
++    FormHasher lookup;
++    lookup.combine(hashText("unenumerated lookup"), moduleOptions);
++    combineSet(lookup, unenumeratedImports);
+     FormHasher autolink;
+     opts.forEachAutolinkLibrary(
+         [&](StringRef name, bool isStatic, bool forceLoad) {
+@@ -1803,6 +1796,7 @@ public:
+                               privileged,
+                               Fingerprint(moduleOptions),
+                               Fingerprint(scope),
++                              Fingerprint(lookup.finish()),
+                               Fingerprint(links),
+                               std::move(topLevel),
+                               std::move(dynamic),
+diff --git a/test/InterfaceHash/cross-module-batch-sibling-storage.swift b/test/InterfaceHash/cross-module-batch-sibling-storage.swift
+new file mode 100644
+index 00000000000..587f6341ad7
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-sibling-storage.swift
+@@ -0,0 +1,45 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -O -c -incremental -parse-as-library -enable-batch-mode -driver-batch-count 1 -I . -module-name Client -output-file-map map.json -driver-show-incremental
++// DEFINE: %{disassemble} = llvm-objdump -d Reader.o
++// RUN: %{emit} && %{client} State.swift Reader.swift > first.log 2>&1
++// RUN: %{disassemble} > small
++// RUN: %{emit} -D WIDE && %{client} State.swift Reader.swift > update.log 2>&1
++// RUN: %{disassemble} > incremental
++// RUN: rm Reader.o State.o Client.priors && %{client} State.swift Reader.swift > clean.log 2>&1
++// RUN: %{disassemble} > clean && not diff small clean && diff clean incremental
++// RUN: %FileCheck %s --check-prefix=GROWS < update.log
++// GROWS-DAG: Queuing {{.*}}State.swift
++// GROWS-DAG: Queuing {{.*}}Reader.swift
++
++// Reader uses Store as a qualifier, and lays it out indirectly when it reads
++// count from a sibling's AppState. Compile both primaries in the same job.
++
++//--- U.swift
++public struct Store {
++  public var a: Int64 = 0
++  #if WIDE
++  public var b: Int64 = 0
++  #endif
++  public init() {}
++  public struct Query { public init() {} }
++}
++
++//--- State.swift
++import U
++public struct AppState {
++  public var store = Store()
++  public var count = 7
++  public init() {}
++}
++
++//--- Reader.swift
++import U
++public func read(_ state: AppState, _ query: Store.Query) -> Int { state.count }
++
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"State.swift":{"object":"State.o","swift-dependencies":"State.swiftdeps"},"Reader.swift":{"object":"Reader.o","swift-dependencies":"Reader.swiftdeps"}}
+diff --git a/test/InterfaceHash/cross-module-batch-unnamed-storage.swift b/test/InterfaceHash/cross-module-batch-unnamed-storage.swift
+new file mode 100644
+index 00000000000..4c735eba8b5
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-unnamed-storage.swift
+@@ -0,0 +1,24 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %S/cross-module-batch-sibling-storage.swift %t
++// RUN: cd %t
++// RUN: echo 'public func read(_ state: AppState) -> Int { state.count }' > Reader.swift
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -O -c -incremental -parse-as-library -enable-batch-mode -driver-batch-count 1 -I . -module-name Client -output-file-map map.json -driver-show-incremental
++// DEFINE: %{disassemble} = llvm-objdump -d Reader.o
++// RUN: %{emit} && %{client} State.swift Reader.swift > state-first.log 2>&1 && %{disassemble} > small
++// RUN: %{emit} -D WIDE && %{client} State.swift Reader.swift > state-update.log 2>&1 && %{disassemble} > state-first
++// RUN: rm Reader.o State.o Client.priors
++// RUN: %{emit} && %{client} Reader.swift State.swift > reader-first.log 2>&1
++// RUN: %{emit} -D WIDE && %{client} Reader.swift State.swift > reader-update.log 2>&1 && %{disassemble} > reader-first
++// RUN: rm Reader.o State.o Client.priors
++// RUN: %{client} State.swift Reader.swift > clean.log 2>&1 && %{disassemble} > clean
++// RUN: not diff small clean && diff clean state-first && diff clean reader-first
++// RUN: %FileCheck %s < state-update.log && %FileCheck %s < reader-update.log
++// CHECK-DAG: Queuing {{.*}}State.swift
++// CHECK-DAG: Queuing {{.*}}Reader.swift
++
++// Reading the offset of AppState.count uses the layout of Store, though this
++// primary never imports U or mentions Store. The ordering of primary files
++// in a batch must not decide which dependency file gets the layout use.
+diff --git a/test/InterfaceHash/cross-module-nested-type-qualifier.swift b/test/InterfaceHash/cross-module-nested-type-qualifier.swift
+new file mode 100644
+index 00000000000..7ccd1d1da9c
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-nested-type-qualifier.swift
+@@ -0,0 +1,72 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -parse-as-library -enable-batch-mode -driver-batch-count 1 -I . -module-name Client -output-file-map map.json -driver-show-incremental Query.swift Store.swift Sibling.swift
++// DEFINE: %{query} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name Client -primary-file Query.swift Store.swift Sibling.swift -o -
++// DEFINE: %{store} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name Client Query.swift -primary-file Store.swift Sibling.swift -o -
++// DEFINE: %{shadow} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I . -module-name Shadow Shadow.swift -o Shadow.swiftmodule
++// RUN: %{emit} && %{shadow} && %{client}
++// RUN: %{query} > before.ll && %FileCheck %s --check-prefix=SMALL < before.ll
++// RUN: %{store} | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE_STORE
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=STORE
++// RUN: %{query} > after.ll && diff before.ll after.ll
++// RUN: %{store} | %FileCheck %s --check-prefix=WIDE
++// RUN: %{emit} -D WIDE_STORE -D WIDE_QUERY
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=QUERY
++// RUN: %{query} | %FileCheck %s --check-prefix=WIDE
++// RUN: %{shadow} -D COMPETING_NAME
++// RUN: not %{client} > collision.log 2>&1
++// RUN: %FileCheck %s --check-prefix=COLLISION < collision.log
++// COLLISION-DAG: Queuing {{.*}}Query.swift
++// COLLISION-DAG: {{ambiguous|found this candidate}}
++// STORE-DAG: Skipping input: {{.*}}Query.swift
++// STORE-DAG: Queuing {{.*}}Store.swift
++// QUERY: Queuing {{.*}}Query.swift
++// SMALL: ret {{i[0-9]+}} 1
++// WIDE: ret {{i[0-9]+}} 2
++
++// Store qualifies the name of Query. Returning a Query from another primary
++// does not materialize a Store or use its storage. Both layouts can change
++// independently.
++
++//--- U.swift
++public struct Store {
++  public var first: UInt8 = 0
++  #if WIDE_STORE
++  public var second: UInt8 = 0
++  #endif
++  public struct Query {
++    public var first: UInt8 = 0
++    #if WIDE_QUERY
++    public var second: UInt8 = 0
++    #endif
++    public init() {}
++  }
++}
++
++//--- Shadow.swift
++#if COMPETING_NAME
++public enum Other { public struct Query {} }
++public typealias Store = Other
++#endif
++
++//--- Query.swift
++import U
++import Shadow
++public func size(_ value: Store.Query) -> Int { MemoryLayout.size(ofValue: value) }
++public func fetchedSize() -> Int { MemoryLayout.size(ofValue: fetch()) }
++
++//--- Store.swift
++import U
++public func storeSize() -> Int { MemoryLayout<Store>.size }
++public func both(_ value: Store.Query) -> Int { storeSize() + MemoryLayout.size(ofValue: value) }
++
++//--- Sibling.swift
++import U
++public func fetch() -> Store.Query { .init() }
++
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"Query.swift":{"object":"Query.o","swift-dependencies":"Query.swiftdeps"},"Store.swift":{"object":"Store.o","swift-dependencies":"Store.swiftdeps"},"Sibling.swift":{"object":"Sibling.o","swift-dependencies":"Sibling.swiftdeps"}}
+diff --git a/test/InterfaceHash/cross-module-qualifier-reexport.swift b/test/InterfaceHash/cross-module-qualifier-reexport.swift
+new file mode 100644
+index 00000000000..82232790674
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-qualifier-reexport.swift
+@@ -0,0 +1,32 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I . -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -parse-as-library -incremental -driver-show-incremental -I . -module-name B -output-file-map B.json B.swift
++// RUN: %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Origin Origin.swift -o Origin.swiftmodule
++// RUN: %target-swift-frontend -emit-module -parse-as-library -module-name Competing Competing.swift -o Competing.swiftmodule
++// RUN: %{emit} && %{client}
++// RUN: %{emit} -D REEXPORT
++// RUN: not %target-swift-frontend -typecheck -I . B.swift > clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=COLLISION < clean.log
++// RUN: not %{client} > incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=COLLISION < incremental.log
++// COLLISION: 'Outer' is ambiguous
++
++// An imported module built without incremental records has no Swift name
++// providers. Re-exporting it can change a lookup used only as a qualifier.
++
++//--- Competing.swift
++public struct Outer { public struct Inner {} }
++//--- Origin.swift
++public struct Outer { public struct Inner {} }
++//--- A.swift
++@_exported import Origin
++#if REEXPORT
++@_exported import Competing
++#endif
++//--- B.swift
++import A
++public func consume(_ value: Outer.Inner) {}
+diff --git a/test/InterfaceHash/cross-module-sibling-generic-typealias.swift b/test/InterfaceHash/cross-module-sibling-generic-typealias.swift
+new file mode 100644
+index 00000000000..caa9c722ffd
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-sibling-generic-typealias.swift
+@@ -0,0 +1,51 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -O -c -incremental -parse-as-library -enable-batch-mode -driver-batch-count 1 -module-name Client -I . -output-file-map map.json -driver-show-incremental Types.swift Aliases.swift Reader.swift
++// RUN: %{emit} && %{client} > first.log 2>&1
++// RUN: llvm-objdump -d Reader.o > small
++// RUN: %{emit} -D WIDE && %{client} > update.log 2>&1
++// RUN: %FileCheck %s < update.log
++// RUN: llvm-objdump -d Reader.o > incremental
++// RUN: rm Types.o Aliases.o Reader.o Client.priors && %{client} > clean.log 2>&1
++// RUN: llvm-objdump -d Reader.o > clean
++// RUN: not diff small clean && diff incremental clean
++// CHECK-DAG: Skipping input: {{.*}}Aliases.swift
++// CHECK-DAG: Queuing {{.*}}Reader.swift
++
++// The aliases name generic declarations in a sibling file. Only the reader
++// instantiates one with Payload and needs its field offset when Payload grows.
++
++//--- U.swift
++public struct Payload {
++  public var first: Int64
++  #if WIDE
++  public var second: Int64
++  #endif
++}
++
++//--- Types.swift
++public struct Box<Value> {
++  public var value: Value
++  public var count: Int64
++}
++public enum Choice<Value> { case value(Value) }
++
++//--- Aliases.swift
++public typealias Container = Box
++public typealias Variant = Choice
++
++//--- Reader.swift
++import U
++public func read(_ value: Container<Payload>) -> Int64 { value.count }
++
++//--- map.json
++{
++  "": {"swift-dependencies": "Client.priors"},
++  "Types.swift": {"object": "Types.o", "swift-dependencies": "Types.swiftdeps"},
++  "Aliases.swift": {"object": "Aliases.o", "swift-dependencies": "Aliases.swiftdeps"},
++  "Reader.swift": {"object": "Reader.o", "swift-dependencies": "Reader.swiftdeps"}
++}

@@ -1,0 +1,120 @@
+From 249f5565684c457bfdd6e5aad2df709badd75f6c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 02:45:35 -0800
+Subject: [PATCH 089/108] [Incremental] Narrow destructor lookup for copyable
+ imported values
+
+An unconditionally copyable struct or enum cannot declare a destructor. Track its public name, which includes its conformances, and its representation when lowering queries this lookup. Keep resolved member dependencies for types that can acquire a destructor.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 16 ++++
+ ...cross-module-value-destructor-lookup.swift | 74 +++++++++++++++++++
+ 2 files changed, 90 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-value-destructor-lookup.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index e98f039496c..e7edb2b3db2 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -819,6 +819,22 @@ private:
+     }
+     if (!nominal)
+       return;
++    // A copyable value cannot declare a destructor. Lowering its storage
++    // depends on its representation and on the conformance that makes the
++    // lookup a miss. It does not inspect a separately stored nested element.
++    if (resolvedImport && ref.kind == ReferenceKind::UsedMember &&
++        ref.name == DeclBaseName::createDestructor() &&
++        isa<StructDecl, EnumDecl>(nominal) &&
++        nominal->getDeclContext()->isModuleScopeContext() &&
++        nominal->getFormalAccess() >= AccessLevel::Public &&
++        nominal->getModuleContext()->hasIncrementalInfo() &&
++        nominal->canBeCopyable() == TypeDecl::CanBeInvertible::Always) {
++      enumerateUse({NodeKind::topLevel, DeclAspect::interface, "",
++                    nominal->getNameStr().str()}, enumerator);
++      enumerateUse(nominalKey(nominal).correspondingImplementation(),
++                   enumerator);
++      return;
++    }
+     enumerateUse(resolvedImport ? resolvedKey(nominal) : nominalKey(nominal),
+                  enumerator);
+     if (isa<ExtensionDecl>(subject)) {
+diff --git a/test/InterfaceHash/cross-module-value-destructor-lookup.swift b/test/InterfaceHash/cross-module-value-destructor-lookup.swift
+new file mode 100644
+index 00000000000..c044ceef156
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-value-destructor-lookup.swift
+@@ -0,0 +1,74 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -enable-batch-mode -driver-batch-count 1 -driver-show-incremental -parse-as-library -I . -module-name Client -output-file-map map.json Delegate.swift Observer.swift
++// DEFINE: %{read} = %target-swift-frontend -emit-ir -parse-as-library -I . -module-name Client -primary-file Delegate.swift Observer.swift -o -
++// DEFINE: %{observe} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name Client Delegate.swift -primary-file Observer.swift -o -
++// RUN: %{emit} && %{client}
++// RUN: %{read} > before.ll
++// RUN: %{observe} | %FileCheck %s --check-prefix=OLD
++// RUN: %{emit} -D WIDE
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=WIDTH
++// RUN: %{read} > after.ll && diff before.ll after.ll
++// RUN: %{observe} | %FileCheck %s --check-prefix=NEW
++// RUN: %{emit} -D WIDE -D DEINIT
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=DESTROY
++// RUN: %{emit} -D WIDE -D DEINIT -D MOVE
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=DESTROY
++// WIDTH-DAG: Skipping input: {{.*}}Delegate.swift
++// WIDTH-DAG: Queuing {{.*}}Observer.swift
++// OLD: ret {{i[0-9]+}} 8
++// NEW: ret {{i[0-9]+}} 16
++// DESTROY: Queuing {{.*}}Observer.swift
++
++// The optional Workspace has the same representation when an element behind
++// its array changes. Its implicit destruction does not call Pane's witnesses.
++// A move-only value can gain a destructor. Losing Copyable also lets a
++// formerly copyable value acquire one. Both edits affect the consuming caller.
++
++//--- U.swift
++public struct Workspace: Equatable {
++  public var panes: [Pane]
++}
++
++public extension Workspace {
++  struct Pane: Equatable {
++    public var id: Int64
++    #if WIDE
++    public var extra: Int64
++    #endif
++  }
++}
++
++public struct Resource: ~Copyable {
++  public init() {}
++  #if DEINIT
++  deinit { print("destroy") }
++  #endif
++}
++
++#if MOVE
++public struct Token: ~Copyable {
++  deinit { print("release") }
++}
++#else
++public struct Token {}
++#endif
++
++//--- Delegate.swift
++import U
++public struct Arguments {
++  public let workspace: Workspace?
++  public var count: Int
++}
++
++//--- Observer.swift
++import U
++public func observed() -> Int { MemoryLayout<Workspace.Pane>.size }
++public func discard(_ token: consuming Token) {}
++public func destroy() { let resource = Resource(); _ = consume resource }
++
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"Delegate.swift":{"object":"Delegate.o","swift-dependencies":"Delegate.swiftdeps"},"Observer.swift":{"object":"Observer.o","swift-dependencies":"Observer.swiftdeps"}}

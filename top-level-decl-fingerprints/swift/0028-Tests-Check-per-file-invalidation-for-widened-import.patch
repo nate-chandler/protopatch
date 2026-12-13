@@ -1,0 +1,64 @@
+From 868f565dee04c5a0af00ec0124bd0722cad2e84d Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 02:00:07 -0800
+Subject: [PATCH 028/108] [Tests] Check per-file invalidation for widened
+ imports
+
+Exercise ordinary, testable and file-specific private imports of the same incremental module in separate primary files. Check which primaries the driver schedules after a new internal declaration is added.
+---
+ .../cross-module-widened-imports.swift        | 46 +++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-widened-imports.swift
+
+diff --git a/test/InterfaceHash/cross-module-widened-imports.swift b/test/InterfaceHash/cross-module-widened-imports.swift
+new file mode 100644
+index 00000000000..c95cfb1177a
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-widened-imports.swift
+@@ -0,0 +1,46 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{producer} = %target-swiftc_driver -c -parse-as-library -incremental -emit-module -emit-module-path A.swiftmodule -enable-testing -Xfrontend -enable-private-imports -module-name A -output-file-map A.json A.swift
++// DEFINE: %{client} = %target-swiftc_driver -c -parse-as-library -incremental -disable-batch-mode -module-name Client -I . -output-file-map map.json Ordinary.swift Testable.swift Private.swift -driver-show-job-lifecycle
++// RUN: %{producer}
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=INITIAL
++// RUN: echo 'internal func added() {}' >> A.swift
++// RUN: %{producer}
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=EDITED --implicit-check-not="Starting Compiling Ordinary.swift"
++//
++// All three primaries use A. Adding an unrelated internal name changes the
++// widened view, including the view shared by file-specific private imports.
++// INITIAL-DAG: Starting Compiling Ordinary.swift
++// INITIAL-DAG: Starting Compiling Testable.swift
++// INITIAL-DAG: Starting Compiling Private.swift
++// EDITED-DAG: Skipped Compiling Ordinary.swift
++// EDITED-DAG: Starting Compiling Testable.swift
++// EDITED-DAG: Starting Compiling Private.swift
++
++//--- A.swift
++public func visible() -> Int { 0 }
++internal func hidden() -> Int { 1 }
++fileprivate func secret() -> Int { 2 }
++//--- Ordinary.swift
++import A
++func ordinary() -> Int { visible() }
++//--- Testable.swift
++@testable import A
++func testable() -> Int { hidden() }
++//--- Private.swift
++@_private(sourceFile: "A.swift") import A
++func privileged() -> Int { secret() }
++//--- A.json
++{
++  "": { "swift-dependencies": "A-master.swiftdeps" },
++  "A.swift": { "object": "A.o", "swift-dependencies": "A.swiftdeps" }
++}
++//--- map.json
++{
++  "": { "swift-dependencies": "Client.swiftdeps" },
++  "Ordinary.swift": { "object": "Ordinary.o", "swift-dependencies": "Ordinary.swiftdeps" },
++  "Testable.swift": { "object": "Testable.o", "swift-dependencies": "Testable.swiftdeps" },
++  "Private.swift": { "object": "Private.o", "swift-dependencies": "Private.swiftdeps" }
++}

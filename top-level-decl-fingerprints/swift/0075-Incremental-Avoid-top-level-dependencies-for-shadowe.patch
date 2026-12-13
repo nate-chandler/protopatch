@@ -1,0 +1,100 @@
+From b9591f315fd14b2ea3d104599d9efc4c41704936 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 10 Dec 2026 00:59:06 -0800
+Subject: [PATCH 075/108] [Incremental] Avoid top-level dependencies for
+ shadowed type names
+
+---
+ lib/AST/NameLookupRequests.cpp                | 10 +++
+ .../cross-module-shadowed-type-lookup.swift   | 61 +++++++++++++++++++
+ 2 files changed, 71 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-shadowed-type-lookup.swift
+
+diff --git a/lib/AST/NameLookupRequests.cpp b/lib/AST/NameLookupRequests.cpp
+index 2d1d861ace0..46e5008052f 100644
+--- a/lib/AST/NameLookupRequests.cpp
++++ b/lib/AST/NameLookupRequests.cpp
+@@ -465,6 +465,16 @@ void UnqualifiedLookupRequest::writeDependencySink(
+     evaluator::DependencyCollector &track,
+     const LookupResult &res) const {
+   auto &desc = std::get<0>(getStorage());
++  // A type found in an enclosing type context shadows file and module
++  // declarations. Member lookup has already recorded that dependency.
++  // Requests for outer results and unavailable inner results can still
++  // reach module scope.
++  if (desc.Options.contains(UnqualifiedLookupFlags::TypeLookup) &&
++      !desc.Options.contains(UnqualifiedLookupFlags::IncludeOuterResults) &&
++      res.size() == 1 && res.front().getDeclContext() &&
++      !res.front().getValueDecl()->isUnavailableInCurrentSwiftVersion())
++    return;
++
+   track.addTopLevelName(desc.Name.getBaseName());
+ }
+ 
+diff --git a/test/InterfaceHash/cross-module-shadowed-type-lookup.swift b/test/InterfaceHash/cross-module-shadowed-type-lookup.swift
+new file mode 100644
+index 00000000000..a23de36bf52
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-shadowed-type-lookup.swift
+@@ -0,0 +1,61 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{A} = %{emit} -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -driver-show-incremental -I .
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
++// RUN: %{emit} -module-name R R.swift -o R.swiftmodule && %{emit} -module-name U U.swift -o U.swiftmodule
++// RUN: %{A} && %{B} && %{C}
++// RUN: %{ir} -module-name B B.swift -o - > before.ll
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=SMALL
++// RUN: %{A} -D REPLACE
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{ir} -module-name B B.swift -o - > after.ll && cmp before.ll after.ll
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=LARGE
++// RUN: %{A} && %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=SMALL
++// SKIP-NOT: Queuing {{.*}}B.swift
++// SKIP: Skipping input: {{.*}}B.swift
++// QUEUE: Queuing {{.*}}C.swift
++// SMALL-DAG: ret {{i[0-9]+}} 2
++// SMALL-DAG: ret {{i[0-9]+}} 3
++// LARGE-DAG: ret {{i[0-9]+}} 8
++// LARGE-DAG: ret {{i[0-9]+}} 9
++
++//--- R.swift
++public typealias FeedbackType = UInt16
++
++//--- U.swift
++public typealias FeedbackType = UInt64
++
++//--- A.swift
++#if REPLACE
++@_exported import U
++#else
++@_exported import R
++#endif
++
++//--- B.swift
++import A
++public struct Metadata {
++  public typealias FeedbackType = UInt8
++  public let item: FeedbackType
++}
++public func independent() -> Int { MemoryLayout<Metadata>.size }
++
++//--- C.swift
++import A
++public func imported() -> Int { MemoryLayout<FeedbackType>.size }
++
++public struct OtherMetadata {
++  @available(swift, obsoleted: 4.0)
++  public typealias FeedbackType = UInt32
++  public static func fallback() -> Int { MemoryLayout<FeedbackType>.size + 1 }
++}

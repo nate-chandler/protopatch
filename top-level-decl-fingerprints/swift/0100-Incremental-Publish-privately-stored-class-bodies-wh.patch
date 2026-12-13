@@ -1,0 +1,584 @@
+From ffc1e67c5beaf6a0f873842438b3680bf71bc4de Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 13:04:20 -0800
+Subject: [PATCH 100/108] [Incremental] Publish privately stored class bodies
+ when reachable
+
+Keep allocation and witness bodies visible through serialized uses. A
+private field that stores a reference directly or indirectly observes
+the reference representation.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 101 ++++++++++--------
+ ...oss-module-forwarded-class-reference.swift |  30 +++++-
+ ...ross-module-hidden-class-initializer.swift |  49 ++++++---
+ ...dule-hidden-layout-declaration-order.swift |  19 ++++
+ ...le-hidden-reference-counting-testing.swift |  18 ++++
+ ...ross-module-private-storage-argument.swift |  75 +++++++++++++
+ ...ss-module-stored-reference-allocator.swift |  85 +++++++++++++++
+ 7 files changed, 315 insertions(+), 62 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-hidden-layout-declaration-order.swift
+ create mode 100644 test/InterfaceHash/cross-module-hidden-reference-counting-testing.swift
+ create mode 100644 test/InterfaceHash/cross-module-private-storage-argument.swift
+ create mode 100644 test/InterfaceHash/cross-module-stored-reference-allocator.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 33cff19fe5c..2c6856b218a 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -303,30 +303,49 @@ class ModuleFingerprint {
+   llvm::SmallPtrSet<SILFunction *, 8> sharedBodies;
+ 
+   // A non-public stored reference exposes its representation. Reading or
+-  // copying it does not select a witness of its hidden class or protocol.
+-  NominalTypeDecl *storedReference = nullptr;
+-  llvm::SmallDenseSet<CanType, 4> deferredWitnessTypes;
++  // copying it neither constructs an instance nor selects a witness.
++  Type storedReferences;
++  llvm::SmallDenseSet<CanType, 4> deferredBodyTypes;
+ 
+-  NominalTypeDecl *privateStoredReference(VarDecl *field, Type fieldType = {}) {
++  Type privateStorageReferences(VarDecl *field, Type fieldType = {}) {
+     if (hiddenBodies.empty() || !field || !field->hasStorage() ||
+         field->isStatic() || field->getFormalAccess() >= AccessLevel::Package ||
+         field->isUsableFromInline())
+-      return nullptr;
++      return {};
+     if (!fieldType)
+       fieldType = field->getInterfaceType();
+     if (!fieldType)
+-      return nullptr;
++      return {};
+     fieldType = fieldType->getReferenceStorageReferent();
+     if (auto object = fieldType->getOptionalObjectType())
+       fieldType = object;
+-    if (auto *proto = dyn_cast_or_null<ProtocolDecl>(fieldType->getAnyNominal()))
+-      if (proto->requiresClass() && hiddenBodies.count(proto))
+-        return proto;
+-    auto *cls = fieldType->getClassDecl();
+-    if (cls && cls->isFinal() && !cls->isGenericContext() &&
+-        hiddenBodies.count(cls))
+-      return cls;
+-    return nullptr;
++    // The substituted field type can still be a parameter or dependent
++    // member. Only a named class or class existential can identify a hidden
++    // entry point here without a substitution at the use site.
++    if (fieldType->getClassDecl() || fieldType->isClassExistentialType())
++      return fieldType;
++    // Copying a handle whose arguments occur only behind references or
++    // closures cannot construct those arguments or invoke their witnesses.
++    if (auto *value = fieldType->getStructDecl())
++      if (!value->hasValueTypeDestructor() &&
++          value->hasLayoutIndependentOfGenericArguments(module))
++        return fieldType;
++    return {};
++  }
++
++  bool isPrivatelyStoredReference(NominalTypeDecl *owner) const {
++    if (!storedReferences)
++      return false;
++    if (auto *cls = dyn_cast<ClassDecl>(owner)) {
++      if (!cls->isFinal() || cls->isGenericContext())
++        return false;
++    } else {
++      auto *proto = dyn_cast<ProtocolDecl>(owner);
++      if (!proto || !proto->requiresClass())
++        return false;
++    }
++    return storedReferences.findIf(
++        [&](Type part) { return part->getAnyNominal() == owner; });
+   }
+ 
+   Digest type(Type t) {
+@@ -335,38 +354,28 @@ class ModuleFingerprint {
+     CanType canonical = t->getCanonicalType();
+     auto found = types.find(canonical);
+     // A later occurrence in an opaque result or a serialized body can expose
+-    // witnesses that the first, storage-only occurrence left in hiddenBodies.
+-    if (found != types.end() && !deferredWitnessTypes.contains(canonical))
++    // entry points that the first, storage-only occurrence did not reach.
++    if (found != types.end() && !deferredBodyTypes.contains(canonical))
+       return found->second;
+     bool deferred = false;
+     if (!hiddenBodies.empty()) {
+       canonical.findIf([&](CanType part) {
+         auto owner = hiddenBodies.find(part.getAnyNominal());
+         if (owner != hiddenBodies.end()) {
+-          auto &bodies = owner->second;
+-          if (storedReference && owner->first == storedReference) {
+-            llvm::erase_if(bodies, [&](SILFunction *body) {
+-              if (body->getLoweredFunctionType()
+-                      ->getWitnessMethodConformanceOrInvalid().isConcrete())
+-                return false;
+-              pendingBodies.push_back(body);
+-              return true;
+-            });
+-            deferred |= !bodies.empty();
++          if (isPrivatelyStoredReference(owner->first)) {
++            deferred = true;
+           } else {
+-            llvm::append_range(pendingBodies, bodies);
+-            bodies.clear();
+-          }
+-          if (bodies.empty())
++            llvm::append_range(pendingBodies, owner->second);
+             hiddenBodies.erase(owner);
++          }
+         }
+         return hiddenBodies.empty();
+       });
+     }
+     if (deferred)
+-      deferredWitnessTypes.insert(canonical);
++      deferredBodyTypes.insert(canonical);
+     else if (found != types.end())
+-      deferredWitnessTypes.erase(canonical);
++      deferredBodyTypes.erase(canonical);
+     if (found != types.end())
+       return found->second;
+     auto fingerprint = hashPrinted([&](raw_ostream &out) {
+@@ -530,10 +539,10 @@ class ModuleFingerprint {
+     if (!value)
+       return Digest{};
+     auto t = value->getCanonicalType();
++    auto fingerprint = type(t);
+     auto found = layouts.find(t);
+     if (found != layouts.end())
+       return found->second;
+-    auto fingerprint = type(t);
+     layouts.try_emplace(t, fingerprint);
+     FormHasher hash;
+     hash.combine(fingerprint);
+@@ -609,8 +618,8 @@ class ModuleFingerprint {
+   }
+ 
+   Digest storedPropertyLayout(VarDecl *field, Type fieldType) {
+-    llvm::SaveAndRestore<NominalTypeDecl *> reference(
+-        storedReference, privateStoredReference(field, fieldType));
++    llvm::SaveAndRestore<Type> reference(
++        storedReferences, privateStorageReferences(field, fieldType));
+     return layout(fieldType);
+   }
+ 
+@@ -794,8 +803,8 @@ class ModuleFingerprint {
+   void visit(Decl *decl, Digest parent) {
+     if (!visibility.isVisible(decl))
+       return;
+-    llvm::SaveAndRestore<NominalTypeDecl *> reference(
+-        storedReference, privateStoredReference(dyn_cast<VarDecl>(decl)));
++    llvm::SaveAndRestore<Type> reference(
++        storedReferences, privateStorageReferences(dyn_cast<VarDecl>(decl)));
+     auto start = contributions.size();
+     visitVisible(decl, parent);
+     if (!collectProviders)
+@@ -1252,7 +1261,10 @@ class ModuleFingerprint {
+       for (auto &inst : global)
+         if (auto *ref = dyn_cast<FunctionRefBaseInst>(&inst)) {
+           auto *fn = ref->getInitiallyReferencedFunction();
+-          if (sharedBodies.contains(fn))
++          auto hidden = hiddenBodies.find(hiddenBodyOwner(*fn, decls));
++          if (sharedBodies.contains(fn) ||
++              (hidden != hiddenBodies.end() &&
++               llvm::is_contained(hidden->second, fn)))
+             pendingBodies.push_back(fn);
+         }
+     }
+@@ -1450,9 +1462,10 @@ class ModuleFingerprint {
+     auto *receiver = findForwardedClasses(function, decls, forwarded);
+     // This allocator only passes the allocated object to its initializer.
+     // Seeing its own metatype and return type does not select its witnesses.
+-    llvm::SaveAndRestore<NominalTypeDecl *> reference(
+-        storedReference,
+-        !entry && receiver && receiver->isFinal() ? receiver : nullptr);
++    llvm::SaveAndRestore<Type> reference(
++        storedReferences, !entry && receiver && receiver->isFinal()
++                              ? receiver->getDeclaredInterfaceType()
++                              : Type());
+     auto recordNominal = [&](NominalTypeDecl *nominal) {
+       if (forwarded.contains(nominal))
+         forwardedClassUses.insert({nominal, entry});
+@@ -1518,9 +1531,9 @@ class ModuleFingerprint {
+             auto found = silTypeNames.try_emplace(t);
+             if (found.second)
+               found.first->second = Fingerprint(type(t)).getRawValue();
+-            else if (deferredWitnessTypes.contains(t))
+-              // The allocator already printed this type, but this body can
+-              // expose its witnesses even though the spelling is unchanged.
++            else if (deferredBodyTypes.contains(t))
++              // An earlier use only needed the reference representation.
++              // This use can expose code without changing the type spelling.
+               (void)type(t);
+             out << found.first->second;
+           });
+diff --git a/test/InterfaceHash/cross-module-forwarded-class-reference.swift b/test/InterfaceHash/cross-module-forwarded-class-reference.swift
+index d60fd040647..05de0b04e76 100644
+--- a/test/InterfaceHash/cross-module-forwarded-class-reference.swift
++++ b/test/InterfaceHash/cross-module-forwarded-class-reference.swift
+@@ -8,19 +8,28 @@
+ // DEFINE: %{client} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -driver-show-job-lifecycle -I .
+ // DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
+ // DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
+-// RUN: %{kit} && %{A} && %{B} && %{C}
++// DEFINE: %{widened} = %{client} -module-name Widened -output-file-map Widened.json -D WIDENED -driver-show-incremental B.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -o -
++// RUN: %{kit} && %{A} && %{B} && %{C} && %{widened}
++// RUN: %{ir} -module-name B B.swift > ordinary.ll
++// RUN: %{ir} -module-name C C.swift > field.ll
+ // RUN: %{kit} -D EXTRA
+ // RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=FORWARD
++// RUN: %{widened} 2>&1 | %FileCheck %s --check-prefix=FORWARD
+ // RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=FIELD
++// RUN: %{ir} -module-name C C.swift > next-field.ll && not diff field.ll next-field.ll
+ // RUN: sed 's/public final class Model/public class Model/' Kit.swift > next && mv next Kit.swift
+ // RUN: %{kit} -D EXTRA
+-// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=HEADER
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=FORWARD
++// RUN: %{ir} -module-name B B.swift > next-ordinary.ll && diff ordinary.ll next-ordinary.ll
++// RUN: %{widened} 2>&1 | %FileCheck %s --check-prefix=HEADER
+ 
+-// A's serialized allocator forwards the owned Model reference to its
+-// initializer. The stored property offset affects the field reader. Removing
+-// final changes the class declaration seen through the unchanged A binary.
++// The ordinary client reaches PaneHost only as private storage. A testable
++// client can name it. Its allocator forwards Model to the initializer, so
++// that client observes Model's declaration. Reading value observes its offset.
+ // FORWARD: Skipped Compiling B.swift
+ // FIELD: Starting Compiling C.swift
++// HEADER: Traced: implementation of top-level name 'Model' -> interface of potential members of 'module A'
+ // HEADER: Starting Compiling B.swift
+ 
+ //--- Kit.swift
+@@ -45,9 +54,20 @@ public func sampleModel() -> Model { fatalError() }
+ @inlinable public func read() -> Int { sampleModel().value }
+ 
+ //--- B.swift
++#if WIDENED
++@testable import A
++public func hostType() -> Any.Type { PaneHost.self }
++#else
+ import A
++#endif
+ public func ordinary() -> Int { visible() }
+ 
+ //--- C.swift
+ import A
+ public func field() -> Int { read() }
++
++//--- Widened.json
++{
++  "": {"swift-dependencies": "Widened-master.swiftdeps"},
++  "B.swift": {"object": "Widened.o", "swift-dependencies": "Widened.swiftdeps"}
++}
+diff --git a/test/InterfaceHash/cross-module-hidden-class-initializer.swift b/test/InterfaceHash/cross-module-hidden-class-initializer.swift
+index 717436f911f..e6663d23930 100644
+--- a/test/InterfaceHash/cross-module-hidden-class-initializer.swift
++++ b/test/InterfaceHash/cross-module-hidden-class-initializer.swift
+@@ -11,10 +11,20 @@
+ // DEFINE: %{client} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -driver-show-job-lifecycle -I .
+ // DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
+ // DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
+-// RUN: mkdir merged
++// DEFINE: %{stored} = %{emit} -D STORED A.swift Other.swift -o stored/A.swiftmodule
++// DEFINE: %{storedIR} = %target-swift-frontend -emit-ir -O -parse-as-library -D STORED -I . -module-name B B.swift -o -
++// DEFINE: %{publish} = sed 's/^final class PaneHost/public final class PaneHost/' A.swift > published/A.swift
++// RUN: mkdir merged stored published
+ // RUN: cp B.swift C.swift B.json C.json merged
+ // RUN: %{direct} && %{root} > initial.root && %{B} && %{C}
+-// RUN: %{direct} -D EXPOSE && %{root} > exposed.initial.root
++// RUN: cp B.swift B.json stored
++// RUN: %{stored}
++// RUN: cd stored && %{root} > initial.root && %{B} -D STORED -O && %{storedIR} > initial.ll
++// RUN: cd ..
++// RUN: cp B.json published && sed 's/@testable import/import/' C.swift > published/B.swift
++// RUN: %{publish}
++// RUN: cd published && %{emit} A.swift -o A.swiftmodule && %{B} -O
++// RUN: cd ..
+ // RUN: %{emit} A.swift -primary-file Other.swift -o merged/other.swiftmodule
+ // RUN: %{partial} && %{merge}
+ // RUN: cd merged && %{root} > initial.root && %{B} && %{C}
+@@ -24,34 +34,44 @@
+ // RUN: diff initial.root edited.root
+ // RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=ORDINARY
+ // RUN: not %{C} > testable.log 2>&1
+-// RUN: %FileCheck %s --check-prefix=TESTABLE < testable.log
++// RUN: %FileCheck %s --check-prefix=MISSING < testable.log
+ // RUN: not %target-swiftc_driver -typecheck -I . C.swift > clean.log 2>&1
+-// RUN: %FileCheck %s --check-prefix=TESTABLE < clean.log
++// RUN: %FileCheck %s --check-prefix=MISSING < clean.log
+ // RUN: %{partial} && %{merge}
+ // RUN: cd merged && %{root} > edited.root
+ // RUN: diff initial.root edited.root
+ // RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=ORDINARY
+ // RUN: not %{C} > testable.log 2>&1
+-// RUN: %FileCheck %s --check-prefix=TESTABLE < testable.log
++// RUN: %FileCheck %s --check-prefix=MISSING < testable.log
+ 
+ // RUN: cd ..
+-// RUN: %{direct} -D EXPOSE && %{root} > exposed.edited.root
+-// RUN: not diff exposed.initial.root exposed.edited.root
++// RUN: %{stored}
++// RUN: cd stored && %{root} > edited.root && diff initial.root edited.root
++// RUN: %{B} -D STORED -O 2>&1 | %FileCheck %s --check-prefix=ORDINARY
++// RUN: %{storedIR} > edited.ll && diff initial.ll edited.ll
++// RUN: cd ..
++// RUN: %{publish}
++// RUN: cd published && %{emit} A.swift -o A.swiftmodule
++// RUN: not %{B} -O > incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=MISSING < incremental.log
++// RUN: not %target-swiftc_driver -typecheck -I . B.swift > clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=MISSING < clean.log
+ 
+ // A testing-enabled module can serialize an allocating entry point for a
+ // class unavailable to ordinary importers. Its extra initializer parameter
+-// changes the API available to the testable client. A visible stored layout
+-// mentioning the hidden class keeps the serialized entry point reachable.
++// changes the API available to the testable client. An ordinary client can
++// copy a public value containing a private reference without calling the
++// allocator. Publishing the class lets the ordinary client call it directly.
+ // ORDINARY: Skipped Compiling B.swift
+-// TESTABLE: missing argument for parameter 'cornerRadius' in call
++// MISSING: missing argument for parameter 'cornerRadius' in call
+ 
+ //--- A.swift
+ final class PaneHost {
+-  let pane: Int
+-  init(pane: Int) { self.pane = pane }
++  public let pane: Int
++  public init(pane: Int) { self.pane = pane }
+ }
+ public func visible() -> Int { 1 }
+-#if EXPOSE
++#if STORED
+ public struct Container { private let host: PaneHost? }
+ #endif
+ 
+@@ -61,6 +81,9 @@ public struct Other {}
+ //--- B.swift
+ import A
+ public func ordinary() -> Int { visible() }
++#if STORED
++public func copyContainer(_ value: Container) -> Container { value }
++#endif
+ 
+ //--- C.swift
+ @testable import A
+diff --git a/test/InterfaceHash/cross-module-hidden-layout-declaration-order.swift b/test/InterfaceHash/cross-module-hidden-layout-declaration-order.swift
+new file mode 100644
+index 00000000000..a84033d94d2
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-layout-declaration-order.swift
+@@ -0,0 +1,19 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{scope} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule "potentialMember/interface/module scope A/" --fingerprint
++// RUN: cat Common First Second > A.swift && %{emit} && %{scope} > first.digest
++// RUN: cat Common Second First > A.swift && %{emit} && %{scope} > second.digest
++// RUN: diff first.digest second.digest
++
++// Reaching the same hidden class through a private reference and through a
++// stored enum must not make module scope depend on declaration order.
++
++//--- Common
++final class Hidden { init() {} }
++enum Slot { case full(Hidden), empty }
++//--- First
++public struct First { private var a: Hidden }
++//--- Second
++public struct Second { private var s: Slot }
+diff --git a/test/InterfaceHash/cross-module-hidden-reference-counting-testing.swift b/test/InterfaceHash/cross-module-hidden-reference-counting-testing.swift
+new file mode 100644
+index 00000000000..0df58e48ff3
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-reference-counting-testing.swift
+@@ -0,0 +1,18 @@
++// REQUIRES: OS=macosx, objc_interop, PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %S/cross-module-hidden-reference-counting.swift %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -O -c -incremental -parse-as-library -I . -module-name B -output-file-map map.json -driver-show-incremental Strong.swift Unowned.swift Existential.swift
++// DEFINE: %{dump} = llvm-objdump -dr Strong.o Unowned.o Existential.o
++// RUN: %{emit} -enable-testing && %{client} > first.log 2>&1 && %{dump} > native
++// RUN: %{emit} -enable-testing -D OBJC && %{client} > edit.log 2>&1 && %{dump} > incremental
++// RUN: rm Strong.o Unowned.o Existential.o B.priors && %{client} > clean.log 2>&1 && %{dump} > clean
++// RUN: %FileCheck %s --check-prefix=NATIVE < native && %FileCheck %s --check-prefix=OBJC < clean
++// RUN: diff clean incremental && %FileCheck %s --check-prefix=QUEUED < edit.log
++// NATIVE: _swift_retain
++// OBJC: _objc_retain
++// QUEUED-DAG: Queuing {{.*}}Strong.swift
++// QUEUED-DAG: Queuing {{.*}}Unowned.swift
++// QUEUED-DAG: Queuing {{.*}}Existential.swift
+diff --git a/test/InterfaceHash/cross-module-private-storage-argument.swift b/test/InterfaceHash/cross-module-private-storage-argument.swift
+new file mode 100644
+index 00000000000..9af71cf313b
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-private-storage-argument.swift
+@@ -0,0 +1,75 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -parse-as-library -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{library} = %{emit} -module-name Library Library.swift -o Library.swiftmodule
++// DEFINE: %{container} = %{emit} -enable-testing -module-name Container Container.swift -o Container.swiftmodule
++// DEFINE: %{deps} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Container.swiftmodule
++// DEFINE: %{scope} = %{deps} "potentialMember/interface/module scope Container/" --fingerprint
++// DEFINE: %{client} = %target-swiftc_driver -c -O -parse-as-library -incremental -driver-show-incremental -I . -module-name B -output-file-map B.json B.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name B B.swift -o -
++// RUN: %{library} && %{container} && %{scope} > direct.fp
++// RUN: %{container} -D BOXED && %{scope} > boxed.fp && diff direct.fp boxed.fp
++// RUN: %{deps} "potentialMember/interface/module scope Container/" | %FileCheck %s --allow-empty --check-prefix=PRIVATE
++// RUN: %{deps} "potentialMember/interface/module Container/" | %FileCheck %s --check-prefix=TESTABLE
++// RUN: %{client} && %{ir} | %FileCheck %s --check-prefix=SMALL
++// RUN: %{library} -D WIDEN && %{container} -D BOXED
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=CHANGED
++// RUN: %{ir} | %FileCheck %s --check-prefix=LARGE
++// PRIVATE-NOT: nominal/implementation/7Library7PayloadV/
++// TESTABLE: nominal/implementation/7Library7PayloadV/
++// CHANGED: Queuing {{.*}}B.swift
++// SMALL: ret {{i[0-9]+}} 1
++// LARGE: ret {{i[0-9]+}} 2
++
++// A private field can store the same reference indirectly. Merely spelling
++// its hidden argument in the container type does not select a witness.
++// The containing value still needs its true size if the storage grows.
++
++//--- Library.swift
++public struct Payload { public let bits: UInt8 }
++public protocol Receiver: AnyObject { func receive(_ value: Payload) }
++public final class Box<T> {
++  let value: T
++  init(_ value: T) { self.value = value }
++}
++public struct Storage<T> {
++  private let box: Box<T>
++  #if WIDEN
++  private var counter: UInt64 = 0
++  #endif
++  public init(_ value: T) { box = Box(value) }
++}
++
++//--- Container.swift
++import Library
++final class Hidden: Receiver {
++  func receive(_ value: Payload) {}
++}
++public struct Owner {
++  #if BOXED
++  private var value: Storage<Hidden?> = Storage(nil)
++  #else
++  private var value: Hidden? = nil
++  #endif
++  public init() {}
++}
++
++// The layout of an unspecialized value can contain both type parameters and
++// dependent members. Neither field spells a concrete witness or allocator.
++public protocol Source {
++  associatedtype Element
++}
++public struct GenericFields<T: Source, U: AnyObject> {
++  private let source: T
++  private let element: T.Element?
++  private let object: U
++}
++
++//--- B.swift
++import Container
++public func shape() -> Int {
++  MemoryLayout<Owner>.size == MemoryLayout<UnsafeRawPointer>.size ? 1 : 2
++}
+diff --git a/test/InterfaceHash/cross-module-stored-reference-allocator.swift b/test/InterfaceHash/cross-module-stored-reference-allocator.swift
+new file mode 100644
+index 00000000000..76485dbeaea
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-stored-reference-allocator.swift
+@@ -0,0 +1,85 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{scope} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule "potentialMember/interface/module scope A/" --fingerprint
++// DEFINE: %{client} = %target-swiftc_driver -c -O -incremental -parse-as-library -I . -module-name B -output-file-map B.json -driver-show-incremental B.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name B B.swift -o -
++// RUN: %{emit} && %{scope} > old.fp && %{client} && %{ir} > old.ll
++// RUN: %{emit} -D REPLACED && %{scope} > new.fp && diff old.fp new.fp
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{ir} > new.ll && diff old.ll new.ll
++// RUN: %{emit} -D REPLACED -D OBSERVABLE && %{client} 2>&1 | %FileCheck %s --check-prefix=QUEUED
++// RUN: %{ir} | %FileCheck %s --check-prefix=CHANGED
++// DEFINE: %{sil} = %target-swift-frontend -parse-sil -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -enable-testing -module-name A A.sil -o A.swiftmodule
++// RUN: sed 's/@INITIALIZER/@initialize_one/' allocator.sil > first.sil
++// RUN: sed 's/@INITIALIZER/@initialize_two/' allocator.sil > second.sil
++// RUN: cp first.sil A.sil && %{sil} && %{scope} > old-storage.fp
++// RUN: cp second.sil A.sil && %{sil} && %{scope} > new-storage.fp && diff old-storage.fp new-storage.fp
++// RUN: cat first.sil factory.sil > A.sil && %{sil} && %{scope} > old-factory.fp
++// RUN: cat second.sil factory.sil > A.sil && %{sil} && %{scope} > new-factory.fp && not diff old-factory.fp new-factory.fp
++// SKIP: Skipping input: {{.*}}B.swift
++// QUEUED: Queuing {{.*}}B.swift
++// CHANGED: ret {{i[0-9]+}} 2
++
++// An ordinary importer can hold the private field, but only the producer
++// constructs its contents. Replacing that allocation must not invalidate
++// every ordinary lookup. An observable edit to the selected entry still does.
++
++//--- A.swift
++#if REPLACED
++final class NewState {}
++typealias State = NewState
++#else
++final class OldState {}
++typealias State = OldState
++#endif
++
++public final class Owner {
++  private var state: State?
++  public init() {}
++}
++
++@inlinable public func marker() -> Int {
++  #if OBSERVABLE
++  return 2
++  #else
++  return 1
++  #endif
++}
++
++//--- B.swift
++import A
++public func markerValue() -> Int { marker() }
++
++// The two allocators call different initializers. A serialized factory makes
++// the implementation reachable even though its result erases the class.
++
++//--- allocator.sil
++sil_stage raw
++import Swift
++final class Hidden { init() }
++public struct Container { @_hasStorage let stored: Hidden { get } }
++@_silgen_name("publish_object") public func publish_object() -> AnyObject
++
++sil [serialized] [exact_self_class] [ossa] @$s1A6HiddenCACycfC : $@convention(method) (@thick Hidden.Type) -> @owned Hidden {
++bb0(%0 : $@thick Hidden.Type):
++  %1 = alloc_ref $Hidden
++  %2 = function_ref @INITIALIZER : $@convention(method) (@owned Hidden) -> @owned Hidden
++  %3 = apply %2(%1) : $@convention(method) (@owned Hidden) -> @owned Hidden
++  return %3 : $Hidden
++}
++sil @initialize_one : $@convention(method) (@owned Hidden) -> @owned Hidden
++sil @initialize_two : $@convention(method) (@owned Hidden) -> @owned Hidden
++
++//--- factory.sil
++sil public [serialized] [ossa] @publish_object : $@convention(thin) () -> @owned AnyObject {
++bb0:
++  %0 = metatype $@thick Hidden.Type
++  %1 = function_ref @$s1A6HiddenCACycfC : $@convention(method) (@thick Hidden.Type) -> @owned Hidden
++  %2 = apply %1(%0) : $@convention(method) (@thick Hidden.Type) -> @owned Hidden
++  %3 = init_existential_ref %2 : $Hidden : $Hidden, $AnyObject
++  return %3 : $AnyObject
++}

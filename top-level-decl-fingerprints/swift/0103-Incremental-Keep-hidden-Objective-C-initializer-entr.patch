@@ -1,0 +1,188 @@
+From d446eb6ffe9d1fbb9864ef9a8e1831018b589138 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 17:24:02 -0800
+Subject: [PATCH 103/108] [Incremental] Keep hidden Objective-C initializer
+ entries on their class
+
+An ordinary client calling through a visible superclass dispatches to
+the subclass in the producer. It can use the serialized allocating
+entry or designated initializer thunk when it reaches the concrete
+class. Track those entries with the other hidden bodies, including
+after a partial-module merge has discarded the original SILDeclRef.
+
+Change a privately stored AppKit subclass's initializer and override.
+Check that an optimized ordinary client skips and picks up the new
+result on relink, while a testable caller diagnoses the changed
+initializer just as a clean build does.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 40 +++++----
+ .../cross-module-hidden-objc-allocator.swift  | 90 +++++++++++++++++++
+ 2 files changed, 115 insertions(+), 15 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-hidden-objc-allocator.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 74767bafcc5..726b4686b6a 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -206,21 +206,20 @@ public:
+       bool visible = visibility.isVisible(cls);
+       if (!visible && !cls->isFinal())
+         continue;
+-      // A native allocator can be serialized even for a hidden final class.
+-      // Visible classes can also have shared Objective-C dispatch thunks,
+-      // including thunks for unavailable initializers.
++      // Final classes can have serialized allocating and Objective-C
++      // dispatch entries even when only a widened importer can name them.
+       for (auto *member : cls->getMembers()) {
+         auto *ctor = dyn_cast<ConstructorDecl>(member);
+         if (!ctor)
+           continue;
+-        if (!visible && ctor->shouldUseObjCDispatch())
++        bool objc = ctor->shouldUseObjCDispatch();
++        if (!visible && objc && !ctor->isDesignatedInit())
+           continue;
+         addFunction(SILDeclRef(ctor, SILDeclRef::Kind::Allocator));
+-        if (!visible)
+-          continue;
+         SILDeclRef init(ctor, SILDeclRef::Kind::Initializer);
+-        addFunction(init);
+-        if (ctor->shouldUseObjCDispatch())
++        if (visible)
++          addFunction(init);
++        if (objc)
+           addFunction(init.mangle(SILDeclRef::ManglingKind::DynamicThunk), init);
+       }
+     }
+@@ -1165,18 +1164,29 @@ class ModuleFingerprint {
+     contributions.push_back(hash.finish());
+   }
+ 
+-  // Testing can serialize a native allocating initializer or a witness for a
+-  // hidden type. An ordinary importer can reach it through a visible layout,
+-  // an opaque result, or other serialized SIL that mentions the type.
++  // Testing can serialize a hidden class's constructor entry points or a
++  // hidden witness. An ordinary importer can reach them through a visible
++  // layout, an opaque result, or serialized SIL that uses the concrete type.
+   NominalTypeDecl *hiddenBodyOwner(SILFunction &function,
+                                    const MergedFunctionDecls &decls) {
+     if (auto *ctor = dyn_cast_or_null<ConstructorDecl>(decls.get(&function))) {
+       auto *cls = ctor->getDeclContext()->getSelfClassDecl();
+       if (cls && cls->isFinal() && cls->getModuleContext() == module &&
+-          !visibility.isVisible(cls) && !ctor->shouldUseObjCDispatch() &&
+-          function.getName() ==
+-              SILDeclRef(ctor, SILDeclRef::Kind::Allocator).mangle())
+-        return cls;
++          !visibility.isVisible(cls) &&
++          (!ctor->shouldUseObjCDispatch() || ctor->isDesignatedInit())) {
++        // A call through a visible superclass dispatches in the producer.
++        // Specializing a hidden class's allocating entry or its Objective-C
++        // initializer thunk requires reaching the concrete class itself.
++        if (function.getName() ==
++            SILDeclRef(ctor, SILDeclRef::Kind::Allocator).mangle())
++          return cls;
++        if (ctor->shouldUseObjCDispatch()) {
++          SILDeclRef init(ctor, SILDeclRef::Kind::Initializer);
++          if (function.getName() ==
++              init.mangle(SILDeclRef::ManglingKind::DynamicThunk))
++            return cls;
++        }
++      }
+     }
+     auto conformance = function.getLoweredFunctionType()
+                            ->getWitnessMethodConformanceOrInvalid();
+diff --git a/test/InterfaceHash/cross-module-hidden-objc-allocator.swift b/test/InterfaceHash/cross-module-hidden-objc-allocator.swift
+new file mode 100644
+index 00000000000..78298a564e3
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-objc-allocator.swift
+@@ -0,0 +1,90 @@
++// REQUIRES: OS=macosx
++// REQUIRES: objc_interop, executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -module-name A
++// DEFINE: %{direct} = %{emit} A.swift Other.swift -o A.swiftmodule
++// DEFINE: %{partial} = %{emit} -primary-file A.swift Other.swift -o merged/part.swiftmodule
++// DEFINE: %{merge} = %{emit} -merge-modules merged/part.swiftmodule merged/other.swiftmodule -o merged/A.swiftmodule
++// DEFINE: %{scope} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule "potentialMember/interface/module scope A/" --fingerprint
++// DEFINE: %{objects} = %target-swift-frontend -emit-object -parse-as-library -enable-testing -module-name A A.swift -o A.o
++// DEFINE: %{client} = %target-swiftc_driver -c -O -parse-as-library -emit-module -incremental -driver-show-incremental -I .
++// DEFINE: %{ordinary} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{testable} = %{client} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name B B.swift -o -
++// DEFINE: %{link} = %target-swiftc_driver -parse-as-library -I . main.swift A.o B.o
++// RUN: mkdir merged && cp B.json B.swift merged
++// RUN: %{direct} && %{scope} > before.fp && %{objects} && %{ordinary} && %{testable}
++// RUN: %{ir} > before.ll
++// RUN: %{link} -o initial && %target-run %t/initial | %FileCheck %s --check-prefix=INITIAL
++// RUN: %{emit} A.swift -primary-file Other.swift -o merged/other.swiftmodule
++// RUN: %{partial} && %{merge}
++// RUN: cd merged && %{scope} > before.fp && %{ordinary}
++// RUN: cd ..
++// RUN: %{direct} -D EDIT && %{scope} > after.fp && diff before.fp after.fp
++// RUN: %{objects} -D EDIT
++// RUN: %{ordinary} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{ir} > after.ll && diff before.ll after.ll
++// RUN: %{link} -o incremental && %target-run %t/incremental | %FileCheck %s --check-prefix=EDITED
++// RUN: %target-swiftc_driver -c -O -parse-as-library -I . -module-name B B.swift -o clean.o
++// RUN: %target-swiftc_driver -parse-as-library -I . main.swift A.o clean.o -o clean && %target-run %t/clean | %FileCheck %s --check-prefix=EDITED
++// RUN: not %{testable} > incremental.log 2>&1
++// RUN: not %target-swiftc_driver -typecheck -I . C.swift > clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=MISSING < incremental.log
++// RUN: %FileCheck %s --check-prefix=MISSING < clean.log
++// RUN: %{partial} -D EDIT && %{merge}
++// RUN: cd merged && %{scope} > after.fp && diff before.fp after.fp
++// RUN: %{ordinary} 2>&1 | %FileCheck %s --check-prefix=SKIP
++
++// An ordinary client receives the hidden subclass through its public base.
++// Runtime dispatch picks the new override with the original client code. A
++// testable caller selects the changed initializer directly.
++// INITIAL: {{^13$}}
++// EDITED: {{^33$}}
++// SKIP-NOT: Queuing {{.*}}B.swift
++// SKIP: Skipping input: {{.*}}B.swift
++// MISSING: error: missing argument for parameter 'unit' in call
++
++//--- A.swift
++import AppKit
++
++final class Hidden: NSView {
++  #if EDIT
++  init(token: Int, unit: Bool) { super.init(frame: .zero) }
++  override var tag: Int { 33 }
++  #else
++  init(token: Int) { super.init(frame: .zero) }
++  override var tag: Int { 13 }
++  #endif
++
++  required init?(coder: NSCoder) { super.init(coder: coder) }
++}
++
++public final class Factory: NSView {
++  #if EDIT
++  private lazy var view = Hidden(token: 3, unit: false)
++  #else
++  private lazy var view = Hidden(token: 3)
++  #endif
++  @inline(never) public func make() -> NSView { view }
++}
++
++//--- Other.swift
++public func other() {}
++
++//--- B.swift
++import A
++@MainActor public func read() -> Int { Factory(frame: .zero).make().tag }
++
++//--- C.swift
++@testable import A
++@MainActor public func constructHidden() -> Int { Hidden(token: 8).tag }
++
++//--- main.swift
++import B
++@main struct Run {
++  @MainActor static func main() { print(read()) }
++}

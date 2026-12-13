@@ -1,0 +1,134 @@
+From 7023292ad716fbc988c243e6bdb59325138803ec Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 04:07:04 -0800
+Subject: [PATCH 093/108] [Incremental] Tie hidden witnesses to their protocol
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 12 +++-
+ .../Inputs/module-fingerprint-dependencies.py |  3 +-
+ ...cross-module-hidden-protocol-witness.swift | 72 +++++++++++++++++++
+ 3 files changed, 83 insertions(+), 4 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-hidden-protocol-witness.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 9f76b3208f0..91945f174b8 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1171,8 +1171,11 @@ class ModuleFingerprint {
+     if (!conformance.isConcrete())
+       return nullptr;
+     auto *concrete = conformance.getConcrete();
+-    NominalTypeDecl *owners[] = {concrete->getType()->getAnyNominal(),
+-                                 concrete->getProtocol()};
++    // Reaching a concrete type through an allocator or opaque result can
++    // expose its public conformances. Selecting a witness to a hidden
++    // protocol also requires a use of that protocol.
++    NominalTypeDecl *owners[] = {concrete->getProtocol(),
++                                 concrete->getType()->getAnyNominal()};
+     for (auto *decl : owners)
+       if (decl && decl->getModuleContext() == module &&
+           !visibility.isVisible(decl))
+@@ -1408,7 +1411,10 @@ class ModuleFingerprint {
+     auto recordConformance = [&](ProtocolConformanceRef conformance) {
+       if (conformance.isConcrete()) {
+         recordUse(conformance.getConcrete()->getType()->getAnyNominal());
+-        recordUse(conformance.getConcrete()->getProtocol());
++        auto *protocol = conformance.getConcrete()->getProtocol();
++        recordUse(protocol);
++        if (hiddenBodies.count(protocol))
++          (void)type(protocol->getDeclaredInterfaceType());
+       }
+     };
+     auto recordSelectedDecl = [&](ValueDecl *decl) {
+diff --git a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+index 567e0c712ce..2abc729621a 100644
+--- a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
++++ b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+@@ -13,7 +13,8 @@ for block in graph.split("  - key:")[1:]:
+     key = "/".join(fields[k].strip("'") for k in ("kind", "aspect", "context", "name"))
+     if fields["isProvides"] == "true":
+         providers[key] = fields.get("fingerprint", "").strip("'")
+-    nodes[int(fields["sequenceNumber"])] = key, re.findall(r"\d+", fields["defsIDependUpon"])
++    dependencies = re.search(r"defsIDependUpon:\s*\[([^]]*)\]", block).group(1)
++    nodes[int(fields["sequenceNumber"])] = key, re.findall(r"\d+", dependencies)
+ 
+ if options == ["--fingerprint"]:
+     fingerprint = providers.get(provider)
+diff --git a/test/InterfaceHash/cross-module-hidden-protocol-witness.swift b/test/InterfaceHash/cross-module-hidden-protocol-witness.swift
+new file mode 100644
+index 00000000000..5c3037fa3f2
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-protocol-witness.swift
+@@ -0,0 +1,72 @@
++// REQUIRES: OS=macosx, objc_interop
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{wrapper} = %{emit} -enable-testing -module-name Wrapper Wrapper.swift -o Wrapper.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -O -parse-as-library -incremental -I . -driver-show-incremental
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -o -
++// DEFINE: %{deps} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Wrapper.swiftmodule
++// RUN: %{emit} -module-name Kit Kit.swift -o Kit.swiftmodule && %{wrapper}
++// RUN: %{B} && %{C}
++// RUN: %{ir} -module-name B B.swift > before.ll
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{emit} -D WIDE -module-name Kit Kit.swift -o Kit.swiftmodule && %{wrapper}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=UNRELATED
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=OBSERVER
++// RUN: %{ir} -module-name B B.swift > after.ll && diff before.ll after.ll
++// RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=LARGE
++// RUN: %{deps} "potentialMember/interface/module scope Wrapper/" | %FileCheck %s --check-prefix=SCOPE --allow-empty
++// RUN: %{deps} "potentialMember/interface/module Wrapper/" | %FileCheck %s --check-prefix=HIDDEN
++// UNRELATED: Skipping input: {{.*}}B.swift
++// OBSERVER: Queuing {{.*}}C.swift
++// SMALL: ret {{i[0-9]+}} 8
++// LARGE: ret {{i[0-9]+}} 16
++// SCOPE-NOT: nominal/implementation/3Kit7PayloadV/
++// HIDDEN: nominal/implementation/3Kit7PayloadV/
++
++// Objective-C can reach the hidden controller’s allocator. Its conformance
++// to an internal delegate forwards a second class reference. Ordinary Swift
++// importers cannot select that delegate’s requirements.
++
++//--- Kit.swift
++public protocol Presenter { func consume(_ payload: Payload) }
++public struct Payload {
++  public let first: Int64
++  #if WIDE
++  public let second: Int64
++  #endif
++}
++
++//--- Wrapper.swift
++import AppKit
++import Kit
++
++final class Presentation: Presenter {
++  protocol Delegate: AnyObject { func forward(_ sender: Presentation) }
++  func consume(_ payload: Payload) {}
++}
++
++@MainActor
++final class PlatformController: NSViewController {
++  init(_ value: Int) { super.init(nibName: nil, bundle: nil) }
++  @available(*, unavailable)
++  required init?(coder: NSCoder) { fatalError() }
++}
++extension PlatformController: Presentation.Delegate {
++  nonisolated func forward(_ sender: Presentation) {}
++}
++public func number() -> Int { 7 }
++@inlinable public func observed() -> Int { MemoryLayout<Payload>.size }
++
++//--- B.swift
++import Wrapper
++public func read() -> Int { number() }
++
++//--- C.swift
++import Wrapper
++public func size() -> Int { observed() }

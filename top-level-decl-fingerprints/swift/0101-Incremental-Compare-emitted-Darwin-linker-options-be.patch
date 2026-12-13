@@ -1,0 +1,135 @@
+From 35b5dc8eb1fb713c29b93337770338b1c5f08b46 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 13:12:26 -0800
+Subject: [PATCH 101/108] [Incremental] Compare emitted Darwin linker options
+ between source files
+
+Use the same ordered, deduplicated linker directives and force-load symbols for the sibling-object provider and the separate-module comparison. A duplicate archive request cannot change the Mach-O linker options of the other primaries.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 54 +++++++++++++------
+ .../object-autolink-fingerprint.swift         | 12 +++--
+ 2 files changed, 46 insertions(+), 20 deletions(-)
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 275c89e1a15..b889a6d33ae 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -364,10 +364,44 @@ static bool sourceFilesShareImports(const ModuleDecl *module,
+   return true;
+ }
+ 
++static bool hasComparableDarwinAutolink(const ModuleDecl *module,
++                                        const IRGenOptions &opts) {
++  const auto &lang = module->getASTContext().LangOpts;
++  return lang.Target.isOSBinFormatMachO() && !lang.DebuggerSupport &&
++         !lang.hasFeature(Feature::Embedded) &&
++         (opts.DisableAllAutolinking || opts.DisableFrameworkAutolinking ||
++          !opts.DisableAutolinkLibraries.empty() ||
++          !opts.DisableAutolinkFrameworks.empty());
++}
++
++static void hashDarwinAutolink(StableHasher &hash, const ModuleDecl *module,
++                               const IRGenOptions &opts,
++                               const SourceFile *source = nullptr) {
++  // Darwin uses the first occurrence of each -l or -framework directive.
++  // A force-load reference is a distinct symbol even for a suppressed directive.
++  llvm::StringSet<> libraries, frameworks, forceLoads;
++  auto addLibrary = [&](LinkLibrary lib) {
++    auto emission = getLinkLibraryEmission(lib, opts);
++    auto &seen = lib.getKind() == LibraryKind::Framework ? frameworks : libraries;
++    if (emission.directive && seen.insert(lib.getName()).second)
++      hash.combine(StringRef("directive"), lib.getKind(), lib.getName());
++    if (emission.forceLoad && forceLoads.insert(lib.getName()).second)
++      hash.combine(StringRef("force load"), lib.getName());
++  };
++  if (source)
++    collectAutolinkLibrariesForSource(source, addLibrary);
++  else
++    module->collectLinkLibraries(addLibrary);
++}
++
+ static Fingerprint
+ fingerprintLinkLibraries(const ModuleDecl *module, const IRGenOptions &opts,
+                          const SourceFile *source = nullptr) {
+   auto hasher = StableHasher::defaultHasher();
++  if (hasComparableDarwinAutolink(module, opts)) {
++    hashDarwinAutolink(hasher, module, opts, source);
++    return Fingerprint(std::move(hasher));
++  }
+   auto addLibrary = [&](LinkLibrary lib) {
+     auto emission = getLinkLibraryEmission(lib, opts);
+     if (emission.directive)
+@@ -386,14 +420,10 @@ fingerprintLinkLibraries(const ModuleDecl *module, const IRGenOptions &opts,
+ std::optional<Fingerprint>
+ fine_grained_dependencies::getEmittedAutolinkFingerprint(
+     const ModuleDecl *module, const IRGenOptions &opts) {
+-  const auto &lang = module->getASTContext().LangOpts;
+-  if (!lang.Target.isOSBinFormatMachO() || lang.DebuggerSupport ||
+-      lang.hasFeature(Feature::Embedded) ||
+-      (!opts.DisableAllAutolinking && !opts.DisableFrameworkAutolinking &&
+-       opts.DisableAutolinkLibraries.empty() &&
+-       opts.DisableAutolinkFrameworks.empty()))
++  if (!hasComparableDarwinAutolink(module, opts))
+     return std::nullopt;
+ 
++  const auto &lang = module->getASTContext().LangOpts;
+   auto hash = StableHasher::defaultHasher();
+   // A separate module emission can predict an object's records only with the
+   // same filtering policy and the same ordered roots of IRGen's traversal.
+@@ -420,17 +450,7 @@ fine_grained_dependencies::getEmittedAutolinkFingerprint(
+   addRoots(ModuleDecl::getImportFilterLocal());
+   addRoots({Kind::Exported, Kind::Default});
+ 
+-  // Darwin uses the first occurrence of each -l or -framework directive.
+-  // A force-load reference is a distinct symbol even for a suppressed directive.
+-  llvm::StringSet<> libraries, frameworks, forceLoads;
+-  module->collectLinkLibraries([&](LinkLibrary lib) {
+-    auto emission = getLinkLibraryEmission(lib, opts);
+-    auto &seen = lib.getKind() == LibraryKind::Framework ? frameworks : libraries;
+-    if (emission.directive && seen.insert(lib.getName()).second)
+-      hash.combine(StringRef("directive"), lib.getKind(), lib.getName());
+-    if (emission.forceLoad && forceLoads.insert(lib.getName()).second)
+-      hash.combine(StringRef("force load"), lib.getName());
+-  });
++  hashDarwinAutolink(hash, module, opts);
+   return Fingerprint(std::move(hash));
+ }
+ 
+diff --git a/test/InterfaceHash/object-autolink-fingerprint.swift b/test/InterfaceHash/object-autolink-fingerprint.swift
+index 4171942e3c7..fcfc5b7a584 100644
+--- a/test/InterfaceHash/object-autolink-fingerprint.swift
++++ b/test/InterfaceHash/object-autolink-fingerprint.swift
+@@ -4,20 +4,23 @@
+ // RUN: cd %t
+ // DEFINE: %{module} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -I .
+ // DEFINE: %{P} = %{module} -module-name P P.swift -o P.swiftmodule -module-link-name
+-// DEFINE: %{compile} = %target-swift-frontend -emit-object -parse-as-library -I . -module-name C -disable-autolink-library Ignored -emit-reference-dependencies-path C.swiftdeps -primary-file C.swift -o C.o
+-// DEFINE: %{emit} = %{module} -module-name C -disable-autolink-library Ignored C.swift -o C.swiftmodule
++// DEFINE: %{compile} = %target-swift-frontend -emit-object -parse-as-library -I . -module-name C -disable-autolink-library Ignored -emit-reference-dependencies-path C.swiftdeps -primary-file C.swift Sibling.swift -o C.o
++// DEFINE: %{emit} = %{module} -module-name C -disable-autolink-library Ignored C.swift Sibling.swift -o C.swiftmodule
+ // DEFINE: %{digest} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
+ // DEFINE: %{key} = potentialMember/implementation/emitted\ autolink\ C/
+ // DEFINE: %{pair} = %{digest} C.swiftdeps %{key} --fingerprint > object.fp && %{digest} C.swiftmodule %{key} --fingerprint > module.fp && cmp object.fp module.fp
+ // DEFINE: %{options} = llvm-objdump --macho --private-headers C.o | grep 'string #'
++// DEFINE: %{siblings} = %{digest} C.swiftdeps "potentialMember/interface/object autolink C/" --fingerprint
+ // RUN: %{module} -module-name Q Q.swift -o Q.swiftmodule -module-link-name Kept
+ // RUN: %{P} Ignored && %{compile} && %{emit} && %{pair}
+-// RUN: cp object.fp original.fp && %{options} > original.options
++// RUN: cp object.fp original.fp && %{options} > original.options && %{siblings} > old-siblings.fp
+ // RUN: %{P} Kept && %{compile} && %{emit} && %{pair}
+ // RUN: cmp original.fp object.fp && %{options} > masked.options && cmp original.options masked.options
++// RUN: %{siblings} > masked-siblings.fp && cmp old-siblings.fp masked-siblings.fp
+ // RUN: %{P} Other && %{compile} && %{emit} && %{pair}
+ // RUN: not cmp original.fp object.fp
+ // RUN: %{options} > changed.options && not cmp original.options changed.options
++// RUN: %{siblings} > changed-siblings.fp && not cmp old-siblings.fp changed-siblings.fp
+ // RUN: %FileCheck %s < changed.options
+ // CHECK: -lKept
+ // CHECK: -lOther
+@@ -36,3 +39,6 @@ public struct Y {}
+ import P
+ import Q
+ public func value() -> Int { 1 }
++
++//--- Sibling.swift
++public func other() {}

@@ -1,0 +1,150 @@
+From ad33d9edf2f545bc6dcaec9de2c09f0d539f47b8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 17:46:28 -0800
+Subject: [PATCH 046/108] [Incremental] Attribute closures in default arguments
+ to their declarations
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 37 ++++++++++
+ ...oss-module-default-argument-closures.swift | 70 +++++++++++++++++++
+ 2 files changed, 107 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-default-argument-closures.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 6a8f86692f3..250e9112bb5 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -28,6 +28,7 @@
+ #include "swift/AST/Type.h"
+ #include "swift/Basic/Fingerprint.h"
+ #include "swift/Basic/Platform.h"
++#include "swift/Demangling/Demangler.h"
+ #include "swift/SIL/ApplySite.h"
+ #include "swift/SIL/DeclVisibility.h"
+ #include "swift/SIL/DynamicCasts.h"
+@@ -138,6 +139,34 @@ class MergedFunctionDecls : public SILSymbolVisitor {
+       decls.try_emplace(fn, ref.getDecl());
+   }
+ 
++  // A client reaches a closure in a default argument through its generator.
++  // The closure name retains that lexical context even in a partial module,
++  // where neither function necessarily has a SILDeclRef.
++  ValueDecl *getDefaultArgumentOwner(SILFunction &closure) const {
++    using Kind = Demangle::Node::Kind;
++    Demangle::Demangler demangler;
++    auto *global = demangler.demangleSymbol(closure.getName());
++    if (!global || global->getKind() != Kind::Global ||
++        global->getNumChildren() != 1)
++      return nullptr;
++    auto *context = global->getFirstChild();
++    while (context && (context->getKind() == Kind::ExplicitClosure ||
++                       context->getKind() == Kind::ImplicitClosure))
++      context = context->getFirstChild();
++    if (!context || context->getKind() != Kind::DefaultArgumentInitializer)
++      return nullptr;
++
++    global->replaceChild(0, context);
++    auto flavor = sil.getASTContext().LangOpts.hasFeature(Feature::Embedded)
++                      ? Mangle::ManglingFlavor::Embedded
++                      : Mangle::ManglingFlavor::Default;
++    auto name = Demangle::mangleNode(global, flavor);
++    if (!name.isSuccess())
++      return nullptr;
++    auto *generator = sil.lookUpFunction(name.result());
++    return generator ? get(generator) : nullptr;
++  }
++
+ public:
+   MergedFunctionDecls(SILModule &sil, DeclVisibility &visibility)
+       : sil(sil), visibility(visibility) {
+@@ -150,6 +179,14 @@ public:
+     for (auto *file : module->getFiles())
+       if (file->getKind() == FileUnitKind::SerializedAST)
+         visitFile(file, ctx);
++
++    for (auto &function : sil.getFunctions()) {
++      if (!function.isClosure() || !function.isAnySerialized() ||
++          function.isExternalDeclaration() || get(&function))
++        continue;
++      if (auto *owner = getDefaultArgumentOwner(function))
++        decls.try_emplace(&function, owner);
++    }
+   }
+ 
+   ValueDecl *get(SILFunction *fn) const {
+diff --git a/test/InterfaceHash/cross-module-default-argument-closures.swift b/test/InterfaceHash/cross-module-default-argument-closures.swift
+new file mode 100644
+index 00000000000..372688cfeb8
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-default-argument-closures.swift
+@@ -0,0 +1,70 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// RUN: sed 's/B/D/g' B.json > D.json
++// DEFINE: %{build} = %target-swiftc_driver -O -c -parse-as-library -emit-module -enable-testing -incremental -enable-batch-mode -driver-show-incremental -I .
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{D} = %{build} -module-name D -output-file-map D.json D.swift
++// DEFINE: %{link} = %target-swiftc_driver -I . main.swift A.o B.o
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -module-name A
++// DEFINE: %{partial} = %{emit} -primary-file A.swift Other.swift -o merged/one.swiftmodule
++// DEFINE: %{merge} = %{emit} -merge-modules merged/one.swiftmodule merged/two.swiftmodule -o merged/A.swiftmodule
++// DEFINE: %{providers} = %{python} %S/Inputs/named-fingerprints.py
++// DEFINE: %{dump} = %{providers} dump %swift-dependency-tool merged/A.swiftmodule
++// RUN: mkdir merged
++// RUN: %{emit} A.swift -primary-file Other.swift -o merged/two.swiftmodule
++// RUN: %{partial} && %{merge} && %{dump} > merged-before.json
++// RUN: %{A} && %{B} && %{C} && %{D}
++// RUN: %{link} C.o -o initial && %target-run %t/initial | %FileCheck %s --check-prefix=INITIAL
++// RUN: sed 's/{ 11 }/{ 22 }/' A.swift > next && mv next A.swift
++// RUN: %{A}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=CALLER
++// RUN: %{C}
++// RUN: %{link} C.o -o incremental && %target-run %t/incremental | %FileCheck %s --check-prefix=EDITED
++// RUN: %target-swiftc_driver -O -c -parse-as-library -I . -module-name C C.swift -o clean.o
++// RUN: %{link} clean.o -o clean && %target-run %t/clean | %FileCheck %s --check-prefix=EDITED
++// RUN: %{D} 2>&1 | %FileCheck %s --check-prefix=UNRELATED
++// RUN: %{partial} && %{merge} && %{dump} > merged-after.json
++// RUN: %{providers} merged-before.json merged-after.json --body --extensions
++//
++// A closure in a default argument can be serialized separately from the
++// generator that references it. Only a use of the introducing declaration
++// should observe the new default, including a call through an inlinable body.
++// INITIAL: {{^11$}}
++// EDITED: {{^22$}}
++// CALLER: Queuing {{.*}}B.swift
++// UNRELATED-NOT: Queuing {{.*}}D.swift
++// UNRELATED: Skipping input: {{.*}}D.swift
++
++//--- A.swift
++public struct Status {
++  public let read: @Sendable () -> Int
++  @inlinable public init(read: @escaping @Sendable () -> Int = { { 11 }() }) {
++    self.read = read
++  }
++}
++public func unrelated() -> Int { 7 }
++
++//--- Other.swift
++public func otherMemberOfA() {}
++
++//--- B.swift
++import A
++@inlinable @inline(__always) public func statusValue() -> Int { Status().read() }
++
++//--- C.swift
++import B
++public func result() -> Int { statusValue() }
++
++//--- D.swift
++import A
++public func other() -> Int { unrelated() }
++
++//--- main.swift
++import C
++print(result())

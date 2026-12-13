@@ -1,0 +1,190 @@
+From 665cb14f1b84bd7e4ee1bfd54bc06165b8442e31 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 9 Dec 2026 22:55:37 -0800
+Subject: [PATCH 062/108] [Incremental] Track imported witness copies through
+ their callers
+
+A shared serialized witness from another module does not introduce a conformance here. Keep its direct callers and concrete conformance lookups dependent on the defining module without adding its copy to every lookup in the importer.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 38 ++++++-----
+ .../cross-module-imported-witness.swift       | 63 +++++++++++++++++++
+ 2 files changed, 85 insertions(+), 16 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-imported-witness.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 4a9f52d5998..8778f48a814 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -258,7 +258,7 @@ class ModuleFingerprint {
+   SmallVector<SILFunction *, 32> pendingBodies;
+   llvm::DenseMap<NominalTypeDecl *, SmallVector<SILFunction *, 4>>
+       hiddenBodies;
+-  llvm::SmallPtrSet<SILFunction *, 8> importedDefaults;
++  llvm::SmallPtrSet<SILFunction *, 8> importedBodies;
+ 
+   Digest type(Type t) {
+     if (!t)
+@@ -900,13 +900,19 @@ class ModuleFingerprint {
+     return nullptr;
+   }
+ 
+-  // A shared copy of an imported default is callable through the defining
+-  // module. Its presence here alone does not change an unrelated lookup.
+-  bool isImportedDefault(SILFunction &function) const {
++  // The defining module supplies an imported default or conformance. A shared
++  // copy can affect a serialized caller without introducing a local entry point.
++  bool isImportedBody(SILFunction &function) const {
+     auto *parent = function.getParentModule();
+     if (!parent || parent == module || !function.wasDeserializedCanonical() ||
+         function.getLinkage() != SILLinkage::Shared)
+       return false;
++    auto conformance = function.getLoweredFunctionType()
++                           ->getWitnessMethodConformanceOrInvalid();
++    if (conformance.isConcrete() &&
++        conformance.getConcrete()->getDeclContext()->getParentModule() != module)
++      return true;
++
+     auto ref = function.getDeclRef();
+     if (ref.getDecl())
+       return ref.isDefaultArgGenerator();
+@@ -926,8 +932,8 @@ class ModuleFingerprint {
+       if (!function.isAnySerialized() || function.isExternalDeclaration() ||
+           function.isAvailableExternally() || function.isNeverEmitIntoClient())
+         continue;
+-      if (isImportedDefault(function)) {
+-        importedDefaults.insert(&function);
++      if (isImportedBody(function)) {
++        importedBodies.insert(&function);
+         continue;
+       }
+       if (auto *owner = hiddenBodyOwner(function, decls)) {
+@@ -1030,7 +1036,7 @@ class ModuleFingerprint {
+ 
+   Digest hashFunctionBody(SILFunction &function, const MergedFunctionDecls &decls,
+                           ValueDecl *entry,
+-                          SmallVectorImpl<SILFunction *> &referencedDefaults) {
++                          SmallVectorImpl<SILFunction *> &referencedBodies) {
+     auto *owner = dyn_cast_or_null<NominalTypeDecl>(entry);
+     auto *context = entry && entry != module ? entry->getDeclContext() : nullptr;
+     if (!owner && context)
+@@ -1071,8 +1077,8 @@ class ModuleFingerprint {
+     };
+     auto recordFunction = [&](SILFunction *callee) {
+       recordSelectedDecl(decls.get(callee));
+-      if (importedDefaults.contains(callee))
+-        referencedDefaults.push_back(callee);
++      if (importedBodies.contains(callee))
++        referencedBodies.push_back(callee);
+     };
+     auto recordMethod = [&](SILDeclRef method) {
+       if (method.hasDecl())
+@@ -1154,9 +1160,9 @@ class ModuleFingerprint {
+     return body.finish();
+   }
+ 
+-  // An importer can specialize a copied default through any serialized body
+-  // that calls it. Keep the definition and its dependencies on every such
+-  // entry, including chains of defaults and bodies visible only to testing.
++  // An importer can specialize a shared copy through a serialized caller.
++  // Keep its definition and dependencies on each such entry, including
++  // transitive references and bodies visible only to testing.
+   Digest functionBody(SILFunction &function, const MergedFunctionDecls &decls,
+                       ValueDecl *entry) {
+     SmallVector<SILFunction *, 4> worklist;
+@@ -1164,15 +1170,15 @@ class ModuleFingerprint {
+     if (worklist.empty())
+       return root;
+     llvm::SmallPtrSet<SILFunction *, 8> visited{&function};
+-    SmallVector<Digest, 4> defaults;
++    SmallVector<Digest, 4> bodies;
+     while (!worklist.empty()) {
+       auto *callee = worklist.pop_back_val();
+       if (visited.insert(callee).second)
+-        defaults.push_back(hashFunctionBody(*callee, decls, entry, worklist));
++        bodies.push_back(hashFunctionBody(*callee, decls, entry, worklist));
+     }
+     FormHasher hash;
+     hash.combine(root);
+-    combineSet(hash, defaults);
++    combineSet(hash, bodies);
+     return hash.finish();
+   }
+ 
+@@ -1368,7 +1374,7 @@ public:
+       for (auto &entry : hiddenBodies)
+         llvm::append_range(remaining, entry.second);
+       hiddenBodies.clear();
+-      llvm::append_range(remaining, importedDefaults);
++      llvm::append_range(remaining, importedBodies);
+       llvm::sort(remaining, [](SILFunction *lhs, SILFunction *rhs) {
+         return lhs->getName() < rhs->getName();
+       });
+diff --git a/test/InterfaceHash/cross-module-imported-witness.swift b/test/InterfaceHash/cross-module-imported-witness.swift
+new file mode 100644
+index 00000000000..a97b96e69e3
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-imported-witness.swift
+@@ -0,0 +1,63 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// RUN: sed 's/B/U/g' B.json > U.json && sed 's/B/D/g' B.json > D.json
++// DEFINE: %{build} = %target-swiftc_driver -parse-as-library -c -incremental -enable-batch-mode -emit-module -enable-testing -I . -driver-show-incremental
++// DEFINE: %{U} = %{build} -module-name U -output-file-map U.json U.swift
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -O -module-name B -output-file-map B.json B.swift
++// DEFINE: %{D} = %{build} -O -module-name D -output-file-map D.json D.swift
++// DEFINE: %{run} = %target-swiftc_driver -I . main.swift U.o A.o B.o -o client && %target-run %t/client
++// DEFINE: %{dump} = %{python} %S/Inputs/named-fingerprints.py dump %swift-dependency-tool A.swiftmodule
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I . -module-name D D.swift -o -
++// RUN: %{U} && %{A} && %{B} && %{D}
++// RUN: %{run} | %FileCheck %s --check-prefix=FALSE
++// RUN: %{dump} > before.json && %{ir} > before.ll
++// RUN: sed 's/return false/return lhs == rhs/' A.swift > next && mv next A.swift
++// RUN: %{A} && %{B}
++// RUN: %{run} | %FileCheck %s --check-prefix=TRUE
++// RUN: %{ir} > after.ll && diff before.ll after.ll
++// RUN: %{dump} > after.json
++// RUN: %{python} %S/Inputs/named-fingerprints.py before.json after.json topLevel//same
++// RUN: %{D} > unused.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < unused.log
++// RUN: sed 's/lhs.raw == rhs.raw/lhs.raw != rhs.raw/' U.swift > next && mv next U.swift
++// RUN: %{U} && %{A} && %{B}
++// RUN: %{run} | %FileCheck %s --check-prefix=FALSE
++//
++// Specializing Optional's equality can use the conformance in U. A shared
++// copy of its witness in A belongs to the caller that needs it.
++// TRUE: {{^true$}}
++// FALSE: {{^false$}}
++// SKIP-NOT: Queuing {{.*}}D.swift
++// SKIP: Skipping input: {{.*}}D.swift
++
++//--- U.swift
++public struct Shortcut: Equatable {
++  public var raw: Int
++  public init(_ raw: Int) { self.raw = raw }
++  @inlinable @inline(__always)
++  public static func == (lhs: Self, rhs: Self) -> Bool { lhs.raw == rhs.raw }
++}
++
++//--- A.swift
++import U
++@inlinable @inline(__always)
++public func same(_ lhs: Shortcut?, _ rhs: Shortcut?) -> Bool { return false }
++public func unrelated() -> Int { 17 }
++
++//--- B.swift
++import A
++import U
++public func result() -> Bool { same(Shortcut(22), Shortcut(22)) }
++
++//--- D.swift
++import A
++public func independent() -> Int { unrelated() }
++
++//--- main.swift
++import B
++print(result())

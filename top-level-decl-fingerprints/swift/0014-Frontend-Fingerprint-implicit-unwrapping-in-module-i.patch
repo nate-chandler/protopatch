@@ -1,0 +1,144 @@
+From 6f6194a57dc49a3c21e91f4e5ae3b34abf4dc13e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 19:32:36 -0800
+Subject: [PATCH 014/108] [Frontend] Fingerprint implicit unwrapping in module
+ interfaces
+
+An implicitly unwrapped optional has the same canonical type as an ordinary optional. Include the declaration and parameter flags used by importers, including on inherited initializers, so an unchanged client is rechecked when it loses implicit unwrapping.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  8 +-
+ .../cross-module-implicit-unwrapping.swift    | 98 +++++++++++++++++++
+ 2 files changed, 104 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-implicit-unwrapping.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 10f3403f41d..9e238c4bbd1 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -360,8 +360,11 @@ class ModuleFingerprint {
+       // getInterfaceType is a request, including for a property whose type
+       // has to be inferred from an initializer in an emit-module job.
+       auto interfaceType = value->getInterfaceType();
++      // T! and T? have the same canonical type. The declaration tells the
++      // importer whether it may implicitly unwrap a reference to the value.
+       hash.combine(name(value), type(interfaceType), value->getFormalAccess(),
+-                   value->isStatic(), value->isFinal(), value->isDynamic());
++                   value->isStatic(), value->isFinal(), value->isDynamic(),
++                   value->isImplicitlyUnwrappedOptional());
+       attributes(hash, value);
+       auto isolation = getActorIsolation(value);
+       hash.combine(isolation.getKind());
+@@ -384,7 +387,8 @@ class ModuleFingerprint {
+       if (auto *params = value->getParameterList()) {
+         for (auto *param : *params) {
+           hash.combine(param->getDefaultArgumentKind(),
+-                       param->getValueOwnership());
++                       param->getValueOwnership(),
++                       param->isImplicitlyUnwrappedOptional());
+           attributes(hash, param);
+         }
+       }
+diff --git a/test/InterfaceHash/cross-module-implicit-unwrapping.swift b/test/InterfaceHash/cross-module-implicit-unwrapping.swift
+new file mode 100644
+index 00000000000..ef6c11740d2
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-implicit-unwrapping.swift
+@@ -0,0 +1,98 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{B} = %{emit} -module-name B -o B.swiftmodule B.swift
++// DEFINE: %{C} = %target-swiftc_driver -parse-as-library -module-name C -I .
++// DEFINE: %{incremental} = %{C} -c -emit-module -incremental -enable-batch-mode -driver-show-job-lifecycle -output-file-map C.json C.swift
++// DEFINE: %{root} = %{python} %S/Inputs/module-fingerprint.py
++
++// Withdrawing implicit unwrapping from a function result invalidates an
++// unchanged caller that returns the result in a nonoptional context.
++// RUN: cp initial.swift A.swift
++// RUN: %{A}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > initial.root
++// RUN: %{incremental}
++// RUN: cp changed.swift A.swift
++// RUN: %{A}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > changed.root
++// RUN: not %{C} -typecheck C.swift > clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=RESULT < clean.log
++// RUN: not %{incremental} > incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: %FileCheck %s --check-prefix=RESULT < incremental.log
++// RUN: not diff initial.root changed.root
++// REBUILT: Starting Compiling C.swift
++// RESULT: error: value of optional type 'Int?' must be unwrapped
++
++// B inherits its initializer from A. Its source and canonical initializer
++// type stay the same when the imported initializer changes from init! to init?.
++// RUN: cd inherited
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// RUN: cp Base.swift A.swift
++// RUN: %{A}
++// RUN: %{B}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > inherited-initial.root
++// RUN: %{incremental}
++// RUN: sed 's/init!/init?/' Base.swift > A.swift
++// RUN: %{A}
++// RUN: %{B}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > inherited-changed.root
++// RUN: not %{C} -typecheck C.swift > inherited-clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=CHILD < inherited-clean.log
++// RUN: not %{incremental} > inherited-incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < inherited-incremental.log
++// RUN: %FileCheck %s --check-prefix=CHILD < inherited-incremental.log
++// RUN: not diff inherited-initial.root inherited-changed.root
++// CHILD: error: value of optional type 'Child?' must be unwrapped
++
++// Return to the direct fixture. Equivalent optional spellings and an ordinary
++// body edit leave its fingerprint alone. Storage, subscript results and
++// parameters each carry their own implicit-unwrapping bit.
++// RUN: cd ..
++// RUN: sed 's/Int?/Optional<Int>/; s/{ 1 }/{ 2 }/' changed.swift > A.swift
++// RUN: %{A}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > equivalent.root
++// RUN: diff changed.root equivalent.root
++// RUN: cp Other.swift A.swift
++// RUN: %{A}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > other.root
++// RUN: sed 's/property: Int!/property: Int?/' Other.swift > A.swift
++// RUN: %{A}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > property.root
++// RUN: not diff other.root property.root
++// RUN: sed 's/-> Int!/-> Int?/' Other.swift > A.swift
++// RUN: %{A}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > subscript.root
++// RUN: not diff other.root subscript.root
++// RUN: sed 's/argument: Int!/argument: Int?/' Other.swift > A.swift
++// RUN: %{A}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > parameter.root
++// RUN: not diff other.root parameter.root
++
++//--- initial.swift
++public func answer() -> Int! { 1 }
++//--- changed.swift
++public func answer() -> Int? { 1 }
++//--- C.swift
++import A
++public func client() -> Int { answer() }
++//--- inherited/Base.swift
++open class Base {
++  public init!(number: Int) {}
++}
++//--- inherited/B.swift
++import A
++public final class Child: Base {}
++//--- inherited/C.swift
++import B
++public func child() -> Child { Child(number: 1) }
++//--- Other.swift
++public struct Other {
++  public var property: Int! { nil }
++  public subscript(index: Int) -> Int! { nil }
++}
++public func accept(_ argument: Int!) {}

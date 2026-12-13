@@ -1,0 +1,124 @@
+From 9475a001700bf6c9718ae490b2ec4f6d243b6f16 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 8 Dec 2026 15:24:59 -0800
+Subject: [PATCH 060/108] [IRGen] Keep opaque result metadata independent of
+ batch composition
+
+A second primary can make its opaque result's underlying type available while compiling the caller. Use the opaque descriptor for a sibling source file in primary-file compilation, so changing the driver batch does not change its emitted metadata or symbols. Whole-module compilation and serialized declarations retain their existing substitution rules.
+---
+ lib/AST/TypeSubstitution.cpp                  | 11 ++++++++
+ test/IRGen/opaque_result_type_batch.swift     | 27 +++++++++++++++++++
+ ...paque_result_type_private_underlying.swift | 16 +++++++----
+ 3 files changed, 49 insertions(+), 5 deletions(-)
+ create mode 100644 test/IRGen/opaque_result_type_batch.swift
+
+diff --git a/lib/AST/TypeSubstitution.cpp b/lib/AST/TypeSubstitution.cpp
+index 98d35d24bbe..ef25f1d2620 100644
+--- a/lib/AST/TypeSubstitution.cpp
++++ b/lib/AST/TypeSubstitution.cpp
+@@ -888,9 +888,20 @@ ReplaceOpaqueTypesWithUnderlyingTypes::shouldPerformSubstitution(
+     OpaqueTypeDecl *opaque) const {
+   auto inModule = inContext ? inContext->getParentModule()
+                             : opaque->getParentModule();
++  if (typeCheckFunctionBodies && !isWholeModule && inContext &&
++      inModule == opaque->getParentModule()) {
++    // Only the current primary's bodies are guaranteed to be available. A
++    // second primary in the batch must not change the code we emit here.
++    auto *definingFile =
++        opaque->getDeclContext()->getOutermostParentSourceFile();
++    auto *useFile = inContext->getOutermostParentSourceFile();
++    if (definingFile && useFile && definingFile != useFile)
++      return OpaqueSubstitutionKind::DontSubstitute;
++  }
+   return shouldPerformSubstitution(
+       opaque, inModule, ResilienceExpansion(contextExpansion));
+ }
++
+ OpaqueSubstitutionKind
+ ReplaceOpaqueTypesWithUnderlyingTypes::shouldPerformSubstitution(
+     OpaqueTypeDecl *opaque, ModuleDecl *contextModule,
+diff --git a/test/IRGen/opaque_result_type_batch.swift b/test/IRGen/opaque_result_type_batch.swift
+new file mode 100644
+index 00000000000..55535ec451e
+--- /dev/null
++++ b/test/IRGen/opaque_result_type_batch.swift
+@@ -0,0 +1,27 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: %target-swift-frontend -emit-ir -Onone -parse-as-library -module-name OpaqueBatch -primary-file %t/Use.swift %t/Definition.swift -o %t/single.ll
++// RUN: %target-swift-frontend -emit-ir -Onone -parse-as-library -module-name OpaqueBatch -primary-file %t/Use.swift -primary-file %t/Definition.swift -o %t/batch.ll -o %t/definition.ll
++// RUN: %target-swift-frontend -emit-ir -Onone -parse-as-library -module-name OpaqueBatch %t/Use.swift %t/Definition.swift -o %t/whole.ll
++// RUN: %FileCheck %s --check-prefix=PRIMARY < %t/single.ll
++// RUN: %FileCheck %s --check-prefix=PRIMARY < %t/batch.ll
++// RUN: %FileCheck %s --check-prefix=WHOLE < %t/whole.ll
++
++// A caller compiled separately from the opaque result's definition must emit
++// the same metadata access when the driver batches the two primaries.
++// PRIMARY-LABEL: define {{.*}}typeOfValue
++// PRIMARY: call {{.*}}@swift_getOpaqueTypeMetadata
++// WHOLE-LABEL: define {{.*}}typeOfValue
++// WHOLE: call {{.*}}@"$s11OpaqueBatch3BoxVMa"
++
++//--- Use.swift
++public func typeOfValue<T>(_ x: T) -> Any.Type {
++  type(of: makeValue(x))
++}
++
++//--- Definition.swift
++public protocol Value {}
++public struct Box<T>: Value { var value: T }
++public func makeValue<T>(_ x: T) -> some Value {
++  Box(value: x)
++}
+diff --git a/test/IRGen/opaque_result_type_private_underlying.swift b/test/IRGen/opaque_result_type_private_underlying.swift
+index 434e72d1b16..9603bed997d 100644
+--- a/test/IRGen/opaque_result_type_private_underlying.swift
++++ b/test/IRGen/opaque_result_type_private_underlying.swift
+@@ -1,4 +1,6 @@
+-// RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -emit-ir -primary-file %s -primary-file %S/Inputs/opaque_result_type_private_underlying_2.swift | %FileCheck %s --check-prefix=SINGLEMODULE
++// RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -emit-ir -primary-file %s %S/Inputs/opaque_result_type_private_underlying_2.swift | %FileCheck %s --check-prefix=PRIMARY
++// RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -emit-ir -primary-file %s -primary-file %S/Inputs/opaque_result_type_private_underlying_2.swift | %FileCheck %s --check-prefix=PRIMARY
++// RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -emit-ir -module-name opaque_result_type_private_underlying %s %S/Inputs/opaque_result_type_private_underlying_2.swift | %FileCheck %s --check-prefix=WHOLE
+ // RUN: %empty-directory(%t)
+ // RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -emit-module -emit-module-path=%t/Repo1.swiftmodule -module-name=Repo1 %S/Inputs/opaque_result_type_private_underlying_2.swift
+ // RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -I %t -emit-ir -primary-file %s  -DUSEMODULE | %FileCheck %s --check-prefix=NONRESILIENT
+@@ -13,7 +15,8 @@
+ import Repo1
+ #endif
+ 
+-// SINGLEMODULE: s37opaque_result_type_private_underlying18UsePublicInlinableVAA1AAAMA" = internal constant { {{.*}}symbolic {{(_____ )?}}37opaque_result_type_private_underlying7PublicSV
++// PRIMARY: s37opaque_result_type_private_underlying18UsePublicInlinableVAA1AAAMA" = internal constant { {{.*}}symbolic _____y_Qo_ 37opaque_result_type_private_underlying25PublicUnderlyingInlinableV9bindAssocQryFQO
++// WHOLE: s37opaque_result_type_private_underlying18UsePublicInlinableVAA1AAAMA" = internal constant { {{.*}}symbolic {{(_____ )?}}37opaque_result_type_private_underlying7PublicSV
+ // NONRESILIENT: s37opaque_result_type_private_underlying18UsePublicInlinableV5Repo11AAAMA" = internal constant { {{.*}}symbolic {{(_____ )?}}5Repo17PublicSV
+ // RESILIENT: s37opaque_result_type_private_underlying18UsePublicInlinableV5Repo11AAAMA" = internal constant { {{.*}}symbolic {{(_____ )?}}5Repo17PublicSV
+ public struct UsePublicInlinable : A {
+@@ -23,7 +26,8 @@ public struct UsePublicInlinable : A {
+   }
+ }
+ 
+-// SINGLEMODULE: s37opaque_result_type_private_underlying9UsePublicVAA1AAAMA" = internal constant { {{.*}}symbolic {{(_____ )?}}37opaque_result_type_private_underlying7PublicSV
++// PRIMARY: s37opaque_result_type_private_underlying9UsePublicVAA1AAAMA" = internal constant { {{.*}}symbolic _____y_Qo_ 37opaque_result_type_private_underlying16PublicUnderlyingV9bindAssocQryFQO
++// WHOLE: s37opaque_result_type_private_underlying9UsePublicVAA1AAAMA" = internal constant { {{.*}}symbolic {{(_____ )?}}37opaque_result_type_private_underlying7PublicSV
+ // NONRESILIENT: s37opaque_result_type_private_underlying9UsePublicV5Repo11AAAMA" = internal constant { {{.*}}symbolic {{(_____ )?}}5Repo17PublicSV
+ // RESILIENT: s37opaque_result_type_private_underlying9UsePublicV5Repo11AAAMA" = internal constant {  {{.*}}symbolic _____y_Qo_ 5Repo116PublicUnderlyingV9bindAssocQryFQO
+ public struct UsePublic : A {
+@@ -33,7 +37,8 @@ public struct UsePublic : A {
+   }
+ }
+ 
+-// SINGLEMODULE: s37opaque_result_type_private_underlying11UseInternalVAA1AAAMA" = internal constant { {{.*}}symbolic {{(_____ )?}}37opaque_result_type_private_underlying9InternalSV
++// PRIMARY: s37opaque_result_type_private_underlying11UseInternalVAA1AAAMA" = internal constant { {{.*}}symbolic _____y_Qo_ 37opaque_result_type_private_underlying18InternalUnderlyingV9bindAssocQryFQO
++// WHOLE: s37opaque_result_type_private_underlying11UseInternalVAA1AAAMA" = internal constant { {{.*}}symbolic {{(_____ )?}}37opaque_result_type_private_underlying9InternalSV
+ // NONRESILIENT: s37opaque_result_type_private_underlying11UseInternalV5Repo11AAAMA" = internal constant { {{.*}}symbolic _____y_Qo_ 5Repo118InternalUnderlyingV9bindAssocQryFQO
+ // RESILIENT: s37opaque_result_type_private_underlying11UseInternalV5Repo11AAAMA" = internal constant { {{.*}}symbolic _____y_Qo_ 5Repo118InternalUnderlyingV9bindAssocQryFQO
+ public struct UseInternal: A {
+@@ -43,7 +48,8 @@ public struct UseInternal: A {
+   }
+ }
+ 
+-// SINGLEMODULE: s37opaque_result_type_private_underlying10UsePrivateVAA1AAAMA" = internal constant { {{.*}}symbolic _____y_Qo_ 37opaque_result_type_private_underlying17PrivateUnderlyingV9bindAssocQryFQO
++// PRIMARY: s37opaque_result_type_private_underlying10UsePrivateVAA1AAAMA" = internal constant { {{.*}}symbolic _____y_Qo_ 37opaque_result_type_private_underlying17PrivateUnderlyingV9bindAssocQryFQO
++// WHOLE: s37opaque_result_type_private_underlying10UsePrivateVAA1AAAMA" = internal constant { {{.*}}symbolic {{(_____ )?}}37opaque_result_type_private_underlying8PrivateS
+ // NONRESILIENT: s37opaque_result_type_private_underlying10UsePrivateV5Repo11AAAMA" = internal constant { {{.*}}symbolic _____y_Qo_ 5Repo117PrivateUnderlyingV9bindAssocQryFQO
+ // RESILIENT: s37opaque_result_type_private_underlying10UsePrivateV5Repo11AAAMA" = internal constant { {{.*}}symbolic _____y_Qo_ 5Repo117PrivateUnderlyingV9bindAssocQryFQO
+ public struct UsePrivate: A {

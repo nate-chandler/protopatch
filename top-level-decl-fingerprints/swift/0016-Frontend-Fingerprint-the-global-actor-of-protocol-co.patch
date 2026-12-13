@@ -1,0 +1,120 @@
+From 8b78d56d866a4b702645bf38be1e89fd4f009ceb Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 20:12:05 -0800
+Subject: [PATCH 016/108] [Frontend] Fingerprint the global actor of protocol
+ conformances
+
+Include the resolved global actor in the client-visible form of a conformance. An isolation change can invalidate a conversion to an existential even when the conforming type and its witnesses have unchanged signatures. Cover direct and inherited conformances, equivalent actor names and a change between distinct global actors.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  7 +-
+ .../cross-module-isolated-conformance.swift   | 83 +++++++++++++++++++
+ 2 files changed, 89 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-isolated-conformance.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 4b0c476d2d4..3888bed03db 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -293,7 +293,12 @@ class ModuleFingerprint {
+     auto *proto = conformance->getProtocol();
+     if (!importsCanSee(proto))
+       return;
+-    hash.combine(context, type(proto->getDeclaredInterfaceType()));
++    // Importers check the conformance's resolved global actor independently
++    // of the isolation of its type and witnesses.
++    auto isolation = conformance->getIsolation();
++    hash.combine(context, type(proto->getDeclaredInterfaceType()),
++                 type(isolation.isGlobalActor() ? isolation.getGlobalActor()
++                                                : Type()));
+     SmallVector<Digest, 4> requirements;
+     for (const auto &req : conformance->getConditionalRequirements())
+       requirements.push_back(requirement(req));
+diff --git a/test/InterfaceHash/cross-module-isolated-conformance.swift b/test/InterfaceHash/cross-module-isolated-conformance.swift
+new file mode 100644
+index 00000000000..ca57e1d5bf7
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-isolated-conformance.swift
+@@ -0,0 +1,83 @@
++// REQUIRES: concurrency
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -swift-version 6 -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{B} = %{emit} -module-name B -o B.swiftmodule B.swift
++// DEFINE: %{C} = %target-swiftc_driver -parse-as-library -swift-version 6 -module-name C -I .
++// DEFINE: %{incremental} = %{C} -c -emit-module -incremental -enable-batch-mode -driver-show-job-lifecycle -output-file-map C.json C.swift
++// DEFINE: %{root} = %{python} %S/Inputs/module-fingerprint.py
++
++// Only the conformance changes isolation. Its type and witness keep theirs.
++// RUN: cp initial.swift A.swift
++// RUN: %{A} && %{incremental}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > initial.root
++// RUN: cp changed.swift A.swift
++// RUN: %{A}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > changed.root
++// RUN: not %{C} -typecheck C.swift > clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=ISOLATED < clean.log
++// RUN: not %{incremental} > incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: %FileCheck %s --check-prefix=ISOLATED < incremental.log
++// RUN: not diff initial.root changed.root
++// ISOLATED: error: main actor-isolated conformance of '{{(Widget|Child)}}' to 'P' cannot be used in nonisolated context
++// REBUILT: Starting Compiling C.swift
++
++// An unchanged subclass also exposes the conformance to its own clients.
++// RUN: cd inherited
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// RUN: cp Base.swift A.swift
++// RUN: %{A} && %{B} && %{incremental}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > inherited-initial.root
++// RUN: sed 's/: nonisolated P/: @MainActor P/' Base.swift > A.swift
++// RUN: %{A} && %{B}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > inherited-changed.root
++// RUN: not %{C} -typecheck C.swift > inherited-clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=ISOLATED < inherited-clean.log
++// RUN: not %{incremental} > inherited-incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < inherited-incremental.log
++// RUN: %FileCheck %s --check-prefix=ISOLATED < inherited-incremental.log
++// RUN: not diff inherited-initial.root inherited-changed.root
++
++// The resolved actor determines where a conformance is usable. Another name
++// for the same actor preserves the root. A different global actor changes it.
++// RUN: sed 's/: nonisolated P/: @SelectedActor P/' Base.swift > A.swift
++// RUN: %{A} && %{B}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > alias.root
++// RUN: diff inherited-changed.root alias.root
++// RUN: sed 's/: nonisolated P/: @OtherActor P/' Base.swift > A.swift
++// RUN: %{A} && %{B}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > other.root
++// RUN: not diff alias.root other.root
++
++//--- initial.swift
++public protocol P { func f() }
++@MainActor public final class Widget { public nonisolated func f() {} }
++extension Widget: nonisolated P {}
++//--- changed.swift
++public protocol P { func f() }
++@MainActor public final class Widget { public nonisolated func f() {} }
++extension Widget: @MainActor P {}
++//--- C.swift
++import A
++public nonisolated func use(_ widget: Widget) -> any P { widget }
++//--- inherited/Base.swift
++public protocol P { func f() }
++@MainActor open class Widget {
++  public init() {}
++  public nonisolated func f() {}
++}
++public typealias SelectedActor = MainActor
++@globalActor public actor OtherActor { public static let shared = OtherActor() }
++extension Widget: nonisolated P {}
++//--- inherited/B.swift
++import A
++public final class Child: Widget {}
++public typealias P = A.P
++//--- inherited/C.swift
++import B
++public nonisolated func use(_ child: Child) -> any P { child }

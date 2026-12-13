@@ -1,0 +1,122 @@
+From 32934deb1abf7a65dfbff46d5a1561c47a6c58d2 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 02:37:05 -0800
+Subject: [PATCH 087/108] [IRGen] Avoid querying class layout for a known
+ metadata accessor
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A nongeneric class uses the accessor for both fixed and dynamically initialized metadata. Checking that first avoids recording dependencies on a sibling class’s private stored-property initializers when the caller only needs its metatype.
+---
+ lib/IRGen/MetadataRequest.cpp                 | 21 ++----
+ .../cross-module-class-metatype-layout.swift  | 66 +++++++++++++++++++
+ 2 files changed, 73 insertions(+), 14 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-class-metatype-layout.swift
+
+diff --git a/lib/IRGen/MetadataRequest.cpp b/lib/IRGen/MetadataRequest.cpp
+index 579b193b77a..879879a2767 100644
+--- a/lib/IRGen/MetadataRequest.cpp
++++ b/lib/IRGen/MetadataRequest.cpp
+@@ -1049,22 +1049,15 @@ bool irgen::shouldCacheTypeMetadataAccess(IRGenModule &IGM, CanType type) {
+ }
+ 
+ /// Should requests for the given type's metadata go through an accessor?
+-static bool shouldTypeMetadataAccessUseAccessor(IRGenModule &IGM, CanType type){
+-  // Anything that requires caching should go through an accessor to outline
+-  // the cache check.
+-  if (shouldCacheTypeMetadataAccess(IGM, type))
+-    return true;
+-  
+-  // Fixed-metadata classes don't require caching, but we still want to go
+-  // through the accessor to outline the ObjC realization.
+-  // TODO: On non-Apple platforms, fixed classes should not need any
+-  // initialization so should be directly addressable.
++static bool shouldTypeMetadataAccessUseAccessor(IRGenModule &IGM, CanType type) {
++  // A nongeneric class goes through its accessor even when its metadata
++  // needs no cache. Asking for the cache policy here would lay out the
++  // class and type-check its stored properties in the calling primary.
+   if (auto classType = dyn_cast<ClassType>(type);
+-      classType && !classType->hasGenericArgs()) {
++      classType && !classType->hasGenericArgs())
+     return true;
+-  }
+-  
+-  return false;
++
++  return shouldCacheTypeMetadataAccess(IGM, type);
+ }
+ 
+ /// Return the standard access strategy for getting a non-dependent
+diff --git a/test/InterfaceHash/cross-module-class-metatype-layout.swift b/test/InterfaceHash/cross-module-class-metatype-layout.swift
+new file mode 100644
+index 00000000000..250920644ff
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-class-metatype-layout.swift
+@@ -0,0 +1,66 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -enable-batch-mode -driver-batch-count 1 -parse-as-library -driver-show-incremental -I . -module-name Client -output-file-map map.json Delegate.swift Caller.swift Observer.swift
++// DEFINE: %{caller} = %target-swift-frontend -emit-ir -parse-as-library -I . -module-name Client Delegate.swift -primary-file Caller.swift Observer.swift -o -
++// DEFINE: %{observe} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name Client Delegate.swift Caller.swift -primary-file Observer.swift -o -
++// RUN: %{emit} && %{client}
++// RUN: %{caller} > before.ll
++// RUN: %{observe} | %FileCheck %s --check-prefix=OLD
++// RUN: %{emit} -D WIDE
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{caller} > after.ll && diff before.ll after.ll
++// RUN: %{observe} | %FileCheck %s --check-prefix=NEW
++// QUEUE-DAG: Skipping input: {{.*}}Caller.swift
++// QUEUE-DAG: Queuing {{.*}}Observer.swift
++// OLD: ret {{i[0-9]+}} 8
++// NEW: ret {{i[0-9]+}} 16
++
++// A caller obtains the non-generic class metatype through its accessor. The
++// layout of the wrapped value is involved in checking a sibling's private
++// initializer. Only the primary that actually reads that layout needs it.
++
++//--- U.swift
++public protocol ServiceProtocol: Sendable {
++  associatedtype Output
++  static func value() -> Output
++}
++public struct Service: ServiceProtocol {
++  public static func value() -> Int { 6 }
++
++  #if WIDE
++  public var extra: Int64 = 1
++  #endif
++  public var value: Int64 = 2
++  public init() {}
++}
++public struct Values: Sendable {
++  public var service: Service { Service() }
++  public init() {}
++}
++@propertyWrapper public struct Dependency<Value: ServiceProtocol> {
++  public let path: KeyPath<Values, Value>
++  public init(_ path: KeyPath<Values, Value>) { self.path = path }
++  public var wrappedValue: Value { Values()[keyPath: path] }
++}
++
++//--- Delegate.swift
++import U
++public class Parent { public init() {} }
++public final class Controller: Parent {
++  @Dependency(\.service) private var service
++  public override init() { super.init() }
++  public func count() -> Int { Int(service.value) }
++}
++
++//--- Caller.swift
++public func count() -> Int { Controller().count() }
++
++//--- Observer.swift
++import U
++public func observed() -> Int { MemoryLayout<Service>.size }
++
++//--- map.json
++{"": {"swift-dependencies": "Client.priors"}, "Delegate.swift": {"object": "Delegate.o", "swift-dependencies": "Delegate.swiftdeps"}, "Caller.swift": {"object": "Caller.o", "swift-dependencies": "Caller.swiftdeps"}, "Observer.swift": {"object": "Observer.o", "swift-dependencies": "Observer.swiftdeps"}}

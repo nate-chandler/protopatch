@@ -1,0 +1,242 @@
+From 6bdecd4d879c299aa7db4a02cabf7bf4fd553029 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 5 Dec 2026 17:44:04 -0800
+Subject: [PATCH 043/108] [Incremental] Preserve sibling objects for
+ link-neutral imports
+
+Compare the ordered libraries a source contributes alone with the records IRGen emits for the whole module. A new import can preserve that sequence, in which case existing objects stay current. Keep tracking the imported module so a subsequent library change reaches a sibling that skipped the source edit.
+---
+ include/swift/AST/LinkLibrary.h               |  6 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 52 ++++++++++++-----
+ lib/AST/Module.cpp                            | 43 +++++++++-----
+ .../autolink-link-neutral-import.swift        | 56 +++++++++++++++++++
+ 4 files changed, 129 insertions(+), 28 deletions(-)
+ create mode 100644 test/InterfaceHash/autolink-link-neutral-import.swift
+
+diff --git a/include/swift/AST/LinkLibrary.h b/include/swift/AST/LinkLibrary.h
+index c01ca619204..45489685c48 100644
+--- a/include/swift/AST/LinkLibrary.h
++++ b/include/swift/AST/LinkLibrary.h
+@@ -20,6 +20,7 @@
+ namespace swift {
+ 
+ class ModuleDecl;
++class SourceFile;
+ 
+ // Must be kept in sync with diag::error_immediate_mode_missing_library.
+ enum class LibraryKind {
+@@ -57,6 +58,11 @@ void collectAutolinkLibrariesForImporter(
+     const ModuleDecl *module, bool serializeBridgingHeader,
+     llvm::function_ref<void(const ModuleDecl *, const LinkLibrary &)> callback);
+ 
++/// Visit the libraries this source would contribute as the module's only file,
++/// in the order used to generate its object.
++void collectAutolinkLibrariesForSource(
++    const SourceFile *source, llvm::function_ref<void(LinkLibrary)> callback);
++
+ } // end namespace swift
+ 
+ #endif
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 07835bd339d..4304348d8b4 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -291,22 +291,48 @@ static bool sourceFilesShareImports(const ModuleDecl *module,
+   return true;
+ }
+ 
+-AutolinkDependencies::AutolinkDependencies(const ModuleDecl *module) {
+-  if (module->getASTContext().hadError())
+-    return;
+-  // IRGen walks normal and exported imports of the root, then the other
+-  // local imports. Both sequences must be independent of the source file.
++static Fingerprint
++fingerprintLinkLibraries(const ModuleDecl *module,
++                         const SourceFile *source = nullptr) {
++  auto hasher = StableHasher::defaultHasher();
++  auto addLibrary = [&](LinkLibrary lib) {
++    hasher.combine(lib.getName(), lib.getKind(), lib.isStaticLibrary(),
++                   lib.shouldForceLoad());
++  };
++  if (source)
++    collectAutolinkLibrariesForSource(source, addLibrary);
++  else
++    module->collectLinkLibraries(addLibrary);
++  return Fingerprint(std::move(hasher));
++}
++
++static std::optional<Fingerprint>
++getSharedObjectAutolinkFingerprint(const ModuleDecl *module) {
++  // Identical roots in both of IRGen's import traversals always yield the
++  // same libraries. Avoid walking the dependencies of each source in that case.
+   using Kind = ModuleDecl::ImportFilterKind;
+-  if (!sourceFilesShareImports(module, ModuleDecl::getImportFilterLocal()) ||
+-      !sourceFilesShareImports(module, {Kind::Exported, Kind::Default})) {
+-    auto links = StableHasher::defaultHasher();
+-    module->collectLinkLibraries([&](LinkLibrary lib) {
+-      links.combine(lib.getName(), lib.getKind(), lib.isStaticLibrary(),
+-                    lib.shouldForceLoad());
+-    });
+-    objectFingerprint.emplace(std::move(links));
++  if (sourceFilesShareImports(module, ModuleDecl::getImportFilterLocal()) &&
++      sourceFilesShareImports(module, {Kind::Exported, Kind::Default}))
++    return std::nullopt;
++
++  // Different imports can yield the same ordered libraries. When each
++  // source alone yields the whole module's sequence, an unedited primary
++  // already accounts for each of its object's link records.
++  auto wholeModule = fingerprintLinkLibraries(module);
++  for (auto *file : module->getFiles()) {
++    if (file->getKind() == FileUnitKind::Synthesized)
++      continue;
++    auto *source = dyn_cast<SourceFile>(file);
++    if (!source || fingerprintLinkLibraries(module, source) != wholeModule)
++      return wholeModule;
+   }
++  return std::nullopt;
++}
+ 
++AutolinkDependencies::AutolinkDependencies(const ModuleDecl *module) {
++  if (module->getASTContext().hadError())
++    return;
++  objectFingerprint = getSharedObjectAutolinkFingerprint(module);
+   SmallVector<ImportedModule, 16> direct;
+   module->getImportedModules(direct, ModuleDecl::getImportFilterLocal());
+   llvm::SmallPtrSet<const ModuleDecl *, 16> seen;
+diff --git a/lib/AST/Module.cpp b/lib/AST/Module.cpp
+index c90c4324f7d..04020f45838 100644
+--- a/lib/AST/Module.cpp
++++ b/lib/AST/Module.cpp
+@@ -2268,8 +2268,11 @@ bool ModuleDecl::registerEntryPointFile(
+ /// Each reachable module contributes its records on the first visit. A
+ /// second path to the same module must not move its libraries later.
+ static void visitAutolinkModules(SmallVectorImpl<ImportedModule> &stack,
++                                 const ModuleDecl *root,
+                                  llvm::function_ref<void(ModuleDecl *)> visit) {
+-  llvm::SmallDenseSet<ModuleDecl *, 32> visited;
++  llvm::SmallDenseSet<const ModuleDecl *, 32> visited;
++  if (root)
++    visited.insert(root);
+   while (!stack.empty()) {
+     auto *next = stack.pop_back_val().importedModule;
+     if (visited.insert(next).second) {
+@@ -2306,13 +2309,34 @@ void swift::collectAutolinkLibrariesForImporter(
+   if (hasBridging && serializeBridgingHeader)
+     imports.insert(imports.begin(), {ImportPath::Access(), bridging});
+ 
+-  visitAutolinkModules(imports, [&](ModuleDecl *import) {
++  visitAutolinkModules(imports, /*root=*/nullptr, [&](ModuleDecl *import) {
+     if (import != module)
+       import->collectLinkLibraries(
+           [&](LinkLibrary lib) { callback(import, lib); });
+   });
+ }
+ 
++/// Visit the root's normal and exported imports first, followed by its
++/// remaining local imports. The root can supply all files or just one.
++template <typename ImportSource>
++static void collectRootLinkLibraries(const ModuleDecl *module,
++                                     const ImportSource *source,
++                                     ModuleDecl::LinkLibraryCallback callback) {
++  using Kind = ModuleDecl::ImportFilterKind;
++  SmallVector<ImportedModule, 32> stack;
++  source->getImportedModules(stack, ModuleDecl::getImportFilterLocal());
++  source->getImportedModules(stack, {Kind::Exported, Kind::Default});
++  visitAutolinkModules(stack, module, [&](ModuleDecl *next) {
++    if (next->getName() != module->getName())
++      next->collectLinkLibraries(callback);
++  });
++}
++
++void swift::collectAutolinkLibrariesForSource(
++    const SourceFile *source, llvm::function_ref<void(LinkLibrary)> callback) {
++  collectRootLinkLibraries(source->getParentModule(), source, callback);
++}
++
+ void ModuleDecl::collectLinkLibraries(LinkLibraryCallback callback) const {
+   bool hasSourceFile = false;
+ 
+@@ -2328,19 +2352,8 @@ void ModuleDecl::collectLinkLibraries(LinkLibraryCallback callback) const {
+     }
+   }
+ 
+-  if (!hasSourceFile)
+-    return;
+-
+-  SmallVector<ImportedModule, 32> stack;
+-  getImportedModules(stack, getImportFilterLocal());
+-
+-  // Make sure the top-level module is first; we want pre-order-ish traversal.
+-  stack.emplace_back(ImportPath::Access(), const_cast<ModuleDecl *>(this));
+-
+-  visitAutolinkModules(stack, [&](ModuleDecl *next) {
+-    if (next->getName() != getName())
+-      next->collectLinkLibraries(callback);
+-  });
++  if (hasSourceFile)
++    collectRootLinkLibraries(this, this, callback);
+ }
+ 
+ void
+diff --git a/test/InterfaceHash/autolink-link-neutral-import.swift b/test/InterfaceHash/autolink-link-neutral-import.swift
+new file mode 100644
+index 00000000000..26064b0a6df
+--- /dev/null
++++ b/test/InterfaceHash/autolink-link-neutral-import.swift
+@@ -0,0 +1,56 @@
++// REQUIRES: OS=macosx
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{imports} = -disable-implicit-concurrency-module-import -disable-implicit-string-processing-module-import
++// DEFINE: %{leaf} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Leaf %{imports} Leaf.swift -o Leaf.swiftmodule
++// DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name Client -I . -Xfrontend -disable-implicit-concurrency-module-import -Xfrontend -disable-implicit-string-processing-module-import Main.swift Other.swift
++// DEFINE: %{inc} = %{driver} -emit-module -incremental -driver-show-job-lifecycle -output-file-map Client.json
++// DEFINE: %{clean} = %{driver} -output-file-map Clean.json
++// DEFINE: %{dump} = llvm-objdump --macho --private-headers
++// RUN: %{leaf}
++// RUN: %{inc}
++// RUN: %{dump} Main.o | grep 'string #' > parent-links
++// RUN: echo 'import Leaf' >> Other.swift
++// RUN: %{inc} > edited.log 2>&1
++// RUN: %{dump} Main.o | grep 'string #' > incremental-links
++// RUN: %{clean}
++// RUN: %{dump} clean-Main.o | grep 'string #' > clean-links
++// RUN: diff parent-links clean-links
++// RUN: diff incremental-links clean-links
++// RUN: %FileCheck %s < edited.log
++
++// Leaf supplies no link library and imports only dependencies already
++// visible to the client. Adding it preserves the sibling's linker records.
++// CHECK-DAG: Starting Compiling Other.swift
++// CHECK-DAG: Skipped Compiling Main.swift
++
++// When Leaf acquires a real library, Other must propagate that change to
++// Main even though Main skipped the edit that first introduced the import.
++// RUN: %{leaf} -module-link-name HistoricalLeaf
++// RUN: %{inc}
++// RUN: %{dump} Main.o | grep 'string #' > incremental-library
++// RUN: %{clean}
++// RUN: %{dump} clean-Main.o | grep 'string #' > clean-library
++// RUN: %FileCheck %s --check-prefix=LIBRARY < clean-library
++// RUN: diff incremental-library clean-library
++// LIBRARY: string #1 -lHistoricalLeaf
++
++//--- Leaf.swift
++public struct LeafToken {}
++//--- Main.swift
++public func base() {}
++//--- Other.swift
++public func other() { base() }
++//--- Client.json
++{
++  "": {"swift-dependencies": "Client-master.swiftdeps"},
++  "Main.swift": {"object": "Main.o", "swift-dependencies": "Main.swiftdeps"},
++  "Other.swift": {"object": "Other.o", "swift-dependencies": "Other.swiftdeps"}
++}
++//--- Clean.json
++{
++  "Main.swift": {"object": "clean-Main.o"},
++  "Other.swift": {"object": "clean-Other.o"}
++}

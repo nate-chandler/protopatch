@@ -1,0 +1,245 @@
+From 1b0290cb40210c9ea307287d15541e197a3432f5 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 23:53:07 -0800
+Subject: [PATCH 107/108] [Incremental] Track Swift autolink providers behind
+ Clang imports
+
+Follow Clang modules and bridging headers to their first Swift overlays. A primary observes those providers even if it has no Swift import of its own. Serialize the additional roots for a driver reusing a published module.
+---
+ include/swift/AST/LinkLibrary.h               | 11 +++-
+ .../Serialization/SerializationOptions.h      |  2 +
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 11 ++--
+ lib/AST/Module.cpp                            | 26 +++++++++-
+ lib/FrontendTool/ModuleFingerprint.cpp        |  6 +++
+ lib/Serialization/ModuleFormat.h              |  3 +-
+ lib/Serialization/Serialization.cpp           |  4 ++
+ .../cross-module-clang-overlay-autolink.swift | 50 +++++++++++++++++++
+ 8 files changed, 106 insertions(+), 7 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-clang-overlay-autolink.swift
+
+diff --git a/include/swift/AST/LinkLibrary.h b/include/swift/AST/LinkLibrary.h
+index 9ce23505759..dee9ef9e0c9 100644
+--- a/include/swift/AST/LinkLibrary.h
++++ b/include/swift/AST/LinkLibrary.h
+@@ -20,6 +20,7 @@
+ namespace swift {
+ 
+ class IRGenOptions;
++struct ImportedModule;
+ class ModuleDecl;
+ class SourceFile;
+ 
+@@ -61,12 +62,20 @@ struct LinkLibraryEmission {
+ LinkLibraryEmission getLinkLibraryEmission(const LinkLibrary &library,
+                                            const IRGenOptions &opts);
+ 
++/// Visit the first Swift modules reached through Clang roots, including the
++/// bridging header. Beyond each Swift boundary its own autolink key carries
++/// the libraries that it makes visible.
++void collectClangAutolinkOverlays(
++    const ModuleDecl *module, ArrayRef<ImportedModule> roots,
++    llvm::function_ref<void(ModuleDecl *)> visit);
++
+ /// Visit the link libraries a client will see through a serialized module's
+ /// imports, in linker order. The module's own serialization options supply
+ /// its local records separately.
+ void collectAutolinkLibrariesForImporter(
+     const ModuleDecl *module, bool serializeBridgingHeader,
+-    llvm::function_ref<void(const ModuleDecl *, const LinkLibrary &)> callback);
++    llvm::function_ref<void(const ModuleDecl *, const LinkLibrary &)> callback,
++    llvm::function_ref<void(ModuleDecl *)> overlay = {});
+ 
+ /// Visit the libraries this source would contribute as the module's only file,
+ /// in the order used to generate its object.
+diff --git a/include/swift/Serialization/SerializationOptions.h b/include/swift/Serialization/SerializationOptions.h
+index 64847d9d857..2bdf6c08106 100644
+--- a/include/swift/Serialization/SerializationOptions.h
++++ b/include/swift/Serialization/SerializationOptions.h
+@@ -63,6 +63,8 @@ public:
+     bool forceLoad;
+   };
+   std::vector<IncrementalAutolinkLibrary> IncrementalAutolinkLibraries;
++  /// Additional Swift autolink providers reached through a Clang import.
++  std::vector<std::string> IncrementalAutolinkOverlays;
+   StringRef ModuleInterface;
+   std::vector<std::string> ExtraClangOptions;
+   std::vector<swift::PluginSearchOption> PluginSearchOptions;
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index c6b12b99db1..9759755792e 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -499,11 +499,14 @@ AutolinkDependencies::AutolinkDependencies(const ModuleDecl *module,
+   SmallVector<ImportedModule, 16> direct;
+   module->getImportedModules(direct, ModuleDecl::getImportFilterLocal());
+   llvm::SmallPtrSet<const ModuleDecl *, 16> seen;
+-  for (auto &import : direct) {
+-    auto *dep = import.importedModule;
+-    if (!dep->isNonSwiftModule() && seen.insert(dep).second)
++  auto add = [&](ModuleDecl *dep) {
++    if (dep != module && seen.insert(dep).second)
+       imports.push_back(dep);
+-  }
++  };
++  for (auto &import : direct)
++    if (!import.importedModule->isNonSwiftModule())
++      add(import.importedModule);
++  collectClangAutolinkOverlays(module, direct, add);
+ }
+ 
+ bool fine_grained_dependencies::withReferenceDependencies(
+diff --git a/lib/AST/Module.cpp b/lib/AST/Module.cpp
+index 9ac747ec9ba..9472aca721f 100644
+--- a/lib/AST/Module.cpp
++++ b/lib/AST/Module.cpp
+@@ -2301,10 +2301,32 @@ static void visitAutolinkModules(SmallVectorImpl<ImportedModule> &stack,
+   }
+ }
+ 
++void swift::collectClangAutolinkOverlays(
++    const ModuleDecl *module, ArrayRef<ImportedModule> roots,
++    llvm::function_ref<void(ModuleDecl *)> visit) {
++  SmallVector<ImportedModule, 16> pending;
++  llvm::SmallPtrSet<const ModuleDecl *, 16> seen;
++  seen.insert(module);
++  for (auto root : roots)
++    if (root.importedModule->isNonSwiftModule())
++      pending.push_back(root);
++  using Kind = ModuleDecl::ImportFilterKind;
++  while (!pending.empty()) {
++    auto *next = pending.pop_back_val().importedModule;
++    if (!seen.insert(next).second)
++      continue;
++    if (next->isNonSwiftModule())
++      next->getImportedModules(pending, {Kind::Exported, Kind::Default});
++    else
++      visit(next);
++  }
++}
++
+ void swift::collectAutolinkLibrariesForImporter(
+     const ModuleDecl *module, bool serializeBridgingHeader,
+     llvm::function_ref<void(const ModuleDecl *, const LinkLibrary &)>
+-        callback) {
++        callback,
++    llvm::function_ref<void(ModuleDecl *)> overlay) {
+   // Match the dependency records written by Serializer::writeInputBlock.
+   // The loaded module visits normal and exported imports in serialized
+   // order. SPI-only imports are serialized as normal imports.
+@@ -2327,6 +2349,8 @@ void swift::collectAutolinkLibrariesForImporter(
+   if (hasBridging && serializeBridgingHeader)
+     imports.insert(imports.begin(), {ImportPath::Access(), bridging});
+ 
++  if (overlay)
++    collectClangAutolinkOverlays(module, imports, overlay);
+   visitAutolinkModules(imports, /*root=*/nullptr, [&](ModuleDecl *import) {
+     if (import != module)
+       import->collectLinkLibraries(
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index cd85d4a12a7..21e3b64b622 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1780,6 +1780,12 @@ public:
+           autolink.combine(hashText(owner), hashText(library.getName()),
+                            library.getKind(), library.isStaticLibrary(),
+                            library.shouldForceLoad());
++        },
++        [&](ModuleDecl *overlay) {
++          SmallString<64> name;
++          llvm::raw_svector_ostream out(name);
++          overlay->getReverseFullModuleName().printForward(out);
++          opts.IncrementalAutolinkOverlays.push_back(name.str().str());
+         });
+     const auto links = autolink.finish();
+     // Build the root from exactly the keyed forms installed in the graph.
+diff --git a/lib/Serialization/ModuleFormat.h b/lib/Serialization/ModuleFormat.h
+index 29a381b5521..6f0abf1d2fd 100644
+--- a/lib/Serialization/ModuleFormat.h
++++ b/lib/Serialization/ModuleFormat.h
+@@ -923,7 +923,8 @@ enum BlockID {
+ };
+ 
+ namespace incremental_autolink_block {
+-  enum { LIBRARY = 1 };
++  enum { LIBRARY = 1, CLANG_OVERLAY = 2 };
++  using ClangOverlayLayout = BCRecordLayout<CLANG_OVERLAY, BCBlob>;
+   // The blob contains the contributing module's UTF-8 bytes then the library
+   // name. An empty owner denotes the module's own serialization options.
+   using LibraryLayout = BCRecordLayout<LIBRARY, BCFixed<3>, BCVBR<6>, BCBlob>;
+diff --git a/lib/Serialization/Serialization.cpp b/lib/Serialization/Serialization.cpp
+index 4c8a1f4f4f0..6f1bad001e6 100644
+--- a/lib/Serialization/Serialization.cpp
++++ b/lib/Serialization/Serialization.cpp
+@@ -1028,6 +1028,7 @@ void Serializer::writeBlockInfoBlock() {
+ 
+   BLOCK(INCREMENTAL_AUTOLINK_BLOCK);
+   BLOCK_RECORD(incremental_autolink_block, LIBRARY);
++  BLOCK_RECORD(incremental_autolink_block, CLANG_OVERLAY);
+   BLOCK(INCREMENTAL_INFORMATION_BLOCK);
+   BLOCK_RECORD(fine_grained_dependencies::record_block, METADATA);
+   BLOCK_RECORD(fine_grained_dependencies::record_block, SOURCE_FILE_DEP_GRAPH_NODE);
+@@ -8013,6 +8014,9 @@ void Serializer::writeToStream(
+       // Keep the ordinary graph readable by clients that do not project its
+       // linker fingerprint. Even an empty list is complete and meaningful.
+       BCBlockRAII links(S.Out, INCREMENTAL_AUTOLINK_BLOCK_ID, 3);
++      incremental_autolink_block::ClangOverlayLayout overlay(S.Out);
++      for (const auto &name : options.IncrementalAutolinkOverlays)
++        overlay.emit(S.ScratchRecord, name);
+       incremental_autolink_block::LibraryLayout library(S.Out);
+       for (const auto &entry : options.IncrementalAutolinkLibraries) {
+         unsigned flags = entry.framework | (entry.isStatic << 1) |
+diff --git a/test/InterfaceHash/cross-module-clang-overlay-autolink.swift b/test/InterfaceHash/cross-module-clang-overlay-autolink.swift
+new file mode 100644
+index 00000000000..3da9b7f8315
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-clang-overlay-autolink.swift
+@@ -0,0 +1,50 @@
++// REQUIRES: OS=macosx
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: touch -t 200001010000 module.modulemap Under.h Bridge.h
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -swift-version 5 -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{overlay} = %{emit} -import-underlying-module -module-name Under Under.swift -o Under.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -parse-as-library -swift-version 5 -I . -module-name Client -output-file-map map.json -driver-show-incremental C.swift Other.swift
++// DEFINE: %{dump} = llvm-objdump --macho --private-headers
++// DEFINE: %{options} = grep 'string #1 -lOverlayLibrary'
++// RUN: %{overlay} -module-link-name OverlayLibraryOne && %{client} > initial.log 2>&1
++// RUN: %{dump} C.o | %{options} | %FileCheck %s --check-prefix=BEFORE
++// RUN: %{dump} Other.o | %{options} | %FileCheck %s --check-prefix=BEFORE
++// RUN: %{client} > noop.log 2>&1 && %FileCheck %s --check-prefix=NOOP < noop.log
++// RUN: %{overlay} -module-link-name OverlayLibraryTwo && %{client} > edit.log 2>&1
++// RUN: %{dump} C.o | %{options} > incremental-client && %{dump} Other.o | %{options} > incremental-other
++// RUN: rm C.o Other.o Client.priors && %{client} > clean.log 2>&1
++// RUN: %{dump} C.o | %{options} > clean-client && %{dump} Other.o | %{options} > clean-other
++// RUN: %FileCheck %s --check-prefix=AFTER < clean-client && %FileCheck %s --check-prefix=AFTER < clean-other
++// RUN: diff clean-client incremental-client && diff clean-other incremental-other
++// RUN: %{emit} -module-name Client C.swift Other.swift -o Client.swiftmodule
++// RUN: %llvm-bcanalyzer -dump Client.swiftmodule | %FileCheck %s --check-prefix=RECORD
++// RECORD-LABEL: <INCREMENTAL_AUTOLINK_BLOCK
++// RECORD: <CLANG_OVERLAY {{.*}} blob data = 'Under'
++// NOOP-DAG: Skipping input: {{.*}}C.swift
++// NOOP-DAG: Skipping input: {{.*}}Other.swift
++// BEFORE: -lOverlayLibraryOne
++// AFTER: -lOverlayLibraryTwo
++
++// No source imports the Swift overlay directly. IRGen reaches it through
++// the Clang module's imports and emits the overlay's library in both objects.
++
++//--- module.modulemap
++module Bridge { header "Bridge.h" export * }
++module Under { header "Under.h" export * }
++//--- Bridge.h
++#include "Under.h"
++//--- Under.h
++typedef int UnderValue;
++//--- Under.swift
++@_exported import Under
++public struct O {}
++//--- C.swift
++import Bridge
++public func f(_ v: UnderValue) -> UnderValue { v }
++//--- Other.swift
++public func other() {}
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"C.swift":{"object":"C.o","swift-dependencies":"C.swiftdeps"},"Other.swift":{"object":"Other.o","swift-dependencies":"Other.swiftdeps"}}

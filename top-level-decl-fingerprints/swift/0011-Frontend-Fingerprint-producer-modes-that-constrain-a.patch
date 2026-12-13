@@ -1,0 +1,78 @@
+From 236b2b3bbf90453e0d57523e91045a5f40fae80b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 17:08:04 -0800
+Subject: [PATCH 011/108] [Frontend] Fingerprint producer modes that constrain
+ a binary import
+
+The loader checks the embedded, hermetic and C++ compatibility modes of a serialized module. Carry them into its dependency root so an unchanged client is rechecked when the producer switches modes.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  5 ++-
+ .../cross-module-import-mode.swift            | 43 +++++++++++++++++++
+ 2 files changed, 47 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-import-mode.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 48ed53826dc..d14e363e894 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -505,7 +505,10 @@ public:
+         module->getResilienceStrategy(), module->isTestingEnabled(),
+         module->arePrivateImportsEnabled(), module->isImplicitDynamicEnabled(),
+         module->getASTContext().LangOpts.DefaultIsolationBehavior,
+-        opts.StaticLibrary);
++        opts.StaticLibrary, opts.HermeticSealAtLink, opts.EmbeddedSwiftModule,
++        module->hasCxxInteroperability());
++    if (module->hasCxxInteroperability())
++      hash.combine(module->getCXXStdlibKind());
+     // canImport compares the numeric version with omitted components set to zero.
+     auto [major, minor, subminor, build, subbuild] =
+         opts.UserModuleVersion.asTuple();
+diff --git a/test/InterfaceHash/cross-module-import-mode.swift b/test/InterfaceHash/cross-module-import-mode.swift
+new file mode 100644
+index 00000000000..8453443865a
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-import-mode.swift
+@@ -0,0 +1,43 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{A} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -module-name C -I . -output-file-map C.json C.swift
++// DEFINE: %{clean} = %target-swiftc_driver -typecheck -parse-as-library -module-name C -I . C.swift
++// DEFINE: %{root} = %llvm-bcanalyzer -dump A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++
++// A producer can switch to a compilation mode that its old client cannot load.
++// RUN: %{A}
++// RUN: %{root} > initial.root
++// RUN: %{C}
++// RUN: %{A} -experimental-hermetic-seal-at-link
++// RUN: %{root} > hermetic.root
++// RUN: not %{clean} > hermetic-clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=HERMETIC < hermetic-clean.log
++// RUN: not %{C} -driver-show-job-lifecycle > hermetic-incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=HERMETIC < hermetic-incremental.log
++// RUN: %FileCheck %s --check-prefix=REBUILT < hermetic-incremental.log
++// RUN: not diff initial.root hermetic.root
++
++// Reestablish a valid incremental build before changing the C++ import mode.
++// RUN: %{A}
++// RUN: %{C}
++// RUN: %{A} -cxx-interoperability-mode=default
++// RUN: %{root} > cxx.root
++// RUN: not %{clean} > cxx-clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=CXX < cxx-clean.log
++// RUN: not %{C} -driver-show-job-lifecycle > cxx-incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=CXX < cxx-incremental.log
++// RUN: %FileCheck %s --check-prefix=REBUILT < cxx-incremental.log
++// RUN: not diff initial.root cxx.root
++// HERMETIC: error: module 'A' was built with -experimental-hermetic-seal-at-link
++// CXX: error: module 'A' was built with C++ interoperability enabled
++// REBUILT: Starting Compiling C.swift
++
++//--- A.swift
++public func answer() -> Int { 1 }
++//--- C.swift
++import A
++public func client() -> Int { answer() }

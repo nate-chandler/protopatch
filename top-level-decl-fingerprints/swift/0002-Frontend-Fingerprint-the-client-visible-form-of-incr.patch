@@ -1,0 +1,1264 @@
+From 49b5695652a64f8f7051cd28d78cbc2161dad4de Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 15:27:14 -0800
+Subject: [PATCH 002/108] [Frontend] Fingerprint the client-visible form of
+ incremental modules
+
+Compute the module dependency root after type checking and SIL generation so that inferred types, selected witnesses and bindings in serialized bodies can invalidate importers. Canonicalize unordered contributions and retain layout, dispatch and control-flow order. Read the same root from the binary module when recording an external dependency.
+
+Promote the two cross-module stale-build reductions and exercise binary-only imports, repeat and reordered emission, layout, default arguments and serialized bodies.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  16 +-
+ include/swift/SIL/SILFingerprint.h            |  29 +
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  37 +-
+ lib/AST/FrontendSourceFileDepGraphFactory.h   |   3 +-
+ lib/FrontendTool/CMakeLists.txt               |   1 +
+ lib/FrontendTool/FrontendTool.cpp             |   7 +-
+ lib/FrontendTool/ModuleFingerprint.cpp        | 503 ++++++++++++++++++
+ lib/FrontendTool/ModuleFingerprint.h          |  24 +
+ lib/SIL/IR/SILPrinter.cpp                     | 128 ++++-
+ lib/Serialization/ModuleFile.h                |   3 +
+ lib/Serialization/ModuleFileSharedCore.cpp    |  57 +-
+ lib/Serialization/ModuleFileSharedCore.h      |   5 +-
+ lib/Serialization/SerializedModuleLoader.cpp  |   6 +-
+ .../Inputs/module-fingerprint.py              |  20 +
+ .../client-module-fingerprint.swift           |  86 +++
+ .../cross-module-inferred-property.swift      |   3 +-
+ .../cross-module-inlinable-overload.swift     |   3 +-
+ 17 files changed, 878 insertions(+), 53 deletions(-)
+ create mode 100644 include/swift/SIL/SILFingerprint.h
+ create mode 100644 lib/FrontendTool/ModuleFingerprint.cpp
+ create mode 100644 lib/FrontendTool/ModuleFingerprint.h
+ create mode 100644 test/InterfaceHash/Inputs/module-fingerprint.py
+ create mode 100644 test/InterfaceHash/client-module-fingerprint.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 7e226a615dc..83cff2730d4 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -299,11 +299,17 @@ private:
+ /// which is provided back to the caller in the continuation callback.
+ ///
+ /// \Note The returned graph should not be escaped from the callback.
+-bool withReferenceDependencies(
+-    llvm::PointerUnion<const ModuleDecl *, const SourceFile *> MSF,
+-    const DependencyTracker &depTracker, llvm::vfs::OutputBackend &backend,
+-    StringRef outputPath, bool alsoEmitDotFile,
+-    llvm::function_ref<bool(SourceFileDepGraph &&)>);
++bool withReferenceDependencies(const SourceFile *SF,
++                               const DependencyTracker &depTracker,
++                               llvm::vfs::OutputBackend &backend,
++                               StringRef outputPath, bool alsoEmitDotFile,
++                               llvm::function_ref<bool(SourceFileDepGraph &&)>);
++
++bool withReferenceDependencies(const ModuleDecl *module,
++                               Fingerprint fingerprint,
++                               llvm::vfs::OutputBackend &backend,
++                               bool alsoEmitDotFile,
++                               llvm::function_ref<bool(SourceFileDepGraph &&)>);
+ 
+ //==============================================================================
+ // MARK: Enums
+diff --git a/include/swift/SIL/SILFingerprint.h b/include/swift/SIL/SILFingerprint.h
+new file mode 100644
+index 00000000000..14806f23473
+--- /dev/null
++++ b/include/swift/SIL/SILFingerprint.h
+@@ -0,0 +1,29 @@
++//===--- SILFingerprint.h - Client-visible SIL function bodies -*- C++ -*-===//
++//
++// This source file is part of the Swift.org open source project
++//
++// Copyright (c) 2026 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0 with Runtime Library Exception
++//
++// See https://swift.org/LICENSE.txt for license information
++// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef SWIFT_SIL_SILFINGERPRINT_H
++#define SWIFT_SIL_SILFINGERPRINT_H
++
++#include "swift/Basic/LLVM.h"
++#include "llvm/ADT/STLFunctionalExtras.h"
++
++namespace swift {
++class CanType;
++class SILFunction;
++
++/// Write the operations, operands and control flow compiled into clients.
++/// The caller supplies stable identities for canonical types across bodies.
++void printSILBodyForFingerprint(
++    raw_ostream &out, SILFunction &function,
++    llvm::function_ref<void(raw_ostream &, CanType)> printType);
++} // namespace swift
++#endif
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 4414c2e6b40..bc317abb71a 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -226,22 +226,22 @@ StringRef DependencyKey::Builder::getTopLevelName(const Decl *decl) {
+ //==============================================================================
+ 
+ bool fine_grained_dependencies::withReferenceDependencies(
+-    llvm::PointerUnion<const ModuleDecl *, const SourceFile *> MSF,
+-    const DependencyTracker &depTracker, llvm::vfs::OutputBackend &backend,
+-    StringRef outputPath, bool alsoEmitDotFile,
++    const SourceFile *SF, const DependencyTracker &depTracker,
++    llvm::vfs::OutputBackend &backend, StringRef outputPath,
++    bool alsoEmitDotFile,
+     llvm::function_ref<bool(SourceFileDepGraph &&)> cont) {
+-  if (auto *MD = MSF.dyn_cast<const ModuleDecl *>()) {
+-    SourceFileDepGraph g =
+-        ModuleDepGraphFactory(backend, MD, alsoEmitDotFile).construct();
+-    return cont(std::move(g));
+-  } else {
+-    auto *SF = cast<const SourceFile *>(MSF);
+-    SourceFileDepGraph g =
+-        FrontendSourceFileDepGraphFactory(SF, backend, outputPath, depTracker,
+-                                          alsoEmitDotFile)
+-            .construct();
+-    return cont(std::move(g));
+-  }
++  return cont(FrontendSourceFileDepGraphFactory(SF, backend, outputPath,
++                                                depTracker, alsoEmitDotFile)
++                  .construct());
++}
++
++bool fine_grained_dependencies::withReferenceDependencies(
++    const ModuleDecl *module, Fingerprint fingerprint,
++    llvm::vfs::OutputBackend &backend, bool alsoEmitDotFile,
++    llvm::function_ref<bool(SourceFileDepGraph &&)> cont) {
++  return cont(
++      ModuleDepGraphFactory(backend, module, fingerprint, alsoEmitDotFile)
++          .construct());
+ }
+ 
+ //==============================================================================
+@@ -585,10 +585,11 @@ void FrontendSourceFileDepGraphFactory::addAllUsedDecls() {
+ 
+ ModuleDepGraphFactory::ModuleDepGraphFactory(llvm::vfs::OutputBackend &backend,
+                                              const ModuleDecl *Mod,
++                                             Fingerprint fingerprint,
+                                              bool emitDot)
+-    : AbstractSourceFileDepGraphFactory(
+-          Mod->getASTContext().hadError(), Mod->getNameStr(),
+-          Mod->getFingerprint(), emitDot, Mod->getASTContext().Diags, backend),
++    : AbstractSourceFileDepGraphFactory(Mod->getASTContext().hadError(),
++                                        Mod->getNameStr(), fingerprint, emitDot,
++                                        Mod->getASTContext().Diags, backend),
+       Mod(Mod) {}
+ 
+ void ModuleDepGraphFactory::addAllDefinedDecls() {
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.h b/lib/AST/FrontendSourceFileDepGraphFactory.h
+index 9fa24035527..72c81a8454d 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.h
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.h
+@@ -46,7 +46,8 @@ class ModuleDepGraphFactory : public AbstractSourceFileDepGraphFactory {
+ 
+ public:
+   ModuleDepGraphFactory(llvm::vfs::OutputBackend &backend,
+-                        const ModuleDecl *Mod, bool emitDot);
++                        const ModuleDecl *Mod, Fingerprint fingerprint,
++                        bool emitDot);
+ 
+   ~ModuleDepGraphFactory() override = default;
+ 
+diff --git a/lib/FrontendTool/CMakeLists.txt b/lib/FrontendTool/CMakeLists.txt
+index d65c58b1f54..f71ff2217ea 100644
+--- a/lib/FrontendTool/CMakeLists.txt
++++ b/lib/FrontendTool/CMakeLists.txt
+@@ -3,6 +3,7 @@ add_swift_host_library(swiftFrontendTool STATIC
+   FrontendTool.cpp
+   ImportedModules.cpp
+   LoadedModuleTrace.cpp
++  ModuleFingerprint.cpp
+   TBD.cpp)
+ add_dependencies(swiftFrontendTool
+   SwiftOptions)
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index b3601e4f720..4cbb24ebd5d 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -21,6 +21,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "swift/FrontendTool/FrontendTool.h"
++#include "ModuleFingerprint.h"
+ #include "TBD.h"
+ #include "swift/AST/ASTBridging.h"
+ #include "swift/AST/ASTDumper.h"
+@@ -2609,9 +2610,9 @@ static bool performCompileStepsPostSILGen(
+       using SourceFileDepGraph = fine_grained_dependencies::SourceFileDepGraph;
+       auto *Mod = cast<ModuleDecl *>(MSF);
+       fine_grained_dependencies::withReferenceDependencies(
+-          Mod, *Instance.getDependencyTracker(),
+-          Instance.getOutputBackend(), Mod->getModuleFilename(),
+-          alsoEmitDotFile, [&](SourceFileDepGraph &&g) {
++          Mod, computeClientModuleFingerprint(Mod, *SM),
++          Instance.getOutputBackend(), alsoEmitDotFile,
++          [&](SourceFileDepGraph &&g) {
+             serialize(MSF, serializationOpts, Invocation.getSymbolGraphOptions(), SM.get(), &g);
+             return false;
+           });
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+new file mode 100644
+index 00000000000..a2ee8aa1d2f
+--- /dev/null
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -0,0 +1,503 @@
++//===--- ModuleFingerprint.cpp - Fingerprint an importable Swift module ---===//
++//
++// This source file is part of the Swift.org open source project
++//
++// Copyright (c) 2026 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0 with Runtime Library Exception
++//
++// See https://swift.org/LICENSE.txt for license information
++// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
++//
++//===----------------------------------------------------------------------===//
++
++#include "ModuleFingerprint.h"
++#include "swift/AST/ASTContext.h"
++#include "swift/AST/ASTPrinter.h"
++#include "swift/AST/ActorIsolation.h"
++#include "swift/AST/Decl.h"
++#include "swift/AST/Expr.h"
++#include "swift/AST/FileUnit.h"
++#include "swift/AST/MacroDefinition.h"
++#include "swift/AST/Module.h"
++#include "swift/AST/ParameterList.h"
++#include "swift/AST/ProtocolConformance.h"
++#include "swift/AST/SubstitutionMap.h"
++#include "swift/AST/Type.h"
++#include "swift/Basic/Fingerprint.h"
++#include "swift/SIL/SILFingerprint.h"
++#include "swift/SIL/SILModule.h"
++#include "swift/SIL/SILVTableVisitor.h"
++#include "llvm/Support/xxhash.h"
++
++using namespace swift;
++
++namespace {
++
++using Digest = Fingerprint::Core;
++
++Digest hashBytes(ArrayRef<uint8_t> bytes) {
++  auto result = llvm::xxh3_128bits(bytes.data(), bytes.size());
++  return {result.low64, result.high64};
++}
++
++Digest hashText(StringRef text) {
++  return hashBytes(arrayRefFromStringRef(text));
++}
++
++// Encode fixed-width fields explicitly. Object representation, pointer size
++// and host byte order must never enter an incremental build fingerprint.
++class FormHasher {
++  SmallVector<uint64_t, 16> words;
++
++  template <typename T>
++  void add(T value) {
++    static_assert(std::is_enum_v<T> || std::is_integral_v<T>);
++    words.push_back(llvm::support::endian::byte_swap<uint64_t>(
++        uint64_t(value), llvm::endianness::little));
++  }
++
++  void add(Digest value) {
++    add(value.first);
++    add(value.second);
++  }
++
++public:
++  template <typename... T>
++  void combine(T... fields) {
++    (add(fields), ...);
++  }
++
++  Digest finish() const {
++    return hashBytes({reinterpret_cast<const uint8_t *>(words.data()),
++                      words.size() * sizeof(uint64_t)});
++  }
++};
++
++Digest hashPrinted(llvm::function_ref<void(raw_ostream &)> print) {
++  SmallString<256> buffer;
++  llvm::raw_svector_ostream stream(buffer);
++  print(stream);
++  return hashText(buffer);
++}
++
++void combineSet(FormHasher &hash, SmallVectorImpl<Digest> &elements) {
++  llvm::sort(elements);
++  elements.erase(std::unique(elements.begin(), elements.end()), elements.end());
++  hash.combine(uint64_t(elements.size()));
++  for (auto element : elements)
++    hash.combine(element);
++}
++
++class VTableFingerprint : public SILVTableVisitor<VTableFingerprint> {
++  FormHasher &hash;
++
++public:
++  VTableFingerprint(FormHasher &hash) : hash(hash) {}
++  using SILVTableVisitor::addVTableEntries;
++  void addPlaceholder(MissingMemberDecl *decl) {
++    hash.combine(decl->getNumberOfVTableEntries());
++  }
++  void addMethod(SILDeclRef method) { hash.combine(hashText(method.mangle())); }
++  void addMethodOverride(SILDeclRef base, SILDeclRef method) {
++    hash.combine(hashText(base.mangle()), hashText(method.mangle()));
++  }
++};
++
++class ModuleFingerprint {
++  ModuleDecl *module;
++  PrintOptions options;
++  llvm::DenseMap<CanType, Digest> types;
++  llvm::DenseMap<CanType, SmallString<32>> silTypeNames;
++  llvm::DenseMap<CanType, Digest> layouts;
++  llvm::DenseMap<ClassDecl *, Digest> classLayouts;
++  llvm::DenseMap<GenericSignature, Digest> signatures;
++  SmallVector<Digest, 32> contributions;
++
++  Digest type(Type t) {
++    if (!t)
++      return Digest{};
++    CanType canonical = t->getCanonicalType();
++    auto found = types.find(canonical);
++    if (found != types.end())
++      return found->second;
++    auto fingerprint =
++        hashPrinted([&](raw_ostream &out) { canonical->print(out, options); });
++    types.try_emplace(canonical, fingerprint);
++    return fingerprint;
++  }
++
++  Digest signature(GenericSignature sig) {
++    if (!sig)
++      return Digest{};
++    sig = sig.getCanonicalSignature();
++    auto found = signatures.find(sig);
++    if (found != signatures.end())
++      return found->second;
++    auto fingerprint =
++        hashPrinted([&](raw_ostream &out) { sig.print(out, options); });
++    signatures.try_emplace(sig, fingerprint);
++    return fingerprint;
++  }
++
++  Digest name(ValueDecl *decl) {
++    SmallString<64> scratch;
++    return hashText(decl->getName().getString(scratch));
++  }
++
++  bool importsCanSee(ValueDecl *decl) {
++    auto access = decl->getFormalAccess();
++    if (access >= AccessLevel::Package || decl->isUsableFromInline())
++      return true;
++    if (module->arePrivateImportsEnabled())
++      return true;
++    return module->isTestingEnabled() && access >= AccessLevel::Internal;
++  }
++
++  void attributes(FormHasher &hash, Decl *decl) {
++    SmallVector<Digest, 4> values;
++    for (auto *attr : decl->getAttrs()) {
++      // The parser can attach a raw-comment attribute when emitting a
++      // swiftdoc or swiftsourceinfo companion to the module.
++      if (attr->isInvalid() ||
++          isa<RawDocCommentAttr, AccessControlAttr, SetterAccessAttr>(attr))
++        continue;
++      FormHasher item;
++      item.combine(attr->getKind());
++      switch (attr->getKind()) {
++#define SIMPLE_DECL_ATTR(NAME, CLASS, ...) case DeclAttrKind::CLASS:
++#include "swift/AST/DeclAttr.def"
++        break; // The kind is the entire payload.
++      default:
++        item.combine(
++            hashPrinted([&](raw_ostream &out) { attr->print(out, decl); }));
++        break;
++      }
++      values.push_back(item.finish());
++    }
++    combineSet(hash, values);
++  }
++
++  void layoutAttributes(FormHasher &hash, NominalTypeDecl *nominal) {
++    for (auto *attr : nominal->getAttrs()) {
++      if (isa<AlignmentAttr, RawLayoutAttr>(attr))
++        hash.combine(attr->getKind(), hashPrinted([&](raw_ostream &out) {
++                       attr->print(out, nominal);
++                     }));
++    }
++  }
++
++  // A field can have a private or imported value type whose name stays the
++  // same while its representation changes. Follow inline storage through
++  // substitutions, tuples and enum payloads. Reference and indirect edges
++  // have a fixed representation and do not recurse.
++  Digest layout(Type value) {
++    if (!value)
++      return Digest{};
++    auto t = value->getCanonicalType();
++    auto found = layouts.find(t);
++    if (found != layouts.end())
++      return found->second;
++    auto fingerprint = type(t);
++    layouts.try_emplace(t, fingerprint);
++    FormHasher hash;
++    hash.combine(fingerprint);
++    if (auto tuple = t->getAs<TupleType>()) {
++      for (auto elt : tuple->getElements())
++        hash.combine(layout(elt.getType()));
++    } else if (auto nominal = t->getAnyNominal()) {
++      if (nominal->isResilient(module, ResilienceExpansion::Minimal))
++        return fingerprint;
++      layoutAttributes(hash, nominal);
++      if (isa<StructDecl>(nominal)) {
++        for (auto *field : nominal->getStoredProperties())
++          hash.combine(name(field), layout(t->getTypeOfMember(field)));
++      } else if (auto *enumeration = dyn_cast<EnumDecl>(nominal)) {
++        for (auto *elt : enumeration->getAllElements()) {
++          auto payload = elt->getPayloadInterfaceType();
++          bool indirect = enumeration->isIndirect() || elt->isIndirect();
++          hash.combine(name(elt), indirect);
++          if (payload) {
++            payload = payload.subst(t->getContextSubstitutionMap());
++            hash.combine(indirect ? type(payload) : layout(payload));
++          }
++        }
++      } else {
++        return fingerprint;
++      }
++    } else {
++      return fingerprint;
++    }
++    auto result = hash.finish();
++    layouts.find(t)->second = result;
++    return result;
++  }
++
++  Digest classLayout(ClassDecl *cls) {
++    auto found = classLayouts.find(cls);
++    if (found != classLayouts.end())
++      return found->second;
++    FormHasher hash;
++    layoutAttributes(hash, cls);
++    hash.combine(type(cls->getSuperclass()));
++    if (auto *base = cls->getSuperclassDecl())
++      if (!base->hasClangNode() &&
++          !base->isResilient(module, ResilienceExpansion::Minimal))
++        hash.combine(classLayout(base));
++    for (auto *field : cls->getStoredProperties())
++      hash.combine(name(field), layout(field->getInterfaceType()));
++    VTableFingerprint(hash).addVTableEntries(cls);
++    return classLayouts.try_emplace(cls, hash.finish()).first->second;
++  }
++
++  void addConformance(ProtocolConformance *conformance, Digest context) {
++    FormHasher hash;
++    auto *proto = conformance->getProtocol();
++    if (!importsCanSee(proto))
++      return;
++    hash.combine(context, type(proto->getDeclaredInterfaceType()));
++    SmallVector<Digest, 4> requirements;
++    for (const auto &req : conformance->getConditionalRequirements())
++      requirements.push_back(hashPrinted(
++          [&](raw_ostream &out) { req.getCanonical().print(out, options); }));
++    combineSet(hash, requirements);
++    conformance->forEachTypeWitness(
++        [&](AssociatedTypeDecl *req, Type t, TypeDecl *) {
++          hash.combine(name(req), type(t));
++          return false;
++        },
++        /*useResolver=*/true);
++    conformance->getRootConformance()->forEachValueWitness(
++        [&](ValueDecl *req, Witness w) {
++          if (auto *impl = w.getDecl()) {
++            auto *dc = impl->getDeclContext();
++            hash.combine(
++                name(req), type(req->getInterfaceType()), name(impl),
++                type(dc->isTypeContext() ? dc->getSelfInterfaceType() : Type()),
++                type(impl->getInterfaceType()),
++                hashText(impl->getModuleContext()->getNameStr()),
++                signature(dc->getGenericSignatureOfContext()));
++            auto replacements = w.getSubstitutions().getReplacementTypes();
++            hash.combine(uint64_t(replacements.size()));
++            for (auto t : replacements)
++              hash.combine(type(t));
++          }
++        },
++        /*useResolver=*/true);
++    contributions.push_back(hash.finish());
++  }
++
++  void visit(Decl *decl, Digest parent) {
++    if (decl->isInvalid())
++      return;
++    FormHasher hash;
++    hash.combine(parent, decl->getKind());
++    if (auto *ext = dyn_cast<ExtensionDecl>(decl)) {
++      if (auto *nominal = ext->getExtendedNominal())
++        if (!importsCanSee(nominal))
++          return;
++      hash.combine(type(ext->getExtendedType()),
++                   signature(ext->getGenericSignature()));
++      attributes(hash, ext);
++      auto context = hash.finish();
++      for (auto *conf : ext->getLocalConformances())
++        addConformance(conf, context);
++      for (auto *member : ext->getMembers())
++        visit(member, context);
++      return;
++    }
++    if (auto *imp = dyn_cast<ImportDecl>(decl)) {
++      if (!imp->isExported() || !imp->getModule())
++        return;
++      hash.combine(hashText(imp->getModule()->getNameStr()),
++                   imp->getImportKind());
++      for (auto component : imp->getAccessPath())
++        hash.combine(hashText(component.Item.str()));
++      attributes(hash, imp);
++    } else if (isa<OperatorDecl, PrecedenceGroupDecl>(decl)) {
++      hash.combine(
++          hashPrinted([&](raw_ostream &out) { decl->print(out, options); }));
++    } else if (auto *value = dyn_cast<ValueDecl>(decl)) {
++      if (!importsCanSee(value) || isa<AccessorDecl>(value))
++        return;
++      // getInterfaceType is a request, including for a property whose type
++      // has to be inferred from an initializer in an emit-module job.
++      auto interfaceType = value->getInterfaceType();
++      hash.combine(name(value), type(interfaceType), value->getFormalAccess(),
++                   value->isStatic(), value->isFinal(), value->isDynamic());
++      attributes(hash, value);
++      auto isolation = getActorIsolation(value);
++      hash.combine(isolation.getKind());
++      if (isolation.isGlobalActor())
++        hash.combine(type(isolation.getGlobalActor()));
++      if (module->arePrivateImportsEnabled() &&
++          value->getFormalAccess() <= AccessLevel::FilePrivate)
++        if (auto *file = dyn_cast<FileUnit>(
++                value->getDeclContext()->getModuleScopeContext()))
++          hash.combine(
++              hashText(file->getDiscriminatorForPrivateDecl(value).str()));
++      if (auto *fn = dyn_cast<AbstractFunctionDecl>(value)) {
++        hash.combine(signature(fn->getGenericSignature()));
++        if (fn->isObjC()) {
++          SmallString<64> buffer;
++          hash.combine(hashText(fn->getObjCSelector().getString(buffer)));
++        }
++        for (auto *param : *fn->getParameters()) {
++          hash.combine(param->getDefaultArgumentKind(),
++                       param->getValueOwnership());
++          attributes(hash, param);
++        }
++      }
++      if (auto *storage = dyn_cast<AbstractStorageDecl>(value)) {
++        hash.combine(storage->isSettable(nullptr));
++        if (storage->isSettable(nullptr))
++          hash.combine(storage->getSetterFormalAccess());
++        SmallVector<Digest, 4> accessors;
++        for (auto *acc : storage->getAllAccessors()) {
++          FormHasher accessor;
++          accessor.combine(acc->getAccessorKind());
++          attributes(accessor, acc);
++          accessors.push_back(accessor.finish());
++        }
++        combineSet(hash, accessors);
++      }
++      if (auto *var = dyn_cast<VarDecl>(value))
++        hash.combine(var->isLet(), var->hasStorage());
++      if (auto *alias = dyn_cast<TypeAliasDecl>(value))
++        hash.combine(type(alias->getUnderlyingType()));
++      if (interfaceType && interfaceType->hasOpaqueArchetype()) {
++        if (auto *opaque = value->getOpaqueResultTypeDecl()) {
++          if (auto subs = opaque->getUniqueUnderlyingTypeSubstitutions())
++            for (auto t : subs->getReplacementTypes())
++              hash.combine(type(t));
++          else if (opaque->hasConditionallyAvailableSubstitutions())
++            for (auto *alt : opaque->getConditionallyAvailableSubstitutions())
++              for (auto t : alt->getSubstitutions().getReplacementTypes())
++                hash.combine(type(t));
++        }
++      }
++      if (auto *macro = dyn_cast<MacroDecl>(value)) {
++        auto def = macro->getDefinition();
++        hash.combine(def.kind, signature(macro->getGenericSignature()));
++        if (def.kind == MacroDefinition::Kind::External) {
++          auto external = def.getExternalMacro();
++          hash.combine(hashText(external.moduleName.str()),
++                       hashText(external.macroTypeName.str()));
++        } else if (def.kind == MacroDefinition::Kind::Builtin) {
++          hash.combine(def.getBuiltinKind());
++        } else if (def.kind == MacroDefinition::Kind::Expanded) {
++          auto expansion = def.getExpanded();
++          hash.combine(hashText(expansion.getExpansionText()));
++          for (auto replacements : {expansion.getReplacements(),
++                                    expansion.getGenericReplacements()}) {
++            hash.combine(uint64_t(replacements.size()));
++            for (auto r : replacements)
++              hash.combine(r.startOffset, r.endOffset, r.parameterIndex);
++          }
++        }
++      }
++      if (auto *assoc = dyn_cast<AssociatedTypeDecl>(value))
++        hash.combine(type(assoc->getDefaultDefinitionType()));
++      if (auto *elt = dyn_cast<EnumElementDecl>(value)) {
++        if (auto *raw = elt->getRawValueExpr()) {
++          hash.combine(raw->getKind());
++          if (auto *integer = dyn_cast<IntegerLiteralExpr>(raw))
++            hash.combine(
++                integer->isNegative(),
++                hashText(llvm::toString(integer->getRawValue(), 10, false)));
++          else if (auto *number = dyn_cast<NumberLiteralExpr>(raw))
++            hash.combine(number->isNegative(),
++                         hashText(number->getDigitsText()));
++          else if (auto *str = dyn_cast<StringLiteralExpr>(raw))
++            hash.combine(hashText(str->getValue()));
++        }
++      }
++      if (auto *nominal = dyn_cast<NominalTypeDecl>(value)) {
++        auto declared = nominal->getDeclaredInterfaceType();
++        auto context = type(declared);
++        hash.combine(signature(nominal->getGenericSignature()));
++        if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
++          hash.combine(classLayout(cls));
++          if (cls->getSuperclass())
++            for (auto *conf : cls->getAllConformances())
++              if (isa<InheritedProtocolConformance>(conf))
++                addConformance(conf, context);
++        } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
++          SmallVector<Digest, 4> inherited;
++          for (auto *p : proto->getInheritedProtocols())
++            inherited.push_back(type(p->getDeclaredInterfaceType()));
++          combineSet(hash, inherited);
++          for (auto *member : proto->getMembers())
++            if (auto *req = dyn_cast<ValueDecl>(member))
++              hash.combine(name(req), type(req->getInterfaceType()));
++        } else {
++          if (auto *enumeration = dyn_cast<EnumDecl>(nominal))
++            hash.combine(type(enumeration->getRawType()),
++                         enumeration->isIndirect());
++          hash.combine(layout(declared));
++        }
++        for (auto *conf : nominal->getLocalConformances())
++          addConformance(conf, context);
++        for (auto *member : nominal->getMembers())
++          visit(member, context);
++      }
++    } else {
++      // Pattern bindings and enum-case groupings are represented by their
++      // VarDecls and EnumElementDecls. Source-only constructs add no entry.
++      return;
++    }
++    contributions.push_back(hash.finish());
++  }
++
++public:
++  explicit ModuleFingerprint(ModuleDecl *module) : module(module) {
++    options.FullyQualifiedTypes = true;
++    options.UseModuleSelectors = true;
++    options.PreferTypeRepr = false;
++  }
++
++  Digest compute(SILModule &sil) {
++    FormHasher hash;
++    hash.combine(
++        hashText(module->getNameStr()), hashText(module->getABIName().str()),
++        hashText(module->getPackageName().str()),
++        hashText(module->getExportAsName().str()),
++        module->getResilienceStrategy(), module->isTestingEnabled(),
++        module->arePrivateImportsEnabled(), module->isImplicitDynamicEnabled(),
++        module->getASTContext().LangOpts.DefaultIsolationBehavior);
++    SmallVector<Decl *, 32> decls;
++    module->getTopLevelDeclsWithAuxiliaryDecls(decls);
++    for (auto *decl : decls)
++      visit(decl, Digest{});
++    // Serialized SIL contains the selected overload, substitutions, literal
++    // values and control flow, including synthesized default generators.
++    for (auto &function : sil.getFunctions()) {
++      if (!function.isAnySerialized() || function.isExternalDeclaration() ||
++          function.isAvailableExternally() || function.isNeverEmitIntoClient())
++        continue;
++      FormHasher body;
++      body.combine(hashText(function.getName()),
++                   type(function.getLoweredFunctionType()),
++                   function.getLinkage(), function.getInlineStrategy(),
++                   function.getEffectsKind());
++      body.combine(hashPrinted([&](raw_ostream &out) {
++        function.writeEffects(out);
++        printSILBodyForFingerprint(
++            out, function, [&](raw_ostream &out, CanType t) {
++              auto found = silTypeNames.try_emplace(t);
++              if (found.second)
++                found.first->second = Fingerprint(type(t)).getRawValue();
++              out << found.first->second;
++            });
++      }));
++      contributions.push_back(body.finish());
++    }
++    combineSet(hash, contributions);
++    return hash.finish();
++  }
++};
++} // end anonymous namespace
++
++Fingerprint swift::computeClientModuleFingerprint(ModuleDecl *module,
++                                                  SILModule &sil) {
++  return Fingerprint(ModuleFingerprint(module).compute(sil));
++}
+diff --git a/lib/FrontendTool/ModuleFingerprint.h b/lib/FrontendTool/ModuleFingerprint.h
+new file mode 100644
+index 00000000000..ab8e9cbf0aa
+--- /dev/null
++++ b/lib/FrontendTool/ModuleFingerprint.h
+@@ -0,0 +1,24 @@
++//===--- ModuleFingerprint.h - Cross-module incremental compilation -------===//
++//
++// This source file is part of the Swift.org open source project
++//
++// Copyright (c) 2026 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0 with Runtime Library Exception
++//
++// See https://swift.org/LICENSE.txt for license information
++// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef SWIFT_FRONTENDTOOL_MODULEFINGERPRINT_H
++#define SWIFT_FRONTENDTOOL_MODULEFINGERPRINT_H
++
++namespace swift {
++class Fingerprint;
++class ModuleDecl;
++class SILModule;
++
++Fingerprint computeClientModuleFingerprint(ModuleDecl *module, SILModule &sil);
++} // namespace swift
++
++#endif
+diff --git a/lib/SIL/IR/SILPrinter.cpp b/lib/SIL/IR/SILPrinter.cpp
+index cf71c02bca6..ec3e95cf332 100644
+--- a/lib/SIL/IR/SILPrinter.cpp
++++ b/lib/SIL/IR/SILPrinter.cpp
+@@ -21,6 +21,7 @@
+ #include "swift/AST/ExtInfo.h"
+ #include "swift/AST/GenericEnvironment.h"
+ #include "swift/AST/Module.h"
++#include "swift/AST/PackConformance.h"
+ #include "swift/AST/PrintOptions.h"
+ #include "swift/AST/ProtocolConformance.h"
+ #include "swift/AST/Types.h"
+@@ -39,6 +40,7 @@
+ #include "swift/SIL/SILCoverageMap.h"
+ #include "swift/SIL/SILDebugScope.h"
+ #include "swift/SIL/SILDeclRef.h"
++#include "swift/SIL/SILFingerprint.h"
+ #include "swift/SIL/SILFunction.h"
+ #include "swift/SIL/SILInstruction.h"
+ #include "swift/SIL/SILModule.h"
+@@ -761,8 +763,10 @@ static bool hasValidControlFlow(const SILFunction *f) {
+ /// printing SIL structures.
+ class SILPrinter : public SILInstructionVisitor<SILPrinter> {
+   SILPrintContext &Ctx;
++  llvm::function_ref<void(raw_ostream &, CanType)> fingerprintType;
+   struct {
+-    llvm::formatted_raw_ostream OS;
++    llvm::formatted_raw_ostream FormattedOS;
++    raw_ostream &OS;
+     PrintOptions ASTOptions;
+   } PrintState;
+   LineComments lineComments;
+@@ -784,13 +788,20 @@ class SILPrinter : public SILInstructionVisitor<SILPrinter> {
+   SIMPLE_PRINTER(Identifier)
+   SIMPLE_PRINTER(ID)
+   SIMPLE_PRINTER(QuotedString)
+-  SIMPLE_PRINTER(SILDeclRef)
+   SIMPLE_PRINTER(APInt)
+   SIMPLE_PRINTER(ValueOwnershipKind)
+   SIMPLE_PRINTER(GenericSignature)
+   SIMPLE_PRINTER(ActorIsolation)
+ #undef SIMPLE_PRINTER
+ 
++  SILPrinter &operator<<(SILDeclRef ref) {
++    if (fingerprintType)
++      PrintState.OS << ref.mangle();
++    else
++      PrintState.OS << ref;
++    return *this;
++  }
++
+   SILPrinter &operator<<(SILValuePrinterInfo i) {
+     SILColor C(PrintState.OS, SC_Type);
+     *this << i.ValueID;
+@@ -855,23 +866,28 @@ class SILPrinter : public SILInstructionVisitor<SILPrinter> {
+ 
+   SILPrinter &operator<<(Type t) {
+     // Print the type using our print options.
+-    t.print(PrintState.OS, PrintState.ASTOptions);
++    if (fingerprintType && t)
++      fingerprintType(PrintState.OS, t->getCanonicalType());
++    else
++      t.print(PrintState.OS, PrintState.ASTOptions);
+     return *this;
+   }
+ 
+   SILPrinter &operator<<(SILType t) {
+     printSILTypeColorAndSigil(PrintState.OS, t);
+-    t.getRawASTType().print(PrintState.OS, PrintState.ASTOptions);
+-    return *this;
++    return *this << Type(t.getRawASTType());
+   }
+ 
+ public:
+   SILPrinter(
+       SILPrintContext &PrintCtx,
+-      llvm::DenseMap<CanType, Identifier> *AlternativeTypeNames = nullptr)
+-      : Ctx(PrintCtx), PrintState{{PrintCtx.OS()},
+-                                  PrintOptions::printSIL(&PrintCtx)},
+-        lineComments(PrintState.OS), LastBufferID(0) {
++      llvm::DenseMap<CanType, Identifier> *AlternativeTypeNames = nullptr,
++      llvm::function_ref<void(raw_ostream &, CanType)> fingerprintType = {})
++      : Ctx(PrintCtx), fingerprintType(fingerprintType),
++        PrintState{{PrintCtx.OS()},
++                   fingerprintType ? PrintCtx.OS() : PrintState.FormattedOS,
++                   PrintOptions::printSIL(&PrintCtx)},
++        lineComments(PrintState.FormattedOS), LastBufferID(0) {
+     PrintState.ASTOptions.AlternativeTypeNames = AlternativeTypeNames;
+     PrintState.ASTOptions.PrintForSIL = true;
+   }
+@@ -919,6 +935,31 @@ public:
+     printedBlocks.insert(block);
+   }
+ 
++  void printFingerprint(ArrayRef<SILBasicBlock *> blocks) {
++    PrintState.ASTOptions.FullyQualifiedTypes = true;
++    PrintState.ASTOptions.PreferTypeRepr = false;
++    PrintState.ASTOptions.PrintForSIL = false;
++    for (auto *block : blocks) {
++      markBlockAsPrinted(block);
++      *this << Ctx.getID(block);
++      printBlockArguments(block);
++      *this << '\n';
++      for (auto &inst : *block) {
++        if (inst.isDebugInstruction())
++          continue;
++        printInstOpCode(&inst);
++        visit(&inst);
++        // The visitor prints the opcode-specific payload. Include all
++        // result types and operands, including type-dependent operands.
++        for (auto result : inst.getResults())
++          *this << ':' << result->getType() << result->getOwnershipKind();
++        for (auto &operand : inst.getAllOperands())
++          *this << ' ' << Ctx.getID(operand.get());
++        *this << '\n';
++      }
++    }
++  }
++
+   //===--------------------------------------------------------------------===//
+   // Big entrypoints.
+   void print(const SILFunction *F) {
+@@ -964,7 +1005,7 @@ public:
+         *this << " \"" << name << '\"';
+       }
+       if (!arg->use_empty()) {
+-        PrintState.OS.PadToColumn(50);
++        PrintState.FormattedOS.PadToColumn(50);
+         *this << "// user";
+         if (std::next(arg->use_begin()) != arg->use_end())
+           *this << 's';
+@@ -1074,7 +1115,7 @@ public:
+     *this << ":";
+ 
+     if (!BB->pred_empty() && !SILPrintNoUses) {
+-      PrintState.OS.PadToColumn(50);
++      PrintState.FormattedOS.PadToColumn(50);
+ 
+       *this << "// Preds:";
+ 
+@@ -1266,6 +1307,11 @@ public:
+   }
+ 
+   void printConformances(ArrayRef<ProtocolConformanceRef> conformances) {
++    if (fingerprintType) {
++      for (auto conf : conformances)
++        printConformanceForFingerprint(conf);
++      return;
++    }
+     // FIXME: conformances should always be printed and parsed!
+     if (!Ctx.printVerbose()) {
+       return;
+@@ -1651,7 +1697,7 @@ public:
+ 
+   void printDebugVar(std::optional<SILDebugVariable> Var,
+                      const SourceManager *SM = nullptr) {
+-    if (!Var)
++    if (!Var || fingerprintType)
+       return;
+ 
+     if (!Var->Name.empty()) {
+@@ -1771,8 +1817,29 @@ public:
+                   &ABI->getModule().getASTContext().SourceMgr);
+   }
+ 
++  void printConformanceForFingerprint(ProtocolConformanceRef conf) {
++    if (conf.isInvalid()) {
++      *this << "invalid";
++      return;
++    }
++    *this << Type(conf.getProtocol()->getDeclaredInterfaceType());
++    if (conf.isConcrete()) {
++      auto *concrete = conf.getConcrete();
++      *this << Type(concrete->getType())
++            << concrete->getDeclContext()->getParentModule()->getName();
++    } else if (conf.isPack()) {
++      *this << '[';
++      for (auto element : conf.getPack()->getPatternConformances())
++        printConformanceForFingerprint(element);
++      *this << ']';
++    }
++  }
++
+   void printSubstitutions(SubstitutionMap Subs,
+                           GenericSignature Sig = GenericSignature()) {
++    if (fingerprintType)
++      for (auto conf : Subs.getConformances())
++        printConformanceForFingerprint(conf);
+     if (!Subs.isEffectivelyGeneric()) return;
+ 
+     // FIXME: This is a hack to cope with cases where the substitution map uses
+@@ -2839,8 +2906,11 @@ public:
+     QualifiedSILTypeOptions.CurrentModule = WMI->getModule().getSwiftModule();
+     auto lookupType = WMI->getLookupType();
+     *this << "$" << lookupType << ", " << WMI->getMember() << " : ";
+-    WMI->getMember().getDecl()->getInterfaceType().print(
+-        PrintState.OS, QualifiedSILTypeOptions);
++    auto interfaceType = WMI->getMember().getDecl()->getInterfaceType();
++    if (fingerprintType)
++      *this << interfaceType;
++    else
++      interfaceType.print(PrintState.OS, QualifiedSILTypeOptions);
+     if ((getLocalArchetypeOf(lookupType) || lookupType->hasDynamicSelfType()) && !WMI->getTypeDependentOperands().empty()) {
+       *this << ", ";
+       *this << getIDAndForcedPrintedType(WMI->getTypeDependentOperands()[0].get());
+@@ -3839,6 +3909,36 @@ static void printClangQualifiedNameCommentIfPresent(llvm::raw_ostream &OS,
+ }
+ 
+ /// Pretty-print the SILFunction to the designated stream.
++void swift::printSILBodyForFingerprint(
++    raw_ostream &out, SILFunction &function,
++    llvm::function_ref<void(raw_ostream &, CanType)> printType) {
++  // Number only values that can be referenced by the serialized program.
++  // Inserting a debug_value must not renumber the remainder of a function.
++  class Context : public SILPrintContext {
++  public:
++    Context(raw_ostream &out, SILFunction &function,
++            ArrayRef<SILBasicBlock *> blocks)
++        : SILPrintContext(out, false, true, false, true) {
++      setContext(&function);
++      initBlockIDs(blocks);
++      unsigned next = 0;
++      for (auto *block : blocks) {
++        for (auto *arg : block->getArguments())
++          ValueToIDMap[arg] = next++;
++        for (auto &inst : *block)
++          if (!inst.isDebugInstruction())
++            for (auto result : inst.getResults())
++              ValueToIDMap[result] = next++;
++      }
++    }
++  };
++  SmallVector<SILBasicBlock *, 16> blocks;
++  llvm::append_range(blocks, llvm::post_order(&function));
++  std::reverse(blocks.begin(), blocks.end());
++  Context context(out, function, blocks);
++  SILPrinter(context, nullptr, printType).printFingerprint(blocks);
++}
++
+ void SILFunction::print(SILPrintContext &PrintCtx) const {
+   llvm::raw_ostream &OS = PrintCtx.OS();
+   if (PrintCtx.printDebugInfo()) {
+diff --git a/lib/Serialization/ModuleFile.h b/lib/Serialization/ModuleFile.h
+index c9cfb29f748..97b17f2feb4 100644
+--- a/lib/Serialization/ModuleFile.h
++++ b/lib/Serialization/ModuleFile.h
+@@ -709,6 +709,9 @@ public:
+ 
+   /// \c true if this module has incremental dependency information.
+   bool hasIncrementalInfo() const { return Core->hasIncrementalInfo(); }
++  std::optional<Fingerprint> getIncrementalFingerprint() const {
++    return Core->getIncrementalFingerprint();
++  }
+ 
+   /// \c true if this module has a corresponding .swiftsourceinfo file.
+   bool hasSourceInfoFile() const { return Core->hasSourceInfoFile(); }
+diff --git a/lib/Serialization/ModuleFileSharedCore.cpp b/lib/Serialization/ModuleFileSharedCore.cpp
+index 1502e1c5956..cf6deb227f8 100644
+--- a/lib/Serialization/ModuleFileSharedCore.cpp
++++ b/lib/Serialization/ModuleFileSharedCore.cpp
+@@ -16,6 +16,7 @@
+ #include "ModuleFileCoreTableInfo.h"
+ #include "ModuleFormat.h"
+ #include "SerializationFormat.h"
++#include "swift/AST/FineGrainedDependencies.h"
+ #include "swift/AST/Module.h"
+ #include "swift/Basic/Assertions.h"
+ #include "swift/Basic/LangOptions.h"
+@@ -954,6 +955,57 @@ ModuleFileSharedCore::readDerivativeFunctionConfigTable(
+       base + tableOffset, base + sizeof(uint32_t), base));
+ }
+ 
++/// The driver and the importing frontend must observe the same fingerprint.
++/// Read the interface root of the embedded graph without loading declarations
++/// or requiring a companion .swiftsourceinfo file.
++std::optional<Fingerprint>
++ModuleFileSharedCore::getIncrementalFingerprint() const {
++  using namespace fine_grained_dependencies;
++  using namespace fine_grained_dependencies::record_block;
++  if (!hasIncrementalInfo())
++    return std::nullopt;
++
++  llvm::BitstreamCursor cursor(ModuleInputBuffer->getBuffer());
++  if (llvm::errorToBool(cursor.JumpToBit(IncrementalInfoOffset)) ||
++      llvm::errorToBool(cursor.EnterSubBlock(
++          fine_grained_dependencies::INCREMENTAL_INFORMATION_BLOCK_ID)))
++    return std::nullopt;
++
++  SmallVector<uint64_t, 8> fields;
++  bool foundRoot = false;
++  while (!cursor.AtEndOfStream()) {
++    auto entry = llvm::expectedToOptional(cursor.advance());
++    if (!entry || entry->Kind != llvm::BitstreamEntry::Record)
++      break;
++    fields.clear();
++    StringRef blob;
++    auto id =
++        llvm::expectedToOptional(cursor.readRecord(entry->ID, fields, &blob));
++    if (!id)
++      break;
++    if (foundRoot)
++      return *id == FINGERPRINT_NODE &&
++                     blob.size() == Fingerprint::DIGEST_LENGTH
++                 ? Fingerprint::fromString(blob)
++                 : std::nullopt;
++    if (*id == METADATA) {
++      if (fields.size() != 2 ||
++          fields[0] != FINE_GRAINED_DEPENDENCY_FORMAT_VERSION_MAJOR ||
++          fields[1] != FINE_GRAINED_DEPENDENCY_FORMAT_VERSION_MINOR)
++        break;
++    } else if (*id == SOURCE_FILE_DEP_GRAPH_NODE) {
++      if (fields.size() != 5 ||
++          fields[0] != unsigned(NodeKind::sourceFileProvide) ||
++          fields[1] != unsigned(DeclAspect::interface) || !fields[4])
++        break;
++      foundRoot = true;
++    } else if (*id != IDENTIFIER_NODE) {
++      break;
++    }
++  }
++  return std::nullopt;
++}
++
+ bool ModuleFileSharedCore::readIndexBlock(llvm::BitstreamCursor &cursor) {
+   if (llvm::Error Err = cursor.EnterSubBlock(INDEX_BLOCK_ID)) {
+     // FIXME this drops the error on the floor.
+@@ -1953,9 +2005,8 @@ ModuleFileSharedCore::ModuleFileSharedCore(
+     }
+ 
+     case INCREMENTAL_INFORMATION_BLOCK_ID: {
+-      HasIncrementalInfo = true;
+-      // Skip incremental info if present. The Frontend currently doesn't do
+-      // anything with this.
++      // Most module loads don't collect incremental dependencies.
++      IncrementalInfoOffset = cursor.GetCurrentBitNo();
+       if (cursor.SkipBlock()) {
+         info.status = error(Status::Malformed);
+         return;
+diff --git a/lib/Serialization/ModuleFileSharedCore.h b/lib/Serialization/ModuleFileSharedCore.h
+index 2dc5f0b60f6..9cdf39a0dd0 100644
+--- a/lib/Serialization/ModuleFileSharedCore.h
++++ b/lib/Serialization/ModuleFileSharedCore.h
+@@ -115,7 +115,7 @@ class ModuleFileSharedCore {
+   version::Version SwiftInterfaceCompilerVersion;
+ 
+   /// \c true if this module has incremental dependency information.
+-  bool HasIncrementalInfo = false;
++  uint64_t IncrementalInfoOffset = 0;
+ 
+   /// An array of module names that are allowed to import this one.
+   ArrayRef<StringRef> AllowableClientNames;
+@@ -689,7 +689,8 @@ public:
+ 
+   /// Returns \c true if this module file contains a section with incremental
+   /// information.
+-  bool hasIncrementalInfo() const { return HasIncrementalInfo; }
++  bool hasIncrementalInfo() const { return IncrementalInfoOffset != 0; }
++  std::optional<Fingerprint> getIncrementalFingerprint() const;
+ 
+   /// Returns \c true if a corresponding .swiftsourceinfo has been found.
+   bool hasSourceInfoFile() const { return !!ModuleSourceInfoInputBuffer; }
+diff --git a/lib/Serialization/SerializedModuleLoader.cpp b/lib/Serialization/SerializedModuleLoader.cpp
+index 2798be7f763..7f844398e90 100644
+--- a/lib/Serialization/SerializedModuleLoader.cpp
++++ b/lib/Serialization/SerializedModuleLoader.cpp
+@@ -1652,9 +1652,9 @@ SerializedModuleLoaderBase::loadModule(SourceLoc importLoc,
+     auto DepPath = file->getFilename();
+     // Don't record cached artifacts as dependencies.
+     if (!isCached(DepPath)) {
+-      if (M->hasIncrementalInfo()) {
+-        dependencyTracker->addIncrementalDependency(DepPath,
+-                                                    M->getFingerprint());
++      if (auto fingerprint =
++              cast<SerializedASTFile>(file)->File.getIncrementalFingerprint()) {
++        dependencyTracker->addIncrementalDependency(DepPath, *fingerprint);
+       } else {
+         dependencyTracker->addDependency(DepPath, /*isSystem=*/false);
+       }
+diff --git a/test/InterfaceHash/Inputs/module-fingerprint.py b/test/InterfaceHash/Inputs/module-fingerprint.py
+new file mode 100644
+index 00000000000..27dddbceef8
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/module-fingerprint.py
+@@ -0,0 +1,20 @@
++"""Extract the interface root of the incremental graph in a bcanalyzer dump."""
++
++import re
++import sys
++
++
++def module_fingerprint(lines):
++    for line in lines:
++        if "<INCREMENTAL_INFORMATION_BLOCK " in line:
++            break
++    for line in lines:
++        if "<SOURCE_FILE_DEP_GRAPH_NODE " in line:
++            fingerprint = re.search(r"<FINGERPRINT_NODE .*blob data = '([0-9a-f]{32})'", next(lines))
++            if fingerprint:
++                return fingerprint[1]
++            break
++    raise ValueError("missing module interface fingerprint")
++
++
++print(module_fingerprint(iter(sys.stdin.read().splitlines())))
+diff --git a/test/InterfaceHash/client-module-fingerprint.swift b/test/InterfaceHash/client-module-fingerprint.swift
+new file mode 100644
+index 00000000000..c4e46371410
+--- /dev/null
++++ b/test/InterfaceHash/client-module-fingerprint.swift
+@@ -0,0 +1,86 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Shapes -o %t/Shapes.swiftmodule -emit-module-doc-path %t/Shapes.swiftdoc -emit-module-source-info-path %t/Shapes.swiftsourceinfo
++// DEFINE: %{hash} = %llvm-bcanalyzer -dump %t/Shapes.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++// RUN: %{emit} %t/First.swift %t/Second.swift
++// RUN: %{hash} > %t/original
++// Importers record the root supplied by the module itself, even when only
++// the binary module is distributed.
++// RUN: rm %t/Shapes.swiftsourceinfo
++// RUN: %target-swift-frontend -typecheck -primary-file %t/Use.swift -I %t -module-name Consumer -emit-reference-dependencies-path %t/Use.swiftdeps
++// RUN: %{python} %S/../Inputs/process_fine_grained_swiftdeps_with_fingerprints.py %swift-dependency-tool %t/Use.swiftdeps > %t/deps
++// RUN: grep 'externalDepend.*Shapes.swiftmodule' %t/deps | grep -F -f %t/original
++// RUN: %{emit} %t/First.swift %t/Second.swift
++// RUN: %{hash} > %t/repeat
++// RUN: diff %t/original %t/repeat
++// RUN: %{emit} %t/Second.swift %t/First.swift
++// RUN: %{hash} > %t/reversed
++// RUN: diff %t/original %t/reversed
++// Repartition overloads and extension members among files. Change ordinary
++// bodies, an initializer value, a private helper and comments along the way.
++// RUN: %{emit} %t/Moved.swift %t/Rest.swift
++// RUN: %{hash} > %t/moved
++// RUN: diff %t/original %t/moved
++// A hidden field still participates in layout. A default and an inlinable
++// body are compiled into clients. Each edit must independently change the root.
++// RUN: sed 's/var high: Int64/var high: Int32/' %t/First.swift > %t/Layout.swift
++// RUN: %{emit} %t/Layout.swift %t/Second.swift
++// RUN: %{hash} > %t/layout
++// RUN: not diff %t/original %t/layout
++// RUN: sed 's/= #line/= #column/' %t/Second.swift > %t/Default.swift
++// RUN: %{emit} %t/First.swift %t/Default.swift
++// RUN: %{hash} > %t/default
++// RUN: not diff %t/original %t/default
++// RUN: sed 's/return 22/return 23/' %t/Second.swift > %t/Inlinable.swift
++// RUN: %{emit} %t/First.swift %t/Inlinable.swift
++// RUN: %{hash} > %t/inlinable
++// RUN: not diff %t/original %t/inlinable
++// A sign change in an enum raw value changes the meaning of its case.
++// RUN: sed 's/mark = -3/mark = 3/' %t/First.swift > %t/Raw.swift
++// RUN: %{emit} %t/Raw.swift %t/Second.swift
++// RUN: %{hash} > %t/raw
++// RUN: not diff %t/original %t/raw
++
++//--- First.swift
++public struct Box {
++  private var high: Int64
++  public var low: UInt8
++}
++public func choose(_ value: Int) -> Int { value }
++extension Box { public func a() {} }
++public var seed = 1
++public enum Position: Int { case mark = -3 }
++public protocol Token { func read() -> Int }
++@inlinable public func call(_ token: any Token) -> Int { token.read() }
++
++//--- Use.swift
++import Shapes
++public let result = value()
++
++//--- Second.swift
++public func choose(_ value: String) -> String { value }
++extension Box { public func b() {} }
++public func log(_ site: Int = #line) {}
++@inlinable public func value() -> Int { return 22 }
++
++//--- Moved.swift
++public func choose(_ value: String) -> String { "unused" }
++public struct Box {
++  private var high: Int64
++  public var low: UInt8
++}
++public var seed = 2
++public enum Position: Int { case mark = -3 }
++public protocol Token { func read() -> Int }
++@inlinable public func call(_ token: any Token) -> Int { token.read() }
++private func helper() {}
++
++//--- Rest.swift
++extension Box {
++  public func b() {}
++  public func a() {}
++}
++public func log(_ site: Int = #line) {}
++public func choose(_ value: Int) -> Int { 9 }
++/// New documentation.
++@inlinable public func value() -> Int { return 22 }
+diff --git a/test/InterfaceHash/cross-module-inferred-property.swift b/test/InterfaceHash/cross-module-inferred-property.swift
+index c325edbc7ed..f6c8a611029 100644
+--- a/test/InterfaceHash/cross-module-inferred-property.swift
++++ b/test/InterfaceHash/cross-module-inferred-property.swift
+@@ -1,6 +1,5 @@
+ // UNSUPPORTED: legacy_swift_driver
+-// XFAIL: *
+-// B's source fingerprint currently hides a change in its inferred interface.
++// B's inferred interface changes even though its source is unchanged.
+ 
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+diff --git a/test/InterfaceHash/cross-module-inlinable-overload.swift b/test/InterfaceHash/cross-module-inlinable-overload.swift
+index f09f176924f..66cd492e347 100644
+--- a/test/InterfaceHash/cross-module-inlinable-overload.swift
++++ b/test/InterfaceHash/cross-module-inlinable-overload.swift
+@@ -1,7 +1,6 @@
+ // REQUIRES: executable_test
+ // UNSUPPORTED: legacy_swift_driver
+-// XFAIL: *
+-// B's inlinable call resolves to a new overload, but C keeps the old call.
++// B's inlinable call resolves to a new overload. C must replace the old call.
+ 
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t

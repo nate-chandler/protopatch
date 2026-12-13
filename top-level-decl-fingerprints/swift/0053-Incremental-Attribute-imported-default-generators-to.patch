@@ -1,0 +1,196 @@
+From 368b9151f48ec3aac2c8b7f31a03ec1c6c226dff Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 01:39:31 -0800
+Subject: [PATCH 053/108] [Incremental] Attribute imported default generators
+ to their serialized callers
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 55 +++++++++++++-
+ ...s-module-imported-default-generators.swift | 71 +++++++++++++++++++
+ 2 files changed, 124 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-imported-default-generators.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index ab37bd8d776..34d02e58ffb 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -257,6 +257,7 @@ class ModuleFingerprint {
+   SmallVector<SILFunction *, 32> pendingBodies;
+   llvm::DenseMap<NominalTypeDecl *, SmallVector<SILFunction *, 4>>
+       hiddenBodies;
++  llvm::SmallPtrSet<SILFunction *, 8> importedDefaults;
+ 
+   Digest type(Type t) {
+     if (!t)
+@@ -885,12 +886,36 @@ class ModuleFingerprint {
+     return nullptr;
+   }
+ 
++  // A shared copy of an imported default is callable through the defining
++  // module. Its presence here alone does not change an unrelated lookup.
++  bool isImportedDefault(SILFunction &function) const {
++    auto *parent = function.getParentModule();
++    if (!parent || parent == module || !function.wasDeserializedCanonical() ||
++        function.getLinkage() != SILLinkage::Shared)
++      return false;
++    auto ref = function.getDeclRef();
++    if (ref.getDecl())
++      return ref.isDefaultArgGenerator();
++
++    // A partial module preserves the defining module and the symbol.
++    using Kind = Demangle::Node::Kind;
++    Demangle::Demangler demangler;
++    auto *global = demangler.demangleSymbol(function.getName());
++    return global && global->getKind() == Kind::Global &&
++           global->getNumChildren() == 1 &&
++           global->getFirstChild()->getKind() == Kind::DefaultArgumentInitializer;
++  }
++
+   void collectSerializedBodies(SILModule &sil,
+                                const MergedFunctionDecls &decls) {
+     for (auto &function : sil.getFunctions()) {
+       if (!function.isAnySerialized() || function.isExternalDeclaration() ||
+           function.isAvailableExternally() || function.isNeverEmitIntoClient())
+         continue;
++      if (isImportedDefault(function)) {
++        importedDefaults.insert(&function);
++        continue;
++      }
+       if (auto *owner = hiddenBodyOwner(function, decls)) {
+         hiddenBodies[owner].push_back(&function);
+         continue;
+@@ -989,8 +1014,9 @@ class ModuleFingerprint {
+       });
+   }
+ 
+-  Digest functionBody(SILFunction &function, const MergedFunctionDecls &decls,
+-                      ValueDecl *entry) {
++  Digest hashFunctionBody(SILFunction &function, const MergedFunctionDecls &decls,
++                          ValueDecl *entry,
++                          SmallVectorImpl<SILFunction *> &referencedDefaults) {
+     auto *owner = dyn_cast_or_null<NominalTypeDecl>(entry);
+     auto *context = entry && entry != module ? entry->getDeclContext() : nullptr;
+     if (!owner && context)
+@@ -1031,6 +1057,8 @@ class ModuleFingerprint {
+     };
+     auto recordFunction = [&](SILFunction *callee) {
+       recordSelectedDecl(decls.get(callee));
++      if (importedDefaults.contains(callee))
++        referencedDefaults.push_back(callee);
+     };
+     auto recordMethod = [&](SILDeclRef method) {
+       if (method.hasDecl())
+@@ -1112,6 +1140,28 @@ class ModuleFingerprint {
+     return body.finish();
+   }
+ 
++  // An importer can specialize a copied default through any serialized body
++  // that calls it. Keep the definition and its dependencies on every such
++  // entry, including chains of defaults and bodies visible only to testing.
++  Digest functionBody(SILFunction &function, const MergedFunctionDecls &decls,
++                      ValueDecl *entry) {
++    SmallVector<SILFunction *, 4> worklist;
++    auto root = hashFunctionBody(function, decls, entry, worklist);
++    if (worklist.empty())
++      return root;
++    llvm::SmallPtrSet<SILFunction *, 8> visited{&function};
++    SmallVector<Digest, 4> defaults;
++    while (!worklist.empty()) {
++      auto *callee = worklist.pop_back_val();
++      if (visited.insert(callee).second)
++        defaults.push_back(hashFunctionBody(*callee, decls, entry, worklist));
++    }
++    FormHasher hash;
++    hash.combine(root);
++    combineSet(hash, defaults);
++    return hash.finish();
++  }
++
+ public:
+   ModuleFingerprint(ModuleDecl *module, DeclVisibility::Importer importer)
+       : module(module), visibility(module, importer),
+@@ -1295,6 +1345,7 @@ public:
+       for (auto &entry : hiddenBodies)
+         llvm::append_range(remaining, entry.second);
+       hiddenBodies.clear();
++      llvm::append_range(remaining, importedDefaults);
+       llvm::sort(remaining, [](SILFunction *lhs, SILFunction *rhs) {
+         return lhs->getName() < rhs->getName();
+       });
+diff --git a/test/InterfaceHash/cross-module-imported-default-generators.swift b/test/InterfaceHash/cross-module-imported-default-generators.swift
+new file mode 100644
+index 00000000000..3abbf184203
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-imported-default-generators.swift
+@@ -0,0 +1,71 @@
++// REQUIRES: concurrency
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// RUN: sed 's/B/U/g' B.json > U.json && sed 's/B/D/g' B.json > D.json
++// DEFINE: %{build} = %target-swiftc_driver -parse-as-library -c -incremental -enable-batch-mode -emit-module -enable-testing -I . -driver-show-incremental
++// DEFINE: %{U} = %{build} -module-name U -output-file-map U.json U.swift
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -O -module-name B -output-file-map B.json B.swift
++// DEFINE: %{D} = %{build} -module-name D -output-file-map D.json D.swift
++// DEFINE: %{link} = %target-swiftc_driver -I . main.swift U.o A.o
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -module-name A -I .
++// DEFINE: %{partial} = %{emit} -primary-file A.swift Other.swift -o part.swiftmodule
++// DEFINE: %{merge} = %{emit} -merge-modules part.swiftmodule other.swiftmodule -o merged.swiftmodule
++// DEFINE: %{graphs} = %{python} %S/Inputs/named-fingerprints.py
++// DEFINE: %{dump} = %{graphs} dump %swift-dependency-tool merged.swiftmodule
++// RUN: %{U} && %{A} && %{B} && %{D}
++// RUN: %{link} B.o -o baseline && %target-run %t/baseline | %FileCheck %s --check-prefix=INITIAL
++// RUN: %{emit} A.swift -primary-file Other.swift -o other.swiftmodule
++// RUN: %{partial} && %{merge} && %{dump} > before.json
++// RUN: sed -e 's/Int.self, bufferingPolicy: .unbounded//' -e 's/score(11)/score()/' A.swift > next && mv next A.swift
++// RUN: %{A} && %{B}
++// RUN: %{link} B.o -o incremental && %target-run %t/incremental | %FileCheck %s --check-prefix=DEFAULT
++// RUN: %{D} > unused.log 2>&1
++// RUN: %{partial} && %{merge} && %{dump} > after.json
++// RUN: %{graphs} before.json after.json topLevel//value
++// RUN: %FileCheck %s --check-prefix=SKIP < unused.log
++// RUN: sed 's/Int = 22/Int = 33/' U.swift > next && mv next U.swift
++// RUN: %{U} && %{A} && %{B}
++// RUN: %{link} B.o -o edited && %target-run %t/edited | %FileCheck %s --check-prefix=EDITED
++// RUN: %target-swiftc_driver -O -parse-as-library -c -I . -module-name B B.swift -o clean.o
++// RUN: %{link} clean.o -o clean && %target-run %t/clean | %FileCheck %s --check-prefix=EDITED
++//
++// Calling imported initializers without explicit arguments can copy shared
++// serialized generators into A. The caller can specialize those defaults.
++// Importers that use only unrelated() can keep their previous object.
++// INITIAL: {{^11$}}
++// DEFAULT: {{^22$}}
++// EDITED: {{^33$}}
++// SKIP-NOT: Queuing {{.*}}D.swift
++// SKIP: Skipping input: {{.*}}D.swift
++
++//--- U.swift
++@inlinable @inline(__always)
++public func score(_ value: Int = 22) -> Int { value }
++
++//--- A.swift
++import U
++@inlinable @inline(__always) public func value() -> Int {
++  _ = AsyncStream<Int>(Int.self, bufferingPolicy: .unbounded) { $0.finish() }
++  return score(11)
++}
++public func unrelated() -> Int { 7 }
++
++//--- Other.swift
++public func other() {}
++
++//--- B.swift
++import A
++public func result() -> Int { value() }
++
++//--- D.swift
++import A
++public func unused() -> Int { unrelated() }
++
++//--- main.swift
++import B
++print(result())

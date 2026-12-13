@@ -1,0 +1,72 @@
+From d302e5d5041fcf64fa0de46142bafe0c5a9e6d57 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 9 Dec 2026 08:20:33 -0800
+Subject: [PATCH 061/108] [SILOptimizer] Keep shared specializations callable
+ from every primary
+
+A module-wide lowering query has no defining source file of its own. Looking through a same-module opaque return type here could select a direct parameter for a specialization whose caller must pass it indirectly. This made an optimized batch issue a load_borrow on an address-only value. Keep that parameter indirect in primary-file builds and retain concrete lowering under whole-module compilation.
+---
+ lib/AST/TypeSubstitution.cpp                  |  5 +--
+ .../opaque_result_specialization_batch.swift  | 34 +++++++++++++++++++
+ 2 files changed, 37 insertions(+), 2 deletions(-)
+ create mode 100644 test/SILOptimizer/opaque_result_specialization_batch.swift
+
+diff --git a/lib/AST/TypeSubstitution.cpp b/lib/AST/TypeSubstitution.cpp
+index ef25f1d2620..d24d650bd6f 100644
+--- a/lib/AST/TypeSubstitution.cpp
++++ b/lib/AST/TypeSubstitution.cpp
+@@ -891,11 +891,12 @@ ReplaceOpaqueTypesWithUnderlyingTypes::shouldPerformSubstitution(
+   if (typeCheckFunctionBodies && !isWholeModule && inContext &&
+       inModule == opaque->getParentModule()) {
+     // Only the current primary's bodies are guaranteed to be available. A
+-    // second primary in the batch must not change the code we emit here.
++    // module-wide query, such as choosing the calling convention for a shared
++    // specialization, must also work from a primary outside the defining file.
+     auto *definingFile =
+         opaque->getDeclContext()->getOutermostParentSourceFile();
+     auto *useFile = inContext->getOutermostParentSourceFile();
+-    if (definingFile && useFile && definingFile != useFile)
++    if (definingFile && definingFile != useFile)
+       return OpaqueSubstitutionKind::DontSubstitute;
+   }
+   return shouldPerformSubstitution(
+diff --git a/test/SILOptimizer/opaque_result_specialization_batch.swift b/test/SILOptimizer/opaque_result_specialization_batch.swift
+new file mode 100644
+index 00000000000..8f52a881696
+--- /dev/null
++++ b/test/SILOptimizer/opaque_result_specialization_batch.swift
+@@ -0,0 +1,34 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: %target-swift-frontend -O -emit-sil -module-name OpaqueSpecialization -primary-file %t/Use.swift %t/Definition.swift -o %t/single.sil
++// RUN: %target-swift-frontend -O -emit-sil -module-name OpaqueSpecialization -primary-file %t/Use.swift -primary-file %t/Definition.swift -o %t/batch.sil -o %t/definition.sil
++// RUN: %target-swift-frontend -O -emit-sil -module-name OpaqueSpecialization %t/Use.swift %t/Definition.swift -o %t/whole.sil
++// RUN: %FileCheck %s --check-prefix=PRIMARY < %t/single.sil
++// RUN: %FileCheck %s --check-prefix=PRIMARY < %t/batch.sil
++// RUN: %FileCheck %s --check-prefix=WHOLE < %t/whole.sil
++
++// A shared specialization must accept the opaque argument from a caller
++// that cannot load its underlying value, even if both files are primaries.
++// PRIMARY-LABEL: // specialized measure<A>(_:)
++// PRIMARY: sil shared [noinline] {{.*}} : $@convention(thin) (@in_guaranteed @_opaqueReturnTypeOf(
++// PRIMARY-LABEL: // caller(_:)
++// PRIMARY: function_ref specialized measure<A>(_:)
++// WHOLE-LABEL: // specialized measure<A>(_:)
++// WHOLE: sil shared [noinline] {{.*}} : $@convention(thin) (@guaranteed Message) -> Int
++
++//--- Use.swift
++@inline(never)
++public func measure<T: Payload>(_ value: T) -> Int { value.size() }
++
++public func caller(_ text: String) -> Int { measure(makePayload(text)) }
++
++//--- Definition.swift
++public protocol Payload { func size() -> Int }
++
++public struct Message: Payload {
++  public let text: String
++  public func size() -> Int { text.count }
++}
++
++@inline(never)
++public func makePayload(_ text: String) -> some Payload { Message(text: text) }

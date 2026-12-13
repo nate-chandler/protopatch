@@ -1,0 +1,322 @@
+From 6f54eb93eaffdc85e9a1b6bea88d1b1b211e4d56 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 07:03:37 -0800
+Subject: [PATCH 098/108] [Incremental] Track backing storage when reading
+ serialized wrapped fields
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Loading an imported class’s storage list can resolve a wrapped property’s value type even when the stored wrapper only holds a closure. Record the backing type for that lookup and retain the value layout when another field stores it inline.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 21 ++++
+ lib/Sema/TypeCheckStorage.cpp                 | 83 +++++++++++++++-
+ ...module-indirect-wrapped-value-layout.swift | 61 ++++++++++++
+ ...ross-module-serialized-wrapper-field.swift | 97 +++++++++++++++++++
+ 4 files changed, 259 insertions(+), 3 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-indirect-wrapped-value-layout.swift
+ create mode 100644 test/InterfaceHash/cross-module-serialized-wrapper-field.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index a7716ac8881..275c89e1a15 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -1180,6 +1180,27 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     }
+     // A member lookup also sees declarations in the nominal body.
+     g.addArc(body, members);
++    // A client's layout query may be shared with another primary, and the
++    // containing module need not be re-emitted after an import changes. Its
++    // class representation depends on every imported value stored inline,
++    // even through a private aggregate. Generic arguments behind closures or
++    // references do not contribute storage to the class.
++    if (loweredType && nominal->getModuleContext() == Mod) {
++      if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
++        InlineLayoutUses fields(cls->getModuleContext());
++        for (auto *owner = cls; owner && !owner->hasClangNode() &&
++             !owner->isResilient(cls->getModuleContext(), ResilienceExpansion::Minimal);
++             owner = owner->getSuperclassDecl()) {
++          for (auto *field : owner->getStoredProperties())
++            fields.record(field->getInterfaceType());
++        }
++        for (auto *used : fields.imports) {
++          auto def = nominalKey(used).correspondingImplementation();
++          addAUsedDecl(def, loweredType->getKey());
++          addAUsedDecl(def, body->getKey());
++        }
++      }
++    }
+     if (loweredType && nominal->getDeclContext()->isModuleScopeContext()) {
+       if (auto name = g.findExistingNode(
+               namedKey(NodeKind::topLevel, nominal->getNameStr()))) {
+diff --git a/lib/Sema/TypeCheckStorage.cpp b/lib/Sema/TypeCheckStorage.cpp
+index 4de46691a29..6dd2ce7eb01 100644
+--- a/lib/Sema/TypeCheckStorage.cpp
++++ b/lib/Sema/TypeCheckStorage.cpp
+@@ -251,6 +251,58 @@ static void computeLoweredProperties(
+   }
+ }
+ 
++using WrapperArguments = llvm::SmallDenseMap<DeclBaseName, StructDecl *, 4>;
++
++/// Reading a serialized pattern binding also loads the declared wrapped type.
++/// For field layout, a wrapped value that occurs only behind a fixed wrapper
++/// depends on the wrapper's representation. An inline field of the same type
++/// must keep its own layout dependency.
++static WrapperArguments getIndirectWrapperArguments(
++    const llvm::SmallSet<VarDecl *, 8> &fields, ModuleDecl *module) {
++  WrapperArguments result;
++  llvm::SmallPtrSet<VarDecl *, 4> backingFields;
++  for (auto *field : fields) {
++    if (!field->hasInterfaceType())
++      return WrapperArguments();
++    auto *original = field->getOriginalWrappedProperty();
++    if (!original || !original->hasInterfaceType())
++      continue;
++    auto *bound = field->getInterfaceType()->getAs<StructType>();
++    if (!bound || bound->getGenericArgs().size() != 1)
++      continue;
++    auto value = original->getInterfaceType();
++    if (auto object = value->getOptionalObjectType())
++      value = object;
++    auto *argument = value->getAnyNominal();
++    if (!argument || !argument->getDeclContext()->isModuleScopeContext() ||
++        argument->getGenericParams() ||
++        !value->isEqual(bound->getGenericArgs().front()))
++      continue;
++    auto *wrapper = bound->getDecl();
++    if (!wrapper->hasLayoutIndependentOfGenericArguments(module))
++      continue;
++    auto inserted = result.try_emplace(argument->getBaseName(), wrapper);
++    if (inserted.first->second != wrapper)
++      inserted.first->second = nullptr;
++    backingFields.insert(field);
++  }
++  for (auto *field : fields) {
++    if (result.empty())
++      break;
++    auto type = field->getInterfaceType()->getCanonicalType();
++    if (backingFields.contains(field)) {
++      result.erase(type->getAnyNominal()->getBaseName());
++      continue;
++    }
++    type.findIf([&](Type part) {
++      if (auto *nominal = part->getAnyNominal())
++        result.erase(nominal->getBaseName());
++      return result.empty();
++    });
++  }
++  return result;
++}
++
+ /// Enumerate both the stored properties and missing members,
+ /// in a deterministic order.
+ static void enumerateStoredPropertiesAndMissing(
+@@ -285,9 +337,34 @@ static void enumerateStoredPropertiesAndMissing(
+     visitMember(idVar);
+   if (auto actorSystemVar = decl->getDistributedActorSystemProperty())
+     visitMember(actorSystemVar);
+-  implDecl->loadStorageMembers();
+-  for (auto *member : implDecl->getCurrentMembersWithoutLoading())
+-    visitMember(member);
++  auto load = [&] {
++    implDecl->loadStorageMembers();
++    for (auto *member : implDecl->getCurrentMembersWithoutLoading())
++      visitMember(member);
++  };
++  auto &evaluator = decl->getASTContext().evaluator;
++  auto *file = dyn_cast<FileUnit>(
++      implDecl->getAsGenericContext()->getModuleScopeContext());
++  auto *clientModule = decl->getASTContext().MainModule;
++  if (!evaluator.isRecordingDependencies() || !clientModule ||
++      !isa<ClassDecl>(decl) || !file ||
++      file->getKind() != FileUnitKind::SerializedAST) {
++    load();
++    return;
++  }
++  std::optional<WrapperArguments> arguments;
++  using Reference = evaluator::DependencyCollector::Reference;
++  evaluator.withMappedDependencies(load, [&](const Reference &ref) {
++    if (ref.kind == Reference::Kind::TopLevel &&
++        !implDecl->hasDeserializeMemberError()) {
++      if (!arguments)
++        arguments = getIndirectWrapperArguments(knownStoredProperties,
++                                                clientModule);
++      if (auto *wrapper = arguments->lookup(ref.name))
++        return Reference::topLevel(wrapper->getBaseName());
++    }
++    return ref;
++  });
+ }
+ 
+ static bool isInSourceFile(IterableDeclContext *idc) {
+diff --git a/test/InterfaceHash/cross-module-indirect-wrapped-value-layout.swift b/test/InterfaceHash/cross-module-indirect-wrapped-value-layout.swift
+new file mode 100644
+index 00000000000..bf7240bc0c4
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-indirect-wrapped-value-layout.swift
+@@ -0,0 +1,61 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{u} = %{emit} -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{h} = %{emit} -module-name H H.swift -o H.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -O -c -incremental -parse-as-library -enable-batch-mode -driver-batch-count 1 -I . -module-name Client -output-file-map map.json -driver-show-incremental Value.swift Mixed.swift
++// DEFINE: %{disassemble} = llvm-objdump -d Mixed.o
++// RUN: %{u} && %{h} && %{client} > first.log 2>&1 && %{disassemble} > small
++// RUN: %{u} -D WIDE && %{client} > unchanged-host.log 2>&1 && %{disassemble} > unchanged-host
++// RUN: rm Client.priors Mixed.o Value.o
++// RUN: %{u} && %{h} && %{client} > first-again.log 2>&1
++// RUN: %{u} -D WIDE && %{h} && %{client} > rebuilt-host.log 2>&1 && %{disassemble} > rebuilt-host
++// RUN: rm Client.priors Mixed.o Value.o && %{client} > clean.log 2>&1 && %{disassemble} > clean
++// RUN: not diff small clean && diff clean unchanged-host && diff clean rebuilt-host
++// RUN: %FileCheck %s < unchanged-host.log && %FileCheck %s < rebuilt-host.log
++// CHECK-DAG: Queuing {{.*}}Value.swift
++// CHECK-DAG: Queuing {{.*}}Mixed.swift
++
++// The wrapper stores a closure, but the other stored field contains the same
++// argument type inline. Its size controls the offset following both fields.
++
++//--- U.swift
++public struct Service {
++  public var a: UInt64 = 0
++  #if WIDE
++  public var b: UInt64 = 0
++  #endif
++  public init() {}
++}
++
++//--- H.swift
++import U
++@propertyWrapper public struct Lookup<Value> {
++  let read: () -> Value
++  public init(_ read: @escaping () -> Value) { self.read = read }
++  public var wrappedValue: Value? { read() }
++}
++public struct Config {
++  let value = Service()
++  public init() {}
++}
++public final class InlineSession {
++  @Lookup({ Service() }) private var service
++  private let config = Config()
++  public let count: UInt64
++  public init(_ count: UInt64) { self.count = count }
++}
++
++//--- Value.swift
++import U
++public func size(_ value: Service) -> Int { MemoryLayout.size(ofValue: value) }
++
++//--- Mixed.swift
++import H
++public func mixedCount(_ s: InlineSession) -> UInt64 { s.count }
++
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"Value.swift":{"object":"Value.o","swift-dependencies":"Value.swiftdeps"},"Mixed.swift":{"object":"Mixed.o","swift-dependencies":"Mixed.swiftdeps"}}
+diff --git a/test/InterfaceHash/cross-module-serialized-wrapper-field.swift b/test/InterfaceHash/cross-module-serialized-wrapper-field.swift
+new file mode 100644
+index 00000000000..5e3e2b3f2df
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-serialized-wrapper-field.swift
+@@ -0,0 +1,97 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{module} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{u} = %{module} -module-name U U.swift Wrapper.swift -o U.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -incremental -parse-as-library -enable-batch-mode -driver-batch-count 1 -I . -module-name Client -output-file-map map.json -driver-show-incremental Field.swift Mixed.swift Value.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name Client -o -
++// RUN: %{u} && %{module} -module-name H H.swift -o H.swiftmodule && %{client}
++// RUN: %{ir} -primary-file Field.swift Mixed.swift Value.swift > before.ll && %FileCheck %s --check-prefix=FIELD < before.ll
++// RUN: %{ir} Field.swift -primary-file Mixed.swift Value.swift | %FileCheck %s --check-prefix=MIXED
++// RUN: %{ir} Field.swift Mixed.swift -primary-file Value.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{u} -D WIDE_SERVICE
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=SERVICE-EDIT
++// RUN: %{ir} -primary-file Field.swift Mixed.swift Value.swift > after.ll && diff before.ll after.ll
++// RUN: %{ir} Field.swift -primary-file Mixed.swift Value.swift | %FileCheck %s --check-prefix=WIDE-MIXED
++// RUN: %{ir} Field.swift Mixed.swift -primary-file Value.swift | %FileCheck %s --check-prefix=WIDE-VALUE
++// RUN: %{u} -D WIDE_SERVICE -D WIDE_WRAPPER
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=WRAPPER-EDIT
++// RUN: %{ir} -primary-file Field.swift Mixed.swift Value.swift | %FileCheck %s --check-prefix=WIDE-FIELD
++// RUN: mkdir colocated && cp U.swift Wrapper.swift H.swift Field.swift Mixed.swift Value.swift map.json colocated
++// RUN: cd colocated
++// DEFINE: %{service} = %{module} -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{host} = %{module} -module-name H H.swift Wrapper.swift -o H.swiftmodule
++// RUN: %{service} && %{host} && %{client}
++// RUN: %{ir} -primary-file Field.swift Mixed.swift Value.swift > before.ll && %FileCheck %s --check-prefix=FIELD < before.ll
++// RUN: %{service} -D WIDE_SERVICE
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=SERVICE-EDIT
++// RUN: %{ir} -primary-file Field.swift Mixed.swift Value.swift > after.ll && diff before.ll after.ll
++// RUN: %{ir} Field.swift -primary-file Mixed.swift Value.swift | %FileCheck %s --check-prefix=WIDE-MIXED
++// RUN: %{ir} Field.swift Mixed.swift -primary-file Value.swift | %FileCheck %s --check-prefix=WIDE-VALUE
++// RUN: %{host} -D WIDE_WRAPPER
++// RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=WRAPPER-EDIT
++// RUN: %{ir} -primary-file Field.swift Mixed.swift Value.swift | %FileCheck %s --check-prefix=WIDE-FIELD
++// SERVICE-EDIT-DAG: Skipping input: {{.*}}Field.swift
++// SERVICE-EDIT-DAG: Queuing {{.*}}Mixed.swift
++// SERVICE-EDIT-DAG: Queuing {{.*}}Value.swift
++// WRAPPER-EDIT: Queuing {{.*}}Field.swift
++// FIELD: getelementptr inbounds {{.*}}i8, ptr {{.*}}, i64 32
++// MIXED: getelementptr inbounds {{.*}}i8, ptr {{.*}}, i64 40
++// WIDE-MIXED: getelementptr inbounds {{.*}}i8, ptr {{.*}}, i64 48
++// WIDE-FIELD: getelementptr inbounds {{.*}}i8, ptr {{.*}}, i64 40
++// SMALL: ret {{i[0-9]+}} 8
++// WIDE-VALUE: ret {{i[0-9]+}} 16
++
++// Loading the stored members of a serialized class also resolves its wrapped
++// property's type. The backing field stores a closure. A separate field that
++// stores the same value inline really does affect the projected offset.
++
++//--- U.swift
++public struct Service {
++  public let first: UInt64 = 0
++  #if WIDE_SERVICE
++  public let second: UInt64 = 0
++  #endif
++  public init() {}
++}
++
++//--- Wrapper.swift
++@propertyWrapper public struct Lookup<Value> {
++  let read: () -> Value
++  #if WIDE_WRAPPER
++  let padding: UInt64 = 0
++  #endif
++  public init(_ read: @escaping () -> Value) { self.read = read }
++  public var wrappedValue: Value? { read() }
++}
++
++//--- H.swift
++import U
++public final class Session {
++  @Lookup({ Service() }) private var service
++  public let count: UInt64
++  public init(_ count: UInt64) { self.count = count }
++}
++public final class InlineSession {
++  @Lookup({ Service() }) private var service
++  private let value = Service()
++  public let count: UInt64
++  public init(_ count: UInt64) { self.count = count }
++}
++
++//--- Field.swift
++import H
++public func count(_ session: Session) -> UInt64 { session.count }
++
++//--- Mixed.swift
++import H
++public func mixedCount(_ session: InlineSession) -> UInt64 { session.count }
++
++//--- Value.swift
++import U
++public func size(_ value: Service) -> Int { MemoryLayout.size(ofValue: value) }
++
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"Field.swift":{"object":"Field.o","swift-dependencies":"Field.swiftdeps"},"Mixed.swift":{"object":"Mixed.o","swift-dependencies":"Mixed.swiftdeps"},"Value.swift":{"object":"Value.o","swift-dependencies":"Value.swiftdeps"}}

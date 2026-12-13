@@ -1,0 +1,382 @@
+From 3bcb2474df58c2678675970070cd2074c3946eb0 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 10:48:08 -0800
+Subject: [PATCH 034/108] [Frontend] Track lowered type representations in
+ serialized bodies
+
+Give nominal representations their own fingerprint in the module graph. Passing a resolved value through a serialized witness needs its representation, while selecting a method, constructing a conformance or checking a cast still depends on the declaration. Keep both dependencies for operations that need them.
+---
+ include/swift/AST/FineGrainedDependencies.h   |   3 +
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  21 ++-
+ lib/FrontendTool/ModuleFingerprint.cpp        | 126 +++++++++++++++---
+ .../Inputs/serialized-type-edges.py           |  25 ++++
+ .../cross-module-serialized-type-uses.swift   |  49 +++++++
+ 5 files changed, 199 insertions(+), 25 deletions(-)
+ create mode 100644 test/InterfaceHash/Inputs/serialized-type-edges.py
+ create mode 100644 test/InterfaceHash/cross-module-serialized-type-uses.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index a5c6491047f..1573ad19cfd 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -319,6 +319,8 @@ struct ModuleDependencyInfo {
+   struct TypeFingerprints {
+     NominalTypeDecl *nominal;
+     Fingerprint body;
++    /// Lowered representation used by already type-checked serialized SIL.
++    Fingerprint representation;
+     /// What this module contributes in extensions of the nominal.
+     Fingerprint extensions;
+     /// Overload sets introduced by this module, keyed by member base name.
+@@ -328,6 +330,7 @@ struct ModuleDependencyInfo {
+   /// A serialized entry point can use a declaration its caller never names. A
+   /// null entry point denotes serialized code shared across the module.
+   SmallVector<std::pair<ValueDecl *, ValueDecl *>, 16> serializedUses;
++  SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 16> serializedTypeUses;
+ };
+ 
+ bool withReferenceDependencies(const ModuleDecl *module,
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 1b28fc19a7f..45322acaf78 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -665,12 +665,16 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     provide(namedKey(NodeKind::topLevel, name), fp);
+   for (auto &[name, fp] : info.dynamicLookupFingerprints)
+     provide(namedKey(NodeKind::dynamicLookup, name), fp);
+-  for (auto &[nominal, bodyFingerprint, extensions, memberNames] :
++  for (auto &[nominal, bodyFingerprint, representation, extensions, memberNames] :
+        info.typeFingerprints) {
+     // Clients of an extension already record the extended nominal's key.
+     // In particular, no parser fingerprint is needed to identify the
+     // extension across two versions of a binary module.
+     auto *body = provide(nominalKey(nominal), bodyFingerprint);
++    auto *loweredType =
++        g.findExistingNode(body->getKey().correspondingImplementation()).get();
++    loweredType->setFingerprint(representation);
++    g.addArc(scope, loweredType);
+     auto *members = provide(
+         DependencyKey::Builder(NodeKind::potentialMember, DeclAspect::interface)
+             .withContext(nominal)
+@@ -694,11 +698,7 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+   // Importers compile serialized SIL without necessarily doing a source-level
+   // lookup of the names or types it uses. A global operator or dynamic member
+   // is also reachable without a lookup on its declaring type.
+-  for (auto [used, entry] : info.serializedUses) {
+-    auto def = isa<NominalTypeDecl>(used)
+-                   ? nominalKey(cast<NominalTypeDecl>(used))
+-                   : namedKey(NodeKind::topLevel,
+-                              used->getBaseName().userFacingName());
++  auto addSerializedUse = [&](DependencyKey def, ValueDecl *entry) {
+     auto connect = [&](const DependencyKey &use) {
+       if (def != use)
+         addAUsedDecl(def, use);
+@@ -715,5 +715,14 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+             connect(namedKey(kind, name));
+           });
+     }
++  };
++  for (auto [used, entry] : info.serializedUses) {
++    auto def = isa<NominalTypeDecl>(used)
++                   ? nominalKey(cast<NominalTypeDecl>(used))
++                   : namedKey(NodeKind::topLevel,
++                              used->getBaseName().userFacingName());
++    addSerializedUse(def, entry);
+   }
++  for (auto [type, entry] : info.serializedTypeUses)
++    addSerializedUse(nominalKey(type).correspondingImplementation(), entry);
+ }
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 30a2d3f2eee..8d2c921a729 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -27,7 +27,9 @@
+ #include "swift/AST/Type.h"
+ #include "swift/Basic/Fingerprint.h"
+ #include "swift/Basic/Platform.h"
++#include "swift/SIL/ApplySite.h"
+ #include "swift/SIL/DeclVisibility.h"
++#include "swift/SIL/DynamicCasts.h"
+ #include "swift/SIL/SILFingerprint.h"
+ #include "swift/SIL/SILModule.h"
+ #include "swift/SIL/SILSymbolVisitor.h"
+@@ -35,6 +37,7 @@
+ #include "swift/Serialization/SerializationOptions.h"
+ #include "llvm/ADT/MapVector.h"
+ #include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/TypeSwitch.h"
+ #include "llvm/Support/SaveAndRestore.h"
+ #include "llvm/Support/xxhash.h"
+ 
+@@ -173,10 +176,12 @@ class ModuleFingerprint {
+     SmallVector<Digest, 4> declaration;
+     SmallVector<Digest, 4> extensions;
+     NameMap members;
++    std::optional<Digest> representation;
+   };
+   llvm::MapVector<NominalTypeDecl *, TypeContributions> typeContributions;
+   bool collectProviders;
+   llvm::SetVector<std::pair<ValueDecl *, ValueDecl *>> serializedUses;
++  llvm::SetVector<std::pair<NominalTypeDecl *, ValueDecl *>> serializedTypeUses;
+   SmallVector<SILFunction *, 32> pendingBodies;
+   llvm::DenseMap<NominalTypeDecl *, SmallVector<SILFunction *, 4>>
+       hiddenWitnesses;
+@@ -738,21 +743,32 @@ class ModuleFingerprint {
+         hash.combine(type(enumeration->getRawType()),
+                      enumeration->isIndirect());
+       }
++      // Lowered types in a serialized body have already been resolved. A
++      // member added to this type or a newly available conformance changes
++      // source lookup, but does not change how a value is passed or stored.
++      FormHasher representation = hash;
+       for (auto *conf : nominal->getLocalConformances())
+         addConformance(conf, context, &conformances);
+       combineSet(hash, conformances);
+       if (collectProviders)
+         addLookupFacts(nominal, hash.finish());
+ 
++      FormHasher storage;
+       if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
+-        hash.combine(classLayout(cls));
++        storage.combine(classLayout(cls));
+       } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
+-        protocolRequirements(hash, proto);
++        protocolRequirements(storage, proto);
+         for (auto *member : proto->getMembers())
+           if (auto *req = dyn_cast<ValueDecl>(member))
+-            hash.combine(name(req), type(req->getInterfaceType()));
++            storage.combine(name(req), type(req->getInterfaceType()));
+       } else {
+-        hash.combine(layout(declared));
++        storage.combine(layout(declared));
++      }
++      auto layoutFacts = storage.finish();
++      hash.combine(layoutFacts);
++      if (collectProviders) {
++        representation.combine(layoutFacts);
++        typeContributions[nominal].representation = representation.finish();
+       }
+       for (auto *member : nominal->getMembers())
+         visit(member, context);
+@@ -827,31 +843,92 @@ class ModuleFingerprint {
+       if (used && used != owner && used != entry)
+         serializedUses.insert({used, entry});
+     };
+-    // Record both the types in the serialized instructions and the owner of
+-    // a referenced function. Its lowered convention can omit a self operand.
++    // A reference to a selected function or a conformance is stronger than
++    // simply passing a value. Preserve that distinction for cast operations
++    // as well: recompilation can change the result of a conformance query.
++    auto recordLookupType = [&](CanType t) {
++      t.findIf([&](CanType part) {
++        recordUse(part->getAnyNominal());
++        return false;
++      });
++    };
++    auto recordConformance = [&](ProtocolConformanceRef conformance) {
++      if (conformance.isConcrete()) {
++        recordUse(conformance.getConcrete()->getType()->getAnyNominal());
++        recordUse(conformance.getConcrete()->getProtocol());
++      }
++    };
++    auto recordSelectedDecl = [&](ValueDecl *decl) {
++      if (!decl)
++        return;
++      if (auto *accessor = dyn_cast<AccessorDecl>(decl))
++        decl = accessor->getStorage();
++      if (auto *nominal = decl->getDeclContext()->getSelfNominalTypeDecl())
++        recordUse(nominal);
++      else if (decl->getDeclContext()->isModuleScopeContext() &&
++               decl->hasName() && visibility.isVisible(decl))
++        recordUse(decl);
++    };
++    auto recordFunction = [&](SILFunction *callee) {
++      recordSelectedDecl(decls.get(callee));
++    };
++    auto recordMethod = [&](SILDeclRef method) {
++      if (method.hasDecl())
++        recordSelectedDecl(method.getDecl());
++    };
+     llvm::SmallPtrSet<TypeBase *, 16> seenTypes;
+     auto recordType = [&](CanType t) {
+       if (trackUses && seenTypes.insert(t.getPointer()).second)
+         t.findIf([&](CanType part) {
+-          recordUse(part->getAnyNominal());
++          if (auto *nominal = part->getAnyNominal())
++            if (nominal != owner && nominal != entry)
++              serializedTypeUses.insert({nominal, entry});
+           return false;
+         });
+     };
+     if (trackUses) {
+       recordType(function.getLoweredFunctionType());
+       for (auto &block : function)
+-        for (auto &inst : block)
++        for (auto &inst : block) {
++          if (auto cast = SILDynamicCastInst::getAs(&inst)) {
++            recordLookupType(cast.getSourceFormalType());
++            recordLookupType(cast.getTargetFormalType());
++          }
++          if (auto apply = ApplySite::isa(&inst))
++            for (auto conf : apply.getSubstitutionMap().getConformances())
++              recordConformance(conf);
++          if (auto *witness = dyn_cast<WitnessMethodInst>(&inst))
++            recordConformance(witness->getConformance());
++          llvm::TypeSwitch<SILInstruction *>(&inst)
++              .Case<AllocExistentialBoxInst, InitExistentialAddrInst,
++                    InitExistentialValueInst, InitExistentialRefInst,
++                    InitExistentialMetatypeInst>([&](auto *i) {
++                for (auto conf : i->getConformances())
++                  recordConformance(conf);
++              });
+           if (auto *ref = dyn_cast<FunctionRefBaseInst>(&inst))
+-            if (auto *decl = decls.get(ref->getInitiallyReferencedFunction())) {
+-              if (auto *accessor = dyn_cast<AccessorDecl>(decl))
+-                decl = accessor->getStorage();
+-              if (auto *nominal =
+-                      decl->getDeclContext()->getSelfNominalTypeDecl())
+-                recordUse(nominal);
+-              else if (decl->getDeclContext()->isModuleScopeContext() &&
+-                       decl->hasName() && visibility.isVisible(decl))
+-                recordUse(decl);
++            recordFunction(ref->getInitiallyReferencedFunction());
++          if (auto *method = dyn_cast<MethodInst>(&inst))
++            recordMethod(method->getMember());
++          if (auto *branch = dyn_cast<DynamicMethodBranchInst>(&inst))
++            recordMethod(branch->getMember());
++          if (auto *path = dyn_cast<KeyPathInst>(&inst))
++            for (const auto &component : path->getPattern()->getComponents()) {
++              using Kind = KeyPathPatternComponent::Kind;
++              if (component.getKind() == Kind::StoredProperty)
++                recordSelectedDecl(component.getStoredPropertyDecl());
++              else if (component.getKind() == Kind::GettableProperty ||
++                       component.getKind() == Kind::SettableProperty ||
++                       component.getKind() == Kind::Method) {
++                recordSelectedDecl(component.getExternalDecl());
++                auto id = component.getComputedPropertyId();
++                if (id.getKind() == KeyPathPatternComponent::ComputedPropertyId::Property)
++                  recordSelectedDecl(id.getProperty());
++              }
++              component.visitReferencedFunctionsAndMethods(recordFunction,
++                                                           recordMethod);
+             }
++        }
+     }
+     FormHasher body;
+     body.combine(hashText(function.getName()),
+@@ -1000,7 +1077,17 @@ public:
+       // Preserve that aggregate while publishing the extension set on its own.
+       llvm::append_range(facts.declaration, facts.extensions);
+       auto body = finishNode(NodeKind::nominal, key, facts.declaration);
+-      typeFingerprints.push_back({nominal, body, extensions, {}});
++      // A foreign extension can introduce source lookup candidates, but it
++      // cannot change the representation published by the defining module.
++      FormHasher representation;
++      representation.combine(hashText("serialized representation"),
++                             hashText(key));
++      if (facts.representation)
++        representation.combine(*facts.representation);
++      auto shape = representation.finish();
++      providers.push_back(shape);
++      typeFingerprints.push_back(
++          {nominal, body, Fingerprint(shape), extensions, {}});
+       for (auto &[name, overloads] : facts.members) {
+         auto fp = finishNode(NodeKind::member, key, overloads, name);
+         typeFingerprints.back().members.emplace_back(name, fp);
+@@ -1029,8 +1116,9 @@ public:
+         Fingerprint(ordinary),       privileged,
+         Fingerprint(scope),          std::move(topLevel),
+         std::move(dynamic),          std::move(typeFingerprints),
+-        {}};
++        {}, {}};
+     llvm::append_range(info.serializedUses, serializedUses);
++    llvm::append_range(info.serializedTypeUses, serializedTypeUses);
+     return info;
+   }
+ };
+diff --git a/test/InterfaceHash/Inputs/serialized-type-edges.py b/test/InterfaceHash/Inputs/serialized-type-edges.py
+new file mode 100644
+index 00000000000..25b97c898ab
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/serialized-type-edges.py
+@@ -0,0 +1,25 @@
++"""Distinguish a lowered type operand from a call in the emitted module."""
++import re
++import subprocess
++import sys
++
++tool, module = sys.argv[1:]
++yaml = subprocess.check_output([tool, "--to-yaml", "--input-filename=" + module,
++                                "--output-filename=-"], text=True)
++nodes = {}
++for block in yaml.split("  - key:")[1:]:
++    fields = dict(re.findall(r"^\s*(kind|aspect|context|name|sequenceNumber): +(.+)$", block, re.M))
++    key = tuple(fields[field].strip("'") for field in ("kind", "aspect", "context", "name"))
++    edges = re.search(r"defsIDependUpon: *\[([^\]]*)\]", block)[1]
++    nodes[key] = (int(fields["sequenceNumber"]), {int(i) for i in re.findall(r"\d+", edges)})
++
++lookup = nodes["nominal", "interface", "1A7PayloadV", ""][0]
++representation = nodes["nominal", "implementation", "1A7PayloadV", ""][0]
++carry = nodes["topLevel", "interface", "", "carry"][1]
++call = nodes["topLevel", "interface", "", "call"][1]
++assert representation in carry and lookup not in carry, (representation, lookup, carry)
++assert lookup in call, (lookup, call)
++for name in ("field", "check"):
++    assert lookup in nodes["topLevel", "interface", "", name][1], name
++receiver = nodes["nominal", "interface", "1A16DispatchReceiverC", ""][0]
++assert receiver in nodes["topLevel", "interface", "", "dispatch"][1]
+diff --git a/test/InterfaceHash/cross-module-serialized-type-uses.swift b/test/InterfaceHash/cross-module-serialized-type-uses.swift
+new file mode 100644
+index 00000000000..d1ad2ac2868
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-serialized-type-uses.swift
+@@ -0,0 +1,49 @@
++// RUN: %empty-directory(%t)
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -module-name A -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -o %t/A.swiftmodule %s
++// DEFINE: %{nodes} = %{python} %S/../Inputs/process_fine_grained_swiftdeps_with_fingerprints.py %swift-dependency-tool %t/A.swiftmodule
++// RUN: %{emit} && %{nodes} > %t/base
++// RUN: %{python} %S/Inputs/serialized-type-edges.py %swift-dependency-tool %t/A.swiftmodule
++// RUN: %{emit} -D MEMBER && %{nodes} > %t/member
++// RUN: %{emit} -D CONFORMANCE && %{nodes} > %t/conformance
++// RUN: %{emit} -D LAYOUT && %{nodes} > %t/layout
++// RUN: grep '^nominal implementation 1A7PayloadV ' %t/base > %t/base-shape
++// RUN: grep '^nominal implementation 1A7PayloadV ' %t/member > %t/member-shape
++// RUN: diff %t/base-shape %t/member-shape
++// RUN: grep '^nominal implementation 1A7PayloadV ' %t/conformance > %t/conformance-shape
++// RUN: diff %t/base-shape %t/conformance-shape
++// RUN: grep '^nominal implementation 1A7PayloadV ' %t/layout > %t/layout-shape
++// RUN: not diff %t/base-shape %t/layout-shape
++// RUN: grep '^nominal interface 1A7PayloadV ' %t/base > %t/base-lookup
++// RUN: grep '^nominal interface 1A7PayloadV ' %t/member > %t/member-lookup
++// RUN: not diff %t/base-lookup %t/member-lookup
++
++// Lowered SIL can pass a Payload through a witness thunk without looking up
++// its members or asking whether it conforms to Marker.
++public protocol Marker {}
++public struct Payload {
++  public var value: Int
++  @inlinable public func read() -> Int { value }
++  #if LAYOUT
++  private var extra: Int = 0
++  #endif
++}
++#if MEMBER
++extension Payload { public func added() {} }
++#endif
++#if CONFORMANCE
++extension Payload: Marker {}
++#endif
++
++public protocol Receiver { func receive(_ value: Payload) }
++struct Implementation: Receiver { func receive(_ value: Payload) {} }
++public struct Container { private var implementation: Implementation }
++
++@inlinable public func carry(_ value: Payload) -> Payload { value }
++@inlinable public func call(_ value: Payload) -> Int { value.read() }
++
++open class DispatchReceiver {
++  open func read() -> Int { 1 }
++}
++@inlinable public func dispatch(_ value: DispatchReceiver) -> Int { value.read() }
++@inlinable public func field() -> WritableKeyPath<Payload, Int> { \Payload.value }
++@inlinable public func check(_ value: Any) -> Bool { value is Payload }

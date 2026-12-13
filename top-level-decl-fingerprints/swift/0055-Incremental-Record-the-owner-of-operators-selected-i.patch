@@ -1,0 +1,104 @@
+From 195c3b18ad80e46bd3dabc5506fd726a0ec9ec40 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 07:20:54 -0800
+Subject: [PATCH 055/108] [Incremental] Record the owner of operators selected
+ in serialized SIL
+
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 11 +++-
+ ...s-module-serialized-foreign-operator.swift | 63 +++++++++++++++++++
+ 2 files changed, 73 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-serialized-foreign-operator.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index c95c65df83e..11f17678cff 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -930,8 +930,17 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+       return localCalleeKey(name);
+     return namedKey(NodeKind::topLevel, name);
+   };
+-  for (auto [used, entry] : info.serializedUses)
++  for (auto [used, entry] : info.serializedUses) {
+     addSerializedUse(keyForSelectedDecl(used), entry);
++    // Older drivers follow the unqualified lookup. Drivers that understand
++    // the selected operator can restrict this SIL call to its defining module.
++    if (used->isOperator() && used->getDeclContext()->isModuleScopeContext() &&
++        used->getModuleContext() != Mod)
++      addSerializedUse({NodeKind::member, DeclAspect::interface,
++                        ("operator module " +
++                         used->getModuleContext()->getRealName().str()).str(),
++                        used->getBaseName().userFacingName().str()}, entry);
++  }
+   for (auto [type, entry] : info.serializedTypeUses)
+     addSerializedUse(nominalKey(type).correspondingImplementation(), entry);
+   for (auto [type, member] : info.memberSignatureUses)
+diff --git a/test/InterfaceHash/cross-module-serialized-foreign-operator.swift b/test/InterfaceHash/cross-module-serialized-foreign-operator.swift
+new file mode 100644
+index 00000000000..576c160219a
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-serialized-foreign-operator.swift
+@@ -0,0 +1,63 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// RUN: sed 's/B/E/g' B.json > E.json
++// DEFINE: %{build} = %target-swiftc_driver -parse-as-library -c -incremental -enable-batch-mode -emit-module -I . -driver-show-incremental
++// DEFINE: %{E} = %{build} -Onone -module-name E -output-file-map E.json E.swift
++// DEFINE: %{A} = %{build} -Onone -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -Onone -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{build} -O -module-name C -output-file-map C.json C.swift
++// DEFINE: %{link} = %target-swiftc_driver -I . main.swift E.o A.o B.o
++// DEFINE: %{clean} = %target-swiftc_driver -O -parse-as-library -c -module-name C -I . C.swift -o clean.o
++// RUN: %{E} && %{A} && %{B} && %{C}
++// RUN: %swift-dependency-tool --to-yaml --input-filename=A.swiftmodule --output-filename=- | %FileCheck %s --check-prefix=BOUND
++// RUN: %{link} C.o -o initial && %target-run %t/initial | %FileCheck %s --check-prefix=INITIAL
++// RUN: sed 's/struct ToastText: Equatable/struct ToastText/' B.swift > next && mv next B.swift
++// RUN: %{B}
++// RUN: %{C} > after-unrelated.log 2>&1
++// RUN: sed 's/{ false }/{ true }/' E.swift > next && mv next E.swift
++// RUN: %{E}
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=USED
++// RUN: %{link} C.o -o incremental && %target-run %t/incremental | %FileCheck %s --check-prefix=CHANGED
++// RUN: %{clean} && %{link} clean.o -o clean && %target-run %t/clean | %FileCheck %s --check-prefix=CHANGED
++// RUN: %FileCheck %s --check-prefix=SKIP < after-unrelated.log
++// RUN: %{E} -disable-incremental-imports && %{A} && %{C}
++// RUN: sed 's/{ true }/{ false }/' E.swift > next && mv next E.swift
++// RUN: %{E} -disable-incremental-imports
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=USED
++// RUN: %{link} C.o -o coarse && %target-run %t/coarse | %FileCheck %s --check-prefix=INITIAL
++// RUN: %{clean} && %{link} clean.o -o clean && %target-run %t/clean | %FileCheck %s --check-prefix=INITIAL
++
++// Removing an unrelated synthesized equality cannot rebind A's serialized
++// call to the free equality in E. Replacing E's selected implementation must
++// reach the optimized client through the unchanged A binary.
++// BOUND: context: {{.*}}operator module E
++// BOUND-NEXT: name: {{.*}}==
++// INITIAL: {{^false$}}
++// CHANGED: {{^true$}}
++// USED: Queuing {{.*}}C.swift
++// SKIP-NOT: Queuing {{.*}}C.swift
++// SKIP: Skipping input: {{.*}}C.swift
++
++//--- E.swift
++public struct Token { public init() {} }
++@inlinable @inline(__always) public func == (_ x: Token, _ y: Token) -> Bool { false }
++
++//--- A.swift
++import E
++@inlinable @inline(__always) public func compare() -> Bool { Token() == Token() }
++
++//--- B.swift
++public struct ToastText: Equatable {}
++
++//--- C.swift
++import A
++import B
++public func result() -> Bool { compare() }
++
++//--- main.swift
++import C
++print(result())

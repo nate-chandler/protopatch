@@ -1,0 +1,255 @@
+From 1dda3077804a3d2cd5df4b9d936e3cb4c5cb92dc Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 23:53:08 -0800
+Subject: [PATCH 108/108] [Incremental] Track Clang pragma linker options in
+ imported modules
+
+COFF and LTO clients can emit pragma comment records from their imported Clang translation unit. An importer can use LTO independently of its producer. Make the producer key reflect the records and keep unfilterable comments in the full fingerprint.
+---
+ include/swift/AST/LinkLibrary.h               |  6 +++
+ .../Serialization/SerializationOptions.h      |  2 +
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  4 ++
+ lib/AST/Module.cpp                            | 24 +++++++++++
+ lib/FrontendTool/ModuleFingerprint.cpp        |  6 +++
+ lib/Serialization/ModuleFormat.h              |  3 +-
+ lib/Serialization/Serialization.cpp           |  5 +++
+ .../cross-module-clang-pragma-autolink.swift  | 42 +++++++++++++++++++
+ .../cross-module-clang-pragma-lto.swift       | 39 +++++++++++++++++
+ 9 files changed, 130 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-clang-pragma-autolink.swift
+ create mode 100644 test/InterfaceHash/cross-module-clang-pragma-lto.swift
+
+diff --git a/include/swift/AST/LinkLibrary.h b/include/swift/AST/LinkLibrary.h
+index dee9ef9e0c9..2afb846792c 100644
+--- a/include/swift/AST/LinkLibrary.h
++++ b/include/swift/AST/LinkLibrary.h
+@@ -77,6 +77,12 @@ void collectAutolinkLibrariesForImporter(
+     llvm::function_ref<void(const ModuleDecl *, const LinkLibrary &)> callback,
+     llvm::function_ref<void(ModuleDecl *)> overlay = {});
+ 
++/// Clang pragma comments can introduce linker options independently of Swift
++/// autolink suppression. Visit the link-affecting comments in emission order.
++void collectClangPragmaLinkerOptions(
++    const ModuleDecl *module,
++    llvm::function_ref<void(bool isLibrary, StringRef option)> visit);
++
+ /// Visit the libraries this source would contribute as the module's only file,
+ /// in the order used to generate its object.
+ void collectAutolinkLibrariesForSource(
+diff --git a/include/swift/Serialization/SerializationOptions.h b/include/swift/Serialization/SerializationOptions.h
+index 2bdf6c08106..64b6927adea 100644
+--- a/include/swift/Serialization/SerializationOptions.h
++++ b/include/swift/Serialization/SerializationOptions.h
+@@ -65,6 +65,8 @@ public:
+   std::vector<IncrementalAutolinkLibrary> IncrementalAutolinkLibraries;
+   /// Additional Swift autolink providers reached through a Clang import.
+   std::vector<std::string> IncrementalAutolinkOverlays;
++  /// A library-suppression filter cannot project Clang pragma comments.
++  bool HasIncrementalPragmaLinkerOptions = false;
+   StringRef ModuleInterface;
+   std::vector<std::string> ExtraClangOptions;
+   std::vector<swift::PluginSearchOption> PluginSearchOptions;
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 9759755792e..1c88d34b504 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -463,6 +463,10 @@ fine_grained_dependencies::getEmittedAutolinkFingerprint(
+   addRoots({Kind::Exported, Kind::Default});
+ 
+   hashDarwinAutolink(hash, module, opts);
++  if (opts.LLVMLTOKind != IRGenLLVMLTOKind::None)
++    collectClangPragmaLinkerOptions(module, [&](bool library, StringRef option) {
++      hash.combine(StringRef("clang pragma comment"), library, option);
++    });
+   return Fingerprint(std::move(hash));
+ }
+ 
+diff --git a/lib/AST/Module.cpp b/lib/AST/Module.cpp
+index 9472aca721f..bed561a5479 100644
+--- a/lib/AST/Module.cpp
++++ b/lib/AST/Module.cpp
+@@ -52,6 +52,8 @@
+ #include "swift/Basic/StringExtras.h"
+ #include "swift/Parse/Token.h"
+ #include "swift/Strings.h"
++#include "clang/AST/ASTContext.h"
++#include "clang/AST/Decl.h"
+ #include "clang/Basic/Module.h"
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/DenseSet.h"
+@@ -2301,6 +2303,28 @@ static void visitAutolinkModules(SmallVectorImpl<ImportedModule> &stack,
+   }
+ }
+ 
++void swift::collectClangPragmaLinkerOptions(
++    const ModuleDecl *module,
++    llvm::function_ref<void(bool, StringRef)> visit) {
++  auto *loader = module->getASTContext().getClangModuleLoader();
++  if (!loader)
++    return;
++  auto &clangCtx = loader->getClangASTContext();
++  const auto &triple = module->getASTContext().LangOpts.Target;
++  // Clang's parser only installs its pragma comment handler on these targets
++  // or with Microsoft extensions. Avoid loading the translation unit otherwise.
++  if (!clangCtx.getLangOpts().MicrosoftExt && !triple.isOSBinFormatELF() &&
++      !triple.isOSAIX())
++    return;
++  for (auto *decl : clangCtx.getTranslationUnitDecl()->decls()) {
++    if (auto *pragma = dyn_cast<clang::PragmaCommentDecl>(decl)) {
++      auto kind = pragma->getCommentKind();
++      if (kind == clang::PCK_Lib || kind == clang::PCK_Linker)
++        visit(kind == clang::PCK_Lib, pragma->getArg());
++    }
++  }
++}
++
+ void swift::collectClangAutolinkOverlays(
+     const ModuleDecl *module, ArrayRef<ImportedModule> roots,
+     llvm::function_ref<void(ModuleDecl *)> visit) {
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 21e3b64b622..8518ff88cb3 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1787,6 +1787,12 @@ public:
+           overlay->getReverseFullModuleName().printForward(out);
+           opts.IncrementalAutolinkOverlays.push_back(name.str().str());
+         });
++    // An importer can enable LTO even if the producer did not. Preserve the
++    // pragma records whenever the producer's Clang parser accepts them.
++    collectClangPragmaLinkerOptions(module, [&](bool library, StringRef name) {
++      autolink.combine(hashText("clang pragma comment"), library, hashText(name));
++      opts.HasIncrementalPragmaLinkerOptions = true;
++    });
+     const auto links = autolink.finish();
+     // Build the root from exactly the keyed forms installed in the graph.
+     // Domain-separate the lookup kinds and retain their keys even for an
+diff --git a/lib/Serialization/ModuleFormat.h b/lib/Serialization/ModuleFormat.h
+index 6f0abf1d2fd..999d59ce240 100644
+--- a/lib/Serialization/ModuleFormat.h
++++ b/lib/Serialization/ModuleFormat.h
+@@ -923,7 +923,8 @@ enum BlockID {
+ };
+ 
+ namespace incremental_autolink_block {
+-  enum { LIBRARY = 1, CLANG_OVERLAY = 2 };
++  enum { LIBRARY = 1, CLANG_OVERLAY = 2, UNPROJECTABLE_PRAGMA = 3 };
++  using UnprojectablePragmaLayout = BCRecordLayout<UNPROJECTABLE_PRAGMA>;
+   using ClangOverlayLayout = BCRecordLayout<CLANG_OVERLAY, BCBlob>;
+   // The blob contains the contributing module's UTF-8 bytes then the library
+   // name. An empty owner denotes the module's own serialization options.
+diff --git a/lib/Serialization/Serialization.cpp b/lib/Serialization/Serialization.cpp
+index 6f1bad001e6..88b8d07d09b 100644
+--- a/lib/Serialization/Serialization.cpp
++++ b/lib/Serialization/Serialization.cpp
+@@ -1029,6 +1029,7 @@ void Serializer::writeBlockInfoBlock() {
+   BLOCK(INCREMENTAL_AUTOLINK_BLOCK);
+   BLOCK_RECORD(incremental_autolink_block, LIBRARY);
+   BLOCK_RECORD(incremental_autolink_block, CLANG_OVERLAY);
++  BLOCK_RECORD(incremental_autolink_block, UNPROJECTABLE_PRAGMA);
+   BLOCK(INCREMENTAL_INFORMATION_BLOCK);
+   BLOCK_RECORD(fine_grained_dependencies::record_block, METADATA);
+   BLOCK_RECORD(fine_grained_dependencies::record_block, SOURCE_FILE_DEP_GRAPH_NODE);
+@@ -8014,6 +8015,10 @@ void Serializer::writeToStream(
+       // Keep the ordinary graph readable by clients that do not project its
+       // linker fingerprint. Even an empty list is complete and meaningful.
+       BCBlockRAII links(S.Out, INCREMENTAL_AUTOLINK_BLOCK_ID, 3);
++      if (options.HasIncrementalPragmaLinkerOptions) {
++        incremental_autolink_block::UnprojectablePragmaLayout pragma(S.Out);
++        pragma.emit(S.ScratchRecord);
++      }
+       incremental_autolink_block::ClangOverlayLayout overlay(S.Out);
+       for (const auto &name : options.IncrementalAutolinkOverlays)
+         overlay.emit(S.ScratchRecord, name);
+diff --git a/test/InterfaceHash/cross-module-clang-pragma-autolink.swift b/test/InterfaceHash/cross-module-clang-pragma-autolink.swift
+new file mode 100644
+index 00000000000..cd91f32bcd3
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-clang-pragma-autolink.swift
+@@ -0,0 +1,42 @@
++// REQUIRES: CODEGENERATOR=X86
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{target} = -target x86_64-unknown-windows-msvc -parse-stdlib -I .
++// DEFINE: %{module} = %target-swift-frontend -emit-module -parse-as-library %{target} -experimental-skip-non-inlinable-function-bodies-without-types -module-name P P.swift -o P.swiftmodule
++// DEFINE: %{client} = %swiftc_driver -target x86_64-unknown-windows-msvc -Xfrontend -parse-stdlib -parse-as-library -c -I . -incremental -disable-bridging-pch -module-name Client -output-file-map map.json -driver-show-incremental C.swift Other.swift
++// DEFINE: %{directives} = llvm-readobj --coff-directives
++// RUN: %{module} && %{client} > initial.log 2>&1
++// RUN: %{directives} C.obj > initial-client && %{directives} Other.obj > initial-other
++// RUN: not grep -i 'vendor.lib' initial-client && not grep -i 'vendor.lib' initial-other
++// RUN: %{module} -D IMPORT_VENDOR && %{client} > edit.log 2>&1
++// RUN: %{directives} C.obj > incremental-client && %{directives} Other.obj > incremental-other
++// RUN: rm C.obj Other.obj Client.priors && %{client} > clean.log 2>&1
++// RUN: %{directives} C.obj > clean-client && %{directives} Other.obj > clean-other
++// RUN: %FileCheck %s < clean-client && %FileCheck %s < clean-other
++// RUN: diff clean-client incremental-client && diff clean-other incremental-other
++// RUN: %llvm-bcanalyzer -dump P.swiftmodule | %FileCheck %s --check-prefix=RECORD
++// RECORD-LABEL: <INCREMENTAL_AUTOLINK_BLOCK
++// RECORD: <UNPROJECTABLE_PRAGMA
++// CHECK: /DEFAULTLIB:vendor.lib
++
++// The pragma is loaded transitively, with no module-map link directive.
++// Compiling COFF on any host checks the options IRGen embeds in each object.
++
++//--- module.modulemap
++module CVendor { header "Vendor.h" }
++//--- Vendor.h
++#pragma comment(lib, "vendor.lib")
++//--- P.swift
++#if IMPORT_VENDOR
++import CVendor
++#endif
++public func p() {}
++//--- C.swift
++import P
++public func c() { p() }
++//--- Other.swift
++public func other() {}
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"C.swift":{"object":"C.obj","swift-dependencies":"C.swiftdeps"},"Other.swift":{"object":"Other.obj","swift-dependencies":"Other.swiftdeps"}}
+diff --git a/test/InterfaceHash/cross-module-clang-pragma-lto.swift b/test/InterfaceHash/cross-module-clang-pragma-lto.swift
+new file mode 100644
+index 00000000000..5dd3b2697b8
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-clang-pragma-lto.swift
+@@ -0,0 +1,39 @@
++// REQUIRES: CODEGENERATOR=X86
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{module} = %target-swift-frontend -target x86_64-unknown-linux-gnu -parse-stdlib -I . -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name P P.swift -o P.swiftmodule
++// DEFINE: %{client} = %swiftc_driver -target x86_64-unknown-linux-gnu -Xfrontend -parse-stdlib -lto=llvm-thin -parse-as-library -c -I . -incremental -module-name Client -output-file-map map.json -driver-show-incremental C.swift Other.swift
++// RUN: %{module} && %{client} > first.log 2>&1
++// RUN: %llvm-dis C.bc -o initial.ll && %llvm-dis Other.bc -o initial-other.ll
++// RUN: not grep vendorlib initial.ll && not grep vendorlib initial-other.ll
++// RUN: %{module} -D IMPORT_VENDOR && %{client} > edit.log 2>&1
++// RUN: %llvm-dis C.bc -o incremental.ll && %llvm-dis Other.bc -o incremental-other.ll
++// RUN: rm C.bc Other.bc Client.priors && %{client} > clean.log 2>&1
++// RUN: %llvm-dis C.bc -o clean.ll && %llvm-dis Other.bc -o clean-other.ll
++// RUN: %FileCheck %s < clean.ll && %FileCheck %s < clean-other.ll
++// RUN: %FileCheck %s < incremental.ll && %FileCheck %s < incremental-other.ll
++// RUN: diff clean.ll incremental.ll && diff clean-other.ll incremental-other.ll
++// CHECK: !llvm.dependent-libraries
++// CHECK: !{!"vendorlib"}
++
++// The module producer does not use LTO. An ELF ThinLTO client does, and
++// emits link pragmas from Clang imports of that producer in both objects.
++
++//--- module.modulemap
++module CVendor { header "Vendor.h" }
++//--- Vendor.h
++#pragma comment(lib, "vendorlib")
++//--- P.swift
++#if IMPORT_VENDOR
++import CVendor
++#endif
++public func p() {}
++//--- C.swift
++import P
++public func c() { p() }
++//--- Other.swift
++public func other() {}
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"C.swift":{"llvm-bc":"C.bc","object":"C.bc","swift-dependencies":"C.swiftdeps"},"Other.swift":{"llvm-bc":"Other.bc","object":"Other.bc","swift-dependencies":"Other.swiftdeps"}}

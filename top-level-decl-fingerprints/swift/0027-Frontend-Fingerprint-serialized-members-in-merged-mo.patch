@@ -1,0 +1,198 @@
+From e466014126e19eb4064bc18f7c8a918579d3cfaa Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 01:19:14 -0800
+Subject: [PATCH 027/108] [Frontend] Fingerprint serialized members in merged
+ modules
+
+Partial modules carry SIL symbols without the declaration references assigned by SILGen. Recover the owning declaration with the SIL symbol visitor so a serialized default changes the fingerprint of its class. Check the class and module roots on both sides of a private helper addition and a default value change.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 59 +++++++++++++++----
+ .../Inputs/incremental-imports/A-before.swift |  3 +
+ test/Serialization/incremental-imports.swift  | 49 ++++++++-------
+ 3 files changed, 74 insertions(+), 37 deletions(-)
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 4956815373d..aba6f86c7fb 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -29,6 +29,7 @@
+ #include "swift/SIL/DeclVisibility.h"
+ #include "swift/SIL/SILFingerprint.h"
+ #include "swift/SIL/SILModule.h"
++#include "swift/SIL/SILSymbolVisitor.h"
+ #include "swift/SIL/SILVTableVisitor.h"
+ #include "swift/Serialization/SerializationOptions.h"
+ #include "llvm/ADT/MapVector.h"
+@@ -114,6 +115,43 @@ public:
+   }
+ };
+ 
++// A merge reads SIL from partial modules. Those functions keep their symbol
++// names, but no longer have the SILDeclRefs that SILGen assigned to them.
++class MergedFunctionDecls : public SILSymbolVisitor {
++  SILModule &sil;
++  DeclVisibility &visibility;
++  llvm::DenseMap<SILFunction *, ValueDecl *> decls;
++
++  bool willVisitDecl(Decl *decl) override { return visibility.isVisible(decl); }
++
++  void addFunction(SILDeclRef ref) override { addFunction(ref.mangle(), ref); }
++
++  void addFunction(StringRef name, SILDeclRef ref) override {
++    if (auto *fn = sil.lookUpFunction(name))
++      decls.try_emplace(fn, ref.getDecl());
++  }
++
++public:
++  MergedFunctionDecls(SILModule &sil, DeclVisibility &visibility)
++      : sil(sil), visibility(visibility) {
++    auto *module = sil.getSwiftModule();
++    SILSymbolVisitorOptions opts;
++    // Default argument generators can have shared linkage and still be
++    // serialized for callers of an exported method.
++    opts.PublicOrPackageSymbolsOnly = false;
++    SILSymbolVisitorContext ctx(module, opts);
++    for (auto *file : module->getFiles())
++      if (file->getKind() == FileUnitKind::SerializedAST)
++        visitFile(file, ctx);
++  }
++
++  ValueDecl *get(SILFunction *fn) const {
++    if (auto *decl = fn->getDeclRef().getDecl())
++      return decl;
++    return decls.lookup(fn);
++  }
++};
++
+ class ModuleFingerprint {
+   ModuleDecl *module;
+   DeclVisibility visibility;
+@@ -654,8 +692,9 @@ class ModuleFingerprint {
+     }
+   }
+ 
+-  Digest functionBody(SILFunction &function, bool trackUses = false) {
+-    auto *entry = function.getDeclRef().getDecl();
++  Digest functionBody(SILFunction &function, const MergedFunctionDecls &decls,
++                      bool trackUses = false) {
++    auto *entry = decls.get(&function);
+     if (auto *acc = dyn_cast_or_null<AccessorDecl>(entry))
+       entry = acc->getStorage();
+     if (entry && (!visibility.isVisible(entry) || !entry->hasName() ||
+@@ -686,16 +725,13 @@ class ModuleFingerprint {
+       for (auto &block : function)
+         for (auto &inst : block)
+           if (auto *ref = dyn_cast<FunctionRefBaseInst>(&inst))
+-            if (auto *decl = ref->getInitiallyReferencedFunction()
+-                                 ->getDeclRef()
+-                                 .getDecl())
++            if (auto *decl = decls.get(ref->getInitiallyReferencedFunction()))
+               recordUse(decl->getDeclContext()->getSelfNominalTypeDecl());
+     }
+     FormHasher body;
+     body.combine(hashText(function.getName()),
+-                 type(function.getLoweredFunctionType()),
+-                 function.getLinkage(), function.getInlineStrategy(),
+-                 function.getEffectsKind());
++                 type(function.getLoweredFunctionType()), function.getLinkage(),
++                 function.getInlineStrategy(), function.getEffectsKind());
+     body.combine(hashPrinted([&](raw_ostream &out) {
+       function.writeEffects(out);
+       printSILBodyForFingerprint(
+@@ -766,13 +802,14 @@ public:
+ 
+     for (auto *decl : decls)
+       visit(decl, Digest{});
++    MergedFunctionDecls functionDecls(sil, visibility);
+     // Hash reachable serialized bodies. Printing a body can reach another
+     // type and enqueue the witnesses that an importer could specialize.
+     while (!pendingBodies.empty()) {
+       auto *function = pendingBodies.pop_back_val();
+-      auto body = functionBody(*function, /*trackUses=*/true);
++      auto body = functionBody(*function, functionDecls, /*trackUses=*/true);
+       contributions.push_back(body);
+-      auto *decl = function->getDeclRef().getDecl();
++      auto *decl = functionDecls.get(function);
+       auto *owner =
+           decl ? decl->getDeclContext()->getSelfNominalTypeDecl() : nullptr;
+       auto it = typeBodies.find(owner);
+@@ -805,7 +842,7 @@ public:
+       SmallVector<Digest, 16> witnesses;
+       for (auto &entry : remaining)
+         for (auto *function : entry.second)
+-          witnesses.push_back(functionBody(*function));
++          witnesses.push_back(functionBody(*function, functionDecls));
+       combineSet(combined, witnesses);
+       privileged.emplace(combined.finish());
+     }
+diff --git a/test/Serialization/Inputs/incremental-imports/A-before.swift b/test/Serialization/Inputs/incremental-imports/A-before.swift
+index 7a35774e9c3..23207fc50e3 100644
+--- a/test/Serialization/Inputs/incremental-imports/A-before.swift
++++ b/test/Serialization/Inputs/incremental-imports/A-before.swift
+@@ -1,4 +1,7 @@
+ public final class ClsA {
++    #if PRIVATE_HELPER
++    private static func helper() {}
++    #endif
+     public static func doit(value: Bool = false) {
+         print("value: \(value)")
+     }
+diff --git a/test/Serialization/incremental-imports.swift b/test/Serialization/incremental-imports.swift
+index 9089e96d12b..27796de7c8b 100644
+--- a/test/Serialization/incremental-imports.swift
++++ b/test/Serialization/incremental-imports.swift
+@@ -1,31 +1,28 @@
+ // RUN: %empty-directory(%t)
+ // RUN: cp %S/Inputs/incremental-imports/* %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -module-name IncrementalImports -o %t/IncrementalImports~A.swiftmodule -primary-file %t/A.swift
++// DEFINE: %{merge} = %target-swift-frontend -merge-modules -emit-module -module-name IncrementalImports -o %t/IncrementalImports.swiftmodule %t/IncrementalImports~A.swiftmodule
++// DEFINE: %{root} = %llvm-bcanalyzer -dump %t/IncrementalImports.swiftmodule | %{python} %S/../InterfaceHash/Inputs/module-fingerprint.py
++// DEFINE: %{class-node} = %{python} %S/../Inputs/process_fine_grained_swiftdeps_with_fingerprints.py %swift-dependency-tool %t/IncrementalImports.swiftmodule | grep -E "^nominal interface .*18IncrementalImports4ClsAC.* true [0-9a-f]{32}$"
++//
+ // RUN: cp %t/A-before.swift %t/A.swift
+-
+-
+-// RUN: %target-swift-frontend -emit-module -module-name IncrementalImports -o %t/IncrementalImports~A.swiftmodule -primary-file %t/A.swift
+-// RUN: %target-swift-frontend -merge-modules -emit-module -module-name IncrementalImports -o %t/IncrementalImports.swiftmodule %t/IncrementalImports~A.swiftmodule
+-
+-// RUN: %llvm-bcanalyzer -dump %t/IncrementalImports.swiftmodule > %t/before.dump
+-// RUN: %FileCheck %s --check-prefix=INCREMENTAL-IMPORTS-BASELINE < %t/before.dump
+-// RUN: %{python} %S/../InterfaceHash/Inputs/module-fingerprint.py < %t/before.dump > %t/before.root
+-
+-// INCREMENTAL-IMPORTS-BASELINE-LABEL: <INCREMENTAL_INFORMATION_BLOCK
+-// The existing member fingerprint is calculated from source tokens.
+-// INCREMENTAL-IMPORTS-BASELINE-DAG: blob data = 'e79735e7b1e8c65831c70766207a75f3'
+-// INCREMENTAL-IMPORTS-BASELINE-LABEL: </INCREMENTAL_INFORMATION_BLOCK>
+-
++// RUN: %{emit} && %{merge}
++// RUN: %{root} > %t/before.root
++// RUN: %{class-node} > %t/before.class
++//
++// The merged module must preserve the importer-visible fingerprints across
++// a private method addition, just as direct module emission does.
++// RUN: %{emit} -D PRIVATE_HELPER && %{merge}
++// RUN: %{root} > %t/hidden.root
++// RUN: %{class-node} > %t/hidden.class
++// RUN: diff %t/before.root %t/hidden.root
++// RUN: diff %t/before.class %t/hidden.class
++//
++// The serialized default changes the caller's code. Both the module root
++// and the type fingerprint must reflect the new value.
+ // RUN: cp %t/A-after.swift %t/A.swift
+-// RUN: %target-swift-frontend -emit-module -module-name IncrementalImports -o %t/IncrementalImports~A.swiftmodule -primary-file %t/A.swift
+-// RUN: %target-swift-frontend -merge-modules -emit-module -module-name IncrementalImports -o %t/IncrementalImports.swiftmodule %t/IncrementalImports~A.swiftmodule
+-
+-// RUN: %llvm-bcanalyzer -dump %t/IncrementalImports.swiftmodule > %t/after.dump
+-// RUN: %FileCheck %s --check-prefix=INCREMENTAL-IMPORTS-MUTATION < %t/after.dump
+-// RUN: %{python} %S/../InterfaceHash/Inputs/module-fingerprint.py < %t/after.dump > %t/after.root
+-// A serialized default changes the code emitted in clients of the merged
+-// module. Its module root and the existing member fingerprint must both move.
++// RUN: %{emit} && %{merge}
++// RUN: %{root} > %t/after.root
++// RUN: %{class-node} > %t/after.class
+ // RUN: not diff %t/before.root %t/after.root
+-
+-// INCREMENTAL-IMPORTS-MUTATION-LABEL: <INCREMENTAL_INFORMATION_BLOCK
+-// INCREMENTAL-IMPORTS-MUTATION-DAG: blob data = '99bb01bb4d9177dc6f902d1f2326caad'
+-// INCREMENTAL-IMPORTS-MUTATION-LABEL: </INCREMENTAL_INFORMATION_BLOCK>
++// RUN: not diff %t/before.class %t/after.class

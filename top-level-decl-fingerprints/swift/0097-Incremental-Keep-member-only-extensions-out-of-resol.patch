@@ -1,0 +1,236 @@
+From 6135846377fbf38ed11c278d2ca4b0bbf0cc2d97 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 06:15:32 -0800
+Subject: [PATCH 097/108] [Incremental] Keep member-only extensions out of
+ resolved conformances
+
+An extension of an imported value type can introduce overloads without changing a witness already bound in a different module. Publish its member lookup set and check sibling extensions for a local conformance before publishing a resolved provider.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 51 ++++++++-----
+ .../source-extension-peer-overload.swift      | 51 +++++++++++++
+ ...ource-extension-resolved-conformance.swift | 72 +++++++++++++++++++
+ 3 files changed, 157 insertions(+), 17 deletions(-)
+ create mode 100644 test/InterfaceHash/source-extension-peer-overload.swift
+ create mode 100644 test/InterfaceHash/source-extension-resolved-conformance.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 0f0bd1be6a5..a7716ac8881 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -526,7 +526,7 @@ struct DeclFinder {
+   ConstPtrVec<NominalTypeDecl> topNominals;
+   ConstPtrVec<ValueDecl> topValues;
+   ConstPtrVec<NominalTypeDecl> allNominals;
+-  ConstPtrVec<NominalTypeDecl> potentialMemberHolders;
++  llvm::SmallPtrSet<const NominalTypeDecl *, 8> memberOnlyExtensions;
+   ConstPtrVec<FuncDecl> memberOperatorDecls;
+   ConstPtrPairVec<NominalTypeDecl, ValueDecl> valuesInExtensions;
+   ConstPtrVec<ValueDecl> classMembers;
+@@ -562,9 +562,23 @@ private:
+   /// Extensions may contain nominals and operators.
+   void findNominalsFromExtensions() {
+     for (auto *ED : extensions) {
+-      const auto *const NTD = ED->getExtendedNominal();
+-      if (NTD)
+-        findNominalsAndOperatorsIn(NTD, ED);
++      auto *nominal = ED->getExtendedNominal();
++      if (!nominal)
++        continue;
++      findNominalsAndOperatorsIn(nominal, ED);
++      auto *module = ED->getModuleContext();
++      if (nominal->getModuleContext() == module ||
++          !isa<StructDecl, EnumDecl>(nominal) || nominal->hasClangNode() ||
++          memberOnlyExtensions.contains(nominal))
++        continue;
++      // A witness for a locally declared conformance may live in a sibling
++      // extension. Without such a conformance, this file only adds members
++      // to the imported value type's lookup set.
++      if (llvm::none_of(nominal->getExtensions(), [module](ExtensionDecl *ext) {
++            return ext->getModuleContext() == module &&
++                   !ext->getInherited().empty();
++          }))
++        memberOnlyExtensions.insert(nominal);
+     }
+   }
+   /// Top-level nominals may contain nominals and operators.
+@@ -577,7 +591,6 @@ private:
+   void findNominalsAndOperatorsIn(const NominalTypeDecl *const NTD,
+                                   const ExtensionDecl *ED = nullptr) {
+     allNominals.push_back(NTD);
+-    potentialMemberHolders.push_back(NTD);
+     // FIXME: Does not handle peer macros.
+     findNominalsAndOperatorsInMembers(ED ? ED->getMembers()
+                                          : NTD->getMembers());
+@@ -683,21 +696,25 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
+   addAllDefinedDeclsOfAGivenType<NodeKind::topLevel>(declFinder.topNominals);
+   addAllDefinedDeclsOfAGivenType<NodeKind::topLevel>(declFinder.topValues);
+   for (auto *nominal : declFinder.allNominals) {
+-    auto key = nominalKey(nominal);
+     auto fingerprint = getFingerprintIfAny(nominal);
+-    if (nominal->getModuleContext() == module) {
+-      addADefinedDecl(key, fingerprint);
+-    } else {
+-      // An extension contributes to lookups on the imported type. Its
+-      // source file cannot define the type's stored representation.
+-      auto *lookup = g.findExistingNodeOrCreateIfNew(key, fingerprint,
+-                                                     /*isProvides=*/true);
+-      g.addArc(g.getSourceFileNodePair().getInterface(), lookup);
+-    }
++    auto provide = [&](DependencyKey key, bool lookupOnly) {
++      if (lookupOnly) {
++        auto *lookup = g.findExistingNodeOrCreateIfNew(key, fingerprint,
++                                                       /*isProvides=*/true);
++        g.addArc(g.getSourceFileNodePair().getInterface(), lookup);
++      } else {
++        addADefinedDecl(key, fingerprint);
++      }
++    };
++    // An extension cannot define the representation of a foreign type.
++    provide(nominalKey(nominal), nominal->getModuleContext() != module);
++    auto members = DependencyKey::Builder(NodeKind::potentialMember,
++                                          DeclAspect::interface)
++                       .withContext(nominal)
++                       .build();
++    provide(members, declFinder.memberOnlyExtensions.contains(nominal));
+   }
+   addAllDefinedDeclsOfAGivenType<NodeKind::nominal>(declFinder.extensions);
+-  addAllDefinedDeclsOfAGivenType<NodeKind::potentialMember>(
+-      declFinder.potentialMemberHolders);
+   addAllDefinedDeclsOfAGivenType<NodeKind::member>(
+       declFinder.valuesInExtensions);
+   addAllDefinedDeclsOfAGivenType<NodeKind::dynamicLookup>(
+diff --git a/test/InterfaceHash/source-extension-peer-overload.swift b/test/InterfaceHash/source-extension-peer-overload.swift
+new file mode 100644
+index 00000000000..4a09e5956e0
+--- /dev/null
++++ b/test/InterfaceHash/source-extension-peer-overload.swift
+@@ -0,0 +1,51 @@
++// REQUIRES: swift_swift_parser, executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %host-build-swift -parse-as-library -emit-library -module-name Peer Peer.swift -o %t/%target-library-name(Peer) -no-toolchain-stdlib-rpath
++// DEFINE: %{plugins} = -load-plugin-library %t/%target-library-name(Peer)
++// DEFINE: %{client} = %target-swiftc_driver -O -c -incremental -parse-as-library -I . -module-name Client %{plugins} -output-file-map map.json -driver-show-incremental Local.swift LocalUser.swift
++// DEFINE: %{symbols} = llvm-nm -u LocalUser.o
++// RUN: %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Kit Kit.swift -o Kit.swiftmodule
++// RUN: %{client} > initial.log 2>&1 && %{symbols} > generic
++// RUN: cat Addition.txt >> Local.swift
++// RUN: %{client} > edit.log 2>&1 && %{symbols} > incremental
++// RUN: rm Client.priors Local.o LocalUser.o && %{client} > clean.log 2>&1 && %{symbols} > clean
++// RUN: %FileCheck %s --check-prefix=GENERIC < generic && %FileCheck %s --check-prefix=SPECIFIC < clean
++// RUN: diff clean incremental && %FileCheck %s < edit.log
++// GENERIC: {{.*}}3Kit6FlagIDV8existingySixlF
++// SPECIFIC: {{.*}}3Kit6FlagIDV6ClientE8existingyS2iF
++// CHECK: Queuing {{.*}}LocalUser.swift
++
++// A peer macro can add a more specific member to an extension in a sibling
++// primary. An existing call must select that overload after the edit.
++
++//--- Peer.swift
++import SwiftSyntax
++import SwiftSyntaxMacros
++public struct AddOverload: PeerMacro {
++  public static func expansion(
++    of node: AttributeSyntax, providingPeersOf declaration: some DeclSyntaxProtocol,
++    in context: some MacroExpansionContext
++  ) throws -> [DeclSyntax] {
++    ["public func existing(_ v: Int) -> Int { 17 }"]
++  }
++}
++//--- Kit.swift
++public struct FlagID { public init() {} }
++extension FlagID {
++  public func existing<T>(_ v: T) -> Int { 3 }
++}
++//--- Local.swift
++import Kit
++@attached(peer, names: named(existing))
++macro addIntOverload() = #externalMacro(module: "Peer", type: "AddOverload")
++extension FlagID { public func unrelated() {} }
++//--- Addition.txt
++extension FlagID { @addIntOverload public func marker() {} }
++//--- LocalUser.swift
++import Kit
++public func read(_ f: FlagID) -> Int { f.existing(1) }
++//--- map.json
++{"":{"swift-dependencies":"Client.priors"},"Local.swift":{"object":"Local.o","swift-dependencies":"Local.swiftdeps"},"LocalUser.swift":{"object":"LocalUser.o","swift-dependencies":"LocalUser.swiftdeps"}}
+diff --git a/test/InterfaceHash/source-extension-resolved-conformance.swift b/test/InterfaceHash/source-extension-resolved-conformance.swift
+new file mode 100644
+index 00000000000..0ac83becaa9
+--- /dev/null
++++ b/test/InterfaceHash/source-extension-resolved-conformance.swift
+@@ -0,0 +1,72 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{build} = %target-swiftc_driver -parse-as-library -I . -O -c -incremental -enable-batch-mode -driver-show-incremental -module-name Client -output-file-map client.json Local.swift Reader.swift LocalUser.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -I . -O -module-name Client -o -
++// DEFINE: %{dump} = %{python} %S/../Inputs/process_fine_grained_swiftdeps_with_fingerprints.py %swift-dependency-tool
++// RUN: %{emit} -module-name Kit Kit.swift -o Kit.swiftmodule
++// RUN: %{emit} -module-name Services Services.swift -o Services.swiftmodule
++// RUN: %{build}
++// RUN: %{ir} -primary-file Reader.swift Local.swift LocalUser.swift > reader-before.ll
++// RUN: %{ir} -primary-file LocalUser.swift Local.swift Reader.swift | %FileCheck %s --check-prefix=GENERIC
++// RUN: cat Overload.txt >> Local.swift
++// RUN: %{build} 2>&1 | %FileCheck %s --check-prefix=OVERLOAD --implicit-check-not='Queuing {{.*}}Reader.swift'
++// RUN: %{ir} -primary-file Reader.swift Local.swift LocalUser.swift > reader-after.ll
++// RUN: diff reader-before.ll reader-after.ll
++// RUN: %{ir} -primary-file LocalUser.swift Local.swift Reader.swift | %FileCheck %s --check-prefix=SPECIFIC
++// RUN: %{dump} Local.swiftdeps > member-only
++// RUN: grep '^member interface 3Kit6FlagIDV existing true ' member-only
++// RUN: not grep '^potentialMember implementation 3Kit6FlagIDV .* true ' member-only
++
++// A different primary can declare a conformance whose witness comes from Local.swift.
++// RUN: %target-swift-frontend -c -parse-as-library -I . -module-name Client -primary-file Local.swift Conformance.swift -emit-reference-dependencies-path witness.swiftdeps -o witness.o
++// RUN: %{dump} witness.swiftdeps | %FileCheck %s --check-prefix=WITNESS
++// WITNESS: potentialMember implementation 3Kit6FlagIDV {{.*}} true
++// GENERIC: call swiftcc {{.*}} @"$s3Kit6FlagIDV6ClientE8existingySixlF"
++// SPECIFIC: call swiftcc {{.*}} @"$s3Kit6FlagIDV6ClientE8existingyS2iF"
++// OVERLOAD: Queuing {{.*}}LocalUser.swift
++
++//--- Kit.swift
++public struct FlagID {
++  public let value: Int
++  @inlinable public init(_ value: Int) { self.value = value }
++  @inlinable public func enabled() -> Bool { value > 0 }
++}
++public protocol Marker { func existing(_ value: Int) -> Int }
++
++//--- Services.swift
++import Kit
++@inlinable public func defaultEnabled() -> Bool { FlagID(1).enabled() }
++
++//--- Local.swift
++import Kit
++extension FlagID {
++  @inlinable public func existing<T>(_ value: T) -> Int { 3 }
++}
++
++//--- Overload.txt
++extension FlagID {
++  @inlinable public func existing(_ value: Int) -> Int { 17 }
++}
++
++//--- Conformance.swift
++import Kit
++extension FlagID: @retroactive Marker {}
++
++//--- Reader.swift
++import Services
++public func read() -> Bool { defaultEnabled() }
++
++//--- LocalUser.swift
++import Kit
++public func localRead(_ flag: FlagID) -> Int { flag.existing(1) }
++
++//--- client.json
++{
++  "": {"swift-dependencies": "Client-master.swiftdeps"},
++  "Local.swift": {"object": "Local.o", "swift-dependencies": "Local.swiftdeps"},
++  "Reader.swift": {"object": "Reader.o", "swift-dependencies": "Reader.swiftdeps"},
++  "LocalUser.swift": {"object": "LocalUser.o", "swift-dependencies": "LocalUser.swiftdeps"}
++}

@@ -1,0 +1,67 @@
+From e229cf8d0438124e6cf60305615a8cdfd34c4520 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 17:07:31 -0800
+Subject: [PATCH 010/108] [Frontend] Invalidate imports when a module changes
+ its allowable clients
+
+Include the canonical set of permitted client names in the module root so the loader rechecks an import whose access was withdrawn.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  4 +++
+ .../cross-module-import-access.swift          | 33 +++++++++++++++++++
+ 2 files changed, 37 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-import-access.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 169d7d12f5e..48ed53826dc 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -510,6 +510,10 @@ public:
+     auto [major, minor, subminor, build, subbuild] =
+         opts.UserModuleVersion.asTuple();
+     hash.combine(major, minor, subminor, build, subbuild);
++    // The module loader enforces this sorted set against the client's name.
++    hash.combine(opts.AllowableClients.size());
++    for (const auto &client : opts.AllowableClients)
++      hash.combine(hashText(client));
+     SmallVector<Decl *, 32> decls;
+     module->getTopLevelDeclsWithAuxiliaryDecls(decls);
+     for (auto *decl : decls)
+diff --git a/test/InterfaceHash/cross-module-import-access.swift b/test/InterfaceHash/cross-module-import-access.swift
+new file mode 100644
+index 00000000000..3d5712fe31c
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-import-access.swift
+@@ -0,0 +1,33 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{A} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -module-name C -I . -output-file-map C.json C.swift
++// DEFINE: %{clean} = %target-swiftc_driver -typecheck -parse-as-library -module-name C -I . C.swift
++// DEFINE: %{root} = %llvm-bcanalyzer -dump A.swiftmodule | %{python} %S/Inputs/module-fingerprint.py
++
++// Access to a binary module can be withdrawn without editing its declarations.
++// RUN: %{A} -allowable-client C -allowable-client Other
++// RUN: %{root} > initial.root
++// RUN: %{C}
++// RUN: %{A} -allowable-client Other -allowable-client C -allowable-client C
++// RUN: %{root} > equivalent.root
++// RUN: diff initial.root equivalent.root
++// RUN: %{A} -allowable-client Other
++// RUN: %{root} > changed.root
++// RUN: not %{clean} > clean.log 2>&1
++// RUN: %FileCheck %s < clean.log
++// RUN: not %{C} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %FileCheck %s < incremental.log
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: not diff initial.root changed.root
++// CHECK: error: module 'A' doesn't allow importation from module 'C'
++// REBUILT: Starting Compiling C.swift
++
++//--- A.swift
++public func answer() -> Int { 1 }
++//--- C.swift
++import A
++public func client() -> Int { answer() }

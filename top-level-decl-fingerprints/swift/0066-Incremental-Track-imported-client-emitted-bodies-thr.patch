@@ -1,0 +1,96 @@
+From 480967e9a549605d267285e9134fb0d874a0f7e0 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 9 Dec 2026 23:19:14 -0800
+Subject: [PATCH 066/108] [Incremental] Track imported client-emitted bodies
+ through serialized calls
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  6 +-
+ .../cross-module-imported-client-body.swift   | 56 +++++++++++++++++++
+ 2 files changed, 60 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-imported-client-body.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index fbf89ac969b..f1ff5cfcafc 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -935,13 +935,15 @@ class ModuleFingerprint {
+     return nullptr;
+   }
+ 
+-  // The defining module supplies an imported default or conformance. A shared
+-  // copy can affect a serialized caller without introducing a local entry point.
++  // The defining module supplies these entry points. A shared copy can
++  // affect a serialized caller without introducing a local entry point.
+   bool isImportedBody(SILFunction &function) const {
+     auto *parent = function.getParentModule();
+     if (!parent || parent == module || !function.wasDeserializedCanonical() ||
+         function.getLinkage() != SILLinkage::Shared)
+       return false;
++    if (function.isAlwaysEmitIntoClient())
++      return true;
+     auto conformance = function.getLoweredFunctionType()
+                            ->getWitnessMethodConformanceOrInvalid();
+     if (conformance.isConcrete() &&
+diff --git a/test/InterfaceHash/cross-module-imported-client-body.swift b/test/InterfaceHash/cross-module-imported-client-body.swift
+new file mode 100644
+index 00000000000..ac76fbeffe0
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-imported-client-body.swift
+@@ -0,0 +1,56 @@
++// REQUIRES: executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// RUN: sed 's/B/U/g' B.json > U.json && sed 's/B/D/g' B.json > D.json
++// DEFINE: %{build} = %target-swiftc_driver -parse-as-library -c -incremental -enable-batch-mode -emit-module -enable-testing -I . -driver-show-incremental
++// DEFINE: %{U} = %{build} -module-name U -output-file-map U.json U.swift
++// DEFINE: %{A} = %{build} -module-name A -output-file-map A.json A.swift
++// DEFINE: %{B} = %{build} -O -module-name B -output-file-map B.json B.swift
++// DEFINE: %{D} = %{build} -O -module-name D -output-file-map D.json D.swift
++// DEFINE: %{run} = %target-swiftc_driver -I . main.swift U.o A.o B.o -o client && %target-run %t/client
++// DEFINE: %{dump} = %{python} %S/Inputs/named-fingerprints.py dump %swift-dependency-tool A.swiftmodule
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I . -module-name D D.swift -o -
++// RUN: %{U} && %{A} && %{B} && %{D}
++// RUN: %{run} | %FileCheck %s --check-prefix=FIRST
++// RUN: %{dump} > before.json && %{ir} > before.ll
++// RUN: sed 's/return 0/return adjusted(value)/' A.swift > next && mv next A.swift
++// RUN: %{A} && %{B} && %{D} > unused.log 2>&1
++// RUN: %{run} | %FileCheck %s --check-prefix=SECOND
++// RUN: %{ir} > after.ll && diff before.ll after.ll
++// RUN: %{dump} > after.json
++// RUN: %{python} %S/Inputs/named-fingerprints.py before.json after.json topLevel//compute
++// RUN: %FileCheck %s --check-prefix=SKIP < unused.log
++// RUN: sed 's/value + 1/value + 2/' U.swift > next && mv next U.swift
++// RUN: %{U} && %{A} && %{B}
++// RUN: %{run} | %FileCheck %s --check-prefix=THIRD
++//
++// FIRST: {{^0$}}
++// SECOND: {{^7$}}
++// THIRD: {{^8$}}
++// SKIP-NOT: Queuing {{.*}}D.swift
++// SKIP: Skipping input: {{.*}}D.swift
++
++//--- U.swift
++@_alwaysEmitIntoClient @inline(__always)
++public func adjusted<T: FixedWidthInteger>(_ value: T) -> T { value + 1 }
++
++//--- A.swift
++import U
++@inlinable @inline(__always)
++public func compute(_ value: Int) -> Int { return 0 }
++public func unrelated() -> Int { 17 }
++
++//--- B.swift
++import A
++public func result() -> Int { compute(6) }
++
++//--- D.swift
++import A
++public func independent() -> Int { unrelated() }
++
++//--- main.swift
++import B
++print(result())

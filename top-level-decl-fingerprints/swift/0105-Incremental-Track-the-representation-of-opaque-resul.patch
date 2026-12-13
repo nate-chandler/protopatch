@@ -1,0 +1,123 @@
+From d3b0ed297846acbad2ac0f5d2452c654afedf0b0 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 12 Dec 2026 23:53:07 -0800
+Subject: [PATCH 105/108] [Incremental] Track the representation of opaque
+ result substitutions
+
+Optimized clients can take the size of a hidden value or allocate a hidden class from an inferred opaque result. Publish its representation on the declaration that exposes it, including each conditionally available substitution.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 17 ++++-
+ .../cross-module-opaque-hidden-layout.swift   | 73 +++++++++++++++++++
+ 2 files changed, 86 insertions(+), 4 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-opaque-hidden-layout.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 726b4686b6a..928d97611ed 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1015,13 +1015,22 @@ class ModuleFingerprint {
+     }
+     if (interfaceType && interfaceType->hasOpaqueArchetype()) {
+       if (auto *opaque = value->getOpaqueResultTypeDecl()) {
++        // Clients can specialize operations using a serialized substitution,
++        // including allocating a concrete class through a protocol initializer.
++        auto addUnderlying = [&](SubstitutionMap substitutions) {
++          for (auto t : substitutions.getReplacementTypes()) {
++            hash.combine(layout(t));
++            if (auto *cls = t->getClassDecl())
++              if (!cls->hasClangNode() &&
++                  !cls->isResilient(module, ResilienceExpansion::Minimal))
++                hash.combine(classLayout(cls));
++          }
++        };
+         if (auto subs = opaque->getUniqueUnderlyingTypeSubstitutions())
+-          for (auto t : subs->getReplacementTypes())
+-            hash.combine(type(t));
++          addUnderlying(*subs);
+         else if (opaque->hasConditionallyAvailableSubstitutions())
+           for (auto *alt : opaque->getConditionallyAvailableSubstitutions())
+-            for (auto t : alt->getSubstitutions().getReplacementTypes())
+-              hash.combine(type(t));
++            addUnderlying(alt->getSubstitutions());
+       }
+     }
+     if (auto *macro = dyn_cast<MacroDecl>(value)) {
+diff --git a/test/InterfaceHash/cross-module-opaque-hidden-layout.swift b/test/InterfaceHash/cross-module-opaque-hidden-layout.swift
+new file mode 100644
+index 00000000000..9cdddce247c
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-opaque-hidden-layout.swift
+@@ -0,0 +1,73 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -O -incremental -parse-as-library -I . -module-name B -output-file-map map.json -driver-show-incremental Value.swift Class.swift
++// DEFINE: %{ir} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name B -o -
++// RUN: %{emit} -experimental-skip-non-inlinable-function-bodies-without-types && %{client} > initial.log 2>&1
++// RUN: %{ir} -primary-file Value.swift Class.swift | %FileCheck %s --check-prefix=SMALL
++// RUN: %{ir} Value.swift -primary-file Class.swift | %FileCheck %s --check-prefix=SMALL-CLASS
++// RUN: llvm-objdump -dr Value.o > small-value && llvm-objdump -dr Class.o > small-class
++// RUN: %{emit} -experimental-skip-non-inlinable-function-bodies-without-types -D WIDE && %{client} > update.log 2>&1
++// RUN: llvm-objdump -dr Value.o > incremental-value && llvm-objdump -dr Class.o > incremental-class
++// RUN: rm Value.o Class.o B.priors && %{client} > clean.log 2>&1
++// RUN: llvm-objdump -dr Value.o > clean-value && llvm-objdump -dr Class.o > clean-class
++// RUN: %{ir} -primary-file Value.swift Class.swift | %FileCheck %s --check-prefix=WIDE
++// RUN: %{ir} Value.swift -primary-file Class.swift | %FileCheck %s --check-prefix=WIDE-CLASS
++// RUN: not diff small-value clean-value && not diff small-class clean-class
++// RUN: diff clean-value incremental-value && diff clean-class incremental-class
++// RUN: %FileCheck %s < update.log
++// RUN: rm Value.o Class.o B.priors
++// RUN: %{emit} && %{client} > full-initial.log 2>&1
++// RUN: %{emit} -D WIDE && %{client} > full-update.log 2>&1
++// RUN: llvm-objdump -dr Value.o > full-incremental-value && llvm-objdump -dr Class.o > full-incremental-class
++// RUN: rm Value.o Class.o B.priors && %{client} > full-clean.log 2>&1
++// RUN: llvm-objdump -dr Value.o > full-clean-value && llvm-objdump -dr Class.o > full-clean-class
++// RUN: diff full-clean-value full-incremental-value && diff full-clean-class full-incremental-class
++// CHECK-DAG: Queuing {{.*}}Value.swift
++// CHECK-DAG: Queuing {{.*}}Class.swift
++// SMALL-CLASS: @swift_allocObject({{.*}}, i64 24, i64 7)
++// WIDE-CLASS: @swift_allocObject({{.*}}, i64 32, i64 7)
++// SMALL: ret {{i[0-9]+}} 8
++// WIDE: ret {{i[0-9]+}} 16
++
++// The public opaque result has the same printed type in both builds, but
++// optimized clients can use the size of the hidden struct, or construct the
++// final class through the protocol's initializer.
++
++//--- A.swift
++public protocol P {}
++struct Impl: P {
++  var a: Int64 = 1
++  #if WIDE
++  var b: Int64 = 2
++  #endif
++}
++public func sample() -> some P { Impl() }
++public protocol Maker: AnyObject { init() }
++final class Hidden: Maker {
++  var a: Int64 = 1
++  #if WIDE
++  var b: Int64 = 2
++  #endif
++  init() {}
++}
++public func factory() -> some Maker { Hidden() }
++
++public let stored: some P = Impl()
++public let storedFactory: some Maker = Hidden()
++
++//--- Value.swift
++import A
++public func size() -> Int { MemoryLayout.size(ofValue: sample()) }
++public func storedSize() -> Int { MemoryLayout.size(ofValue: stored) }
++
++//--- Class.swift
++import A
++public func create() -> AnyObject { type(of: factory()).init() }
++public func createStored() -> AnyObject { type(of: storedFactory).init() }
++
++//--- map.json
++{"":{"swift-dependencies":"B.priors"},"Value.swift":{"object":"Value.o","swift-dependencies":"Value.swiftdeps"},"Class.swift":{"object":"Class.o","swift-dependencies":"Class.swiftdeps"}}

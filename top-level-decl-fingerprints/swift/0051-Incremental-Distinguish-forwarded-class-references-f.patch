@@ -1,0 +1,232 @@
+From 332efead5963dfb717940fc1041016dd47001f2c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 22:27:24 -0800
+Subject: [PATCH 051/108] [Incremental] Distinguish forwarded class references
+ from instance layout
+
+---
+ include/swift/AST/FineGrainedDependencies.h   |  2 +
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 17 ++++-
+ lib/FrontendTool/ModuleFingerprint.cpp        | 69 ++++++++++++++++++-
+ ...oss-module-forwarded-class-reference.swift | 53 ++++++++++++++
+ 4 files changed, 137 insertions(+), 4 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-forwarded-class-reference.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 8f0555cea7e..2053a099f5e 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -345,6 +345,8 @@ struct ModuleDependencyInfo {
+   /// declaration denotes code shared only by testable or private imports.
+   SmallVector<std::pair<ValueDecl *, ValueDecl *>, 16> serializedUses;
+   SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 16> serializedTypeUses;
++  /// Native class references forwarded by a serialized allocating initializer.
++  SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 4> forwardedClassUses;
+ };
+ 
+ bool withReferenceDependencies(const ModuleDecl *module,
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index bfe9997cf73..bb8ddfdf07b 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -866,11 +866,23 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     if (nominal->getModuleContext() == Mod &&
+         nominal->getDeclContext()->isModuleScopeContext()) {
+       if (auto name = g.findExistingNode(
+-              namedKey(NodeKind::topLevel, nominal->getNameStr())))
++              namedKey(NodeKind::topLevel, nominal->getNameStr()))) {
+         // A primary can resolve the name for a typealias or a metatype
+         // without looking up any members. It still needs representation
+         // changes, even when it recorded only the unqualified name.
+         g.addArc(loweredType, name.get());
++        // The name's digest includes the class declaration before its instance
++        // layout. A forwarded reference consumes that declaration directly.
++        if (isa<ClassDecl>(nominal)) {
++          auto hash = StableHasher::defaultHasher();
++          hash.combine(StringRef("forwarded class"),
++                       *name.get()->getFingerprint());
++          auto *reference = g.findExistingNode(
++              name.get()->getKey().correspondingImplementation()).get();
++          reference->setFingerprint(Fingerprint(std::move(hash)));
++          g.addArc(scope, reference);
++        }
++      }
+     }
+     for (auto &[name, fp] : memberNames)
+       provide(memberKey(nominal, name), fp);
+@@ -922,4 +934,7 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     addSerializedUse(keyForSelectedDecl(used), entry);
+   for (auto [type, entry] : info.serializedTypeUses)
+     addSerializedUse(nominalKey(type).correspondingImplementation(), entry);
++  for (auto [type, entry] : info.forwardedClassUses)
++    addSerializedUse(namedKey(NodeKind::topLevel, type->getNameStr())
++                         .correspondingImplementation(), entry);
+ }
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index edc85a8253d..bd1ee3102a0 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -253,6 +253,7 @@ class ModuleFingerprint {
+   bool collectProviders;
+   llvm::SetVector<std::pair<ValueDecl *, ValueDecl *>> serializedUses;
+   llvm::SetVector<std::pair<NominalTypeDecl *, ValueDecl *>> serializedTypeUses;
++  llvm::SetVector<std::pair<NominalTypeDecl *, ValueDecl *>> forwardedClassUses;
+   SmallVector<SILFunction *, 32> pendingBodies;
+   llvm::DenseMap<NominalTypeDecl *, SmallVector<SILFunction *, 4>>
+       hiddenBodies;
+@@ -933,6 +934,61 @@ class ModuleFingerprint {
+     return {};
+   }
+ 
++  // A native allocator can pass an owned class reference straight to its
++  // initializing entry point. Only the receiver's allocation uses a layout.
++  void findForwardedClasses(SILFunction &function,
++                            const MergedFunctionDecls &decls,
++                            llvm::SmallPtrSetImpl<NominalTypeDecl *> &classes) {
++    auto *ctor = dyn_cast_or_null<ConstructorDecl>(decls.get(&function));
++    if (!ctor || ctor->getGenericSignature() ||
++        !llvm::hasSingleElement(function))
++      return;
++    auto &block = function.front();
++    if (block.getNumArguments() < 2 || !llvm::hasNItems(block, 4))
++      return;
++    auto *ret = dyn_cast<ReturnInst>(block.getTerminator());
++    auto *apply = ret ? dyn_cast<ApplyInst>(ret->getOperand()) : nullptr;
++    if (!apply || apply->getNumArguments() != block.getNumArguments())
++      return;
++    auto arguments = block.getArguments().drop_back();
++    if (!llvm::equal(arguments, apply->getArguments().drop_back()))
++      return;
++    auto *callee = apply->getReferencedFunctionOrNull();
++    auto *receiver = dyn_cast<AllocRefInst>(apply->getArguments().back());
++    if (!receiver || !callee ||
++        receiver->getType().getClassDecl() !=
++            ctor->getDeclContext()->getSelfClassDecl() ||
++        callee->getName() !=
++            SILDeclRef(ctor, SILDeclRef::Kind::Initializer).mangle() ||
++        function.getName() !=
++            SILDeclRef(ctor, SILDeclRef::Kind::Allocator).mangle())
++      return;
++
++    SmallVector<CanType, 4> otherTypes;
++    for (auto *argument : arguments) {
++      auto type = argument->getType().getASTType();
++      auto *cls = type.getClassDecl();
++      if (cls && cls->isFinal() && !cls->hasClangNode() &&
++          !cls->getSuperclass() && !cls->getGenericSignature() &&
++          cls->getDeclContext()->isModuleScopeContext() &&
++          cls->getFormalAccess() >= AccessLevel::Public &&
++          cls->getObjectModel() == ReferenceCounting::Native &&
++          cls->getModuleContext() != module &&
++          cast<SILFunctionArgument>(argument)->hasConvention(
++              SILArgumentConvention::Direct_Owned))
++        classes.insert(cls);
++      else
++        otherTypes.push_back(type);
++    }
++    // A second argument may contain the same class in a generic type or
++    // use another ownership convention. Keep its full dependency then.
++    for (auto type : otherTypes)
++      type.findIf([&](CanType part) {
++        classes.erase(part->getAnyNominal());
++        return classes.empty();
++      });
++  }
++
+   Digest functionBody(SILFunction &function, const MergedFunctionDecls &decls,
+                       ValueDecl *entry) {
+     auto *owner = dyn_cast_or_null<NominalTypeDecl>(entry);
+@@ -980,14 +1036,19 @@ class ModuleFingerprint {
+       if (method.hasDecl())
+         recordSelectedDecl(method.getDecl());
+     };
++    llvm::SmallPtrSet<NominalTypeDecl *, 4> forwarded;
++    findForwardedClasses(function, decls, forwarded);
+     llvm::SmallPtrSet<TypeBase *, 16> seenTypes;
+     auto recordType = [&](CanType t) {
+       if (seenTypes.insert(t.getPointer()).second)
+         t.findIf([&](CanType part) {
+-          if (auto *nominal = part->getAnyNominal())
+-            if (nominal != owner || nominal->getModuleContext() != module ||
+-                isa_and_nonnull<ExtensionDecl>(context))
++          if (auto *nominal = part->getAnyNominal()) {
++            if (forwarded.contains(nominal))
++              forwardedClassUses.insert({nominal, entry});
++            else if (nominal != owner || nominal->getModuleContext() != module ||
++                     isa_and_nonnull<ExtensionDecl>(context))
+               serializedTypeUses.insert({nominal, entry});
++          }
+           return false;
+         });
+     };
+@@ -1245,9 +1306,11 @@ public:
+                               std::move(dynamic),
+                               std::move(typeFingerprints),
+                               {},
++                              {},
+                               {}};
+     llvm::append_range(info.serializedUses, serializedUses);
+     llvm::append_range(info.serializedTypeUses, serializedTypeUses);
++    llvm::append_range(info.forwardedClassUses, forwardedClassUses);
+     return info;
+   }
+ };
+diff --git a/test/InterfaceHash/cross-module-forwarded-class-reference.swift b/test/InterfaceHash/cross-module-forwarded-class-reference.swift
+new file mode 100644
+index 00000000000..d60fd040647
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-forwarded-class-reference.swift
+@@ -0,0 +1,53 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{kit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name Kit Kit.swift -o Kit.swiftmodule
++// DEFINE: %{A} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -enable-testing -module-name A -I . A.swift -o A.swiftmodule
++// DEFINE: %{client} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -driver-show-job-lifecycle -I .
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// RUN: %{kit} && %{A} && %{B} && %{C}
++// RUN: %{kit} -D EXTRA
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=FORWARD
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=FIELD
++// RUN: sed 's/public final class Model/public class Model/' Kit.swift > next && mv next Kit.swift
++// RUN: %{kit} -D EXTRA
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=HEADER
++
++// A's serialized allocator forwards the owned Model reference to its
++// initializer. The stored property offset affects the field reader. Removing
++// final changes the class declaration seen through the unchanged A binary.
++// FORWARD: Skipped Compiling B.swift
++// FIELD: Starting Compiling C.swift
++// HEADER: Starting Compiling B.swift
++
++//--- Kit.swift
++public final class Model {
++  #if EXTRA
++  private let prefix = 42
++  #endif
++  public let value: Int
++  public init(_ value: Int) { self.value = value }
++}
++
++//--- A.swift
++import Kit
++final class PaneHost {
++  let model: Model
++  init(_ model: Model) { self.model = model }
++  init(_ model: Model, marker: Int) { self.model = model }
++}
++public struct Container { private let host: PaneHost? }
++public func visible() -> Int { 1 }
++public func sampleModel() -> Model { fatalError() }
++@inlinable public func read() -> Int { sampleModel().value }
++
++//--- B.swift
++import A
++public func ordinary() -> Int { visible() }
++
++//--- C.swift
++import A
++public func field() -> Int { read() }

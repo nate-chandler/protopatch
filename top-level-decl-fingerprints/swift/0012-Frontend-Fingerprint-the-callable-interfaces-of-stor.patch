@@ -1,0 +1,130 @@
+From 270cef3da1591bbb262759ad129937b37f587ec7 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 18:14:14 -0800
+Subject: [PATCH 012/108] [Frontend] Fingerprint the callable interfaces of
+ storage accessors
+
+A property's value type does not describe a throwing or async getter. Include each callable accessor's canonical interface type and self access convention in the storage fingerprint so importers recheck reads when the resolved error or receiver changes.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  5 +
+ .../cross-module-accessor-effects.swift       | 95 +++++++++++++++++++
+ 2 files changed, 100 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-accessor-effects.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index d14e363e894..fbe0b6104f0 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -390,6 +390,11 @@ class ModuleFingerprint {
+         for (auto *acc : storage->getAllAccessors()) {
+           FormHasher accessor;
+           accessor.combine(acc->getAccessorKind());
++          // The storage type omits the getter's effects and receiver convention.
++          // The parameters of willSet and didSet are private to the producer.
++          if (!acc->isObservingAccessor())
++            accessor.combine(type(acc->getInterfaceType()),
++                             acc->getSelfAccessKind());
+           attributes(accessor, acc);
+           accessors.push_back(accessor.finish());
+         }
+diff --git a/test/InterfaceHash/cross-module-accessor-effects.swift b/test/InterfaceHash/cross-module-accessor-effects.swift
+new file mode 100644
+index 00000000000..879a35a2419
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-accessor-effects.swift
+@@ -0,0 +1,95 @@
++// UNSUPPORTED: legacy_swift_driver
++// REQUIRES: concurrency
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{B} = %{emit} -module-name B -o B.swiftmodule B.swift
++// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -module-name C -I . -output-file-map C.json C.swift
++// DEFINE: %{clean} = %target-swiftc_driver -typecheck -parse-as-library -module-name C -I . C.swift
++// DEFINE: %{root} = %{python} %S/Inputs/module-fingerprint.py
++
++// An importer must recheck an unchanged read when its getter starts throwing.
++// RUN: %{A}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > initial.root
++// RUN: %{C}
++// RUN: cp throwing.swift A.swift
++// RUN: %{A}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > throwing.root
++// RUN: not %{clean} > clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=PROPERTY < clean.log
++// RUN: not %{C} -driver-show-job-lifecycle > incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: %FileCheck %s --check-prefix=PROPERTY < incremental.log
++// RUN: not diff initial.root throwing.root
++// RUN: sed 's/get async throws/get throws/' throwing.swift > A.swift
++// RUN: %{A}
++// RUN: %llvm-bcanalyzer -dump A.swiftmodule | %{root} > synchronous.root
++// RUN: not diff throwing.root synchronous.root
++// PROPERTY: error: property access can throw
++// REBUILT: Starting Compiling C.swift
++
++// The resolved error of a subscript getter can change without editing the
++// subscript. An unhandled read is valid while its error type is Never.
++// RUN: cd typed
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// RUN: %{A} && %{B} && %{C}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > typed-initial.root
++// RUN: sed 's/typealias Failure = Never/typealias Failure = ReadError/' A.swift > changed.swift
++// RUN: cp changed.swift A.swift
++// RUN: %{A} && %{B}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > typed-changed.root
++// RUN: not %{clean} > typed-clean.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SUBSCRIPT < typed-clean.log
++// RUN: not %{C} -driver-show-job-lifecycle > typed-incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < typed-incremental.log
++// RUN: %FileCheck %s --check-prefix=SUBSCRIPT < typed-incremental.log
++// RUN: not diff typed-initial.root typed-changed.root
++// SUBSCRIPT: error: subscript access can throw
++
++// The same error type spelled directly, with a different ordinary getter
++// body, still presents the same interface.
++// RUN: sed -e 's/throws(Failure)/throws(A.ReadError)/' -e 's/{ index }/{ index + 1 }/' B.swift > equivalent.swift
++// RUN: cp equivalent.swift B.swift
++// RUN: %{B}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > equivalent.root
++// RUN: diff typed-changed.root equivalent.root
++
++// A mutating getter requires a mutable receiver even when its index,
++// result and thrown error types are unchanged.
++// RUN: cp handling.swift C.swift
++// RUN: %{C}
++// RUN: sed 's/get throws/mutating get throws/' equivalent.swift > B.swift
++// RUN: %{B}
++// RUN: %llvm-bcanalyzer -dump B.swiftmodule | %{root} > mutating.root
++// RUN: not %{clean} > mutating-clean.log 2>&1
++// RUN: not %{C} -driver-show-job-lifecycle > mutating-incremental.log 2>&1
++// RUN: %FileCheck %s --check-prefix=REBUILT < mutating-incremental.log
++// RUN: %FileCheck %s --check-prefix=MUTATING < mutating-clean.log
++// RUN: %FileCheck %s --check-prefix=MUTATING < mutating-incremental.log
++// RUN: not diff equivalent.root mutating.root
++// MUTATING: error: cannot use mutating getter on immutable value
++
++//--- A.swift
++public var answer: Int { get async { 1 } }
++//--- throwing.swift
++public var answer: Int { get async throws { 1 } }
++//--- C.swift
++import A
++public func read() async -> Int { await answer }
++//--- typed/A.swift
++public enum ReadError: Error { case failed }
++public typealias Failure = Never
++//--- typed/B.swift
++import A
++public struct Values {
++  public subscript(_ index: Int) -> Int { get throws(Failure) { index } }
++}
++//--- typed/C.swift
++import B
++public func read(_ values: Values) -> Int { values[0] }
++//--- typed/handling.swift
++import B
++public func read(_ values: Values) throws -> Int { try values[0] }

@@ -1,0 +1,590 @@
+From d2b48c1ea1f91c7f192fc1ff09d1d2880997ed50 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 5 Dec 2026 16:12:07 -0800
+Subject: [PATCH 041/108] [Incremental] Track ordered autolink dependencies in
+ every primary
+
+A change to an ordinary import can change the order of the libraries a client links, even through a module whose declarations are unchanged. Publish the ordered transitive library records in their own dependency node. Use the same first-visit order as IRGen.
+
+Every primary emits the link options for the whole module. Track direct imported providers and the local link order in each file, sharing the computation across a batch. Exercise both kinds of edit against independently compiled Mach-O objects.
+---
+ include/swift/AST/FineGrainedDependencies.h   | 11 +++
+ include/swift/AST/LinkLibrary.h               |  9 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 53 ++++++++++--
+ lib/AST/FrontendSourceFileDepGraphFactory.h   |  2 +
+ lib/AST/Module.cpp                            | 76 +++++++++++------
+ lib/FrontendTool/FrontendTool.cpp             | 18 ++--
+ lib/FrontendTool/ModuleFingerprint.cpp        | 41 +++++++---
+ .../autolink-primary-files.swift              | 47 +++++++++++
+ .../cross-module-transitive-autolink.swift    | 82 +++++++++++++++++++
+ 9 files changed, 293 insertions(+), 46 deletions(-)
+ create mode 100644 test/InterfaceHash/autolink-primary-files.swift
+ create mode 100644 test/InterfaceHash/cross-module-transitive-autolink.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 1573ad19cfd..d31bb1cb4ca 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -296,12 +296,21 @@ private:
+ // MARK: Start of fine-grained-dependency-specific code
+ //==============================================================================
+ 
++/// Every primary emits the same autolink records. Collect these inputs once
++/// for the batch, including direct imports from its non-primary files.
++struct AutolinkDependencies {
++  Fingerprint objectFingerprint = Fingerprint::ZERO();
++  SmallVector<const ModuleDecl *, 16> imports;
++  explicit AutolinkDependencies(const ModuleDecl *module);
++};
++
+ /// Uses the provided module or source file to construct a dependency graph,
+ /// which is provided back to the caller in the continuation callback.
+ ///
+ /// \Note The returned graph should not be escaped from the callback.
+ bool withReferenceDependencies(const SourceFile *SF,
+                                const DependencyTracker &depTracker,
++                               const AutolinkDependencies &autolink,
+                                llvm::vfs::OutputBackend &backend,
+                                StringRef outputPath, bool alsoEmitDotFile,
+                                llvm::function_ref<bool(SourceFileDepGraph &&)>);
+@@ -313,6 +322,8 @@ struct ModuleDependencyInfo {
+   std::optional<Fingerprint> privilegedFingerprint;
+   /// Import options, re-exports and shared serialized code affect all lookups.
+   Fingerprint moduleScopeFingerprint;
++  /// Ordered link-library records that an importer emits in each object.
++  Fingerprint autolinkFingerprint;
+   using NamedFingerprints = SmallVector<std::pair<StringRef, Fingerprint>, 16>;
+   NamedFingerprints topLevelFingerprints;
+   NamedFingerprints dynamicLookupFingerprints;
+diff --git a/include/swift/AST/LinkLibrary.h b/include/swift/AST/LinkLibrary.h
+index ba24bbc9364..c01ca619204 100644
+--- a/include/swift/AST/LinkLibrary.h
++++ b/include/swift/AST/LinkLibrary.h
+@@ -19,6 +19,8 @@
+ 
+ namespace swift {
+ 
++class ModuleDecl;
++
+ // Must be kept in sync with diag::error_immediate_mode_missing_library.
+ enum class LibraryKind {
+   Library = 0,
+@@ -48,6 +50,13 @@ public:
+   bool shouldForceLoad() const { return ForceLoad; }
+ };
+ 
++/// Visit the link libraries a client will see through a serialized module's
++/// imports, in linker order. The module's own serialization options supply
++/// its local records separately.
++void collectAutolinkLibrariesForImporter(
++    const ModuleDecl *module, bool serializeBridgingHeader,
++    llvm::function_ref<void(const ModuleDecl *, const LinkLibrary &)> callback);
++
+ } // end namespace swift
+ 
+ #endif
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 34381f22a6d..07a8cf17fc1 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -26,6 +26,7 @@
+ #include "swift/AST/FineGrainedDependencies.h"
+ #include "swift/AST/FineGrainedDependencyFormat.h"
+ #include "swift/AST/Import.h"
++#include "swift/AST/LinkLibrary.h"
+ #include "swift/AST/Module.h"
+ #include "swift/AST/ModuleLoader.h"
+ #include "swift/AST/NameLookup.h"
+@@ -71,6 +72,12 @@ static DependencyKey privilegedImportKey(const ModuleDecl *module) {
+           ("module " + module->getRealName().str()).str(), ""};
+ }
+ 
++static DependencyKey autolinkKey(const ModuleDecl *module, bool local = false) {
++  StringRef prefix = local ? "object autolink " : "module autolink ";
++  return {NodeKind::potentialMember, DeclAspect::interface,
++          (prefix + module->getRealName().str()).str(), ""};
++}
++
+ //==============================================================================
+ // MARK: DependencyKey::Builder
+ //==============================================================================
+@@ -258,13 +265,34 @@ StringRef DependencyKey::Builder::getTopLevelName(const Decl *decl) {
+ // MARK: Entry point into frontend graph construction
+ //==============================================================================
+ 
++AutolinkDependencies::AutolinkDependencies(const ModuleDecl *module) {
++  if (module->getASTContext().hadError())
++    return;
++  auto links = StableHasher::defaultHasher();
++  module->collectLinkLibraries([&](LinkLibrary lib) {
++    links.combine(lib.getName(), lib.getKind(), lib.isStaticLibrary(),
++                  lib.shouldForceLoad());
++  });
++  objectFingerprint = Fingerprint(std::move(links));
++
++  SmallVector<ImportedModule, 16> direct;
++  module->getImportedModules(direct, ModuleDecl::getImportFilterLocal());
++  llvm::SmallPtrSet<const ModuleDecl *, 16> seen;
++  for (auto &import : direct) {
++    auto *dep = import.importedModule;
++    if (!dep->isNonSwiftModule() && seen.insert(dep).second)
++      imports.push_back(dep);
++  }
++}
++
+ bool fine_grained_dependencies::withReferenceDependencies(
+     const SourceFile *SF, const DependencyTracker &depTracker,
+-    llvm::vfs::OutputBackend &backend, StringRef outputPath,
+-    bool alsoEmitDotFile,
++    const AutolinkDependencies &autolink, llvm::vfs::OutputBackend &backend,
++    StringRef outputPath, bool alsoEmitDotFile,
+     llvm::function_ref<bool(SourceFileDepGraph &&)> cont) {
+   return cont(FrontendSourceFileDepGraphFactory(SF, backend, outputPath,
+-                                                depTracker, alsoEmitDotFile)
++                                                depTracker, autolink,
++                                                alsoEmitDotFile)
+                   .construct());
+ }
+ 
+@@ -284,12 +312,12 @@ bool fine_grained_dependencies::withReferenceDependencies(
+ FrontendSourceFileDepGraphFactory::FrontendSourceFileDepGraphFactory(
+     const SourceFile *SF, llvm::vfs::OutputBackend &backend,
+     StringRef outputPath, const DependencyTracker &depTracker,
+-    const bool alsoEmitDotFile)
++    const AutolinkDependencies &autolink, const bool alsoEmitDotFile)
+     : AbstractSourceFileDepGraphFactory(SF->getASTContext().hadError(),
+                                         SF->getFilename(),
+                                         SF->getInterfaceHash(), alsoEmitDotFile,
+                                         SF->getASTContext().Diags, backend),
+-      SF(SF), depTracker(depTracker) {}
++      SF(SF), depTracker(depTracker), autolink(autolink) {}
+ 
+ //==============================================================================
+ // MARK: FrontendSourceFileDepGraphFactory - adding collections of defined Decls
+@@ -438,6 +466,13 @@ private:
+ } // namespace
+ 
+ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
++  // A change to any local file's imports can change the libraries IRGen
++  // emits into every primary. Keep this definition independent of the
++  // source-file interface so an unrelated declaration edit stays local.
++  auto *module = SF->getParentModule();
++  g.findExistingNodePairOrCreateAndAddIfNew(autolinkKey(module, /*local=*/true),
++                                            autolink.objectFingerprint);
++
+   // TODO: express the multiple provides and depends streams with variadic
+   // templates
+ 
+@@ -607,6 +642,12 @@ private:
+ } // end namespace
+ 
+ void FrontendSourceFileDepGraphFactory::addAllUsedDecls() {
++  auto implementation = DependencyKey::createKeyForWholeSourceFile(
++      DeclAspect::implementation, swiftDeps);
++  addAUsedDecl(autolinkKey(SF->getParentModule(), /*local=*/true),
++               implementation);
++  for (auto *import : autolink.imports)
++    addAUsedDecl(autolinkKey(import), implementation);
+   UsedDeclEnumerator(SF, swiftDeps)
+       .enumerateAllUses(
+           [&](const DependencyKey &def, const DependencyKey &use) {
+@@ -633,6 +674,8 @@ ModuleDepGraphFactory::ModuleDepGraphFactory(
+       Mod(Mod), info(info) {}
+ 
+ void ModuleDepGraphFactory::addAllDefinedDecls() {
++  g.findExistingNodePairOrCreateAndAddIfNew(autolinkKey(Mod),
++                                            info.autolinkFingerprint);
+   // The serialized root includes every type body. Use a separate definition
+   // for facts that can affect every lookup, so a change confined to one type
+   // follows only the edges from that type. Per-file graphs keep their usual
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.h b/lib/AST/FrontendSourceFileDepGraphFactory.h
+index 1c0412a3585..b9f8efee1ff 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.h
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.h
+@@ -26,12 +26,14 @@ class FrontendSourceFileDepGraphFactory
+     : public AbstractSourceFileDepGraphFactory {
+   const SourceFile *SF;
+   const DependencyTracker &depTracker;
++  const AutolinkDependencies &autolink;
+ 
+ public:
+   FrontendSourceFileDepGraphFactory(const SourceFile *SF,
+                                     llvm::vfs::OutputBackend &backend,
+                                     StringRef outputPath,
+                                     const DependencyTracker &depTracker,
++                                    const AutolinkDependencies &autolink,
+                                     bool alsoEmitDotFile);
+ 
+   ~FrontendSourceFileDepGraphFactory() override = default;
+diff --git a/lib/AST/Module.cpp b/lib/AST/Module.cpp
+index 889ee71cc0e..c90c4324f7d 100644
+--- a/lib/AST/Module.cpp
++++ b/lib/AST/Module.cpp
+@@ -29,6 +29,7 @@
+ #include "swift/AST/Import.h"
+ #include "swift/AST/ImportCache.h"
+ #include "swift/AST/LazyResolver.h"
++#include "swift/AST/LinkLibrary.h"
+ #include "swift/AST/MacroDefinition.h"
+ #include "swift/AST/ModuleLoader.h"
+ #include "swift/AST/NameLookup.h"
+@@ -2264,6 +2265,54 @@ bool ModuleDecl::registerEntryPointFile(
+   return true;
+ }
+ 
++/// Each reachable module contributes its records on the first visit. A
++/// second path to the same module must not move its libraries later.
++static void visitAutolinkModules(SmallVectorImpl<ImportedModule> &stack,
++                                 llvm::function_ref<void(ModuleDecl *)> visit) {
++  llvm::SmallDenseSet<ModuleDecl *, 32> visited;
++  while (!stack.empty()) {
++    auto *next = stack.pop_back_val().importedModule;
++    if (visited.insert(next).second) {
++      visit(next);
++      next->getImportedModules(stack, {ModuleDecl::ImportFilterKind::Exported,
++                                       ModuleDecl::ImportFilterKind::Default});
++    }
++  }
++}
++
++void swift::collectAutolinkLibrariesForImporter(
++    const ModuleDecl *module, bool serializeBridgingHeader,
++    llvm::function_ref<void(const ModuleDecl *, const LinkLibrary &)>
++        callback) {
++  // Match the dependency records written by Serializer::writeInputBlock.
++  // The loaded module visits normal and exported imports in serialized
++  // order. SPI-only imports are serialized as normal imports.
++  SmallVector<ImportedModule, 32> imports;
++  using Kind = ModuleDecl::ImportFilterKind;
++  module->getImportedModules(imports,
++                             {Kind::Exported, Kind::Default, Kind::SPIOnly});
++  ImportedModule::removeDuplicates(imports);
++  auto &ctx = module->getASTContext();
++  auto *loader = ctx.getClangModuleLoader();
++  auto *bridging = loader ? loader->getImportedHeaderModule() : nullptr;
++  bool hasBridging = false;
++  llvm::erase_if(imports, [&](const ImportedModule &import) {
++    if (import.importedModule == bridging) {
++      hasBridging = true;
++      return true;
++    }
++    return import.importedModule == ctx.TheBuiltinModule;
++  });
++  if (hasBridging && serializeBridgingHeader)
++    imports.insert(imports.begin(), {ImportPath::Access(), bridging});
++
++  visitAutolinkModules(imports, [&](ModuleDecl *import) {
++    if (import != module)
++      import->collectLinkLibraries(
++          [&](LinkLibrary lib) { callback(import, lib); });
++  });
++}
++
+ void ModuleDecl::collectLinkLibraries(LinkLibraryCallback callback) const {
+   bool hasSourceFile = false;
+ 
+@@ -2282,35 +2331,16 @@ void ModuleDecl::collectLinkLibraries(LinkLibraryCallback callback) const {
+   if (!hasSourceFile)
+     return;
+ 
+-  llvm::SmallDenseSet<ModuleDecl *, 32> visited;
+   SmallVector<ImportedModule, 32> stack;
+-
+-  ModuleDecl::ImportFilter filter = {
+-      ModuleDecl::ImportFilterKind::Exported,
+-      ModuleDecl::ImportFilterKind::Default};
+-
+-  ModuleDecl::ImportFilter topLevelFilter = filter;
+-  topLevelFilter |= ModuleDecl::ImportFilterKind::ImplementationOnly;
+-  topLevelFilter |= ModuleDecl::ImportFilterKind::InternalOrBelow;
+-  topLevelFilter |= ModuleDecl::ImportFilterKind::PackageOnly,
+-  topLevelFilter |= ModuleDecl::ImportFilterKind::SPIOnly;
+-  getImportedModules(stack, topLevelFilter);
++  getImportedModules(stack, getImportFilterLocal());
+ 
+   // Make sure the top-level module is first; we want pre-order-ish traversal.
+   stack.emplace_back(ImportPath::Access(), const_cast<ModuleDecl *>(this));
+ 
+-  while (!stack.empty()) {
+-    auto next = stack.pop_back_val().importedModule;
+-
+-    if (!visited.insert(next).second)
+-      continue;
+-
+-    if (next->getName() != getName()) {
++  visitAutolinkModules(stack, [&](ModuleDecl *next) {
++    if (next->getName() != getName())
+       next->collectLinkLibraries(callback);
+-    }
+-
+-    next->getImportedModules(stack, filter);
+-  }
++  });
+ }
+ 
+ void
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index dc1fabe6959..2dda80f253c 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -695,9 +695,10 @@ static bool dumpAST(CompilerInstance &Instance,
+   return Instance.getASTContext().hadError();
+ }
+ 
+-static bool emitReferenceDependencies(CompilerInstance &Instance,
+-                                      SourceFile *const SF,
+-                                      StringRef outputPath) {
++static bool emitReferenceDependencies(
++    CompilerInstance &Instance, SourceFile *const SF,
++    const fine_grained_dependencies::AutolinkDependencies &autolink,
++    StringRef outputPath) {
+   const auto alsoEmitDotFile = Instance.getInvocation()
+                                    .getLangOptions()
+                                    .EmitFineGrainedDependencySourcefileDotFiles;
+@@ -711,8 +712,9 @@ static bool emitReferenceDependencies(CompilerInstance &Instance,
+ 
+   using SourceFileDepGraph = fine_grained_dependencies::SourceFileDepGraph;
+   return fine_grained_dependencies::withReferenceDependencies(
+-      SF, *Instance.getDependencyTracker(), Instance.getOutputBackend(),
+-      outputPath, alsoEmitDotFile, [&](SourceFileDepGraph &&g) -> bool {
++      SF, *Instance.getDependencyTracker(), autolink,
++      Instance.getOutputBackend(), outputPath, alsoEmitDotFile,
++      [&](SourceFileDepGraph &&g) -> bool {
+         const bool hadError =
+             fine_grained_dependencies::writeFineGrainedDependencyGraphToPath(
+                 Instance.getDiags(), Instance.getOutputBackend(), outputPath,
+@@ -759,6 +761,7 @@ static void emitSwiftdepsForAllPrimaryInputsIfNeeded(
+       !Invocation.getFrontendOptions().AllowModuleWithCompilerErrors)
+     return;
+ 
++  std::optional<fine_grained_dependencies::AutolinkDependencies> autolink;
+   for (auto *SF : Instance.getPrimarySourceFiles()) {
+     const std::string &referenceDependenciesFilePath =
+         Invocation.getReferenceDependenciesFilePathForPrimary(
+@@ -767,7 +770,10 @@ static void emitSwiftdepsForAllPrimaryInputsIfNeeded(
+       continue;
+     }
+ 
+-    emitReferenceDependencies(Instance, SF, referenceDependenciesFilePath);
++    if (!autolink)
++      autolink.emplace(SF->getParentModule());
++    emitReferenceDependencies(Instance, SF, *autolink,
++                              referenceDependenciesFilePath);
+   }
+ }
+ 
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 8d2c921a729..419535e34cf 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -19,6 +19,7 @@
+ #include "swift/AST/Expr.h"
+ #include "swift/AST/FileUnit.h"
+ #include "swift/AST/FineGrainedDependencies.h"
++#include "swift/AST/LinkLibrary.h"
+ #include "swift/AST/MacroDefinition.h"
+ #include "swift/AST/Module.h"
+ #include "swift/AST/ParameterList.h"
+@@ -1036,13 +1037,25 @@ public:
+       }
+     }
+     combineSet(hash, moduleScope);
+-    // Importers emit linker options and force-load references into their own
+-    // objects. Use the same ordered records as the module serializer.
+-    opts.forEachAutolinkLibrary([&](StringRef name, bool isStatic,
+-                                    bool forceLoad) {
+-      hash.combine(hashText(name), isStatic, forceLoad);
+-    });
+     const auto scope = hash.finish();
++    FormHasher autolink;
++    opts.forEachAutolinkLibrary(
++        [&](StringRef name, bool isStatic, bool forceLoad) {
++          autolink.combine(hashText(name), isStatic, forceLoad);
++        });
++    // A client can also reach a library through a different import. Preserve
++    // the contributing module so first visits can be composed across imports.
++    collectAutolinkLibrariesForImporter(
++        module, opts.SerializeBridgingHeader,
++        [&](const ModuleDecl *import, const LinkLibrary &library) {
++          auto owner = hashPrinted([&](raw_ostream &out) {
++            import->getReverseFullModuleName().printForward(out);
++          });
++          autolink.combine(owner, hashText(library.getName()),
++                           library.getKind(), library.isStaticLibrary(),
++                           library.shouldForceLoad());
++        });
++    const auto links = autolink.finish();
+     // Build the root from exactly the keyed forms installed in the graph.
+     // Domain-separate the lookup kinds and retain their keys even for an
+     // empty set of members. Neither a file ID nor discovery order is a key.
+@@ -1094,7 +1107,7 @@ public:
+       }
+     }
+     FormHasher root;
+-    root.combine(scope);
++    root.combine(scope, links);
+     combineSet(root, providers);
+     auto ordinary = root.finish();
+     std::optional<Fingerprint> privileged;
+@@ -1112,11 +1125,15 @@ public:
+       combineSet(combined, witnesses);
+       privileged.emplace(combined.finish());
+     }
+-    ModuleDependencyInfo info{
+-        Fingerprint(ordinary),       privileged,
+-        Fingerprint(scope),          std::move(topLevel),
+-        std::move(dynamic),          std::move(typeFingerprints),
+-        {}, {}};
++    ModuleDependencyInfo info{Fingerprint(ordinary),
++                              privileged,
++                              Fingerprint(scope),
++                              Fingerprint(links),
++                              std::move(topLevel),
++                              std::move(dynamic),
++                              std::move(typeFingerprints),
++                              {},
++                              {}};
+     llvm::append_range(info.serializedUses, serializedUses);
+     llvm::append_range(info.serializedTypeUses, serializedTypeUses);
+     return info;
+diff --git a/test/InterfaceHash/autolink-primary-files.swift b/test/InterfaceHash/autolink-primary-files.swift
+new file mode 100644
+index 00000000000..7a10bfeefca
+--- /dev/null
++++ b/test/InterfaceHash/autolink-primary-files.swift
+@@ -0,0 +1,47 @@
++// REQUIRES: OS=macosx
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{leaf} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types Leaf.swift
++// DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name C -I . C.swift Other.swift
++// DEFINE: %{incremental} = %{driver} -emit-module -incremental -driver-show-job-lifecycle -output-file-map C.json
++// DEFINE: %{links} = grep 'string #1 -lHistorical'
++// DEFINE: %{dump} = llvm-objdump --macho --private-headers
++// RUN: %{leaf} -module-name First -module-link-name HistoricalFirst -o First.swiftmodule
++// RUN: %{leaf} -module-name Second -module-link-name HistoricalSecond -o Second.swiftmodule
++// RUN: %{incremental}
++// RUN: %{dump} C.o | %{links} | %FileCheck %s --check-prefix=BEFORE
++// BEFORE: string #1 -lHistoricalSecond
++// BEFORE-NEXT: string #1 -lHistoricalFirst
++
++// An import in Other changes link order in the object emitted for C, even
++// though no declaration or lookup in C depends on Other.
++// RUN: echo 'import First' >> Other.swift
++// RUN: %{incremental} > incremental.log 2>&1
++// RUN: %{dump} C.o | %{links} > incremental-links
++// RUN: rm C.o Other.o
++// RUN: %{driver} -output-file-map C.json
++// RUN: %{dump} C.o | %{links} > clean-links
++// RUN: %FileCheck %s --check-prefix=AFTER < clean-links
++// RUN: diff clean-links incremental-links
++// AFTER: string #1 -lHistoricalFirst
++// AFTER-NEXT: string #1 -lHistoricalSecond
++
++//--- Leaf.swift
++public struct Token {}
++
++//--- C.swift
++import First
++public func client() {}
++
++//--- Other.swift
++import Second
++public func other() {}
++
++//--- C.json
++{
++  "": {"swift-dependencies": "C-master.swiftdeps"},
++  "C.swift": {"object": "C.o", "swift-dependencies": "C.swiftdeps"},
++  "Other.swift": {"object": "Other.o", "swift-dependencies": "Other.swiftdeps"}
++}
+diff --git a/test/InterfaceHash/cross-module-transitive-autolink.swift b/test/InterfaceHash/cross-module-transitive-autolink.swift
+new file mode 100644
+index 00000000000..3b36b2dda7c
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-transitive-autolink.swift
+@@ -0,0 +1,82 @@
++// REQUIRES: OS=macosx
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{module} = %target-swift-frontend -emit-module -parse-as-library -swift-version 5 -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{branch} = %{module} -module-name ZBranch ZBranch.swift -o ZBranch.swiftmodule
++// DEFINE: %{wrapper} = %{module} -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{driver} = %target-swiftc_driver -c -parse-as-library -swift-version 5 -enable-batch-mode -module-name C -I . -output-file-map C.json C.swift Other.swift
++// DEFINE: %{incremental} = %{driver} -emit-module -incremental -driver-show-job-lifecycle
++// DEFINE: %{dump} = llvm-objdump --macho --private-headers
++// DEFINE: %{links} = grep 'string #1 -lHistorical'
++// RUN: %{module} -module-name First -module-link-name HistoricalFirst Leaf.swift -o First.swiftmodule
++// RUN: %{module} -module-name Second -module-link-name HistoricalSecond Leaf.swift -o Second.swiftmodule
++// RUN: %{module} -module-name ANeighbor ANeighbor.swift -o ANeighbor.swiftmodule
++// RUN: %{branch}
++// RUN: %{wrapper}
++// RUN: %{incremental}
++// RUN: %{dump} C.o | %{links} | %FileCheck %s --check-prefix=INITIAL
++// RUN: %{dump} Other.o | %{links} | %FileCheck %s --check-prefix=INITIAL
++// INITIAL: string #1 -lHistoricalFirst
++// INITIAL-NEXT: string #1 -lHistoricalSecond
++
++// An internal import is private to ZBranch. Its clients keep the old order.
++// RUN: echo 'internal import Second' >> ZBranch.swift
++// RUN: %{branch}
++// RUN: %{wrapper}
++// RUN: %{incremental} > private.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < private.log
++// SKIP-DAG: Skipped Compiling C.swift
++// SKIP-DAG: Skipped Compiling Other.swift
++
++// A normal import visits Second earlier in the same set of link libraries.
++// The importing module emits the options in every primary, including Other,
++// which neither imports the wrapper nor uses its declarations.
++// RUN: sed 's/internal import Second/import Second/' ZBranch.swift > next
++// RUN: mv next ZBranch.swift
++// RUN: %{branch}
++// RUN: %{wrapper}
++// RUN: %{incremental}
++// RUN: %{dump} C.o | %{links} > incremental-client
++// RUN: %{dump} Other.o | %{links} > incremental-other
++// RUN: rm C.o Other.o
++// RUN: %{driver}
++// RUN: %{dump} C.o | %{links} > clean-client
++// RUN: %{dump} Other.o | %{links} > clean-other
++// RUN: %FileCheck %s --check-prefix=CHANGED < clean-client
++// RUN: %FileCheck %s --check-prefix=CHANGED < clean-other
++// RUN: diff clean-client incremental-client
++// RUN: diff clean-other incremental-other
++// CHANGED: string #1 -lHistoricalSecond
++// CHANGED-NEXT: string #1 -lHistoricalFirst
++
++//--- Leaf.swift
++public struct Token {}
++
++//--- ANeighbor.swift
++import Second
++public struct Neighbor {}
++
++//--- ZBranch.swift
++import First
++public struct Branch {}
++
++//--- A.swift
++import ANeighbor
++import ZBranch
++public func value() -> Int { 1 }
++
++//--- C.swift
++import A
++public func client() -> Int { value() }
++
++//--- Other.swift
++public func other() -> Int { 2 }
++
++//--- C.json
++{
++  "": {"swift-dependencies": "C-master.swiftdeps"},
++  "C.swift": {"object": "C.o", "swift-dependencies": "C.swiftdeps"},
++  "Other.swift": {"object": "Other.o", "swift-dependencies": "Other.swiftdeps"}
++}

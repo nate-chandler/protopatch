@@ -1,0 +1,76 @@
+From 602f21c069771a86c16a6d313c1585819dd0c58b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 9 Dec 2026 23:18:14 -0800
+Subject: [PATCH 065/108] [Incremental] Keep foreign extensions out of
+ representation dependencies
+
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  5 ++-
+ ...ule-foreign-extension-representation.swift | 42 +++++++++++++++++++
+ 2 files changed, 46 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-foreign-extension-representation.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index ae15ebf5fae..45633edde7f 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -858,7 +858,10 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     auto *loweredType =
+         g.findExistingNode(body->getKey().correspondingImplementation()).get();
+     loweredType->setFingerprint(representation);
+-    g.addArc(scope, loweredType);
++    // Only the defining module's settings can affect the nominal's storage.
++    // Another module may extend its interface or add a conformance.
++    if (nominal->getModuleContext() == Mod)
++      g.addArc(scope, loweredType);
+     auto *members = provide(
+         DependencyKey::Builder(NodeKind::potentialMember, DeclAspect::interface)
+             .withContext(nominal)
+diff --git a/test/InterfaceHash/cross-module-foreign-extension-representation.swift b/test/InterfaceHash/cross-module-foreign-extension-representation.swift
+new file mode 100644
+index 00000000000..5a3ba87d2f0
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-foreign-extension-representation.swift
+@@ -0,0 +1,42 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -parse-as-library -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{deps} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule
++// DEFINE: %{client} = %target-swift-frontend -parse-as-library -O -emit-ir -I . -module-name Client Client.swift -o -
++// RUN: %{emit} -module-name U U.swift -o U.swiftmodule
++// RUN: %{emit} -module-name R R.swift -o R.swiftmodule
++// RUN: %{emit} -module-name A A.swift -o A.swiftmodule
++// RUN: %{client} > parent.ll
++// RUN: %{emit} -D REEXPORT -module-name A A.swift -o A.swiftmodule
++// RUN: %{client} > child.ll && diff parent.ll child.ll
++// RUN: %target-swift-frontend -typecheck -I . ViaReexport.swift
++// RUN: %{deps} nominal/implementation/1U7PayloadV/ > foreign-shape
++// RUN: not grep -F 'module scope A' foreign-shape
++// RUN: %{deps} member/interface/1U7PayloadV/tag | %FileCheck %s
++// CHECK: potentialMember/interface/module scope A/
++//
++// An extension can supply a member or a conformance. The representation of
++// U.Payload is computed in U, regardless of another module's visible imports.
++//
++//--- U.swift
++public struct Payload { public var field: UInt64 }
++
++//--- R.swift
++public struct Reexported {}
++
++//--- A.swift
++import U
++#if REEXPORT
++@_exported import R
++#endif
++extension Payload { public var tag: Int { 17 } }
++
++//--- Client.swift
++import A
++import U
++public func size(_ x: Payload) -> Int { MemoryLayout.size(ofValue: x) }
++
++//--- ViaReexport.swift
++import A
++typealias Selected = Reexported

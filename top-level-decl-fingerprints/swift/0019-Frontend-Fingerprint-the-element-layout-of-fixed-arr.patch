@@ -1,0 +1,119 @@
+From 9c42a9a4638303f9042053184fbfb059292c034e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 21:22:34 -0800
+Subject: [PATCH 019/108] [Frontend] Fingerprint the element layout of fixed
+ arrays
+
+Follow the specialized element storage of a nonempty Builtin.FixedArray when computing the importing module graph. This makes an optimized client rebuild when a private element changes size inside an InlineArray. Statically empty arrays have no element storage.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  9 ++-
+ .../cross-module-inline-array.swift           | 73 +++++++++++++++++++
+ 2 files changed, 80 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-inline-array.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index c81dc8ea1f2..e75d6c5e265 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -243,8 +243,8 @@ class ModuleFingerprint {
+ 
+   // A field can have a private or imported value type whose name stays the
+   // same while its representation changes. Follow inline storage through
+-  // substitutions, tuples and enum payloads. Reference and indirect edges
+-  // have a fixed representation and do not recurse.
++  // substitutions, tuples, fixed arrays and enum payloads. Reference and
++  // indirect edges have a fixed representation and do not recurse.
+   Digest layout(Type value) {
+     if (!value)
+       return Digest{};
+@@ -259,6 +259,11 @@ class ModuleFingerprint {
+     if (auto tuple = t->getAs<TupleType>()) {
+       for (auto elt : tuple->getElements())
+         hash.combine(layout(elt.getType()));
++    } else if (auto array = t->getAs<BuiltinFixedArrayType>()) {
++      // A statically empty array has no element storage.
++      if (array->getFixedInhabitedSize() == 0 || array->isFixedNegativeSize())
++        return fingerprint;
++      hash.combine(layout(array->getElementType()));
+     } else if (auto nominal = t->getAnyNominal()) {
+       if (nominal->isResilient(module, ResilienceExpansion::Minimal))
+         return fingerprint;
+diff --git a/test/InterfaceHash/cross-module-inline-array.swift b/test/InterfaceHash/cross-module-inline-array.swift
+new file mode 100644
+index 00000000000..3b3ce7f8710
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-inline-array.swift
+@@ -0,0 +1,73 @@
++// REQUIRES: executable_test, stdlib_6_2_runtime
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/meaning-change-output-maps.py
++// DEFINE: %{flags} = -target %target-has-inline-array-triple -swift-version 6 -O -I .
++// DEFINE: %{emit} = %target-swift-frontend %{flags} -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types
++// DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
++// DEFINE: %{B} = %{emit} -module-name B -o B.swiftmodule B.swift
++// DEFINE: %{object} = %target-swift-frontend %{flags} -emit-object -parse-as-library -module-name A -o A.o A.swift
++// DEFINE: %{client} = %target-swiftc_driver %{flags} -parse-as-library -module-name C
++// DEFINE: %{incremental} = %{client} -c -emit-module -incremental -enable-batch-mode -driver-show-job-lifecycle -output-file-map C.json C.swift
++// DEFINE: %{link} = %target-swiftc_driver %{flags} main.swift A.o
++// DEFINE: %{root} = %{python} %S/Inputs/module-fingerprint.py
++
++// The optimized client bakes the size of Frame into its code. Widening the
++// private element of its inline array must cause the client to recompile.
++// RUN: cp A-initial.swift A.swift
++// RUN: %{A} && %llvm-bcanalyzer -dump A.swiftmodule | %{root} > initial.root
++// RUN: %{object} && %{incremental}
++// RUN: %{link} C.o -o initial && %target-run %t/initial > initial.txt
++// RUN: cp Nested.swift B.swift && %{B} && %llvm-bcanalyzer -dump B.swiftmodule | %{root} > nested-initial.root
++// RUN: cp Empty.swift B.swift && %{B} && %llvm-bcanalyzer -dump B.swiftmodule | %{root} > empty-initial.root
++// RUN: cp Reference.swift B.swift && %{B} && %llvm-bcanalyzer -dump B.swiftmodule | %{root} > reference-initial.root
++
++// RUN: cp A-changed.swift A.swift
++// RUN: %{A} && %llvm-bcanalyzer -dump A.swiftmodule | %{root} > changed.root
++// RUN: %{object} && %{incremental} > incremental.log 2>&1
++// RUN: %{link} C.o -o incremental && %target-run %t/incremental > incremental.txt
++// RUN: %{client} -c C.swift -o clean.o
++// RUN: %{link} clean.o -o clean && %target-run %t/clean > clean.txt
++// RUN: cp Nested.swift B.swift && %{B} && %llvm-bcanalyzer -dump B.swiftmodule | %{root} > nested-changed.root
++// RUN: cp Empty.swift B.swift && %{B} && %llvm-bcanalyzer -dump B.swiftmodule | %{root} > empty-changed.root
++// RUN: cp Reference.swift B.swift && %{B} && %llvm-bcanalyzer -dump B.swiftmodule | %{root} > reference-changed.root
++
++// RUN: %FileCheck %s --check-prefix=INITIAL < initial.txt
++// RUN: %FileCheck %s --check-prefix=WIDENED < clean.txt
++// RUN: diff clean.txt incremental.txt
++// RUN: %FileCheck %s --check-prefix=REBUILT < incremental.log
++// RUN: not diff initial.root changed.root
++// INITIAL: {{^2$}}
++// WIDENED: {{^16$}}
++// REBUILT: Starting Compiling C.swift
++
++// B has identical source on both builds. Its nonempty array embeds the
++// changed layout. A zero count or an intervening class reference stops it.
++// RUN: not diff nested-initial.root nested-changed.root
++// RUN: diff empty-initial.root empty-changed.root
++// RUN: diff reference-initial.root reference-changed.root
++
++//--- A-initial.swift
++private struct Cell { var bits: UInt8 }
++public struct Frame { private var cells: InlineArray<2, Cell> }
++//--- A-changed.swift
++private struct Cell { var bits: UInt64 }
++public struct Frame { private var cells: InlineArray<2, Cell> }
++//--- C.swift
++import A
++@inline(never) public func footprint() -> Int { MemoryLayout<Frame>.size }
++//--- main.swift
++import C
++print(footprint())
++//--- Nested.swift
++import A
++public struct Grid { private var frames: InlineArray<3, Frame> }
++//--- Empty.swift
++import A
++public struct Grid { private var frames: InlineArray<0, Frame> }
++//--- Reference.swift
++import A
++private final class Box { var frame: Frame? }
++public struct Grid { private var boxes: InlineArray<3, Box> }

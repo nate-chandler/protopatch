@@ -1,0 +1,211 @@
+From 5c3111836aa4bf08d918ce86a90d1b1e248bff9c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 3 Dec 2026 09:06:48 -0800
+Subject: [PATCH 032/108] [Frontend] Fingerprint named extension member
+ overload sets
+
+---
+ include/swift/AST/FineGrainedDependencies.h   |  3 +-
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 17 ++++----
+ lib/FrontendTool/ModuleFingerprint.cpp        | 33 +++++++++++-----
+ .../cross-module-member-fingerprints.swift    | 39 +++++++++++++++++++
+ 4 files changed, 72 insertions(+), 20 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-member-fingerprints.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index ac894db039d..a5c6491047f 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -316,12 +316,13 @@ struct ModuleDependencyInfo {
+   using NamedFingerprints = SmallVector<std::pair<StringRef, Fingerprint>, 16>;
+   NamedFingerprints topLevelFingerprints;
+   NamedFingerprints dynamicLookupFingerprints;
+-  SmallVector<ValueDecl *, 16> extensionMembers;
+   struct TypeFingerprints {
+     NominalTypeDecl *nominal;
+     Fingerprint body;
+     /// What this module contributes in extensions of the nominal.
+     Fingerprint extensions;
++    /// Overload sets introduced by this module, keyed by member base name.
++    SmallVector<std::pair<StringRef, Fingerprint>, 2> members;
+   };
+   SmallVector<TypeFingerprints, 16> typeFingerprints;
+   /// A serialized entry point can use a declaration its caller never names. A
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 3570f610760..1b28fc19a7f 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -642,15 +642,14 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+                       ("module scope " + Mod->getRealName().str()).str(), ""},
+                      info.moduleScopeFingerprint)
+                     .getInterface();
+-  auto provide = [&](DependencyKey key,
+-                     std::optional<Fingerprint> fp = std::nullopt) {
++  auto provide = [&](DependencyKey key, Fingerprint fp) {
+     auto *node =
+         g.findExistingNodePairOrCreateAndAddIfNew(key, fp).getInterface();
+     g.addArc(scope, node);
+     return node;
+   };
+   if (info.privilegedFingerprint)
+-    provide(privilegedImportKey(Mod), info.privilegedFingerprint);
++    provide(privilegedImportKey(Mod), *info.privilegedFingerprint);
+ 
+   auto namedKey = [](NodeKind kind, StringRef name) {
+     return DependencyKey::Builder(kind, DeclAspect::interface)
+@@ -666,7 +665,8 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     provide(namedKey(NodeKind::topLevel, name), fp);
+   for (auto &[name, fp] : info.dynamicLookupFingerprints)
+     provide(namedKey(NodeKind::dynamicLookup, name), fp);
+-  for (auto &[nominal, bodyFingerprint, extensions] : info.typeFingerprints) {
++  for (auto &[nominal, bodyFingerprint, extensions, memberNames] :
++       info.typeFingerprints) {
+     // Clients of an extension already record the extended nominal's key.
+     // In particular, no parser fingerprint is needed to identify the
+     // extension across two versions of a binary module.
+@@ -684,14 +684,11 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+               namedKey(NodeKind::topLevel, nominal->getNameStr())))
+         g.addArc(body, name.get());
+     }
+-  }
+-
+-  for (auto *value : info.extensionMembers) {
+-    if (auto *nominal = value->getDeclContext()->getSelfNominalTypeDecl())
++    for (auto &[name, fp] : memberNames)
+       provide(DependencyKey::Builder(NodeKind::member, DeclAspect::interface)
+                   .withContext(nominal)
+-                  .withName(value->getBaseName().userFacingName())
+-                  .build());
++                  .withName(name)
++                  .build(), fp);
+   }
+ 
+   // Importers compile serialized SIL without necessarily doing a source-level
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index ccca3e3dd06..0dff138d6f8 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -172,9 +172,9 @@ class ModuleFingerprint {
+   struct TypeContributions {
+     SmallVector<Digest, 4> declaration;
+     SmallVector<Digest, 4> extensions;
++    NameMap members;
+   };
+   llvm::MapVector<NominalTypeDecl *, TypeContributions> typeContributions;
+-  SmallVector<ValueDecl *, 16> extensionMembers;
+   bool collectProviders;
+   llvm::SetVector<std::pair<ValueDecl *, ValueDecl *>> serializedUses;
+   SmallVector<SILFunction *, 32> pendingBodies;
+@@ -496,8 +496,11 @@ class ModuleFingerprint {
+       llvm::append_range(moduleScope, facts);
+     }
+     if (auto *value = dyn_cast<ValueDecl>(decl))
+-      if (value->hasName() && isa<ExtensionDecl>(value->getDeclContext()))
+-        extensionMembers.push_back(value);
++      if (value->hasName() && isa<ExtensionDecl>(value->getDeclContext())) {
++        auto *nominal = value->getDeclContext()->getSelfNominalTypeDecl();
++        auto name = value->getBaseName().userFacingName();
++        llvm::append_range(typeContributions[nominal].members[name], facts);
++      }
+   }
+ 
+   void visitVisible(Decl *decl, Digest parent) {
+@@ -885,8 +888,13 @@ public:
+         }
+         if (owner) {
+           auto &facts = typeContributions[owner];
+-          (isa<ExtensionDecl>(context) ? facts.extensions : facts.declaration)
+-              .push_back(body);
++          if (isa<ExtensionDecl>(context)) {
++            facts.extensions.push_back(body);
++            if (entry != owner)
++              facts.members[entry->getBaseName().userFacingName()].push_back(body);
++          } else {
++            facts.declaration.push_back(body);
++          }
+         }
+       }
+     }
+@@ -903,9 +911,12 @@ public:
+     // empty set of members. Neither a file ID nor discovery order is a key.
+     SmallVector<Digest, 32> providers;
+     auto finishNode = [&](NodeKind kind, StringRef key,
+-                          SmallVectorImpl<Digest> &facts) {
++                          SmallVectorImpl<Digest> &facts,
++                          StringRef memberName = {}) {
+       FormHasher node;
+       node.combine(kind, hashText(key));
++      if (kind == NodeKind::member)
++        node.combine(hashText(memberName));
+       combineSet(node, facts);
+       auto digest = node.finish();
+       providers.push_back(digest);
+@@ -929,7 +940,11 @@ public:
+       // Preserve that aggregate while publishing the extension set on its own.
+       llvm::append_range(facts.declaration, facts.extensions);
+       auto body = finishNode(NodeKind::nominal, key, facts.declaration);
+-      typeFingerprints.push_back({nominal, body, extensions});
++      typeFingerprints.push_back({nominal, body, extensions, {}});
++      for (auto &[name, overloads] : facts.members) {
++        auto fp = finishNode(NodeKind::member, key, overloads, name);
++        typeFingerprints.back().members.emplace_back(name, fp);
++      }
+     }
+     FormHasher root;
+     root.combine(scope);
+@@ -953,8 +968,8 @@ public:
+     ModuleDependencyInfo info{
+         Fingerprint(ordinary),       privileged,
+         Fingerprint(scope),          std::move(topLevel),
+-        std::move(dynamic),          std::move(extensionMembers),
+-        std::move(typeFingerprints), {}};
++        std::move(dynamic),          std::move(typeFingerprints),
++        {}};
+     llvm::append_range(info.serializedUses, serializedUses);
+     return info;
+   }
+diff --git a/test/InterfaceHash/cross-module-member-fingerprints.swift b/test/InterfaceHash/cross-module-member-fingerprints.swift
+new file mode 100644
+index 00000000000..a67b76fd068
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-member-fingerprints.swift
+@@ -0,0 +1,39 @@
++// RUN: %empty-directory(%t)
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A %s -o A.swiftmodule
++// DEFINE: %{dump} = %{python} %S/../Inputs/process_fine_grained_swiftdeps_with_fingerprints.py %swift-dependency-tool A.swiftmodule
++// RUN: %{emit} && %{dump} > before
++// RUN: %FileCheck %s < before
++// RUN: %{emit} -D CHANGED_BODY && %{dump} > after-body
++// RUN: grep 'member interface Si choose ' before > old-choice
++// RUN: grep 'member interface Si choose ' after-body > body-choice
++// RUN: not diff old-choice body-choice
++// RUN: %{emit} -D OVERLOAD && %{dump} > after-overload
++// RUN: grep 'member interface Si choose ' after-overload > overload-choice
++// RUN: not diff old-choice overload-choice
++// RUN: grep 'member interface Si other ' before > old-other
++// RUN: grep 'member interface Si other ' after-body | diff old-other -
++// RUN: grep 'member interface Si other ' after-overload | diff old-other -
++// RUN: %{emit} -D HIDDEN && %{dump} | diff before -
++
++// CHECK-DAG: member implementation Si choose true [[CHOICE:[0-9a-f]{32}]]
++// CHECK-DAG: member interface Si choose true [[CHOICE]]
++// CHECK-DAG: member implementation Si other true [[OTHER:[0-9a-f]{32}]]
++// CHECK-DAG: member interface Si other true [[OTHER]]
++
++extension Int {
++  @inlinable public func choose(_ value: Int) -> Int {
++    #if CHANGED_BODY
++    return value + 1
++    #else
++    return value
++    #endif
++  }
++  #if OVERLOAD
++  public func choose(_ value: String) -> Int { 0 }
++  #endif
++  public func other() {}
++  #if HIDDEN
++  private func choose(_ value: Float) {}
++  #endif
++}
