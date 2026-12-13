@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/llvm-project.git
+base: 772feb8bbc709bf1336eee708ca2f15f22a76313
+branch: cxx_interop_import_cost_proto/index-lock
+head: b9b75bb66485faacd331a1895e69895065554a18
+commits: 1
+exported: 2026-12-13T20:00:02Z

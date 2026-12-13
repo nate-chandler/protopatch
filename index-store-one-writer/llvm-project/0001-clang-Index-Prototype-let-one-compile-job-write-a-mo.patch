@@ -1,0 +1,105 @@
+From b9b75bb66485faacd331a1895e69895065554a18 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 7 Dec 2026 06:59:04 -0800
+Subject: [PATCH] [clang][Index] Prototype: let one compile job write a module
+ file's index data
+
+A prototype, kept on a branch of its own; not meant for review as it is.
+Its other half, for Swift modules, is the commit on the branch of the
+same name in swift.
+
+emitIndexDataForModuleFile writes the records and the unit of a module
+file whose unit is not in the index store, or is older than the module
+file. It is called for every module file a translation unit imports, by
+clang and by the Swift frontend, and nothing keeps the callers apart. In
+a build which starts with an empty store every compile job which imports
+a module gets there at about the same time, and each of them reads all of
+the module's declarations and writes the same records and the same unit,
+every file as a temporary file which is renamed into place.
+
+With the environment variable CXXIC_INDEX_LOCK set,
+produceIndexDataForModuleFile takes a lock file for the module file's
+unit (llvm::LockFileManager, in <store>/v5/locks, not in units, whose
+every file a reader of the store takes for a unit) once it has found the
+unit missing or old. A job which does not get the lock returns as it does
+for a unit which is up to date: its own unit names the module's unit as a
+dependency, which does not need the unit to exist yet. The job which
+gets the lock looks at the unit again and indexes the module; it holds
+the lock until the function returns. Without the variable nothing
+changes.
+
+Measured on 2026-12-06 on Windows (an x64 machine with 32 logical
+processors, the build tree on a ReFS volume) with both halves: a clean
+debug build of a Swift project of four million lines with the index store
+on, the same compilers with the variable set and not set, in turns, two
+builds each. The build took 744 and 748 s with it and 788 and 763 s
+without (30 s less, 3.8%); the Swift frontend processes used 8,789 CPU
+seconds against 9,163 (374 less, 4.1%). The same build without an index
+store takes 689 and 691 s.
+
+Not done: the stores of the two kinds of build were not compared. A job
+which ends before the job with the lock has written leaves a unit which
+names a unit that is not there yet, and if the job with the lock fails,
+it stays missing until the next compile which imports the module; what a
+reader of the store does meanwhile was not looked at. A compiler option
+in place of the environment variable, a test, the test suites.
+---
+ clang/lib/Index/IndexingAction.cpp | 35 ++++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/clang/lib/Index/IndexingAction.cpp b/clang/lib/Index/IndexingAction.cpp
+index 816e641dd348..2b1e335b5ba0 100644
+--- a/clang/lib/Index/IndexingAction.cpp
++++ b/clang/lib/Index/IndexingAction.cpp
+@@ -24,7 +24,11 @@
+ #include "clang/Lex/PPCallbacks.h"
+ #include "clang/Lex/Preprocessor.h"
+ #include "clang/Serialization/ASTReader.h"
++#include "llvm/Support/LockFileManager.h"
++#include "llvm/Support/Path.h"
++#include "llvm/Support/Process.h"
+ #include <memory>
++#include <optional>
+ 
+ using namespace clang;
+ using namespace clang::index;
+@@ -1053,6 +1057,37 @@ static bool produceIndexDataForModuleFile(serialization::ModuleFile &Mod,
+   if (*IsUptodateOpt)
+     return false;
+ 
++  // PROTOTYPE (CXXIC_INDEX_LOCK): in a build which starts with an empty index
++  // store every compile job which imports this module gets here at about the
++  // same time, and each of them reads all of the module's declarations and
++  // writes the same records and unit. Let the first one do it: the others
++  // only name the unit as a dependency, which does not need the unit to exist
++  // yet. The lock files are kept out of the units directory, whose every file
++  // a reader of the store takes for a unit.
++  std::optional<llvm::LockFileManager> Lock;
++  if (llvm::sys::Process::GetEnv("CXXIC_INDEX_LOCK")) {
++    SmallString<256> UnitPath;
++    ParentUnitWriter.getUnitPathForOutputFile(Mod.FileName, UnitPath);
++    SmallString<256> LockPath = llvm::sys::path::parent_path(
++        llvm::sys::path::parent_path(UnitPath));
++    llvm::sys::path::append(LockPath, "locks",
++                            llvm::sys::path::filename(UnitPath));
++    Lock.emplace(LockPath);
++    bool Owned = true;
++    if (llvm::Error Err = Lock->tryLock().moveInto(Owned)) {
++      // No lock to be had: as before, the data is written by this job too.
++      llvm::consumeError(std::move(Err));
++      Owned = true;
++    }
++    if (!Owned)
++      return false;
++    // The unit may have been written between the first look and the lock.
++    IsUptodateOpt = ParentUnitWriter.isUnitUpToDateForOutputFile(
++        Mod.FileName, std::nullopt, Error);
++    if (IsUptodateOpt && *IsUptodateOpt)
++      return false;
++  }
++
+   indexModule(Mod, CI, IndexOpts, RecordOpts);
+   return true;
+ }
+
+base-commit: 772feb8bbc709bf1336eee708ca2f15f22a76313
