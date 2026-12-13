@@ -41,6 +41,9 @@ for the latest, to a tag for one exact version.
   mean others to read them: they are published as they are, not squashed.
 - A prototype built on another: base it on that series' applied head and
   say so in the README.
+- Export and readme refuse text with a forbidden term (see `bin/protopatch`
+  for the list's format and place). The list belongs to whoever runs the
+  tool and is not in this repository.
 - Write the prototype's README in a file outside the clone and publish it
   with
 
@@ -66,3 +69,10 @@ series stacked on another names its author's commit as its base: apply the
 lower series first, then this one with `--onto protopatch/<lower>`.
 
 `bin/protopatch list` shows every series and its latest version.
+
+## License
+
+Each patch series is a change to its upstream repository and is under that
+repository's license, as its own license file states. Everything else here
+(`bin/`, `test/` and the READMEs) is under the Apache License 2.0 in
+`LICENSE`.

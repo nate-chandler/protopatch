@@ -28,6 +28,9 @@ class ProtopatchTest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         os.environ.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                           GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+        forbidden = self.root / "forbidden"
+        forbidden.write_text("# names this repository mustn't publish\n\\bacme\\b\n")
+        os.environ["PROTOPATCH_FORBIDDEN"] = str(forbidden)
         self.upstream = self.root / "swift"
         self.upstream.mkdir()
         git(self.upstream, "init", "-q", "-b", "main")
@@ -163,6 +166,33 @@ class ProtopatchTest(unittest.TestCase):
                                        "protopatch/demo").returncode, 0)
         self.assertTrue((other / "d.txt").exists())
         self.assertEqual(git(other, "log", "--format=%s", "-1"), "upper step")
+
+    def test_forbidden_terms_in_a_message_or_added_line_are_refused(self):
+        git(self.upstream, "commit", "-q", "--amend", "-m", "second step\n\nMeasured on Acme.")
+        result = self.export()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Measured on Acme.", result.stderr)
+        self.assertFalse((self.clone / "demo").exists())
+        git(self.upstream, "commit", "-q", "--amend", "-m", "second step")
+        commit(self.upstream, "c.txt", "for acme\n", "third step")
+        result = self.export()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("+for acme", result.stderr)
+        self.assertEqual(self.export("--allow", "\\bacme\\b").returncode, 0)
+
+    def test_a_removed_line_or_a_longer_word_is_not_a_match(self):
+        commit(self.upstream, "a.txt", "acme\n", "third step")
+        commit(self.upstream, "a.txt", "acmeville\n", "fourth step")
+        self.assertEqual(self.run_tool("export", "demo", str(self.upstream), "proto", "--base",
+                                       git(self.upstream, "rev-parse", "HEAD~1")).returncode, 0)
+
+    def test_a_readme_with_a_forbidden_term_is_refused(self):
+        self.export()
+        text = self.root / "README-demo.md"
+        text.write_text("# demo\n\nBuilt for ACME.\n")
+        result = self.run_tool("readme", "demo", str(text))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Built for ACME.", result.stderr)
 
     def test_merges_are_refused(self):
         git(self.upstream, "switch", "-q", "-c", "side", self.base)
