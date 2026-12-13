@@ -1,0 +1,109 @@
+From a80c90c502d41e61272145eb7c7c3a0aff5aba24 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 10:21:11 -0800
+Subject: [PATCH 1/2] [stdlib] Declare the Windows C runtime's functions as
+ imports in LibcShims.h
+
+_swift_stdlib_free and _swift_stdlib_malloc_size declare the functions they
+call, free and _msize, in their own bodies, because this header cannot
+include the C library's. The Windows C runtime declares both with _ACRTIMP,
+which is __declspec(dllimport) when the dynamic runtime is used (_DLL). The
+declarations here had no attribute.
+
+Clang merges the two declarations once both modules are loaded, and the
+declaration it deserializes second inherits the attributes of the first.
+The call in the shim names the shim's declaration, so it was emitted as an
+import when the runtime's declaration happened to be read first and as a
+direct call, resolved through a thunk by the linker, when the shim's was.
+On Windows that depended on the file's place in its batch: IRGen's search
+for #pragma comment declarations reads every declaration of every module at
+the end of each file, so the first file of a frontend job called _msize
+directly and the files after it through the import table. The same source
+file compiled to different code depending on the number of jobs.
+
+Declare the two functions with dllimport under the condition the runtime
+uses. With the dynamic runtime the calls are now imports in every case, and
+with the static runtime they are direct as before.
+---
+ .../public/SwiftShims/swift/shims/LibcShims.h | 18 +++++++++++--
+ test/IRGen/libc_shims_dllimport.swift         | 26 +++++++++++++++++++
+ 2 files changed, 42 insertions(+), 2 deletions(-)
+ create mode 100644 test/IRGen/libc_shims_dllimport.swift
+
+diff --git a/stdlib/public/SwiftShims/swift/shims/LibcShims.h b/stdlib/public/SwiftShims/swift/shims/LibcShims.h
+index 0c0ce4efe83..c83dfa67a0f 100644
+--- a/stdlib/public/SwiftShims/swift/shims/LibcShims.h
++++ b/stdlib/public/SwiftShims/swift/shims/LibcShims.h
+@@ -32,6 +32,20 @@
+ extern "C" {
+ #endif
+ 
++// The Windows C runtime declares the functions which its DLL exports with
++// `_ACRTIMP` (<corecrt.h>), which is `__declspec(dllimport)` when the dynamic
++// runtime is used (`_DLL`, as with `-libc MD`) and nothing with the static
++// one. The shims below which declare such a function in their own body must
++// declare it the same way. Clang merges that declaration with the runtime's
++// once both modules are loaded, and a declaration without the attribute
++// inherits it only if the runtime's is deserialized first: the same shim
++// would call through the import table in one object file and through a
++// linker thunk in another.
++#if defined(_WIN32) && defined(_DLL)
++#define SWIFT_ACRTIMP __declspec(dllimport)
++#else
++#define SWIFT_ACRTIMP
++#endif
+ 
+ // Input/output <stdio.h>
+ SWIFT_RUNTIME_STDLIB_INTERNAL
+@@ -44,7 +58,7 @@ void _swift_stdlib_fputs_stderr(const char *str);
+ // General utilities <stdlib.h>
+ // Memory management functions
+ static inline void _swift_stdlib_free(void *_Nullable ptr) {
+-  extern void free(void *_Nullable);
++  extern SWIFT_ACRTIMP void free(void *_Nullable);
+   free(ptr);
+ }
+ 
+@@ -120,7 +134,7 @@ static inline __swift_size_t _swift_stdlib_malloc_size(const void *ptr) {
+ #elif defined(_WIN32)
+ #define HAS_MALLOC_SIZE 1
+ static inline __swift_size_t _swift_stdlib_malloc_size(const void *ptr) {
+-  extern __swift_size_t _msize(void *ptr);
++  extern SWIFT_ACRTIMP __swift_size_t _msize(void *ptr);
+   return _msize(CONST_CAST(void *, ptr));
+ }
+ #else
+diff --git a/test/IRGen/libc_shims_dllimport.swift b/test/IRGen/libc_shims_dllimport.swift
+new file mode 100644
+index 00000000000..f2a050e38a9
+--- /dev/null
++++ b/test/IRGen/libc_shims_dllimport.swift
+@@ -0,0 +1,26 @@
++// The SwiftShims functions which declare a function of the Windows C runtime
++// in their own body declare it as the runtime's headers do: imported with the
++// dynamic runtime, not imported with the static one. A declaration which left
++// the attribute out inherited it or not depending on which of the two
++// declarations Clang deserialized first.
++
++// RUN: %target-swift-frontend -emit-ir -parse-as-library -Xcc -D_MT -Xcc -D_DLL %s | %FileCheck %s --check-prefix=DYNAMIC
++// RUN: %target-swift-frontend -emit-ir -parse-as-library -Xcc -D_MT -Xcc -U_DLL %s | %FileCheck %s --check-prefix=STATIC
++
++// REQUIRES: OS=windows-msvc
++
++import SwiftShims
++
++public func size(_ pointer: UnsafeRawPointer) -> Int {
++  return Int(_swift_stdlib_malloc_size(pointer))
++}
++
++public func release(_ pointer: UnsafeMutableRawPointer) {
++  _swift_stdlib_free(pointer)
++}
++
++// DYNAMIC-DAG: declare dllimport {{.*}}@_msize(
++// DYNAMIC-DAG: declare dllimport {{.*}}@free(
++
++// STATIC-NOT: dllimport {{.*}}@_msize(
++// STATIC-NOT: dllimport {{.*}}@free(
+
+base-commit: 800d1edc4e94f339cc355e93f4c8427cd5590e19

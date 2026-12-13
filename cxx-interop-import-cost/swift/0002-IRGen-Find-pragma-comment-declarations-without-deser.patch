@@ -1,0 +1,221 @@
+From 88da3d3876b42339ee8f0505bbb79ebf4e7af609 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 2 Dec 2026 10:21:11 -0800
+Subject: [PATCH 2/2] [IRGen] Find #pragma comment declarations without
+ deserializing everything
+
+For Windows targets and with LTO, finalizeClangCodeGen emits the linker
+directives of the #pragma comment declarations in imported C headers. It
+found them by iterating over the translation unit's declarations, which
+deserializes every top-level declaration of every loaded Clang module, once
+per frontend job, to find the few that are pragmas.
+
+A module file records the kind of each of its top-level declarations, so
+ask the external AST source for the PragmaCommentDecls alone, then visit
+the declarations which are already in the translation unit, such as those
+of a bridging header, without loading anything. The directives come out in
+the same order as before: the modules' first, in the order of the pragmas.
+
+Compiling a small file that imports Foundation with -lto=llvm-thin on
+macOS, IRGen takes 0.02 billion instructions instead of 0.69 and the job
+0.65 instead of 1.32; 289 Clang declarations are deserialized instead of
+50,664. In a Windows build of a project of four million lines with 5,450
+frontend jobs, the frontend's CPU time falls by 16% in a debug build and by
+10% in a release build, and the build's wall time by 4% and 3%.
+
+Reading everything had one visible side effect. A declaration which Clang
+deserialized after it could inherit attributes from a redeclaration in
+another module that would otherwise have been read later, so the code for
+a file could depend on whether another file had been compiled before it in
+the same job. The one case in the headers Swift ships was fixed in the
+previous commit; with it, the object files of that Windows build are the
+same with and without this change, apart from the module signatures in
+their debug information, which differ between any two builds.
+---
+ lib/IRGen/GenClangDecl.cpp                    | 35 ++++++++--
+ ...tolink-coff-c-pragma-deserialization.swift | 39 +++++++++++
+ test/IRGen/autolink-coff-c-pragma-order.swift | 69 +++++++++++++++++++
+ 3 files changed, 139 insertions(+), 4 deletions(-)
+ create mode 100644 test/IRGen/autolink-coff-c-pragma-deserialization.swift
+ create mode 100644 test/IRGen/autolink-coff-c-pragma-order.swift
+
+diff --git a/lib/IRGen/GenClangDecl.cpp b/lib/IRGen/GenClangDecl.cpp
+index eddbef96d3d..216dbcaf332 100644
+--- a/lib/IRGen/GenClangDecl.cpp
++++ b/lib/IRGen/GenClangDecl.cpp
+@@ -23,6 +23,7 @@
+ #include "clang/AST/DeclTemplate.h"
+ #include "clang/AST/Expr.h"
+ #include "clang/AST/ExprCXX.h"
++#include "clang/AST/ExternalASTSource.h"
+ #include "clang/AST/GlobalDecl.h"
+ #include "clang/AST/RecordLayout.h"
+ #include "clang/AST/RecursiveASTVisitor.h"
+@@ -427,9 +428,10 @@ static void weakLinkClangDeclsFromWeakLinkedModules(IRGenModule &IGM) {
+ }
+ 
+ void IRGenModule::finalizeClangCodeGen() {
+-  // FIXME: We try to avoid looking for PragmaCommentDecls unless we need to,
+-  // since clang::DeclContext::decls_begin() can trigger expensive
+-  // de-serialization.
++  // PragmaCommentDecls are only looked for with Windows targets and with LTO,
++  // which is where their linker directives have been needed. (Looking for
++  // them used to deserialize every top-level declaration of every loaded
++  // Clang module, so it was avoided elsewhere.)
+   if (Triple.isWindowsMSVCEnvironment() || Triple.isWindowsItaniumEnvironment() ||
+       IRGen.Opts.LLVMLTOKind != IRGenLLVMLTOKind::None) {
+     // Ensure that code is emitted for any `PragmaCommentDecl`s. (These are
+@@ -437,7 +439,32 @@ void IRGenModule::finalizeClangCodeGen() {
+     // In Clang, this happens automatically during the Sema phase, but here we
+     // need to take care of it manually because our Clang CodeGenerator is not
+     // attached to Clang Sema as an ASTConsumer.
+-    for (const auto *D : ClangASTContext->getTranslationUnitDecl()->decls()) {
++    const auto *TU = ClangASTContext->getTranslationUnitDecl();
++
++    // Don't iterate over TU->decls(): that deserializes every top-level
++    // declaration of every loaded Clang module. The module files record the
++    // kind of each of their top-level declarations, so ask for the
++    // PragmaCommentDecls alone; nothing else is deserialized.
++    if (auto *source = ClangASTContext->getExternalSource();
++        source && TU->hasExternalLexicalStorage()) {
++      SmallVector<clang::Decl *, 16> fromModuleFiles;
++      {
++        clang::ExternalASTSource::Deserializing deserializing(source);
++        source->FindExternalLexicalDecls(
++            TU,
++            [](clang::Decl::Kind kind) {
++              return clang::PragmaCommentDecl::classofKind(kind);
++            },
++            fromModuleFiles);
++      }
++      for (const auto *D : fromModuleFiles)
++        emitClangDecl(D);
++    }
++
++    // Then the ones which are in the translation unit already, such as those
++    // parsed from a bridging header. TU->decls() would produce them in this
++    // same order: the declarations from module files first.
++    for (const auto *D : TU->noload_decls()) {
+       if (const auto *PCD = dyn_cast<clang::PragmaCommentDecl>(D)) {
+         emitClangDecl(PCD);
+       }
+diff --git a/test/IRGen/autolink-coff-c-pragma-deserialization.swift b/test/IRGen/autolink-coff-c-pragma-deserialization.swift
+new file mode 100644
+index 00000000000..3cde0b4aa37
+--- /dev/null
++++ b/test/IRGen/autolink-coff-c-pragma-deserialization.swift
+@@ -0,0 +1,39 @@
++// Tests that emitting the linker directive for a `#pragma comment` in a C
++// header imported as a module does not deserialize the other top-level
++// declarations of the module.
++
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++
++// Build the PCM first so that the second invocation only reads it.
++// RUN: %swift -module-name Swift -target x86_64-unknown-windows-msvc -I %t/Inputs -emit-ir %t/main.swift -parse-stdlib -parse-as-library -disable-legacy-type-info -module-cache-path %t/cache -o /dev/null
++
++// RUN: %empty-directory(%t/stats)
++// RUN: %swift -module-name Swift -target x86_64-unknown-windows-msvc -I %t/Inputs -emit-ir %t/main.swift -parse-stdlib -parse-as-library -disable-legacy-type-info -module-cache-path %t/cache -stats-output-dir %t/stats | %FileCheck %s
++// RUN: %{python} %utils/process-stats-dir.py --evaluate 'NumMaterializedClangDecls < 512' %t/stats
++
++// REQUIRES: CODEGENERATOR=X86
++
++// CHECK: !llvm.linker.options = !{![[NEEDLE:[0-9]+]]}
++// CHECK: ![[NEEDLE]] = !{!"/DEFAULTLIB:needle.lib"}
++
++//--- Inputs/module.modulemap
++module Haystack {
++  header "haystack.h"
++  export *
++}
++
++//--- Inputs/haystack.h
++// 2048 top-level declarations around one pragma.
++#define DECLS(n) struct S##n { int x; }; void f##n(struct S##n *);
++#define DECLS4(n) DECLS(n##0) DECLS(n##1) DECLS(n##2) DECLS(n##3)
++#define DECLS16(n) DECLS4(n##0) DECLS4(n##1) DECLS4(n##2) DECLS4(n##3)
++#define DECLS64(n) DECLS16(n##0) DECLS16(n##1) DECLS16(n##2) DECLS16(n##3)
++#define DECLS256(n) DECLS64(n##0) DECLS64(n##1) DECLS64(n##2) DECLS64(n##3)
++#define DECLS512(n) DECLS256(n##0) DECLS256(n##1)
++DECLS512(a)
++#pragma comment(lib, "needle")
++DECLS512(b)
++
++//--- main.swift
++import Haystack
+diff --git a/test/IRGen/autolink-coff-c-pragma-order.swift b/test/IRGen/autolink-coff-c-pragma-order.swift
+new file mode 100644
+index 00000000000..fd2ec782f6e
+--- /dev/null
++++ b/test/IRGen/autolink-coff-c-pragma-order.swift
+@@ -0,0 +1,69 @@
++// Tests that the linker directives for the `#pragma comment`s in imported C
++// headers are emitted in the order of the pragmas, whether the header belongs
++// to a Clang module, is a bridging header or is a precompiled bridging header,
++// and that every LLVM module of a multi-threaded compilation gets them.
++
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++
++// A Clang module.
++// RUN: %swift -module-name Swift -target x86_64-unknown-windows-msvc -I %t/Inputs -emit-ir %t/main.swift -parse-stdlib -parse-as-library -disable-legacy-type-info | %FileCheck %s -check-prefix=CHECK-MODULE
++
++// A Clang module and a bridging header.
++// RUN: %swift -module-name Swift -target x86_64-unknown-windows-msvc -I %t/Inputs -import-objc-header %t/Inputs/bridging.h -emit-ir %t/main.swift -parse-stdlib -parse-as-library -disable-legacy-type-info | %FileCheck %s -check-prefix=CHECK-HEADER
++
++// A Clang module and a precompiled bridging header.
++// RUN: %swift -module-name Swift -target x86_64-unknown-windows-msvc -emit-pch -o %t/bridging.pch %t/Inputs/bridging.h
++// RUN: %swift -module-name Swift -target x86_64-unknown-windows-msvc -I %t/Inputs -import-objc-header %t/bridging.pch -emit-ir %t/main.swift -parse-stdlib -parse-as-library -disable-legacy-type-info | %FileCheck %s -check-prefix=CHECK-PCH
++
++// One LLVM module per source file. Only one of the files imports the module.
++// RUN: %swift -module-name Swift -target x86_64-unknown-windows-msvc -I %t/Inputs -emit-ir %t/main.swift %t/other.swift -o %t/main.ll -o %t/other.ll -num-threads 2 -parse-stdlib -parse-as-library -disable-legacy-type-info
++// RUN: %FileCheck %s -check-prefix=CHECK-MODULE < %t/main.ll
++// RUN: %FileCheck %s -check-prefix=CHECK-MODULE < %t/other.ll
++
++// REQUIRES: CODEGENERATOR=X86
++
++// CHECK-MODULE: !llvm.linker.options = !{![[FIRST:[0-9]+]], ![[SECOND:[0-9]+]], ![[THIRD:[0-9]+]]}
++// CHECK-MODULE: ![[FIRST]] = !{!"/DEFAULTLIB:first.lib"}
++// CHECK-MODULE: ![[SECOND]] = !{!"/include:second"}
++// CHECK-MODULE: ![[THIRD]] = !{!"/DEFAULTLIB:third.lib"}
++
++// CHECK-HEADER: !llvm.linker.options = !{![[FIRST:[0-9]+]], ![[SECOND:[0-9]+]], ![[THIRD:[0-9]+]], ![[BRIDGING:[0-9]+]]}
++// CHECK-HEADER: ![[FIRST]] = !{!"/DEFAULTLIB:first.lib"}
++// CHECK-HEADER: ![[SECOND]] = !{!"/include:second"}
++// CHECK-HEADER: ![[THIRD]] = !{!"/DEFAULTLIB:third.lib"}
++// CHECK-HEADER: ![[BRIDGING]] = !{!"/DEFAULTLIB:bridging.lib"}
++
++// CHECK-PCH: !llvm.linker.options = !{![[BRIDGING:[0-9]+]], ![[FIRST:[0-9]+]], ![[SECOND:[0-9]+]], ![[THIRD:[0-9]+]]}
++// CHECK-PCH: ![[BRIDGING]] = !{!"/DEFAULTLIB:bridging.lib"}
++// CHECK-PCH: ![[FIRST]] = !{!"/DEFAULTLIB:first.lib"}
++// CHECK-PCH: ![[SECOND]] = !{!"/include:second"}
++// CHECK-PCH: ![[THIRD]] = !{!"/DEFAULTLIB:third.lib"}
++
++//--- Inputs/module.modulemap
++module Pragmas {
++  header "pragmas.h"
++  export *
++}
++
++//--- Inputs/pragmas.h
++struct Before {
++  int x;
++};
++#pragma comment(lib, "first")
++void between(void);
++#pragma comment(linker, "/include:second")
++#pragma comment(user, "not a linker directive")
++#pragma comment(lib, "third")
++typedef int After;
++
++//--- Inputs/bridging.h
++void beforeBridging(void);
++#pragma comment(lib, "bridging")
++void afterBridging(void);
++
++//--- main.swift
++import Pragmas
++
++//--- other.swift
++public func other() {}
