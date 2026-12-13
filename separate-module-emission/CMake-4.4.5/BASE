@@ -1,0 +1,6 @@
+upstream: https://github.com/Kitware/CMake.git
+base: aa4fae824a02a175c4a11653d7a851a948f0c004
+branch: nate/build-time/20261206/swift-emit-module-not-incremental
+head: 14cfe5316076bd90ecc2fca1924d85097e62723b
+commits: 1
+exported: 2026-12-13T19:57:33Z
