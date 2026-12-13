@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift-corelibs-foundation.git
+base: 1273fe735f104d5b43d2fd6c32c7f644e3a9f1c6
+branch: cxx_interop_import_cost_proto/wait-until-exit-busy-wait
+head: 8ed65ea699ac6857d82e05b0429f5cf23d5fcf0a
+commits: 1
+exported: 2026-12-13T20:00:11Z

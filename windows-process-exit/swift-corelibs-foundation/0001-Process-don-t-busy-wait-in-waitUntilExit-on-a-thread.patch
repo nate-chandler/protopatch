@@ -1,0 +1,78 @@
+From 8ed65ea699ac6857d82e05b0429f5cf23d5fcf0a Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 6 Dec 2026 10:59:13 -0800
+Subject: [PATCH] Process: don't busy-wait in waitUntilExit() on a thread other
+ than the launching one
+
+A draft, kept on a branch of its own; it has no test yet.
+
+waitUntilExit() polls the current thread's run loop until the process has
+exited:
+
+    while self.isRunning { run the run loop for 0.05 s }
+
+Only the run loop of the thread which launched the process has something
+to wait for: run() adds the process's run loop source to it. On another
+thread whose run loop has no sources or timers (a libdispatch worker, a
+plain Thread) RunLoop.run(mode:before:) returns at once, because the mode
+is empty, and the loop is a busy wait which uses a whole processor until
+the process exits. Before f956af18 such a call returned before the process
+had exited; since then it spins.
+
+Give the waiting thread's run loop the process's source for as long as it
+waits. terminateRunLoop() invalidates the source, which removes it from
+every run loop it was added to, clears isRunning and wakes the run loop,
+as it did; the wait ends as promptly as before.
+
+Where this was found: on Windows TSCBasic.Process (swift-driver) and
+SwiftPM's AsyncProcess are Foundation.Process, and call waitUntilExit()
+on a dispatch queue once the child's output pipes are at their end. The
+kernel closes an exiting process's handles before it takes its address
+space apart, so that call spins for as long as the child's memory takes to
+be given back.
+
+Measured on Windows (x64), 2026-12-06. A program which waits for a child on
+a thread other than the launching one, the child sleeping for 2 s: the
+waiting thread uses 2,016 to 2,031 ms of CPU before and 0 ms after. Called
+at the pipes' end for a child with 4 GB of memory: 203 to 219 ms of CPU
+during a wait of 195 to 209 ms before, 0 ms during the same wait after. The
+swift driver building a small module (20 builds a trace, three traces
+each): the driver's processes use 141.6 ms of CPU a build before and 121.4
+after, the part under TSCBasic's call of waitUntilExit() 19.7 ms before and
+0.3 after.
+---
+ Sources/Foundation/Process.swift | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/Sources/Foundation/Process.swift b/Sources/Foundation/Process.swift
+index 347e731e..1ccf89b7 100644
+--- a/Sources/Foundation/Process.swift
++++ b/Sources/Foundation/Process.swift
+@@ -1173,13 +1173,25 @@ open class Process: NSObject, @unchecked Sendable {
+         let runRunLoop : () -> Void = (currentRunLoop == self.runLoop)
+                 ? { _ = currentRunLoop.run(mode: .default, before: Date(timeIntervalSinceNow: runInterval)) }
+                 : { currentRunLoop.run(until: Date(timeIntervalSinceNow: runInterval)) }
++        // A run loop with no sources or timers returns at once instead of waiting, which would
++        // turn the loop below into a busy wait. Only the run loop the process was launched on
++        // has the process's source, so give it to any other run loop for as long as it waits here.
++        // terminateRunLoop invalidates the source, which removes it from every run loop.
++        let addedSource = (currentRunLoop == self.runLoop) ? nil : self.runLoopSource
+         // update .runLoop to allow early wakeup triggered by terminateRunLoop.
+         self.runLoop = currentRunLoop
++        if let addedSource {
++            CFRunLoopAddSource(currentRunLoop._cfRunLoop, addedSource, kCFRunLoopDefaultMode)
++        }
+ 
+         while self.isRunning {
+             runRunLoop()
+         } 
+ 
++        if let addedSource {
++            // Normally a no-op: only needed if the source was invalidated while it was being added.
++            CFRunLoopRemoveSource(currentRunLoop._cfRunLoop, addedSource, kCFRunLoopDefaultMode)
++        }
+         self.runLoop = nil
+         self.runLoopSource = nil
+     }
+
+base-commit: 1273fe735f104d5b43d2fd6c32c7f644e3a9f1c6
