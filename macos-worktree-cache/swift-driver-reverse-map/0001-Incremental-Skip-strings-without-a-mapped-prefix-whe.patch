@@ -1,0 +1,106 @@
+From 89f3d2b418526d565a087bdc329e56e68cf48fc4 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 11:20:16 -0800
+Subject: [PATCH] [Incremental] Skip strings without a mapped prefix when
+ reverse mapping
+
+Reduce the work which the driver does for each job of an incremental
+build with a prefix map, by parsing as a path only what begins with a
+mapped prefix.
+
+With a prefix map, the driver reverse maps every identifier of each
+swiftdeps file which it reads, so that the paths under a mapped prefix
+are real ones again (3b87901b).
+
+Previously, each identifier which is an absolute path was parsed as one
+and then compared with every mapped prefix component by component, which
+splits both paths anew each time.  Few of them are paths under a mapped
+prefix: a source's swiftdeps file names every header and module
+interface which its module depends on.  In a module of 120 sources whose
+files name 570 paths each, 21 of them under the mapped prefix, the
+driver ran 46.0 billion instructions to build the module with every job
+run, against 20.1 billion with no job to run (the driver of
+swift-6.4.2-RELEASE, with compilation caching).
+
+Here, a string which does not begin with a mapped prefix is returned as
+it is.  The compiler puts a mapped prefix in place of the original one
+as the driver hands it over (-scanner-prefix-map-paths,
+-cache-replay-prefix-map), both from prefixMapping, so a mapped path
+begins with one.  The same build with every job run takes the driver
+30.5 billion instructions.
+
+Of note:
+- a string which begins with a mapped prefix is handled as before, so a
+  path which only shares the prefix's characters is still left alone
+- without a prefix map nothing changes
+---
+ .../IncrementalDependencyAndInputSetup.swift  | 10 ++++--
+ .../DependencyGraphSerializationTests.swift   | 32 +++++++++++++++++++
+ 2 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+index 45f8f33f..8398dc76 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+@@ -223,8 +223,14 @@ extension IncrementalCompilationState {
+ 
+     /// Reverse prefix-map a path string that was written with prefix mapping
+     /// active. Converts e.g. "/^tmp/foo.swift" back to "/real/path/foo.swift".
+-    func reverseMapPath(_ mappedPath: String) -> String {
+-      guard !prefixMapping.isEmpty,
++    ///
++    /// Every identifier of a dependency graph which is read passes through
++    /// here, and few of them are paths under a mapped prefix. The compiler
++    /// puts a mapped prefix in place of the original one as `prefixMapping`
++    /// spells it, so a string which does not begin with one is not parsed as
++    /// a path.
++    @_spi(Testing) public func reverseMapPath(_ mappedPath: String) -> String {
++      guard prefixMapping.contains(where: { mappedPath.hasPrefix($0.1.pathString) }),
+             let mappedAbsPath = try? AbsolutePath(validating: mappedPath)
+       else {
+         return mappedPath
+diff --git a/Tests/SwiftDriverTests/DependencyGraphSerializationTests.swift b/Tests/SwiftDriverTests/DependencyGraphSerializationTests.swift
+index bae65b48..f6fea7c4 100644
+--- a/Tests/SwiftDriverTests/DependencyGraphSerializationTests.swift
++++ b/Tests/SwiftDriverTests/DependencyGraphSerializationTests.swift
+@@ -60,6 +60,38 @@ import Testing
+     }
+   }
+ 
++  /// Unit test of the reverse mapping of what is read with a prefix map
++  ///
++  /// Ensure that a path under a mapped prefix is mapped back and that nothing else changes
++  @Test func reverseMapPath() throws {
++    let source = try AbsolutePath(validating: "/real/src")
++    let build = try AbsolutePath(validating: "/real/build")
++    let mappedSource = try AbsolutePath(validating: "/^src")
++    let mappedBuild = try AbsolutePath(validating: "/^build")
++    let info = IncrementalCompilationState.IncrementalDependencyAndInputSetup.mock(
++      outputFileMap: OutputFileMap.mock(maxIndex: Self.maxIndex),
++      prefixMapping: [(source, mappedSource), (build, mappedBuild)]
++    )
++    func mapsBack(_ mapped: AbsolutePath, to original: AbsolutePath) {
++      #expect(info.reverseMapPath(mapped.pathString) == original.pathString)
++    }
++    func isLeftAlone(_ string: String) {
++      #expect(info.reverseMapPath(string) == string)
++    }
++
++    mapsBack(mappedSource, to: source)
++    mapsBack(mappedSource.appending(components: "a", "b.swift"), to: source.appending(components: "a", "b.swift"))
++    mapsBack(mappedBuild.appending(component: "M.swiftmodule"), to: build.appending(component: "M.swiftmodule"))
++
++    // Begins as a mapped prefix does without being a path under it.
++    isLeftAlone(try AbsolutePath(validating: "/^srcs").appending(component: "a.swift").pathString)
++    isLeftAlone(try AbsolutePath(validating: "/elsewhere").appending(component: "a.swift").pathString)
++    isLeftAlone(source.appending(component: "a.swift").pathString)
++    isLeftAlone("a.swift")
++    isLeftAlone("SomeType")
++    isLeftAlone("")
++  }
++
+   func roundTrip(_ originalGraph: ModuleDependencyGraph) throws {
+     let mockPath = VirtualPath.absolute(try AbsolutePath(validating: "/module-dependency-graph"))
+     let fs = InMemoryFileSystem()
+
+base-commit: ecf5af32fe96536c1c137c88e1d3e858b61e3714

@@ -1,0 +1,6 @@
+upstream: git@github.com:swiftlang/swift-driver.git
+base: ecf5af32fe96536c1c137c88e1d3e858b61e3714
+branch: build-time/20261216/reverse-map-prefix-test
+head: 89f3d2b418526d565a087bdc329e56e68cf48fc4
+commits: 1
+exported: 2026-12-16T19:20:30Z
