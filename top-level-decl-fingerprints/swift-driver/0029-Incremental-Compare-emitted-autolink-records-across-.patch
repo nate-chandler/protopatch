@@ -1,7 +1,7 @@
 From 5d5973b682893b35387f0d5d4d468439993e0981 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 13:21:34 -0800
-Subject: [PATCH 29/31] [Incremental] Compare emitted autolink records across
+Subject: [PATCH 29/62] [Incremental] Compare emitted autolink records across
  local source edits
 
 Use the module emission or a completed primary to compare each pending object's ordered linker directives. For an object-only build with no other work, start one primary to supply the comparison. Cover concurrent source and import edits, a real new library, and the order of linker directives in incremental and clean objects.

@@ -1,0 +1,257 @@
+From b87d19da43ea759a69b8a26f0773609912431474 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 00:09:09 -0800
+Subject: [PATCH 40/62] [Incremental] Invalidate former users when an imported
+ module leaves the graph
+
+---
+ .../DependencyKey.swift                       |  9 +++
+ .../ModuleDependencyGraph.swift               | 66 +++++++++++++++----
+ .../Integrator.swift                          |  6 +-
+ .../Incremental/ImportedDeclarations/check.py | 66 ++++++++++++++++++-
+ .../IncrementalImportedDeclarationTests.swift |  8 +++
+ 5 files changed, 138 insertions(+), 17 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+index 56f8b126..dbe3fa3a 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+@@ -56,6 +56,15 @@ import Dispatch
+     fileNameString.hasSuffix(".\(FileType.swiftModule.rawValue)")
+   }
+ 
++  /// Public, private and package interfaces can each stand beside the binary
++  /// for the same installed module and target.
++  static func binaryPath(forInterface path: String) -> String? {
++    guard path.hasSuffix(".swiftinterface") else { return nil }
++    let interfaces: [FileType] = [.privateSwiftInterface, .packageSwiftInterface, .swiftInterface]
++    guard let type = interfaces.first(where: { path.hasSuffix("." + $0.rawValue) }) else { return nil }
++    return String(path.dropLast(type.rawValue.count)) + FileType.swiftModule.rawValue
++  }
++
+   var swiftModuleFile: TypedVirtualPath? {
+     guard let pathHandle = pathHandle, isSwiftModule
+     else {
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 0040825d..4c240f52 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -241,7 +241,8 @@ extension ModuleDependencyGraph {
+ 
+   /// Integrate binaries first reached through a changed import, even if no
+   /// source file has recompiled to supply new external dependency arcs.
+-  /// A removed provider or an unindexed new binary needs fresh frontend data.
++  /// A previously indexed provider can disappear while its old binary is
++  /// still on disk. Its former users must be traced before retiring its nodes.
+   func refreshImportedModules(from scan: InterModuleDependencyGraph,
+                               relativeTo workingDirectory: AbsolutePath)
+     -> TransitivelyInvalidatedSwiftSourceFileSet? {
+@@ -253,26 +254,67 @@ extension ModuleDependencyGraph {
+     let knownPaths = Set(fingerprintedExternalDependencies.compactMap { entry in
+       currencyCache.resolvedPath(for: entry.externalDependency).flatMap(absolute)
+     })
++    // The scanner may name a binary and the frontend the corresponding
++    // interface (or conversely). Compare the module and target at the same
++    // location when checking reachability of a coarse dependency.
++    func installedModulePath(_ path: AbsolutePath) -> AbsolutePath? {
++      if path.extension == FileType.swiftModule.rawValue { return path }
++      guard let name = ExternalDependency.binaryPath(forInterface: path.basename) else { return nil }
++      return path.parentDirectory.appending(component: name)
++    }
+     var binaryPaths = [String: AbsolutePath]()
++    var reachablePaths = Set<AbsolutePath>()
+     for (id, module) in scan.modules {
+-      guard case .swiftPrebuiltExternal(let binary) = module.details else { continue }
+-      guard let path = absolute(VirtualPath.lookup(binary.compiledModulePath.path)) else { return nil }
+-      binaryPaths[id.moduleName] = path
++      switch module.details {
++      case .swiftPrebuiltExternal(let binary):
++        guard let path = absolute(VirtualPath.lookup(binary.compiledModulePath.path)) else { return nil }
++        binaryPaths[id.moduleName] = path
++        reachablePaths.insert(path)
++      case .swift(let module):
++        if let interface = module.moduleInterfacePath {
++          guard let path = absolute(VirtualPath.lookup(interface.path)), let installed = installedModulePath(path)
++          else { return nil }
++          reachablePaths.insert(installed)
++        }
++      case .clang:
++        continue
++      }
+     }
+-    // A source can lose a conformance or a candidate when a module stops
+-    // being reachable, even if the old binary still exists at the same path.
++    let scannedNames = Set(scan.modules.keys.map { $0.moduleName })
++    var removed = Set<FingerprintedExternalDependency>()
++    var disappeared = DirectlyInvalidatedNodeSet()
+     for entry in fingerprintedExternalDependencies {
++      let physical = currencyCache.resolvedPath(for: entry.externalDependency).flatMap(absolute)
+       guard let source = entry.incrementalDependencySource,
+             let nodes = nodeFinder.findNodes(for: .known(source)),
+             let name = nodes.keys.lazy.compactMap({ key -> String? in
+               guard key.aspect == .interface, case .sourceFileProvide(let name) = key.designator else { return nil }
+               return name.lookup(in: self.internedStringTable)
+-            }).first else { continue }
+-      if let physical = currencyCache.resolvedPath(for: entry.externalDependency),
+-         let path = absolute(physical), binaryPaths[name] == path { continue }
+-      return nil
++            }).first else {
++        // A coarse dependency can supply a retroactive conformance without
++        // any named providers in this graph. If it left the import closure,
++        // a frontend must re-establish the formerly visible declarations.
++        if entry.externalDependency.isSwiftModule || entry.externalDependency.fileNameString.hasSuffix(".swiftinterface") {
++          guard let physical, let installed = installedModulePath(physical),
++                reachablePaths.contains(installed) else { return nil }
++        }
++        continue
++      }
++      if let physical, binaryPaths[name] == physical { continue }
++      // If a still-reachable module changed location or became textual, let
++      // the frontend establish the new dependency and its search path.
++      guard !scannedNames.contains(name) else { return nil }
++      removed.insert(entry)
++      disappeared.formUnion(nodes.values)
+     }
+ 
++    // Old-to-old edges can carry layout or conformance dependencies through
++    // several retired modules. Traverse them before removing any providers.
++    ensureGraphWillRetrace(disappeared)
++    guard var inputs = collectInputsInBuildUsingInvalidated(nodes: disappeared) else { return nil }
++    for node in disappeared { nodeFinder.remove(node) }
++    fingerprintedExternalDependencies.subtract(removed)
++
+     var changed = DirectlyInvalidatedNodeSet()
+     for (name, path) in binaryPaths.sorted(by: { $0.key < $1.key }) where !knownPaths.contains(path) {
+       let file = VirtualPath.absolute(path)
+@@ -287,7 +329,9 @@ extension ModuleDependencyGraph {
+       info.reporter?.report("Discovered incremental import of " + name)
+       changed.formUnion(Integrator.integrate(from: imported, dependencySource: source, into: self))
+     }
+-    return collectInputsInBuildUsingInvalidated(nodes: changed)
++    guard let added = collectInputsInBuildUsingInvalidated(nodes: changed) else { return nil }
++    inputs.formUnion(added)
++    return inputs
+   }
+ 
+   private var emittedAutolinkKey: DependencyKey? {
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index 1d6d03e4..297e1aa9 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -340,12 +340,8 @@ extension ModuleDependencyGraph.Integrator {
+   /// while its existence is known. A later scan must still discover modules
+   /// that really are new, including a binary installed after this build.
+   private func binaryCompanion(of interface: ExternalDependency) -> ExternalDependency? {
+-    let name = interface.fileNameString
+-    guard name.hasSuffix(".swiftinterface") else { return nil }
+-    let extensions: [FileType] = [.privateSwiftInterface, .packageSwiftInterface, .swiftInterface]
+-    guard let type = extensions.first(where: { name.hasSuffix("." + $0.rawValue) }),
++    guard let candidate = ExternalDependency.binaryPath(forInterface: interface.fileNameString),
+           let cwd = destination.info.fileSystem.currentWorkingDirectory else { return nil }
+-    let candidate = String(name.dropLast(type.rawValue.count)) + FileType.swiftModule.rawValue
+     guard let path = try? AbsolutePath(validating: destination.info.reverseMapPath(candidate), relativeTo: cwd),
+           destination.info.fileSystem.isFile(path) else { return nil }
+     return ExternalDependency(fileName: path.pathString.intern(in: destination.internedStringTable),
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 6ae4d5c2..e5be906d 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -408,6 +408,69 @@ def already_reachable_import(args):
+     expect(build(args.driver, work, "Client", names, flags)[0], [])
+ 
+ 
++def removed_import_provider(args):
++    work = args.work
++    source(work, "Narrow", "api", "public typealias Word = UInt16")
++    source(work, "Wide", "api", "public typealias Word = UInt64")
++    for module in ("Narrow", "Wide"):
++        build(args.driver, work, module, ["api"])
++    source(work, "Client", "reader", "import Facade\npublic func width() -> Int { MemoryLayout<Word>.size }")
++    source(work, "Client", "other", "import Facade\npublic func other() -> Int { 0 }")
++    names = ["reader", "other"]
++    (work / "main.swift").write_text("import Client\nprint(width())\n")
++    for module, size, expected in [("Narrow", "2", names), ("Narrow", "4", ["reader"]),
++                                   ("Wide", "8", ["reader"]), ("Narrow", "1", ["reader"])]:
++        if size == "4":
++            # The graph can contain more than one historical external digest
++            # for the same provider. Retire each of its nodes only once.
++            source(work, "Narrow", "api", "public typealias Word = UInt32")
++            build(args.driver, work, "Narrow", ["api"])
++        source(work, "Facade", "api", "@_exported import " + module)
++        build(args.driver, work, "Facade", ["api"])
++        jobs, _ = build(args.driver, work, "Client", names, ["-O"])
++        expect(jobs, expected)
++        objects = sorted(str(p) for p in work.glob("*/*.o"))
++        subprocess.run([args.driver, *sdk_flags(), "-I", ".", "main.swift", *objects, "-o", "run-client"],
++                       cwd=work, check=True)
++        assert subprocess.check_output([str(work / "run-client")], text=True).strip() == size
++        if module == "Wide":
++            # Narrow is still on disk. An edit before it is reintroduced must
++            # neither wake clients nor leave the old alias in their graph.
++            source(work, "Narrow", "api", "public typealias Word = UInt8")
++            build(args.driver, work, "Narrow", ["api"])
++            expect(build(args.driver, work, "Client", names, ["-O"])[0], [])
++
++
++def removed_unindexed_import(args):
++    work = args.work
++    source(work, "Core", "api", """
++public protocol Fits {}
++public struct S { public init() {} }
++public func choose<T>(_ x: T) -> Int { 1 }
++public func choose<T: Fits>(_ x: T) -> Int { 2 }
++""")
++    source(work, "Legacy", "api", "import Core\nextension S: @retroactive Fits {}")
++    source(work, "Client", "reader", "import Core\nimport Facade\npublic func answer() -> Int { choose(S()) }")
++    source(work, "Client", "other", "public func other() {}")
++    build(args.driver, work, "Core", ["api"])
++    build(args.driver, work, "Legacy", ["api"], ["-Xfrontend", "-disable-incremental-imports"])
++    # A coarse binary uses timestamps. Keep its write older than the first client build.
++    time.sleep(1.1)
++    names = ["reader", "other"]
++    (work / "main.swift").write_text("import Client\nprint(answer())\n")
++    for imports, answer in [("internal import Legacy", "2"), ("", "1"), ("internal import Legacy", "2")]:
++        source(work, "Facade", "api", imports + "\npublic func stable() {}")
++        build(args.driver, work, "Facade", ["api"])
++        jobs, _ = build(args.driver, work, "Client", names, ["-O"])
++        objects = sorted(str(p) for p in work.glob("*/*.o"))
++        subprocess.run([args.driver, *sdk_flags(), "-I", ".", "main.swift", *objects, "-o", "run-client"],
++                       cwd=work, check=True)
++        actual = subprocess.check_output([str(work / "run-client")], text=True).strip()
++        assert actual == answer, (actual, answer, sorted(jobs))
++        assert "reader.swift" in jobs, jobs
++        expect(build(args.driver, work, "Client", names, ["-O"])[0], [])
++
++
+ def new_import_provider(args):
+     for import_line, addition, value in (
+         ("@_exported import Provider", "public func <~>(_ l: S, _ r: S) -> Int { 3 }", "3"),
+@@ -996,7 +1059,8 @@ if __name__ == "__main__":
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
+               "empty-extension-conformance": empty_extension_conformance, "reachable-import": already_reachable_import,
+-              "new-import-provider": new_import_provider, "new-use": new_use, "interrupted": interrupted, "operator-set": operator_set,
++              "removed-unindexed-import": removed_unindexed_import,
++              "removed-import-provider": removed_import_provider, "new-import-provider": new_import_provider, "new-use": new_use, "interrupted": interrupted, "operator-set": operator_set,
+               "overlapping-autolink": overlapping_autolink, "disabled-autolink": disabled_autolink, "published-autolink": published_autolink,
+               "published-overlay-autolink": published_overlay_autolink,
+               "edited-input-autolink": local_edit_autolink, "object-only-autolink": local_edit_autolink,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index c7512b34..310fa63e 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -465,6 +465,14 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("reachable-import")
+   }
+ 
++  func testRemovedImportInvalidatesUsersAndCanBeRediscovered() throws {
++    try check("removed-import-provider")
++  }
++
++  func testRetiringUnindexedModuleRefreshesItsConformanceUsers() throws {
++    try check("removed-unindexed-import")
++  }
++
+   func testNewlyReachableProvidersRemainInTheSavedGraph() throws {
+     try check("new-import-provider")
+   }

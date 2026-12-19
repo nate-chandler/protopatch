@@ -1,7 +1,7 @@
 From d5838314564682f4c4c926948fae2872cfe60f2f Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 15:55:01 -0800
-Subject: [PATCH 01/31] [Tests] Check whole-module invalidation for public
+Subject: [PATCH 01/62] [Tests] Check whole-module invalidation for public
  member edits
 
 Expect clients of the changed module to recompile when members become visible or are removed. Keep an independent source in the fixture to check that unrelated clients still skip.

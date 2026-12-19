@@ -1,7 +1,7 @@
 From dcaf720c676501cab850480df9768ff1c62920b2 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 7 Dec 2026 09:43:08 -0800
-Subject: [PATCH 25/31] [Tests] Preserve following module blocks when editing
+Subject: [PATCH 25/62] [Tests] Preserve following module blocks when editing
  fingerprints
 
 The imported-declaration fixture edits a dependency block in place. Its length and the parent length cover the edit even with another block following it. Check the word-aligned payload boundary and leave the following blocks intact.

@@ -1,7 +1,7 @@
 From bd9438f177c39ab70050c54f9f9ccef35fe93ce1 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 7 Dec 2026 09:11:08 -0800
-Subject: [PATCH 24/31] [Incremental] Track the autolink records enabled by the
+Subject: [PATCH 24/62] [Incremental] Track the autolink records enabled by the
  consumer
 
 Project ordered module link records through the consuming frontend options.

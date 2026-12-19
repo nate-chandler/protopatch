@@ -1,0 +1,159 @@
+From be959fe337a93c3fec86405e64482c1054e6c5f8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 15 Dec 2026 23:02:58 -0800
+Subject: [PATCH 58/62] [Incremental] Refresh reachability when an unindexed
+ dependency changes
+
+A binary without an index, a textual module or a header can drop an
+import without changing a source or an indexed import set. Reconcile the
+closure when that dependency invalidates a primary. Reject priors which
+may have retained a departed provider.
+---
+ .../ModuleDependencyGraph.swift               | 10 +++-
+ Sources/SwiftDriver/Jobs/Planning.swift       |  6 +-
+ .../Incremental/ImportedDeclarations/check.py | 55 +++++++++++++++++++
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 4 files changed, 71 insertions(+), 4 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index c432f441..854322cc 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -43,6 +43,10 @@ import struct Foundation.TimeInterval
+   private var changedImportModules = Set<String>()
+   var importedModuleSetChanged: Bool { !changedImportModules.isEmpty }
+ 
++  /// A changed external without an import index can add or drop providers
++  /// even if every watched source and indexed import list is unchanged.
++  private(set) var unindexedImportsMayHaveChanged = false
++
+   /// The most recent build's reachable modules. The external-dependency table
+   /// also retains file watches and cannot answer reachability questions.
+   struct ImportedModule: Hashable {
+@@ -917,6 +921,9 @@ extension ModuleDependencyGraph {
+       return DirectlyInvalidatedNodeSet()
+     }
+     info.reporter?.report("\(why.description): Invalidating all nodes in \(reason)", integrand)
++    if phase == .updatingFromAPrior {
++      unindexedImportsMayHaveChanged = true
++    }
+     return collectUntracedNodes(thatUse: integrand.externalDependency, reason)
+   }
+ 
+@@ -1124,7 +1131,8 @@ extension ModuleDependencyGraph {
+   /// - Minor number 13: distinguish refused conformance queries from resolved uses.
+   /// - Minor number 14: watch scanned prebuilt binaries for sources that read their interfaces.
+   /// - Minor number 15: identify indexed modules by their resolved path and retain their aliases.
+-  @_spi(Testing) public static let serializedGraphVersion = Version(1, 15, 0)
++  /// - Minor number 16: keep the closure current across unindexed dependency changes.
++  @_spi(Testing) public static let serializedGraphVersion = Version(1, 16, 0)
+ 
+   /// The IDs of the records used by the module dependency graph.
+   fileprivate enum RecordID: UInt64 {
+diff --git a/Sources/SwiftDriver/Jobs/Planning.swift b/Sources/SwiftDriver/Jobs/Planning.swift
+index a5a2553a..f1c25d04 100644
+--- a/Sources/SwiftDriver/Jobs/Planning.swift
++++ b/Sources/SwiftDriver/Jobs/Planning.swift
+@@ -87,11 +87,11 @@ extension Driver {
+         // reuse the last closure even though the file must be compiled.
+         // An explicit build already scanned. Its fresh plan can select a
+         // different file even when every previously watched path is current.
+-        let hasExplicitScan = explicitModulePlanner != nil
+-        if !hasExplicitScan && !sourcesChanged && !graph.importedModuleSetChanged { return prior }
++        let mustResolve = explicitModulePlanner != nil || graph.unindexedImportsMayHaveChanged
++        if !mustResolve && !sourcesChanged && !graph.importedModuleSetChanged { return prior }
+         var roots = previous?.sourceImports
+         if sourcesChanged || roots == nil { roots = try? Set(performImportPrescan().imports) }
+-        if !hasExplicitScan, let roots, let previous,
++        if !mustResolve, let roots, let previous,
+            roots == previous.sourceImports, graph.canReuseImportClosure {
+           if graph.importedModuleSetChanged { graph.info.reporter?.report("Reusing the saved import closure") }
+           return prior
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index a9764eee..7c06960f 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -837,6 +837,60 @@ def uniform_autolink(args):
+     assert not failures, failures
+ 
+ 
++def restored_indirect_import(args):
++    """A coarse dependency can drop a provider without changing an indexed set."""
++    flags = ["-O", "-enable-batch-mode", "-driver-batch-count", "1"]
++    legacy = ["-Xfrontend", "-disable-incremental-imports"]
++    failures = []
++    for order in (["reader", "spare"], ["spare", "reader"]):
++        work = args.work / order[0]
++        work.mkdir()
++        source(work, "Core", "api", """
++public struct S { public init() {} }
++public protocol Fits {}
++public func choose<T>(_ x: T) -> Int { 1 }
++public func choose<T: Fits>(_ x: T) -> Int { 2 }
++""")
++        source(work, "Provider", "api", "import Core\nextension S: @retroactive Fits {}")
++        for module in ("Core", "Provider"):
++            build(args.driver, work, module, ["api"], flags)
++        source(work, "Client", "reader", """
++import Core
++import Facade
++import Legacy
++public func answer() -> Int { choose(S()) }
++""")
++        source(work, "Client", "spare", "public func spare() {}")
++        (work / "main.swift").write_text("import Client\nprint(answer())\n")
++        for label, answer in (("initial", "2"), ("lost", "1"), ("returned", "2")):
++            if label != "returned":
++                imports = "internal import Provider\n" if label == "initial" else ""
++                source(work, "Legacy", "api", imports + "public func legacy() {}")
++                build(args.driver, work, "Legacy", ["api"], legacy)
++            if label != "lost":
++                imports = "internal import Provider\n" if label == "returned" else ""
++                source(work, "Facade", "api", imports + "public func stable() {}")
++                build(args.driver, work, "Facade", ["api"], flags)
++            # The unindexed binary is watched by timestamp. Keep the
++            # client build out of the producer's timestamp granularity.
++            time.sleep(1.1)
++            jobs, _ = build(args.driver, work, "Client", order, flags)
++            objects = sorted(str(p) for p in work.glob("*/*.o"))
++            subprocess.run([args.driver, *sdk_flags(), "-I", ".", "main.swift", *objects, "-o", "run-client"],
++                           cwd=work, check=True)
++            result = subprocess.check_output([str(work / "run-client")], text=True).strip()
++            print(work.name, label, sorted(jobs), result, answer)
++            try:
++                compare_clean_client(args, work, ("Core", "Provider", "Facade", "Legacy"), order, flags, label)
++                assert result == answer, (result, answer)
++                if not args.products_only:
++                    assert "reader.swift" in jobs
++            except AssertionError as error:
++                failures.append((work.name, label, sorted(jobs), str(error)))
++        expect(build(args.driver, work, "Client", order, flags)[0], [])
++    assert not failures, failures
++
++
+ def removed_local_autolink(args):
+     objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
+     failures = []
+@@ -1891,6 +1945,7 @@ if __name__ == "__main__":
+               "reimport-retired-provider": reimport_retired_provider,
+               "formerly-imported-conformance": formerly_imported_conformance,
+               "uniform-autolink": uniform_autolink,
++              "restored-indirect-import": restored_indirect_import,
+               "removed-local-autolink": removed_local_autolink,
+               "transitive-conditional-conformance": transitive_conditional_conformance,
+               "transitive-scan-failure": transitive_conditional_conformance,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 4992e1e2..0f3b5dd7 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -581,6 +581,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("uniform-autolink")
+   }
+ 
++  func testIndirectProviderReturnsAfterAnUnindexedImportChanges() throws {
++    try check("restored-indirect-import")
++  }
++
+   func testRemovingLocalImportUpdatesOnlyObjectsWithChangedLinkDirectives() throws {
+     try check("removed-local-autolink")
+   }

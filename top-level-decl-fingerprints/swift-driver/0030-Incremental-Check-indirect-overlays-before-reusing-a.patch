@@ -1,7 +1,7 @@
 From f513443f46e33c9c45823d7a5128b47c16e142af Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 23:53:08 -0800
-Subject: [PATCH 30/31] [Incremental] Check indirect overlays before reusing a
+Subject: [PATCH 30/62] [Incremental] Check indirect overlays before reusing a
  published module
 
 An intermediate module that suppresses object-level autolinking can still publish different libraries to its own clients. Read the Swift roots reached through Clang imports when deciding whether the emit-module job can be skipped.

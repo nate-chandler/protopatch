@@ -1,0 +1,108 @@
+From 4e161702fc34fee7f99a8ee6814a1814a42fae66 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 00:11:50 -0800
+Subject: [PATCH 41/62] [Incremental] Refresh frontend dependencies for newly
+ reachable module interfaces
+
+---
+ .../ModuleDependencyGraph.swift               |  8 +++-
+ .../Incremental/ImportedDeclarations/check.py | 37 +++++++++++++++----
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 3 files changed, 39 insertions(+), 10 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 4c240f52..7b9e1c6c 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -272,8 +272,12 @@ extension ModuleDependencyGraph {
+         reachablePaths.insert(path)
+       case .swift(let module):
+         if let interface = module.moduleInterfacePath {
+-          guard let path = absolute(VirtualPath.lookup(interface.path)), let installed = installedModulePath(path)
+-          else { return nil }
++          guard let path = absolute(VirtualPath.lookup(interface.path)),
++                let installed = installedModulePath(path) else { return nil }
++          // A newly reached interface has no binary graph to integrate. Ask
++          // the frontend for the declarations and conformances it now sees.
++          guard knownPaths.contains(path) ||
++                (knownPaths.contains(installed) && info.fileSystem.isFile(installed)) else { return nil }
+           reachablePaths.insert(installed)
+         }
+       case .clang:
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index e5be906d..ac174373 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -453,20 +453,41 @@ public func choose<T: Fits>(_ x: T) -> Int { 2 }
+     source(work, "Client", "reader", "import Core\nimport Facade\npublic func answer() -> Int { choose(S()) }")
+     source(work, "Client", "other", "public func other() {}")
+     build(args.driver, work, "Core", ["api"])
+-    build(args.driver, work, "Legacy", ["api"], ["-Xfrontend", "-disable-incremental-imports"])
++    legacy_flags = ["-Xfrontend", "-disable-incremental-imports"]
++    if args.case == "changed-textual-import":
++        legacy_flags += ["-swift-version", "5", "-enable-library-evolution", "-emit-module-interface-path",
++                         "Legacy.swiftinterface"]
++    build(args.driver, work, "Legacy", ["api"], legacy_flags)
++    if args.case == "changed-textual-import":
++        (work / "Legacy.swiftmodule").unlink()
+     # A coarse binary uses timestamps. Keep its write older than the first client build.
+     time.sleep(1.1)
+     names = ["reader", "other"]
+     (work / "main.swift").write_text("import Client\nprint(answer())\n")
+-    for imports, answer in [("internal import Legacy", "2"), ("", "1"), ("internal import Legacy", "2")]:
++    states = [("internal import Legacy", "2"), ("", "1"), ("internal import Legacy", "2")]
++    for i, (imports, answer) in enumerate(states):
+         source(work, "Facade", "api", imports + "\npublic func stable() {}")
+         build(args.driver, work, "Facade", ["api"])
+         jobs, _ = build(args.driver, work, "Client", names, ["-O"])
+-        objects = sorted(str(p) for p in work.glob("*/*.o"))
+-        subprocess.run([args.driver, *sdk_flags(), "-I", ".", "main.swift", *objects, "-o", "run-client"],
+-                       cwd=work, check=True)
+-        actual = subprocess.check_output([str(work / "run-client")], text=True).strip()
+-        assert actual == answer, (actual, answer, sorted(jobs))
++        # Compile the client independently using only this state's producer files.
++        clean = work / ("clean-" + str(i))
++        (clean / "Client").mkdir(parents=True)
++        for module in ("Core", "Legacy", "Facade"):
++            for extension in (".swiftmodule", ".swiftinterface", ".private.swiftinterface"):
++                product = work / (module + extension)
++                if product.is_file():
++                    shutil.copyfile(product, clean / product.name)
++        for name in names:
++            relative = Path("Client") / (name + ".swift")
++            shutil.copyfile(work / relative, clean / relative)
++        expect(build(args.driver, clean, "Client", names, ["-O"])[0], names)
++        for directory in (clean, work):
++            objects = [work / module / "api.o" for module in ("Core", "Legacy", "Facade")]
++            objects.extend(directory / "Client" / (name + ".o") for name in names)
++            subprocess.run([args.driver, *sdk_flags(), "-I", ".", work / "main.swift", *objects, "-o", "run-client"],
++                           cwd=directory, check=True)
++            actual = subprocess.check_output([str(directory / "run-client")], text=True).strip()
++            assert actual == answer, (actual, answer, sorted(jobs))
+         assert "reader.swift" in jobs, jobs
+         expect(build(args.driver, work, "Client", names, ["-O"])[0], [])
+ 
+@@ -1059,7 +1080,7 @@ if __name__ == "__main__":
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
+               "empty-extension-conformance": empty_extension_conformance, "reachable-import": already_reachable_import,
+-              "removed-unindexed-import": removed_unindexed_import,
++              "removed-unindexed-import": removed_unindexed_import, "changed-textual-import": removed_unindexed_import,
+               "removed-import-provider": removed_import_provider, "new-import-provider": new_import_provider, "new-use": new_use, "interrupted": interrupted, "operator-set": operator_set,
+               "overlapping-autolink": overlapping_autolink, "disabled-autolink": disabled_autolink, "published-autolink": published_autolink,
+               "published-overlay-autolink": published_overlay_autolink,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 310fa63e..44740cc6 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -473,6 +473,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("removed-unindexed-import")
+   }
+ 
++  func testTextualModuleCanLeaveAndReenterTheImportClosure() throws {
++    try check("changed-textual-import")
++  }
++
+   func testNewlyReachableProvidersRemainInTheSavedGraph() throws {
+     try check("new-import-provider")
+   }

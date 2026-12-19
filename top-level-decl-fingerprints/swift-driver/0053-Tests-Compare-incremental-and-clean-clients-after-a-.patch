@@ -1,0 +1,117 @@
+From db4a8b3f14729f380d5c46f4b7f2a0dbff94dd19 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:51 -0800
+Subject: [PATCH 53/62] [Tests] Compare incremental and clean clients after a
+ failed import scan
+
+Fail only the full scanner subprocess when a conditional conformance first becomes reachable. Verify real code generation in both batch orders, recovery on the next edit and reuse on the following build.
+---
+ .../Incremental/ImportedDeclarations/check.py | 23 +++++++++++++++----
+ .../fail-scan-frontend.py                     |  5 +++-
+ .../IncrementalImportedDeclarationTests.swift |  4 ++++
+ 3 files changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 85866f8b..c9c6d952 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -20,7 +20,7 @@ def sdk_flags():
+ 
+ 
+ def build(driver, directory, module, files, extra=(), *, emit_module=True, interrupt=False,
+-          trace_scan=False, diagnostic=None):
++          fail_scan=False, trace_scan=False, diagnostic=None):
+     names = [f"{module}/{name}.swift" for name in files]
+     outputs = {"": {"swift-dependencies": f"{module}/master.swiftdeps"}}
+     for source in names:
+@@ -37,11 +37,13 @@ def build(driver, directory, module, files, extra=(), *, emit_module=True, inter
+     frontend = Path(driver).with_name("swift-frontend")
+     if frontend.is_file():
+         env["SWIFT_DRIVER_SWIFT_FRONTEND_EXEC"] = str(frontend)
+-    if trace_scan:
++    if fail_scan or trace_scan:
+         real_frontend = env.get("SWIFT_DRIVER_SWIFT_FRONTEND_EXEC") or shutil.which("swift-frontend")
+         assert real_frontend and Path(real_frontend).is_file()
+         env["REAL_FRONTEND"] = real_frontend
+         env["SWIFT_DRIVER_SWIFT_FRONTEND_EXEC"] = str(Path(__file__).with_name("fail-scan-frontend.py"))
++        if fail_scan:
++            env["SWIFT_TEST_FAIL_SCAN"] = "1"
+     if interrupt:
+         # The package tests run through a temporary swiftc symlink. Preserve
+         # their configured frontend before interposing on the two compile jobs.
+@@ -767,6 +769,9 @@ def unchanged_import_prescan(args):
+ 
+ def transitive_conditional_conformance(args):
+     flags = ["-O", "-enable-batch-mode", "-driver-batch-count", "1"]
++    failing_scan = args.case == "transitive-scan-failure"
++    if failing_scan:
++        flags.append("-nonlib-dependency-scanner")
+     failures = []
+     for order in (["reader", "spare"], ["spare", "reader"]):
+         work = args.work / order[0]
+@@ -799,10 +804,19 @@ public func answer() -> Int { choose(Box(Operand())) }
+         for label, imports in (("arrival", "internal import Hop"), ("departure", "")):
+             source(work, "Facade", "api", imports + "\npublic func stable() {}")
+             build(args.driver, work, "Facade", ["api"], flags)
+-            jobs, _ = build(args.driver, work, "Client", order, flags)
++            fail_scan = failing_scan and label == "arrival"
++            jobs, remarks = build(args.driver, work, "Client", order, flags, fail_scan=fail_scan)
+             try:
+                 compare_clean_client(args, work, modules, order, flags, label)
+-                expect(jobs, ["reader"])
++                if fail_scan:
++                    assert (work / "failed-dependency-scan").is_file()
++                    assert "Rebuilding to refresh imported module dependencies" in remarks, remarks
++                    expect(jobs, order)
++                elif failing_scan:
++                    # The failed scan could not seed a closure for the next edit.
++                    assert "reader.swift" in jobs, jobs
++                else:
++                    expect(jobs, ["reader"])
+             except AssertionError as error:
+                 failures.append((order, label, sorted(jobs), str(error)))
+             current = (work / ("clean-" + label) / "Client/reader.o").read_bytes()
+@@ -1668,6 +1682,7 @@ if __name__ == "__main__":
+               "reimport-retired-provider": reimport_retired_provider,
+               "formerly-imported-conformance": formerly_imported_conformance,
+               "transitive-conditional-conformance": transitive_conditional_conformance,
++              "transitive-scan-failure": transitive_conditional_conformance,
+               "unchanged-import-prescan": unchanged_import_prescan,
+               "known-import-no-scan": already_reachable_import,
+               "prebuilt-interface-watch": prebuilt_interface_watch,
+diff --git a/TestInputs/Incremental/ImportedDeclarations/fail-scan-frontend.py b/TestInputs/Incremental/ImportedDeclarations/fail-scan-frontend.py
+index 3938f460..89119e75 100755
+--- a/TestInputs/Incremental/ImportedDeclarations/fail-scan-frontend.py
++++ b/TestInputs/Incremental/ImportedDeclarations/fail-scan-frontend.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Record scanner requests while invoking the real frontend."""
++"""Record scanner requests and optionally fail the full dependency scan."""
+ import os
+ from pathlib import Path
+ import sys
+@@ -8,6 +8,9 @@ if "-scan-dependencies" in sys.argv:
+     prescan = "-import-prescan" in sys.argv
+     with Path("dependency-scans").open("a") as log:
+         print("prescan" if prescan else "full", file=log)
++    if not prescan and os.environ.get("SWIFT_TEST_FAIL_SCAN"):
++        Path("failed-dependency-scan").write_text("the driver invoked the full scanner\n")
++        sys.exit(1)
+ 
+ frontend = os.environ["REAL_FRONTEND"]
+ os.execv(frontend, [frontend, *sys.argv[1:]])
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index a5fd24d4..4e673355 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -529,6 +529,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("transitive-conditional-conformance")
+   }
+ 
++  func testFailedClosureScanRebuildsAgainstTheChangedImports() throws {
++    try check("transitive-scan-failure")
++  }
++
+   func testUnchangedInputsDoNotRepeatTheImportPrescan() throws {
+     try check("unchanged-import-prescan")
+   }

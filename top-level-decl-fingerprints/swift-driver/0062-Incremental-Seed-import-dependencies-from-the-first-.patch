@@ -1,0 +1,374 @@
+From 4cee00133289cf22d183ef076ba5947b0807a6ee Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 17 Dec 2026 21:29:30 -0800
+Subject: [PATCH 62/62] [Incremental] Seed import dependencies from the first
+ wave
+
+On an implicit full build every primary will run. Have one job emit
+the roots and resolved files along with its usual outputs. Wait for
+that snapshot before integrating primaries that can refer to prebuilt
+companions. If the output is unavailable, use the existing resolver
+and scanner fallback.
+
+Exercise clean builds, argument changes, batching, missing and invalid
+snapshots, and recovery when the resolver itself fails.
+---
+ .../ModuleDependencyScanning.swift            | 46 +++++++++++-
+ ...IncrementalCompilationProtectedState.swift | 43 ++++++++++--
+ ...crementalCompilationState+Extensions.swift |  2 +
+ .../IncrementalCompilationState.swift         | 15 +++-
+ Sources/SwiftDriver/Jobs/Planning.swift       |  9 +++
+ .../Incremental/ImportedDeclarations/check.py | 70 ++++++++++++++++---
+ .../ImportedDeclarations/trace-imports.py     | 13 ++++
+ .../IncrementalImportedDeclarationTests.swift |  6 +-
+ 8 files changed, 184 insertions(+), 20 deletions(-)
+
+diff --git a/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift b/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
+index b9f22592..3f35bc9e 100644
+--- a/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
++++ b/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
+@@ -96,6 +96,41 @@ extension Driver {
+     let path: String
+   }
+ 
++  private struct ImportSnapshot: Decodable {
++    let imports: [String]
++    let modules: [ResolvedModule]
++  }
++
++  static let emitImportSnapshot = "-emit-imported-module-paths"
++
++  private var canResolveImports: Bool {
++    Driver.isOptionFound("-dump-imported-module-paths-for-codegen", allOpts: supportedFrontendFlags)
++      && !parsedOptions.hasArgument(.driverScanDependenciesNonLib, .registerModuleDependency,
++                                    .incrementalDependencyScan)
++  }
++
++  var canEmitImportSnapshot: Bool {
++    canResolveImports && Driver.isOptionFound(Self.emitImportSnapshot, allOpts: supportedFrontendFlags)
++  }
++
++  /// An old or cached job may not have produced the optional file. In
++  /// that case take the same resolver and scanner paths as during planning.
++  mutating func initialImportClosure(
++    from snapshot: VirtualPath, for graph: ModuleDependencyGraph
++  ) -> ModuleDependencyGraph.ImportClosure? {
++    guard let cwd = workingDirectory ?? fileSystem.currentWorkingDirectory else { return nil }
++    if let path = try? AbsolutePath(validating: executor.resolver.resolve(path: snapshot), relativeTo: cwd),
++       let bytes = try? fileSystem.readFileContents(path),
++       let result = try? JSONDecoder().decode(ImportSnapshot.self, from: Data(bytes.contents)),
++       let closure = try? importClosure(from: result.modules, for: graph,
++                                        sourceImports: Set(result.imports), relativeTo: cwd) {
++      return closure
++    }
++    guard let roots = try? performImportPrescan().imports else { return nil }
++    return try? incrementalImportClosure(for: graph, sourceImports: Set(roots),
++                                         explicitScan: nil, relativeTo: cwd)
++  }
++
+   /// In an implicit build the driver only needs to compare the modules that
+   /// entered lookup. Resolve them with the same importer and module cache as
+   /// the compile jobs. Building an explicit plan also constructs a command
+@@ -107,9 +142,7 @@ extension Driver {
+     // Request the modules of object emission without asking the frontend
+     // to record every system file it reads.
+     let dumpPaths = "-dump-imported-module-paths-for-codegen"
+-    if explicitScan != nil || !Driver.isOptionFound(dumpPaths, allOpts: supportedFrontendFlags)
+-        || parsedOptions.hasArgument(.driverScanDependenciesNonLib, .registerModuleDependency,
+-                                     .incrementalDependencyScan) {
++    if explicitScan != nil || !canResolveImports {
+       let scan = try explicitScan ?? performDependencyScan(emitDiagnostics: false)
+       return graph.importClosure(from: scan, sourceImports: sourceImports, relativeTo: cwd)
+     }
+@@ -142,6 +175,13 @@ extension Driver {
+       let scan = try performDependencyScan(emitDiagnostics: false)
+       return graph.importClosure(from: scan, sourceImports: sourceImports, relativeTo: cwd)
+     }
++    return try importClosure(from: files, for: graph, sourceImports: sourceImports, relativeTo: cwd)
++  }
++
++  private func importClosure(
++    from files: [ResolvedModule], for graph: ModuleDependencyGraph,
++    sourceImports: Set<String>, relativeTo cwd: AbsolutePath
++  ) throws -> ModuleDependencyGraph.ImportClosure? {
+     var modules = Set<ModuleDependencyGraph.ImportedModule>()
+     for file in files {
+       guard !file.name.isEmpty, !file.path.isEmpty else { return nil }
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift
+index 0742f3c5..d7578e6b 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift
+@@ -44,12 +44,17 @@ extension IncrementalCompilationState {
+     fileprivate let jobEmitModule: Job?
+     fileprivate let reporter: Reporter?
+ 
++    private var importSnapshot: VirtualPath?
++    private var waitingForImports = [SwiftSourceFile]()
++
+     init(skippedCompileJobs: [TypedVirtualPath: Job],
+          _ moduleDependencyGraph: ModuleDependencyGraph,
+          _ jobCreatingPch: Job?,
+          _ jobEmitModule: Job?,
+          _ driver: inout Driver,
+-         _ explicitModulePlanner: ExplicitDependencyBuildPlanner?) {
++         _ explicitModulePlanner: ExplicitDependencyBuildPlanner?,
++         importSnapshot: VirtualPath? = nil) {
++      self.importSnapshot = importSnapshot
+       self.skippedCompileJobs = skippedCompileJobs
+       self.moduleDependencyGraph = moduleDependencyGraph
+       self.reporter = moduleDependencyGraph.info.reporter
+@@ -106,6 +111,18 @@ extension IncrementalCompilationState.ProtectedState {
+   /// After `job` finished find out which inputs must compiled that were not known to need compilation before
+   fileprivate mutating func collectInputsInvalidatedByRunning(_ job: Job)-> Set<SwiftSourceFile> {
+     mutationSafetyPrecondition()
++    if let path = importSnapshot {
++      // A completed primary can refer to an interface whose binary lives
++      // in a separate prebuilt cache. Integrate these files only after the
++      // graph knows the selected binary. All inputs are already mandatory.
++      if job.kind == .compile {
++        waitingForImports.append(contentsOf: job.primaryInputs.compactMap { SwiftSourceFile(ifSource: $0) })
++      }
++      if job.outputs.contains(where: { $0.file == path }) {
++        finishInitialImports()
++      }
++      return []
++    }
+     if job.kind == .emitModule {
+       let output = job.outputs.first { $0.type == .swiftModule }
+       return moduleDependencyGraph.changedObjectAutolinkInputs(after: output)
+@@ -179,12 +196,26 @@ extension IncrementalCompilationState.ProtectedState {
+       .sorted {$0.primaryInputs[0].file.name < $1.primaryInputs[0].file.name}
+   }
+ 
+-  func writeGraph(to path: VirtualPath,
+-                  on fs: FileSystem,
+-                  buildRecord: BuildRecord,
+-                  mockSerializedGraphVersion: Version? = nil
++  private mutating func finishInitialImports() {
++    guard let path = importSnapshot else { return }
++    mutationSafetyPrecondition()
++    assert(skippedCompileJobs.isEmpty)
++    importSnapshot = nil
++    moduleDependencyGraph.importClosure = driver.initialImportClosure(from: path, for: moduleDependencyGraph)
++    for primary in waitingForImports {
++      _ = collectInputsInvalidated(byCompiling: primary)
++    }
++    waitingForImports.removeAll()
++  }
++
++  mutating func writeGraph(to path: VirtualPath,
++                           on fs: FileSystem,
++                           buildRecord: BuildRecord,
++                           mockSerializedGraphVersion: Version? = nil
+   ) throws {
+-    accessSafetyPrecondition()
++    mutationSafetyPrecondition()
++    // A failed producer may never have reported a successful job.
++    finishInitialImports()
+     try moduleDependencyGraph.write(to: path, on: fs,
+                                     buildRecord: buildRecord,
+                                     mockSerializedGraphVersion: mockSerializedGraphVersion)
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState+Extensions.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState+Extensions.swift
+index 96f55275..566eb249 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState+Extensions.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState+Extensions.swift
+@@ -56,6 +56,8 @@ extension IncrementalCompilationState {
+     let inputsInvalidatedByExternals: TransitivelyInvalidatedSwiftSourceFileSet
+     /// Compiler options related to incremental builds.
+     let incrementalOptions: IncrementalCompilationState.Options
++    /// A temporary input to the initial graph, never part of the saved graph.
++    var importSnapshot: VirtualPath? = nil
+   }
+ }
+ 
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState.swift
+index a8d8dae6..8afd42a9 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationState.swift
+@@ -99,8 +99,19 @@ public final class IncrementalCompilationState {
+       jobsInPhases.beforeCompiles.first {$0.kind == .generatePCH},
+       jobsInPhases.beforeCompiles.first {$0.kind == .emitModule},
+       &driver,
+-      explicitModulePlanner)
+-    self.mandatoryJobsInOrder = firstWave.mandatoryJobsInOrder
++      explicitModulePlanner,
++      importSnapshot: initialState.importSnapshot)
++
++    // Choose one producer after batching. The module job is optional,
++    // and a separate compile job might have been folded into a batch.
++    var mandatory = firstWave.mandatoryJobsInOrder
++    if let path = initialState.importSnapshot,
++       let index = mandatory.firstIndex(where: { $0.kind == .emitModule })
++         ?? mandatory.firstIndex(where: { $0.kind == .compile }) {
++      mandatory[index].commandLine += [.flag(Driver.emitImportSnapshot), .path(path)]
++      mandatory[index].outputs.append(TypedVirtualPath(file: path.intern(), type: .jsonDependencies))
++    }
++    self.mandatoryJobsInOrder = mandatory
+     self.jobsAfterCompiles = firstWave.jobsAfterCompiles
+     self.skippedJobsNonCompile = firstWave.skippedNonCompileJobs
+   }
+diff --git a/Sources/SwiftDriver/Jobs/Planning.swift b/Sources/SwiftDriver/Jobs/Planning.swift
+index f1c25d04..399460f7 100644
+--- a/Sources/SwiftDriver/Jobs/Planning.swift
++++ b/Sources/SwiftDriver/Jobs/Planning.swift
+@@ -16,6 +16,7 @@ import SwiftOptions
+ 
+ import protocol TSCBasic.DiagnosticData
+ import struct TSCBasic.Diagnostic
++import struct TSCBasic.RelativePath
+ import var TSCBasic.stdoutStream
+ 
+ public enum PlanningError: Error, DiagnosticData {
+@@ -76,6 +77,14 @@ extension Driver {
+         let graph = prior.graph
+         let previous = graph.importClosure
+         let initializing = graph.creationPhase.isBuilding
++        // A new graph has no imported modules to compare. The first
++        // wave compiles every primary, so it can seed the next build.
++        if initializing, explicitModulePlanner == nil, canEmitImportSnapshot,
++           let path = try? VirtualPath.createUniqueTemporaryFile(RelativePath(validating: "imports.json")) {
++          var full = prior
++          full.importSnapshot = path
++          return full
++        }
+         let files = graph.info.inputFiles.swiftSourceFiles
+         let sourcesChanged = initializing || files.contains { source in
+           guard let now = prior.buildRecordInfo.compilationInputModificationDates[source.typedFile],
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index a8ed33df..c42ca565 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -468,20 +468,73 @@ def resolve_on_reset(args):
+     # as "python;script" would also pass the script name to the scanner.
+     override = ["-driver-use-frontend-path", str(wrapper)]
+ 
+-    def check(flags, expected, resolves):
++    snapshots = "-emit-imported-module-paths" in options
++
++    def check(flags, expected, actions, emit_module=True):
+         trace.unlink(missing_ok=True)
+-        jobs, log = build(args.driver, work, "Client", names, [*override, *flags])
++        jobs, log = build(args.driver, work, "Client", names, [*override, *flags], emit_module=emit_module)
+         expect(jobs, expected)
+-        assert trace.exists() == resolves, log
+-        if resolves:
+-            assert trace.read_text().splitlines() == ["resolve"]
++        actual = trace.read_text().splitlines() if trace.exists() else []
++        assert actual == actions, (actual, actions, log)
++        if not expected:
++            assert "Read dependency graph" in log, log
++            assert "Disabling incremental build" not in log, log
++            assert "Rebuilding to refresh imported module dependencies" not in log, log
++            assert "Queuing " not in log, log
+ 
+     for flags in ([], ["-D", "RESET"]):
+-        check(flags, names, supports_paths)
+-        check(flags, [], False)
++        actions = ["snapshot module"] if snapshots else ["resolve"] if supports_paths else []
++        check(flags, names, actions)
++        check(flags, [], [])
+ 
+     # Requesting the external dependency scanner still uses the scanner.
+-    check(["-nonlib-dependency-scanner"], names, False)
++    check(["-nonlib-dependency-scanner"], names, [])
++    if not snapshots:
++        return
++
++    # There must be one producer for the entire module, even when the
++    # driver replaces several primary jobs with a batch.
++    flags = ["-enable-batch-mode", "-driver-batch-count", "1"]
++    check(flags, names, ["snapshot compile"], emit_module=False)
++    check(flags, [], [], emit_module=False)
++    source(work, "Client", "spare", "public func spare() -> Int { 1 }")
++    check(flags, ["spare"], [], emit_module=False)
++    check(flags, [], [], emit_module=False)
++
++
++def import_snapshot_fallback(args):
++    work = args.work
++    wrapper = Path(__file__).resolve().with_name("trace-imports.py")
++    frontend = Path(args.driver).with_name("swift-frontend")
++    if not frontend.is_file():
++        frontend = os.environ.get("SWIFT_DRIVER_SWIFT_FRONTEND_EXEC") or shutil.which("swift-frontend")
++    if "-emit-imported-module-paths" not in subprocess.check_output([frontend, "-help-hidden"], text=True):
++        return
++    names = ["reader", "spare"]
++    source(work, "Provider", "api", "public struct Token {}")
++    build(args.driver, work, "Provider", ["api"])
++    source(work, "Client", "reader", "import Provider\npublic func read(_ value: Token) {}")
++    source(work, "Client", "spare", "public func spare() {}")
++    trace = work / "import-resolution"
++    fault = work / "break-snapshot"
++    failure = work / "fail-resolver"
++    for case in ("missing", "corrupt", "resolver"):
++        flags = ["-driver-use-frontend-path", str(wrapper), "-D", case.upper()]
++        fault.write_text(case)
++        if case == "resolver":
++            failure.touch()
++        expect(build(args.driver, work, "Client", names, flags)[0], names)
++        assert not fault.exists() and not failure.exists()
++        actions = ["snapshot module"]
++        if case != "resolver":
++            actions.append("resolve")
++        assert trace.read_text().splitlines() == actions
++        trace.unlink()
++        expect(build(args.driver, work, "Client", names, flags)[0], [])
++        source(work, "Client", "spare", f"public func spare_{case}() {{}}")
++        expect(build(args.driver, work, "Client", names, flags)[0], ["spare"])
++        expect(build(args.driver, work, "Client", names, flags)[0], [])
++        assert not trace.exists(), "failed to retain the recovered closure"
+ 
+ 
+ def already_reachable_import(args):
+@@ -2112,6 +2165,7 @@ if __name__ == "__main__":
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
+               "implicit-import-closure": implicit_import_closure, "resolve-on-reset": resolve_on_reset,
++              "import-snapshot-fallback": import_snapshot_fallback,
+               "empty-extension-conformance": empty_extension_conformance, "reachable-import": already_reachable_import,
+               "removed-unindexed-import": removed_unindexed_import, "changed-textual-import": removed_unindexed_import,
+               "indexed-import-arrival": indexed_import_arrival, "incomplete-index-arrival": indexed_import_arrival,
+diff --git a/TestInputs/Incremental/ImportedDeclarations/trace-imports.py b/TestInputs/Incremental/ImportedDeclarations/trace-imports.py
+index 8cf32438..592fbb36 100755
+--- a/TestInputs/Incremental/ImportedDeclarations/trace-imports.py
++++ b/TestInputs/Incremental/ImportedDeclarations/trace-imports.py
+@@ -8,6 +8,19 @@ import sys
+ frontend = os.environ.get("SWIFT_DRIVER_SWIFT_FRONTEND_EXEC") or shutil.which("swift-frontend")
+ assert frontend, "missing fixture frontend"
+ arguments = sys.argv[1:]
++if "-emit-imported-module-paths" in arguments:
++    index = arguments.index("-emit-imported-module-paths")
++    path = Path(arguments[index + 1])
++    with Path("import-resolution").open("a") as trace:
++        print("snapshot", "compile" if "-primary-file" in arguments else "module", file=trace)
++    fault = Path("break-snapshot")
++    if fault.exists():
++        # Leave the ordinary frontend outputs alone.
++        del arguments[index:index + 2]
++        assert not path.exists(), "reused an old import snapshot"
++        if fault.read_text() == "corrupt":
++            path.write_text('{"modules": [')
++        fault.unlink()
+ if "-dump-imported-module-paths-for-codegen" in arguments:
+     failure = Path("fail-resolver")
+     if failure.exists():
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 9e7620bc..4c50c3dc 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -550,10 +550,14 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("implicit-import-closure")
+   }
+ 
+-  func testResolveImportsOnGraphReset() throws {
++  func testCollectImportsFromTheFirstWaveOnGraphReset() throws {
+     try check("resolve-on-reset")
+   }
+ 
++  func testImportSnapshotFallbackPreservesTheNextIncrementalBuild() throws {
++    try check("import-snapshot-fallback")
++  }
++
+   func testImportRefreshRecognizesPreviouslyLoadedModules() throws {
+     try check("reachable-import")
+   }

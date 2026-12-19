@@ -1,0 +1,56 @@
+From 6af37ff384274c71f22124ab2e7a9ffc56e407fc Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:37:38 -0800
+Subject: [PATCH 34/62] [Incremental] Invalidate priors from before operator
+ use filtering
+
+---
+ .../ModuleDependencyGraph.swift               |  3 ++-
+ .../IncrementalImportedDeclarationTests.swift | 20 +++++++++++++++++++
+ 2 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 390eed35..692f58b7 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -760,7 +760,8 @@ extension ModuleDependencyGraph {
+   /// - Minor number 6: externalModulePathNode for resolving abstract module paths.
+   /// - Minor number 7: filtered objects and their published module are tracked separately.
+   /// - Minor number 8: group definitions by location and uses by dependency key.
+-  @_spi(Testing) public static let serializedGraphVersion = Version(1, 8, 0)
++  /// - Minor number 9: drop redundant full-name uses for indexed operator lookups.
++  @_spi(Testing) public static let serializedGraphVersion = Version(1, 9, 0)
+ 
+   /// The IDs of the records used by the module dependency graph.
+   fileprivate enum RecordID: UInt64 {
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 92552b7b..0a2e00bd 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -252,6 +252,26 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     }
+   }
+ 
++  func testPriorsFromBeforeOperatorUseFilteringRequireARebuild() throws {
++    let fixture = MockModuleDependencyGraphCreator(maxIndex: 1)
++    let graph = fixture.mockUpAGraph()
++    graph.simulateLoad(0, [.topLevel: ["=="]])
++    graph.simulateLoad(1, [.topLevel: ["use", "==->"]])
++    try graph.blockingConcurrentAccessOrMutation {
++      // Version 1.8 encoded the same groups but retained all full-name
++      // operator uses. Neither driver can interpret the other set of arcs.
++      let previous = Version(1, 8, 0)
++      let data = ModuleDependencyGraph.Serializer.serialize(graph, graph.buildRecord, previous)
++      XCTAssertThrowsError(try ModuleDependencyGraph.deserialize(data, info: fixture.info)) { error in
++        guard case let ModuleDependencyGraph.ReadError.mismatchedSerializedGraphVersion(expected, read) = error else {
++          return XCTFail("Expected an incompatible graph version, got \(error)")
++        }
++        XCTAssertEqual(read, previous)
++        XCTAssertEqual(expected, ModuleDependencyGraph.serializedGraphVersion)
++      }
++    }
++  }
++
+   func testOperatorLookupUsesTheIndexOnlyWhenTheProducerPublishesIt() throws {
+     let fixture = MockModuleDependencyGraphCreator(maxIndex: 1)
+     let graph = fixture.mockUpAGraph()

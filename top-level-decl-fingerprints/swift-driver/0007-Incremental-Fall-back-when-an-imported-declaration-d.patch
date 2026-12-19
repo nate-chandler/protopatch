@@ -1,7 +1,7 @@
 From 56108ccd40d4afce1d5d215d4eb64da187b72af9 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 07:07:12 -0800
-Subject: [PATCH 07/31] [Incremental] Fall back when an imported declaration
+Subject: [PATCH 07/62] [Incremental] Fall back when an imported declaration
  digest is malformed
 
 ---

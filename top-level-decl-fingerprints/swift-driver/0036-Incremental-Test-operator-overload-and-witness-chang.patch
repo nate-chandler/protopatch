@@ -1,0 +1,121 @@
+From 9cb80d92c5e91b413d8b67c9d2d19b68bf08ee63 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 23:02:15 -0800
+Subject: [PATCH 36/62] [Incremental] Test operator overload and witness
+ changes in native builds
+
+---
+ .../Incremental/ImportedDeclarations/check.py | 69 ++++++++++++++-----
+ .../IncrementalImportedDeclarationTests.swift |  2 +-
+ 2 files changed, 51 insertions(+), 20 deletions(-)
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 6dd12f2d..ec2c5d0d 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -18,7 +18,7 @@ def sdk_flags():
+     return ["-sdk", sdk] if sdk else []
+ 
+ 
+-def build(driver, directory, module, files, extra=(), *, emit_module=True, interrupt=False):
++def build(driver, directory, module, files, extra=(), *, emit_module=True, interrupt=False, diagnostic=None):
+     names = [f"{module}/{name}.swift" for name in files]
+     outputs = {"": {"swift-dependencies": f"{module}/master.swiftdeps"}}
+     for source in names:
+@@ -52,7 +52,10 @@ def build(driver, directory, module, files, extra=(), *, emit_module=True, inter
+     if interrupt:
+         assert result.returncode < 0, result.stdout
+         return
+-    result.check_returncode()
++    if diagnostic is None:
++        result.check_returncode()
++    else:
++        assert result.returncode != 0 and diagnostic in result.stdout, result.stdout
+     started = set()
+     for batch in re.findall(r"^remark: Starting Compiling (.*)$", result.stdout, re.M):
+         started.update(batch.split(", "))
+@@ -447,26 +450,54 @@ def new_use(args):
+ 
+ 
+ def operator_set(args):
+-    work = args.work
+     fixture = Path(__file__).with_name("operators")
+-    flags = ["-D", "GENERIC"]
+-    for module in ("A", "B", "C"):
+-        shutil.copytree(fixture / module, work / module)
+-        names = sorted(p.stem for p in (work / module).glob("*.swift"))
+-        expect(build(args.driver, work, module, names, flags)[0], names)
+-    api = work / "B/api.swift"
+-    original = api.read_text()
+-    for contents, value in ((original.replace("#if AFTER_EDIT", "#if true"), "2"), (original, "1")):
+-        api.write_text(contents)
+-        expect(build(args.driver, work, "B", ["api"], flags)[0], ["api"])
+-        jobs, remarks = build(args.driver, work, "C", ["client", "spare"], flags)
+-        expect(jobs, ["client"])
+-        assert any("Traced:" in line and "<~>" in line and line.endswith("in client.swift")
+-                   for line in remarks.splitlines()), remarks
++    # Each edit starts from the same sources compiled under its own flags.
++    variants = {
++        "SPECIFIC": (1, 2), "GENERIC": (1, 2), "PROTOCOL_EXTENSION": (1, 2),
++        "CONVERSION": (1, 2), "PROMOTION": (1, 2), "LITERAL": (1, 2),
++        "AMBIGUITY": (1, None), "REMOVE_CHOSEN": (2, 1), "CHOSEN_BODY": (2, 3),
++        "INEQUALITY": (1, 0), "PATTERN": (1, 0), "ENCLOSING": (1, 0),
++        "OPTIONAL": (1, 0), "ARRAY": (1, 0), "UNRELATED": (1, 1),
++    }
++
++    def result(work):
+         objects = sorted(str(p) for p in work.glob("*/*.o"))
+-        command = [args.driver, *sdk_flags(), "-I", ".", str(fixture / "main.swift"), *objects, "-o", "client"]
++        command = [args.driver, *sdk_flags(), "-I", ".", str(fixture / "main.swift"),
++                   *objects, "-o", "client"]
+         subprocess.run(command, cwd=work, check=True)
+-        assert subprocess.check_output([str(work / "client")], text=True).strip() == value
++        return int(subprocess.check_output([str(work / "client")], text=True).strip())
++
++    def check_variant(variant, before, after, mode):
++        work = args.work / (mode[1:] + "-" + variant)
++        work.mkdir()
++        flags = [mode, "-D", variant]
++        for module in ("A", "B", "C"):
++            shutil.copytree(fixture / module, work / module)
++            names = sorted(p.stem for p in (work / module).glob("*.swift"))
++            expect(build(args.driver, work, module, names, flags)[0], names)
++        assert result(work) == before, variant
++        api = work / "B/api.swift"
++        original = api.read_text()
++        for contents, value in ((original.replace("#if AFTER_EDIT", "#if true"), after),
++                                (original, before)):
++            api.write_text(contents)
++            expect(build(args.driver, work, "B", ["api"], flags)[0], ["api"])
++            jobs, remarks = build(args.driver, work, "C", ["client", "spare"], flags,
++                                  diagnostic="ambiguous" if value is None else None)
++            expect(jobs, [] if variant == "UNRELATED" else ["client"])
++            if variant == "GENERIC":
++                assert any("Traced:" in line and "<~>" in line and line.endswith("in client.swift")
++                           for line in remarks.splitlines()), remarks
++            if value is not None:
++                assert result(work) == value, variant
++            else:
++                # A failed build legitimately retries more work before the
++                # next edit. Test removal with its own REMOVE_CHOSEN case.
++                break
++
++    for mode in ("-Onone", "-O"):
++        for variant, (before, after) in variants.items():
++            check_variant(variant, before, after, mode)
+ 
+ 
+ def interrupted(args):
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 0bb650a6..744dfbe3 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -435,7 +435,7 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("new-use")
+   }
+ 
+-  func testSavedGraphTracksNewAndRemovedOperatorOverloads() throws {
++  func testSavedGraphTracksOperatorOverloadsAndEqualityWitnesses() throws {
+     try check("operator-set")
+   }
+ 

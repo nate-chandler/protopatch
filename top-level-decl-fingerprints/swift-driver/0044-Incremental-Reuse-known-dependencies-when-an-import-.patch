@@ -1,0 +1,348 @@
+From f3b4c0d7d16419c86a5dbe4a2027f83e2e91a37e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:39 -0800
+Subject: [PATCH 44/62] [Incremental] Reuse known dependencies when an import
+ is added
+
+Read direct imports from indexed Swift modules and retain them with the previous build's dependency closure. An added ordinary import of an already reachable module can reuse that closure. Ask the scanner when a route disappears or the producer's loading policy changes.
+---
+ .../ModuleDependencyGraph.swift               | 68 ++++++++++++++++++-
+ .../Integrator.swift                          |  1 +
+ .../SourceFileDependencyGraph.swift           | 52 ++++++++++++++
+ Sources/SwiftDriver/Jobs/Planning.swift       |  6 +-
+ .../Incremental/ImportedDeclarations/check.py |  9 ++-
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 6 files changed, 135 insertions(+), 5 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 227695b6..1723648f 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -58,6 +58,34 @@ import struct Foundation.TimeInterval
+   }
+ 
+   var importClosure: ImportClosure?
++  private var previousImportTables = [InternedString: SourceFileDependencyGraph.BinaryImports]()
++  private var examinedImportTables = Set<InternedString>()
++  private var importsKnownReachable = Set<String>()
++
++  var canReuseImportClosure: Bool { changedImportModules.isSubset(of: importsKnownReachable) }
++
++  func rememberImports(of source: DependencySource, from graph: SourceFileDependencyGraph) {
++    guard source.typedFile.type == .swiftModule,
++          case .sourceFileProvide(let owner) = graph.sourceFileNodePair.interface.key.designator else { return }
++    let previous = previousImportTables[owner]
++    previousImportTables[owner] = graph.binaryImports
++    guard phase == .updatingFromAPrior else { return }
++    let name = owner.lookup(in: internedStringTable)
++    importsKnownReachable.remove(name)
++    // Two binary paths for one module name make a name-only proof ambiguous.
++    guard examinedImportTables.insert(owner).inserted, let lastBuild = importClosure,
++          let old = previous, let new = graph.binaryImports, new.policy == old.policy else { return }
++    // A removed edge or a change of import control can remove the last
++    // route to a module. A new re-export may affect cross-import overlays.
++    guard old.names.allSatisfy({ new.names[$0.key] == $0.value }) else { return }
++    for (imported, controls) in new.names where old.names[imported] == nil {
++      let target = imported.lookup(in: internedStringTable)
++      let matchingModules = lastBuild.modules.lazy.filter { $0.name == target }.prefix(2)
++      guard controls & SourceFileDependencyGraph.BinaryImports.exported == 0,
++            matchingModules.count == 1 else { return }
++    }
++    importsKnownReachable.insert(name)
++  }
+ 
+   /// Libraries published by these modules changed before this invocation.
+   /// A consumer's filter applies to its objects, not to the module it emits.
+@@ -345,6 +373,7 @@ extension ModuleDependencyGraph {
+     let disappeared = retired
+     ensureGraphWillRetrace(disappeared)
+     guard var inputs = collectInputsInBuildUsingInvalidated(nodes: disappeared) else { return nil }
++    for name in removedNames { previousImportTables.removeValue(forKey: name.intern(in: internedStringTable)) }
+     for node in retired { nodeFinder.remove(node) }
+     fingerprintedExternalDependencies.subtract(removed)
+ 
+@@ -919,7 +948,8 @@ extension ModuleDependencyGraph {
+   /// - Minor number 9: drop redundant full-name uses for indexed operator lookups.
+   /// - Minor number 10: associate scanned binaries with the sources to invalidate if their index disappears.
+   /// - Minor number 11: save the previous reachable Swift binaries, interfaces and Clang module maps.
+-  @_spi(Testing) public static let serializedGraphVersion = Version(1, 11, 0)
++  /// - Minor number 12: retain the direct imports of indexed binaries for the next planning pass.
++  @_spi(Testing) public static let serializedGraphVersion = Version(1, 12, 0)
+ 
+   /// The IDs of the records used by the module dependency graph.
+   fileprivate enum RecordID: UInt64 {
+@@ -934,6 +964,7 @@ extension ModuleDependencyGraph {
+     case usesOfDefinition        = 11
+ 
+     case importClosure           = 12
++    case moduleImports           = 13
+ 
+     /// The human-readable name of this record.
+     ///
+@@ -960,6 +991,8 @@ extension ModuleDependencyGraph {
+         return "EXTERNAL_MODULE_PATH_NODE"
+       case .importClosure:
+         return "IMPORT_CLOSURE"
++      case .moduleImports:
++        return "MODULE_IMPORTS"
+       }
+     }
+   }
+@@ -1001,7 +1034,7 @@ extension ModuleDependencyGraph {
+         self = .malformedBuildRecord
+       case .inputInfo:
+         self = .malformedInputInfo
+-      case .externalModulePathNode, .importClosure:
++      case .externalModulePathNode, .importClosure, .moduleImports:
+         self = .malformedMapRecord
+       }
+     }
+@@ -1047,6 +1080,7 @@ extension ModuleDependencyGraph {
+       private var externalDependencyFileHashes = Dictionary<ExternalDependency, String>()
+       private var externalModulePathMap = Dictionary<String, VirtualPath.Handle>()
+       private var importClosure: ImportClosure?
++      private var importTables = [InternedString: SourceFileDependencyGraph.BinaryImports]()
+ 
+       /// Deserialized nodes, in order appearing in the priors file. If `nil`, the node is for a removed source file.
+       ///
+@@ -1087,6 +1121,7 @@ extension ModuleDependencyGraph {
+                                                           externalDependencyFileHashes)
+         graph.setExternalModulePathMap(self.externalModulePathMap)
+         graph.importClosure = importClosure
++        graph.previousImportTables = importTables
+         return graph
+       }
+ 
+@@ -1273,6 +1308,19 @@ extension ModuleDependencyGraph {
+           var identifier = String(decoding: identifierBlob, as: UTF8.self)
+           identifier = info.pathReverser(identifier)
+           _ = identifier.intern(in: internedStringTable)
++        case .moduleImports:
++          guard record.fields.count == 2, case .array(let names) = record.payload,
++                names.count.isMultiple(of: 2), let owner = try nonemptyInternedString(field: 0),
++                let policy = try nonemptyInternedString(field: 1), importTables[owner] == nil else { throw malformedError }
++          var controls = [InternedString: UInt64]()
++          for i in stride(from: 0, to: names.count, by: 2) {
++            let name = try identifier(names[i])
++            let mask = names[i + 1]
++            guard !name.isEmpty, mask > 0, mask < 32, controls.updateValue(mask, forKey: name) == nil else {
++              throw malformedError
++            }
++          }
++          importTables[owner] = .init(policy: policy, names: controls)
+         case .importClosure:
+           guard importClosure == nil, record.fields.count == 1, case .array(let values) = record.payload,
+                 let rootCount = Int(exactly: record.fields[0]), rootCount <= values.count,
+@@ -1429,6 +1477,7 @@ extension ModuleDependencyGraph {
+         self.emitRecordID(.inputInfo)
+         self.emitRecordID(.externalModulePathNode)
+         self.emitRecordID(.importClosure)
++        self.emitRecordID(.moduleImports)
+       }
+     }
+ 
+@@ -1582,6 +1631,10 @@ extension ModuleDependencyGraph {
+         // identifier data
+         .blob
+       ])
++      self.abbreviate(.moduleImports, [
++        .literal(RecordID.moduleImports.rawValue), .vbr(chunkBitWidth: 13), .vbr(chunkBitWidth: 13),
++        .array(.vbr(chunkBitWidth: 13)),
++      ])
+       self.abbreviate(.importClosure, [
+         .literal(RecordID.importClosure.rawValue), .vbr(chunkBitWidth: 8),
+         .array(.vbr(chunkBitWidth: 13)),
+@@ -1673,6 +1726,17 @@ extension ModuleDependencyGraph {
+           }, 
+           blob: graph.currencyCache.externalDependencyFileHashes[fingerprintedExternalDependency.externalDependency] ?? "")
+         }
++        for (name, table) in graph.previousImportTables.sorted(by: { $0.key.index < $1.key.index }) {
++          serializer.stream.writeRecord(serializer.abbreviations[.moduleImports]!) { buffer in
++            buffer.append(RecordID.moduleImports)
++            buffer.append(serializer.lookupIdentifierCode(for: name))
++            buffer.append(serializer.lookupIdentifierCode(for: table.policy))
++            for (dep, mask) in table.names.sorted(by: { $0.key.index < $1.key.index }) {
++              buffer.append(serializer.lookupIdentifierCode(for: dep))
++              buffer.append(mask)
++            }
++          }
++        }
+         if let closure = graph.importClosure {
+           serializer.stream.writeRecord(serializer.abbreviations[.importClosure]!) { buffer in
+             buffer.append(RecordID.importClosure)
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index c85d41c0..cf54ca2f 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -89,6 +89,7 @@ extension ModuleDependencyGraph.Integrator {
+     into destination: Graph
+   ) -> DirectlyInvalidatedNodeSet {
+     precondition(g.internedStringTable === destination.internedStringTable)
++    destination.rememberImports(of: dependencySource, from: g)
+     var integrator = Self(sourceGraph: g,
+                           dependencySource: dependencySource,
+                           destination: destination)
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+index 2439e332..a3317b7b 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/SourceFileDependencyGraph.swift
+@@ -23,6 +23,15 @@ import struct TSCBasic.ByteString
+   public var minorVersion: UInt64
+   public var compilerVersionString: String
+   private var allNodes: [Node]
++  struct BinaryImports {
++    // Bit for serialization::ImportControl::Exported.
++    static let exported: UInt64 = 1 << 1
++    let policy: InternedString
++    // Import controls are bits so scoped and unscoped imports of a module
++    // can coexist without depending on the order of records.
++    let names: [InternedString: UInt64]
++  }
++  var binaryImports: BinaryImports?
+   let internedStringTable: InternedStringTable
+ 
+   public var sourceFileNodePair: (interface: Node, implementation: Node) {
+@@ -225,6 +234,9 @@ extension SourceFileDependencyGraph {
+       self.identifiers = ["".intern(in: internedStringTable)]
+     }
+ 
++    private var insideInputs = false
++    private var sawInputs = false
++    var importedNames: [InternedString: UInt64]?
+     var nodes: [Node] = []
+     var majorVersion: UInt64?
+     var minorVersion: UInt64?
+@@ -250,6 +262,13 @@ extension SourceFileDependencyGraph {
+ 
+     mutating func shouldEnterBlock(id: UInt64) throws -> Bool {
+       if extractFromSwiftModule {
++        if id == 10 && !insideInputs { // INPUT_BLOCK_ID
++          insideInputs = true
++          importedNames = sawInputs ? nil : [:]
++          sawInputs = true
++          return true
++        }
++        if insideInputs { return false }
+         // Enter the top-level module block, and the incremental info
+         // subblock, ignoring the rest of the file.
+         return id == /*Module block*/ 8 || id == /*Incremental record block*/ 196
+@@ -262,6 +281,10 @@ extension SourceFileDependencyGraph {
+     }
+ 
+     mutating func didExitBlock() throws {
++      if insideInputs {
++        insideInputs = false
++        return
++      }
+       try finalizeNode()
+     }
+     private mutating func finalizeNode() throws {
+@@ -281,6 +304,24 @@ extension SourceFileDependencyGraph {
+       self.nodes.append(node)
+     }
+     mutating func visit(record: BitcodeElement.Record) throws {
++      if insideInputs {
++        if record.id == 3 { importedNames = nil } // A bridging header can import modules.
++        guard importedNames != nil, record.id == 1 else { return } // IMPORTED_MODULE
++        guard record.fields.count == 3, record.fields[0] <= 4, record.fields[1] <= 1,
++              record.fields[2] <= 1, case .blob(let path) = record.payload else {
++          importedNames = nil
++          return
++        }
++        var components = path.split(separator: 0, omittingEmptySubsequences: false)
++        if record.fields[1] != 0, !components.isEmpty { components.removeLast() }
++        guard !components.isEmpty, components.allSatisfy({ !$0.isEmpty }) else {
++          importedNames = nil
++          return
++        }
++        let name = components.map { String(decoding: $0, as: UTF8.self) }.joined(separator: ".")
++        importedNames?[name.intern(in: internedStringTable), default: 0] |= 1 << record.fields[0]
++        return
++      }
+       guard let kind = RecordKind(rawValue: record.id) else { throw ReadError.unknownRecord }
+       if extractFromSwiftModule && majorVersion == nil && kind != .metadata {
+         throw ReadError.malformedMetadataRecord
+@@ -394,6 +435,17 @@ extension SourceFileDependencyGraph {
+     self.compilerVersionString = versionString
+     self.allNodes = visitor.nodes
+     self.internedStringTable = internedStringTable
++    if extractFromSwiftModule, let names = visitor.importedNames,
++       case .sourceFileProvide(let root) = sourceFileNodePair.interface.key.designator {
++      let context = ("module imports " + root.lookup(in: internedStringTable)).intern(in: internedStringTable)
++      let key = DependencyKey(aspect: .interface, designator: .potentialMember(context: context))
++      // Older producers have no independent load policy. Use the scanner
++      // for them, and for modules with a bridging header.
++      if let implementation = key.correspondingImplementation,
++         let policy = definedFingerprint(for: implementation), policy != definedFingerprint(for: key) {
++        binaryImports = BinaryImports(policy: policy, names: names)
++      }
++    }
+   }
+ }
+ 
+diff --git a/Sources/SwiftDriver/Jobs/Planning.swift b/Sources/SwiftDriver/Jobs/Planning.swift
+index cc77981a..9a65a4b0 100644
+--- a/Sources/SwiftDriver/Jobs/Planning.swift
++++ b/Sources/SwiftDriver/Jobs/Planning.swift
+@@ -88,8 +88,10 @@ extension Driver {
+         if !sourcesChanged && !graph.importedModuleSetChanged { return prior }
+         var roots = previous?.sourceImports
+         if sourcesChanged || roots == nil { roots = try? Set(performImportPrescan().imports) }
+-        if let roots, let previous, roots == previous.sourceImports,
+-           !graph.importedModuleSetChanged { return prior }
++        if let roots, let previous, roots == previous.sourceImports, graph.canReuseImportClosure {
++          if graph.importedModuleSetChanged { graph.info.reporter?.report("Reusing the saved import closure") }
++          return prior
++        }
+ 
+         guard let roots, let cwd = workingDirectory ?? fileSystem.currentWorkingDirectory,
+               let closure = try? incrementalImportClosure(
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index d4e09438..2992cef0 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -450,6 +450,9 @@ def already_reachable_import(args):
+     jobs, log = build(args.driver, work, "Client", names, flags)
+     expect(jobs, [])
+     assert "Rebuilding to refresh imported module dependencies" not in log, log
++    compare_clean_client(args, work, ["Facade", "Leaf"], names, flags, "reachable")
++    if args.case == "known-import-no-scan":
++        assert "Reusing the saved import closure" in log, log
+     expect(build(args.driver, work, "Client", names, flags)[0], [])
+ 
+     # The source frontend chose the interface. The scanner can return the
+@@ -790,7 +793,10 @@ def compare_clean_client(args, work, modules, names, flags, label):
+     clean = work / ("clean-" + label)
+     (clean / "Client").mkdir(parents=True)
+     for module in modules:
+-        shutil.copyfile(work / (module + ".swiftmodule"), clean / (module + ".swiftmodule"))
++        for suffix in (".swiftmodule", ".swiftinterface", ".private.swiftinterface", ".package.swiftinterface"):
++            product = work / (module + suffix)
++            if product.is_file():
++                shutil.copyfile(product, clean / product.name)
+     for name in names:
+         relative = Path("Client") / (name + ".swift")
+         shutil.copyfile(work / relative, clean / relative)
+@@ -1386,6 +1392,7 @@ if __name__ == "__main__":
+               "missing": missing_provider, "lost": missing_provider,
+               "reimport-retired-provider": reimport_retired_provider,
+               "formerly-imported-conformance": formerly_imported_conformance,
++              "known-import-no-scan": already_reachable_import,
+               "changed-clang-conformance": changed_clang_conformance,
+               "reexported-clang-header": reexported_clang_header,
+               "discovered-provider-loses-index": discovered_provider_loses_index,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 9c9fa8b9..4b457052 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -533,6 +533,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("formerly-imported-conformance")
+   }
+ 
++  func testAddingAnAlreadyReachableImportDoesNotScanTheClientAgain() throws {
++    try check("known-import-no-scan")
++  }
++
+   func testClangCategoryCanChangeLookupThroughAnInternalImport() throws {
+     try check("changed-clang-conformance")
+   }

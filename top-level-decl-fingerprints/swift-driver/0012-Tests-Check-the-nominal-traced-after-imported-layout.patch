@@ -1,7 +1,7 @@
 From 9e8b49cb20a4f4a8f60dec09a9f2e3e0e6001385 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 12:35:32 -0800
-Subject: [PATCH 12/31] [Tests] Check the nominal traced after imported layout
+Subject: [PATCH 12/62] [Tests] Check the nominal traced after imported layout
  changes
 
 Verify the changed nominal and the precise affected primary for stored field, enum case, and vtable reorderings across both imports. A layout can invalidate an importer through its independently fingerprinted representation.

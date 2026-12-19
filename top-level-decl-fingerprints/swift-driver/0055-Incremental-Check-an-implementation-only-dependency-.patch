@@ -1,0 +1,87 @@
+From 9bdccf787cc9667e3cee9b52fd17b42fbeb9b856 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:53 -0800
+Subject: [PATCH 55/62] [Incremental] Check an implementation-only dependency
+ of a testable import
+
+---
+ .../Incremental/ImportedDeclarations/check.py | 43 +++++++++++++++++++
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 2 files changed, 47 insertions(+)
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 511ebc98..705d4535 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -809,6 +809,48 @@ def unchanged_import_prescan(args):
+         assert trace.read_text().splitlines() == ["prescan"]
+ 
+ 
++def testable_implementation_import(args):
++    flags = ["-O", "-enable-batch-mode", "-driver-batch-count", "1"]
++    failures = []
++    for order in (["reader", "spare"], ["spare", "reader"]):
++        work = args.work / order[0]
++        work.mkdir()
++        modules = ("Impl", "App", "Extra", "Facade")
++        source(work, "Impl", "api", "public struct Storage { public var first: UInt64 }")
++        source(work, "App", "api", "@_implementationOnly import Impl\n"
++               "struct AppRecord { var storage: Storage }")
++        source(work, "Extra", "api", "public func extra() {}")
++        source(work, "Facade", "api", "public func stable() {}")
++        for module in modules:
++            build(args.driver, work, module, ["api"],
++                  [*flags, "-enable-testing"] if module == "App" else flags)
++        source(work, "Client", "reader", "@testable import App\nimport Facade\n"
++               "public func size() -> Int { MemoryLayout<AppRecord>.size }")
++        source(work, "Client", "spare", "public func spare() {}")
++        expect(build(args.driver, work, "Client", order, flags)[0], order)
++        compare_clean_client(args, work, modules, order, flags, "original")
++        original = (work / "clean-original/Client/reader.o").read_bytes()
++        source(work, "Facade", "api", "internal import Extra\npublic func stable() {}")
++        build(args.driver, work, "Facade", ["api"], flags)
++        build(args.driver, work, "Client", order, flags)
++        compare_clean_client(args, work, modules, order, flags, "refreshed")
++        expect(build(args.driver, work, "Client", order, flags)[0], [])
++        # Only Impl changes after the closure refresh. The serialized App
++        # and the client's sources still have their original timestamps.
++        source(work, "Impl", "api", "public struct Storage { public var first, second: UInt64 }")
++        build(args.driver, work, "Impl", ["api"], flags)
++        jobs, remarks = build(args.driver, work, "Client", order, flags)
++        try:
++            compare_clean_client(args, work, modules, order, flags, "larger")
++            assert "source file Impl" in remarks, remarks
++            assert "reader.swift" in jobs, jobs
++        except AssertionError as error:
++            failures.append((order, sorted(jobs), str(error)))
++        assert original != (work / "clean-larger/Client/reader.o").read_bytes()
++        expect(build(args.driver, work, "Client", order, flags)[0], [])
++    assert not failures, failures
++
++
+ def transitive_conditional_conformance(args):
+     flags = ["-O", "-enable-batch-mode", "-driver-batch-count", "1"]
+     failing_scan = args.case == "transitive-scan-failure"
+@@ -1725,6 +1767,7 @@ if __name__ == "__main__":
+               "formerly-imported-conformance": formerly_imported_conformance,
+               "transitive-conditional-conformance": transitive_conditional_conformance,
+               "transitive-scan-failure": transitive_conditional_conformance,
++              "testable-implementation-import": testable_implementation_import,
+               "unchanged-import-prescan": unchanged_import_prescan,
+               "known-import-no-scan": already_reachable_import,
+               "prebuilt-interface-watch": prebuilt_interface_watch,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index b321d0db..2ec939c3 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -533,6 +533,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("transitive-scan-failure")
+   }
+ 
++  func testTestableImplementationImportIsWatchedAfterRefresh() throws {
++    try check("testable-implementation-import")
++  }
++
+   func testUnchangedInputsDoNotRepeatTheImportPrescan() throws {
+     try check("unchanged-import-prescan")
+   }

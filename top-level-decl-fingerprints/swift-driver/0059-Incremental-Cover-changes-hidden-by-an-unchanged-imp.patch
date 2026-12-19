@@ -1,0 +1,338 @@
+From 4aa10fa86027efae253d8ae10e6f085af32de603 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 15 Dec 2026 23:02:59 -0800
+Subject: [PATCH 59/62] [Incremental] Cover changes hidden by an unchanged
+ import set
+
+Require the sibling lookup to reflect the newly visible Clang
+submodule in both file orders. Backdate the unchanged inputs so
+their timestamps cannot hide a missed invalidation.
+
+Keep the existing testable import, cross-import overlay, and
+search path failures explicit. Only stale products after successful
+compiles and independent clean controls are expected failures.
+---
+ .../Incremental/ImportedDeclarations/check.py | 172 ++++++++++++++++--
+ .../IncrementalImportedDeclarationTests.swift |  50 ++++-
+ 2 files changed, 209 insertions(+), 13 deletions(-)
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 7c06960f..5c8d9bfd 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -583,6 +583,17 @@ def prebuilt_interface_watch(args):
+     expect(build(args.driver, work, "Client", names, flags)[0], [])
+ 
+ 
++class StaleObject(AssertionError):
++    """An incremental object differs from a successful clean compile."""
++
++
++def report_stale_objects(args, failures):
++    if failures and args.report_stale:
++        print("STALE OBJECT", args.case, failures)
++    else:
++        assert not failures, failures
++
++
+ def explicit_module_search_path(args):
+     work = args.work
+     low, high, staging = (work / name for name in ("low", "high", "staging"))
+@@ -595,8 +606,15 @@ def explicit_module_search_path(args):
+ @_silgen_name("secondImplementation") public func secondImplementation()
+ @inlinable public func choose() { """ + symbol + "() }")
+         build(args.driver, directory, "Leaf", ["api"], producer_flags)
++    # The replacement predates both builds. Only an explicit scan sees
++    # shadowing by the file in high. Replacing the old file in place
++    # preserves even its resolution.
++    shutil.copy2(low / "Leaf.swiftmodule", staging / "original")
+     time.sleep(1.1)
+-    flags = [*producer_flags, "-explicit-module-build", "-j1", "-I", str(high), "-I", str(low),
++    replaced = args.case.startswith("older-")
++    if args.case in ("older-explicit", "explicit-module-search-path"):
++        producer_flags.append("-explicit-module-build")
++    flags = [*producer_flags, "-j1", "-I", str(high), "-I", str(low),
+              "-enable-batch-mode", "-driver-batch-count", "1"]
+     failures = []
+     for order in (["reader", "spare"], ["spare", "reader"]):
+@@ -607,22 +625,24 @@ def explicit_module_search_path(args):
+         expect(build(args.driver, directory, "Client", order, flags)[0], order)
+         expect(build(args.driver, directory, "Client", order, flags)[0], [])
+         compare_clean_client(args, directory, (), order, flags, "initial")
+-        # The previous file still exists at the same path and date. Only the
+-        # fresh planner's mapping identifies the older binary now selected.
+-        shutil.copy2(staging / "Leaf.swiftmodule", high / "Leaf.swiftmodule")
++        destination = (low if replaced else high) / "Leaf.swiftmodule"
++        shutil.copy2(staging / "Leaf.swiftmodule", destination)
+         jobs, _ = build(args.driver, directory, "Client", order, flags)
+         try:
+             compare_clean_client(args, directory, (), order, flags, "shadowed")
+             assert "reader.swift" in jobs, jobs
+-        except AssertionError as error:
++        except StaleObject as error:
+             failures.append((order, sorted(jobs), str(error)))
+         original = (directory / "clean-initial/Client/reader.o").read_bytes()
+         changed = (directory / "clean-shadowed/Client/reader.o").read_bytes()
+         assert b"firstImplementation" in original and b"secondImplementation" in changed
+         assert original != changed
+         expect(build(args.driver, directory, "Client", order, flags)[0], [])
+-        (high / "Leaf.swiftmodule").unlink()
+-    assert not failures, failures
++        if replaced:
++            shutil.copy2(staging / "original", destination)
++        else:
++            destination.unlink()
++    report_stale_objects(args, failures)
+ 
+ 
+ def retargeted_module_path(args):
+@@ -630,8 +650,18 @@ def retargeted_module_path(args):
+     for subdirectory, word in (("first", "UInt8"), ("second", "UInt64")):
+         directory = work / subdirectory
+         directory.mkdir()
++        if args.case == "link-clang":
++            (directory / "module.modulemap").write_text('module Leaf { header "Leaf.h" }\n')
++            spelling = "unsigned char" if word == "UInt8" else "unsigned long long"
++            (directory / "Leaf.h").write_text("typedef " + spelling + " Word;\n")
++            continue
+         source(directory, "Leaf", "api", "public typealias Word = " + word)
+-        build(args.driver, directory, "Leaf", ["api"])
++        flags = [] if args.case == "retargeted-module-path" else ["-Xfrontend", "-disable-incremental-imports"]
++        if args.case == "link-textual":
++            flags += ["-swift-version", "5", "-enable-library-evolution", "-emit-module-interface-path", "Leaf.swiftinterface"]
++        build(args.driver, directory, "Leaf", ["api"], flags)
++        if args.case == "link-textual":
++            (directory / "Leaf.swiftmodule").unlink()
+     link = work / "Modules"
+     link.symlink_to(work / "first", target_is_directory=True)
+     # Both binaries predate every client build, including after the link changes.
+@@ -655,13 +685,121 @@ def retargeted_module_path(args):
+         try:
+             compare_clean_client(args, directory, (), order, flags, "retargeted")
+             assert "reader.swift" in jobs, jobs
+-        except AssertionError as error:
++        except StaleObject as error:
+             failures.append((order, sorted(jobs), str(error)))
+         assert parent != (directory / "clean-retargeted/Client/reader.o").read_bytes()
+         expect(build(args.driver, directory, "Client", order, flags)[0], [])
+         alternate.symlink_to(work / "first", target_is_directory=True)
+         alternate.replace(link)
+-    assert not failures, failures
++    report_stale_objects(args, failures)
++
++
++def import_context_change(args):
++    """The set of top-level names can stay constant as a provider leaves."""
++    failures = []
++    overlay = args.case == "overlay-import-change"
++    for order in (["reader", "other"], ["other", "reader"]):
++        work = args.work / order[0]
++        work.mkdir()
++        flags = ["-O", "-enable-batch-mode", "-driver-batch-count", "1", "-I", str(work)]
++        source(work, "Core", "api", """
++public struct S { public init() {} }
++public protocol Fits {}
++public func choose<T>(_ x: T) -> Int { 1 }
++public func choose<T: Fits>(_ x: T) -> Int { 2 }
++""")
++        build(args.driver, work, "Core", ["api"])
++        provider = "_A_B" if overlay else "Provider"
++        source(work, provider, "api", "import Core\nextension S: @retroactive Fits {}")
++        build(args.driver, work, provider, ["api"])
++        imports = ""
++        if overlay:
++            for module in ("A", "B"):
++                source(work, module, "api", "public func stable" + module + "() {}")
++                build(args.driver, work, module, ["api"])
++            manifest = work / "A.swiftcrossimport"
++            manifest.mkdir()
++            (manifest / "B.swiftoverlay").write_text("%YAML 1.2\n---\nversion: 1\nmodules:\n  - name: _A_B\n")
++            flags += ["-Xfrontend", "-enable-cross-import-overlays"]
++            # Keep the manifest older than the initial build. If their times
++            # tie, an unrelated file invalidation can rebuild the reader.
++            os.utime(manifest / "B.swiftoverlay", (1, 1))
++            imports = "import B\n"
++            before, after = "import A\nimport B", "import A"
++        else:
++            source(work, "App", "api", "@_implementationOnly import Provider\npublic func stable() {}")
++            build(args.driver, work, "App", ["api"], ["-enable-testing"])
++            before, after = "@testable import App", "import App"
++        source(work, "Client", "reader", imports + "import Core\npublic func answer() -> Int { choose(S()) }")
++        (work / "main.swift").write_text("import Client\nprint(answer())\n")
++        for label, spelling in (("initial", before), ("dropped", after), ("restored", before)):
++            source(work, "Client", "other", spelling + "\npublic func other() {}")
++            jobs, _ = build(args.driver, work, "Client", order, flags)
++            try:
++                compare_clean_client(args, work, (), order, flags, label)
++            except StaleObject as error:
++                failures.append((work.name, label, sorted(jobs), str(error)))
++            for root in (work, work / ("clean-" + label)):
++                objects = [p for p in work.glob("*/*.o") if p.parent.name != "Client"]
++                objects += list((root / "Client").glob("*.o"))
++                subprocess.run([args.driver, *sdk_flags(), "-I", str(root), "-I", str(work),
++                                work / "main.swift", *objects, "-o", "run-client"], cwd=root, check=True)
++                answer = subprocess.check_output([root / "run-client"], text=True).strip()
++                print(work.name, label, root.name, sorted(jobs), "result", answer)
++            if label == "initial":
++                initial = answer
++            elif label == "dropped":
++                assert answer != initial, ("the provider stayed visible", answer)
++            else:
++                assert answer == initial
++        expect(build(args.driver, work, "Client", order, flags)[0], [])
++    report_stale_objects(args, failures)
++
++
++def visible_submodule(args):
++    flags = ["-O", "-enable-batch-mode", "-driver-batch-count", "1", "-I", str(args.work)]
++    source(args.work, "Lib", "api", "public func pick<T>(_ x: T) -> Int32 { 1 }")
++    build(args.driver, args.work, "Lib", ["api"])
++    (args.work / "module.modulemap").write_text("""
++module CVendor {
++  explicit module Anchor { header "Anchor.h" }
++  explicit module Vendor { header "Vendor.h" }
++}
++""")
++    (args.work / "Anchor.h").write_text("void anchor(void);\n")
++    (args.work / "Vendor.h").write_text("static inline int pick(int x) { return 2; }\n")
++    # Only Other changes. A header, import or module map with a
++    # timestamp as new as the build can queue Main for another reason.
++    for path in ("module.modulemap", "Vendor.h", "Anchor.h", "Lib.swiftmodule"):
++        os.utime(args.work / path, (1, 1))
++    failures = []
++    queues = []
++    for order in (["main", "other"], ["other", "main"]):
++        work = args.work / order[0]
++        work.mkdir()
++        source(work, "Client", "main", """
++import CVendor.Anchor
++import Lib
++public func answer() -> Int32 { pick(Int32(1)) }
++""")
++        for label, imports in (("original", ""), ("visible", "import CVendor.Vendor\n")):
++            source(work, "Client", "other", imports + "public func other() {}")
++            jobs, _ = build(args.driver, work, "Client", order, flags)
++            try:
++                compare_clean_client(args, work, (), order, flags, label)
++            except StaleObject as error:
++                failures.append((order, sorted(jobs), str(error)))
++            print(work.name, label, sorted(jobs))
++            if label == "visible":
++                queues.append(jobs)
++        objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
++        def code(label):
++            return subprocess.check_output([objdump, "-drt", "Client/main.o"], cwd=work / ("clean-" + label))
++        assert code("original") != code("visible"), "submodule did not change lookup"
++    report_stale_objects(args, failures)
++    if not args.products_only:
++        for jobs in queues:
++            expect(jobs, ["main", "other"])
+ 
+ 
+ def removed_import_provider(args):
+@@ -1277,7 +1415,8 @@ def compare_clean_client(args, work, modules, names, flags, label, *, client="Cl
+     for name in names:
+         obj = str(Path(client) / (name + ".o"))
+         dump = [objdump, "-d", "-r", "-t", "-s", obj]
+-        assert subprocess.check_output(dump, cwd=work) == subprocess.check_output(dump, cwd=clean), name
++        if subprocess.check_output(dump, cwd=work) != subprocess.check_output(dump, cwd=clean):
++            raise StaleObject(name)
+         if sys.platform == "darwin":
+             # The section dump excludes the load commands. Compare both
+             # the order of the options and their grouping into directives.
+@@ -1953,6 +2092,15 @@ if __name__ == "__main__":
+               "unchanged-import-prescan": unchanged_import_prescan,
+               "known-import-no-scan": already_reachable_import,
+               "prebuilt-interface-watch": prebuilt_interface_watch,
++              "testable-import-change": import_context_change,
++              "overlay-import-change": import_context_change,
++              "visible-submodule": visible_submodule,
++              "link-unindexed": retargeted_module_path,
++              "link-textual": retargeted_module_path,
++              "link-clang": retargeted_module_path,
++              "implicit-shadow": explicit_module_search_path,
++              "older-implicit": explicit_module_search_path,
++              "older-explicit": explicit_module_search_path,
+               "retargeted-module-path": retargeted_module_path,
+               "explicit-module-search-path": explicit_module_search_path,
+               "refused-conformance": refused_conformance,
+@@ -1964,6 +2112,8 @@ if __name__ == "__main__":
+     parser.add_argument("work", type=Path)
+     parser.add_argument("driver")
+     parser.add_argument("--producer")
++    parser.add_argument("--report-stale", action="store_true",
++                        help="report known object differences separately to XCTest")
+     parser.add_argument("--products-only", action="store_true",
+                         help="allow a reference driver to recompile additional inputs")
+     args = parser.parse_args()
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 0f3b5dd7..848ae98f 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -21,7 +21,8 @@ import TestUtilities
+ import XCTest
+ 
+ final class IncrementalImportedDeclarationTests: XCTestCase {
+-  private func check(_ scenario: String, producer: String? = nil) throws {
++  private func check(_ scenario: String, producer: String? = nil,
++                     knownStaleObject: String? = nil) throws {
+     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+       .deletingLastPathComponent().deletingLastPathComponent()
+     let fixture = root.appendingPathComponent("TestInputs/Incremental/ImportedDeclarations/check.py")
+@@ -32,10 +33,55 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+       if let producer = producer {
+         args += ["--producer", producer]
+       }
+-      _ = try TSCBasic.Process.checkNonZeroExit(arguments: args)
++      if let reason = knownStaleObject {
++        // Require all compiles, clean comparisons and controls to run.
++        // Only a difference in the incremental object is a known failure.
++        let output = try TSCBasic.Process.checkNonZeroExit(arguments: args + ["--report-stale"])
++        XCTExpectFailure(reason) {
++          XCTAssertFalse(output.contains("STALE OBJECT " + scenario), output)
++        }
++      } else {
++        _ = try TSCBasic.Process.checkNonZeroExit(arguments: args)
++      }
+     }
+   }
+ 
++  func testDroppingTestableImportRemovesHiddenConformance() throws {
++    try check("testable-import-change", knownStaleObject: "A plain import can hide an implementation-only conformance")
++  }
++
++  func testDroppingOneOfTwoImportsRemovesOverlay() throws {
++    try check("overlay-import-change", knownStaleObject: "The module-wide set of imports does not reflect overlay activation")
++  }
++
++  func testImportingASubmoduleCanChangeSiblingLookup() throws {
++    try check("visible-submodule")
++  }
++
++  func testRetargetedDirectoryWithUnindexedModule() throws {
++    try check("link-unindexed", knownStaleObject: "The saved watch lacks the resolved binary path")
++  }
++
++  func testRetargetedDirectoryWithInterface() throws {
++    try check("link-textual", knownStaleObject: "The saved watch lacks the resolved interface path")
++  }
++
++  func testRetargetedDirectoryWithClangModule() throws {
++    try check("link-clang", knownStaleObject: "The saved watch lacks the resolved header path")
++  }
++
++  func testEarlierImplicitSearchPathGainsModule() throws {
++    try check("implicit-shadow", knownStaleObject: "An unchanged implicit build does not re-resolve imports")
++  }
++
++  func testOlderBinaryReplacesImplicitDependency() throws {
++    try check("older-implicit", knownStaleObject: "An older binary can satisfy the timestamp check")
++  }
++
++  func testOlderBinaryReplacesExplicitDependency() throws {
++    try check("older-explicit", knownStaleObject: "An older binary can satisfy the timestamp check")
++  }
++
+   func testUnsupportedEmbeddedGraphInvalidatesImporters() throws {
+     try check("unsupported")
+   }

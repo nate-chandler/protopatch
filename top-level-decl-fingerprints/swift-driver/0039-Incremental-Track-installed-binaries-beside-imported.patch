@@ -1,0 +1,133 @@
+From d0c3326dc8564229330497bd0c7bddd077a7bd3f Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 23:59:37 -0800
+Subject: [PATCH 39/62] [Incremental] Track installed binaries beside imported
+ module interfaces
+
+---
+ .../Integrator.swift                          | 25 +++++++++++++
+ .../Incremental/ImportedDeclarations/check.py | 35 ++++++++++++++++++-
+ .../IncrementalImportedDeclarationTests.swift |  4 +++
+ 3 files changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index 55811000..1d6d03e4 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -12,6 +12,8 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++import TSCBasic
++
+ extension ModuleDependencyGraph {
+ 
+   // MARK: Integrator - state & creation
+@@ -324,9 +326,32 @@ extension ModuleDependencyGraph.Integrator {
+ 
+       recordInvalidations(
+         from: FingerprintedExternalDependency(externalDependency, def.fingerprint))
++      if let binary = binaryCompanion(of: externalDependency) {
++        let key = DependencyKey(aspect: .interface, designator: .externalDepend(binary))
++        if destination.nodeFinder.record(def: key, use: moduleUseNode) {
++          recordInvalidations(from: FingerprintedExternalDependency(binary, nil))
++        }
++      }
+     }
+   }
+ 
++  /// A frontend can load a text interface beside an installed binary that
++  /// the scanner reports as prebuilt. Record the binary for the same users
++  /// while its existence is known. A later scan must still discover modules
++  /// that really are new, including a binary installed after this build.
++  private func binaryCompanion(of interface: ExternalDependency) -> ExternalDependency? {
++    let name = interface.fileNameString
++    guard name.hasSuffix(".swiftinterface") else { return nil }
++    let extensions: [FileType] = [.privateSwiftInterface, .packageSwiftInterface, .swiftInterface]
++    guard let type = extensions.first(where: { name.hasSuffix("." + $0.rawValue) }),
++          let cwd = destination.info.fileSystem.currentWorkingDirectory else { return nil }
++    let candidate = String(name.dropLast(type.rawValue.count)) + FileType.swiftModule.rawValue
++    guard let path = try? AbsolutePath(validating: destination.info.reverseMapPath(candidate), relativeTo: cwd),
++          destination.info.fileSystem.isFile(path) else { return nil }
++    return ExternalDependency(fileName: path.pathString.intern(in: destination.internedStringTable),
++                              destination.internedStringTable)
++  }
++
+   // A `moduleGraphUseNode` is used by an externalDependency key being integrated.
+   // Remember the dependency for later processing in externalDependencies, and
+   // also return it in results.
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 5cf34257..6ae4d5c2 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -9,6 +9,7 @@ import shlex
+ import shutil
+ import subprocess
+ import sys
++import time
+ 
+ 
+ def sdk_flags():
+@@ -375,6 +376,38 @@ public protocol Tag {}
+         assert subprocess.check_output([str(work / "run-client")], text=True).strip() == answer
+ 
+ 
++def already_reachable_import(args):
++    work = args.work
++    flags = ["-Xfrontend", "-module-load-mode", "-Xfrontend", "prefer-interface"]
++    source(work, "Leaf", "api", "public struct Stable {}")
++    source(work, "Facade", "api", "public func unrelated() {}")
++    source(work, "Client", "reader", "import Leaf\nimport Facade\npublic func read(_ x: Stable) { unrelated() }")
++    source(work, "Client", "other", "public func other() {}")
++    build(args.driver, work, "Leaf", ["api"],
++          ["-swift-version", "5", "-enable-library-evolution", "-emit-module-interface-path", "Leaf.swiftinterface"])
++    build(args.driver, work, "Facade", ["api"], flags)
++    names = ["reader", "other"]
++    expect(build(args.driver, work, "Client", names, flags)[0], names)
++    source(work, "Facade", "api", "internal import Leaf\npublic func unrelated() {}")
++    build(args.driver, work, "Facade", ["api"], flags)
++    jobs, log = build(args.driver, work, "Client", names, flags)
++    expect(jobs, [])
++    assert "Rebuilding to refresh imported module dependencies" not in log, log
++    expect(build(args.driver, work, "Client", names, flags)[0], [])
++
++    # The source frontend chose the interface. The scanner can return the
++    # installed binary next to it. A change there must reach the same client.
++    deps = (work / "Client/reader.swiftdeps").read_bytes()
++    assert b"Leaf.swiftinterface" in deps or b"Leaf.private.swiftinterface" in deps
++    os.utime(work / "Leaf.swiftmodule")
++    # The driver truncates the build start time to whole seconds. The
++    # validating build must start in a later second than the replacement.
++    time.sleep(1.1)
++    jobs, _ = build(args.driver, work, "Client", names, flags)
++    assert "reader.swift" in jobs, jobs
++    expect(build(args.driver, work, "Client", names, flags)[0], [])
++
++
+ def new_import_provider(args):
+     for import_line, addition, value in (
+         ("@_exported import Provider", "public func <~>(_ l: S, _ r: S) -> Int { 3 }", "3"),
+@@ -962,7 +995,7 @@ if __name__ == "__main__":
+     from orders import CASES
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
+-              "empty-extension-conformance": empty_extension_conformance,
++              "empty-extension-conformance": empty_extension_conformance, "reachable-import": already_reachable_import,
+               "new-import-provider": new_import_provider, "new-use": new_use, "interrupted": interrupted, "operator-set": operator_set,
+               "overlapping-autolink": overlapping_autolink, "disabled-autolink": disabled_autolink, "published-autolink": published_autolink,
+               "published-overlay-autolink": published_overlay_autolink,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 5dbd488e..c7512b34 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -461,6 +461,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("empty-extension-conformance")
+   }
+ 
++  func testImportRefreshRecognizesPreviouslyLoadedModules() throws {
++    try check("reachable-import")
++  }
++
+   func testNewlyReachableProvidersRemainInTheSavedGraph() throws {
+     try check("new-import-provider")
+   }

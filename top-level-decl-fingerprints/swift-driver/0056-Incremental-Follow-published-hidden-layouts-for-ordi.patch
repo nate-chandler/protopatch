@@ -1,0 +1,143 @@
+From 2eb3b204bce91884011a4d785313fd356b3d1073 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:55 -0800
+Subject: [PATCH 56/62] [Incremental] Follow published hidden layouts for
+ ordinary primaries
+
+An ordinary primary can reach private storage through its siblings. Follow the individual representations when the binary supplies every one it observed. Explicitly widened imports and incomplete producers keep the module-wide dependency.
+---
+ .../NodeFinder.swift                          | 33 +++++++++++-
+ .../IncrementalImportedDeclarationTests.swift | 52 +++++++++++++++++++
+ 2 files changed, 84 insertions(+), 1 deletion(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+index 1150c5cd..61edfe9c 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+@@ -27,6 +27,8 @@ extension ModuleDependencyGraph {
+ 
+     /// Use the name in the binary graph. The file can be named for the target architecture.
+     private var operatorContexts = [DefinitionLocation: InternedString]()
++    private var privilegedImportContexts = [DefinitionLocation: InternedString]()
++    private var layoutOnlyMarker: InternedString?
+     private var unqualifiedOperatorContext: InternedString?
+     private(set) var conformanceCandidates: InternedString?
+ 
+@@ -58,10 +60,13 @@ extension ModuleDependencyGraph.NodeFinder {
+     if unqualifiedOperatorContext == nil {
+       unqualifiedOperatorContext = DependencyKey.unqualifiedOperatorContext.intern(in: table)
+       conformanceCandidates = DependencyKey.conformanceCandidates.intern(in: table)
++      layoutOnlyMarker = "layout uses only".intern(in: table)
+     }
+     guard case .known(let source) = location, source.typedFile.type == .swiftModule else { return }
+-    let context = DependencyKey.serializedOperatorContextPrefix + name.lookup(in: table)
++    let moduleName = name.lookup(in: table)
++    let context = DependencyKey.serializedOperatorContextPrefix + moduleName
+     operatorContexts[location] = context.intern(in: table)
++    privilegedImportContexts[location] = ("module " + moduleName).intern(in: table)
+   }
+ 
+   func findCorrespondingImplementation(of n: Graph.Node) -> Graph.Node? {
+@@ -145,6 +150,13 @@ extension ModuleDependencyGraph.NodeFinder {
+   ///            definition node.
+   func uses(of def: Graph.Node) -> Set<Graph.Node> {
+     var uses = usesByDef[def.key, default: Set()]
++    if !uses.isEmpty, def.key.aspect == .interface,
++       case .potentialMember(let context) = def.key.designator,
++       privilegedImportContexts[def.definitionLocation] == context, let name = layoutOnlyMarker {
++      let marker = DependencyKey(aspect: .interface, designator: .member(context: context, name: name))
++      uses = uses.filter { !hasPublishedLayouts(for: $0, marker: marker, context: context,
++                                               at: def.definitionLocation) }
++    }
+     // A removed extension can have its own candidate table even after both
+     // definitions have left the graph. Trace the table itself for a real
+     // conformance change. Keep the fallback for siblings and older binaries.
+@@ -197,6 +209,25 @@ extension ModuleDependencyGraph.NodeFinder {
+     return uses
+   }
+ 
++  /// A source that explicitly imports privileged declarations observes their
++  /// whole view. A sibling using only storage can instead follow each layout
++  /// if the actual producer publishes every one. Old sources and old binaries
++  /// retain the widened dependency.
++  private func hasPublishedLayouts(for use: Graph.Node, marker: DependencyKey,
++                                   context: InternedString, at producer: DefinitionLocation) -> Bool {
++    guard use.key.aspect == .implementation, case .sourceFileProvide = use.key.designator,
++          case .known(let source) = use.definitionLocation, source.typedFile.type == .swift,
++          findNode((use.definitionLocation, marker))?.fingerprint != nil else { return false }
++    var foundLayout = false
++    for key in defsUsing(use) {
++      guard key.aspect == .implementation,
++            case .member(let owner, _) = key.designator, owner == context else { continue }
++      guard findNode((producer, key))?.fingerprint != nil else { return false }
++      foundLayout = true
++    }
++    return foundLayout
++  }
++
+   func mappings(of n: Graph.Node) -> [(DefinitionLocation, DependencyKey)] {
+     nodeMap.compactMap { k, _ in
+       guard k.0 == n.definitionLocation && k.1 == n.key else {
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 2ec939c3..ce025cb1 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -108,6 +108,58 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     }
+   }
+ 
++  func testPrivilegedLayoutCoverageBelongsToTheActualProducerAndPrimary() throws {
++    try MockIncrementalCompilationSynchronizer.withInternedStringTable { table in
++      typealias Graph = ModuleDependencyGraph
++      func location(_ path: String, _ type: FileType) throws -> Graph.DefinitionLocation {
++        let file = TypedVirtualPath(file: try VirtualPath.intern(path: path), type: type)
++        return .known(DependencySource(typedFile: file, internedFileName: path.intern(in: table)))
++      }
++      let producer = try location("/A.swiftmodule", .swiftModule)
++      let other = try location("/Other.swiftmodule", .swiftModule)
++      let primary = try location("/ordinary.swift", .swift)
++      let testing = try location("/testing.swift", .swift)
++      let owner = "module A".intern(in: table)
++      func member(_ name: String, _ aspect: DependencyKey.DeclAspect) -> DependencyKey {
++        DependencyKey(aspect: aspect, designator: .member(context: owner, name: name.intern(in: table)))
++      }
++      func node(_ key: DependencyKey, at location: Graph.DefinitionLocation) -> Graph.Node {
++        Graph.Node(key: key, fingerprint: "fingerprint".intern(in: table), definitionLocation: location)
++      }
++      func root(_ name: String, _ aspect: DependencyKey.DeclAspect) -> DependencyKey {
++        DependencyKey(aspect: aspect, designator: .sourceFileProvide(name: name.intern(in: table)))
++      }
++      let imported = node(DependencyKey(aspect: .interface, designator: .potentialMember(context: owner)), at: producer)
++      let ordinary = node(root("ordinary", .implementation), at: primary)
++      let explicit = node(root("testing", .implementation), at: testing)
++      let marker = node(member("layout uses only", .interface), at: primary)
++      let first = member("1A5FirstV", .implementation)
++      let second = member("1A6SecondV", .implementation)
++      var finder = Graph.NodeFinder()
++      finder.recordModuleRoot(root("A", .interface), at: producer, in: table)
++      for def in [imported, ordinary, explicit] { finder.insert(def) }
++      for user in [ordinary, explicit] {
++        _ = finder.record(def: imported.key, use: user)
++        _ = finder.record(def: first, use: user)
++        _ = finder.record(def: second, use: user)
++      }
++      finder.insert(marker)
++      XCTAssertEqual(finder.uses(of: imported), [ordinary, explicit])
++      finder.insert(node(first, at: producer))
++      finder.insert(node(second, at: other))
++      XCTAssertEqual(finder.uses(of: imported), [ordinary, explicit])
++      let localSecond = node(second, at: producer)
++      finder.insert(localSecond)
++      XCTAssertEqual(finder.uses(of: imported), [explicit])
++      XCTAssertEqual(finder.uses(of: localSecond), [ordinary, explicit])
++      finder.remove(marker)
++      XCTAssertEqual(finder.uses(of: imported), [ordinary, explicit])
++      finder.insert(marker)
++      finder.remove(localSecond)
++      XCTAssertEqual(finder.uses(of: imported), [ordinary, explicit])
++    }
++  }
++
+   func testIncrementalRemarksFollowShortestDependencyPaths() throws {
+     let diagnostics = DiagnosticsEngine()
+     let outputs = OutputFileMap.mock(maxIndex: 2)

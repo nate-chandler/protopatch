@@ -1,7 +1,7 @@
 From 2f259ee126697b924267858b8862892304b4ed5b Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 7 Dec 2026 16:08:34 -0800
-Subject: [PATCH 26/31] [Incremental] Refresh published autolink records for
+Subject: [PATCH 26/62] [Incremental] Refresh published autolink records for
  filtered producers
 
 ---

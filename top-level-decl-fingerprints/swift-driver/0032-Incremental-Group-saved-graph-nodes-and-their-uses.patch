@@ -1,0 +1,924 @@
+From a40fcef021609e4b6354d680840e180ee35e9f18 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 12:01:44 -0800
+Subject: [PATCH 32/62] [Incremental] Group saved graph nodes and their uses
+
+Serialize the definitions at a location together and the users of each dependency key as a list of node ordinals. The reader resolves each source path once and records the edges directly in its node index. Preserve unresolved and unused imported definitions so a subsequent lookup can acquire a new dependency. Bump the format version so the first build replaces the old records.
+---
+ .../Bitcode/BitstreamWriter.swift             |   5 +-
+ .../ModuleDependencyGraph.swift               | 263 +++++++-----------
+ .../NodeFinder.swift                          |   5 +
+ .../IncrementalCompilation/TwoDMap.swift      |   5 +
+ .../IncrementalCompilation/TwoLevelMap.swift  |   5 +
+ .../Incremental/ImportedDeclarations/check.py | 113 +++++++-
+ .../interrupt-frontend.py                     |  23 ++
+ .../operators/A/types.swift                   |  21 ++
+ .../operators/B/api.swift                     |  51 ++++
+ .../operators/C/client.swift                  |  40 +++
+ .../operators/C/spare.swift                   |   1 +
+ .../ImportedDeclarations/operators/main.swift |   2 +
+ .../IncrementalImportedDeclarationTests.swift |  60 ++++
+ 13 files changed, 428 insertions(+), 166 deletions(-)
+ create mode 100755 TestInputs/Incremental/ImportedDeclarations/interrupt-frontend.py
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/operators/A/types.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/operators/B/api.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/operators/C/client.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/operators/C/spare.swift
+ create mode 100644 TestInputs/Incremental/ImportedDeclarations/operators/main.swift
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/Bitcode/BitstreamWriter.swift b/Sources/SwiftDriver/IncrementalCompilation/Bitcode/BitstreamWriter.swift
+index f21801e4..38b04b04 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/Bitcode/BitstreamWriter.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/Bitcode/BitstreamWriter.swift
+@@ -327,7 +327,10 @@ extension BitstreamWriter {
+     /// Encodes the definition of an abbreviation to the stream.
+     private func encodeAbbreviation(_ abbrev: Bitstream.Abbreviation) {
+         writeCode(.defineAbbreviation)
+-        writeVBR(UInt(abbrev.operands.count), width: 5)
++        // LLVM counts both the array and its element encoding as operands.
++        var count = abbrev.operands.count
++        if case .array? = abbrev.operands.last { count += 1 }
++        writeVBR(UInt(count), width: 5)
+         for op in abbrev.operands {
+             write(op)
+         }
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index a407c895..390eed35 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -759,19 +759,20 @@ extension ModuleDependencyGraph {
+   /// - Minor number 5: SHA256 hashes for files in externalDepNode and inputInfo blobs.
+   /// - Minor number 6: externalModulePathNode for resolving abstract module paths.
+   /// - Minor number 7: filtered objects and their published module are tracked separately.
+-  @_spi(Testing) public static let serializedGraphVersion = Version(1, 7, 0)
++  /// - Minor number 8: group definitions by location and uses by dependency key.
++  @_spi(Testing) public static let serializedGraphVersion = Version(1, 8, 0)
+ 
+   /// The IDs of the records used by the module dependency graph.
+   fileprivate enum RecordID: UInt64 {
+     case metadata                = 1
+-    case moduleDepGraphNode      = 2
+-    case dependsOnNode           = 3
+-    case useIDNode               = 4
++    // 2, 3 and 4 were the individual node, dependency and use records in 1.7.
+     case externalDepNode         = 5
+     case identifierNode          = 6
+     case buildRecord             = 7
+     case inputInfo               = 8
+     case externalModulePathNode  = 9
++    case nodesAtLocation         = 10
++    case usesOfDefinition        = 11
+ 
+     /// The human-readable name of this record.
+     ///
+@@ -782,12 +783,10 @@ extension ModuleDependencyGraph {
+       switch self {
+       case .metadata:
+         return "METADATA"
+-      case .moduleDepGraphNode:
+-        return "MODULE_DEP_GRAPH_NODE"
+-      case .dependsOnNode:
+-        return "DEPENDS_ON_NODE"
+-      case .useIDNode:
+-        return "USE_ID_NODE"
++      case .nodesAtLocation:
++        return "NODES_AT_LOCATION"
++      case .usesOfDefinition:
++        return "USES_OF_DEFINITION"
+       case .externalDepNode:
+         return "EXTERNAL_DEP_NODE"
+       case .identifierNode:
+@@ -813,7 +812,6 @@ extension ModuleDependencyGraph {
+     case malformedIdentifierRecord
+     case malformedModuleDepGraphNodeRecord
+     case malformedDependsOnRecord
+-    case malforedUseIDRecord
+     case malformedMapRecord
+     case malformedExternalDepNodeRecord
+     case malformedBuildRecord
+@@ -828,12 +826,10 @@ extension ModuleDependencyGraph {
+       switch kind {
+       case .metadata:
+         self = .malformedMetadataRecord
+-      case .moduleDepGraphNode:
++      case .nodesAtLocation:
+         self = .malformedModuleDepGraphNodeRecord
+-      case .dependsOnNode:
++      case .usesOfDefinition:
+         self = .malformedDependsOnRecord
+-      case .useIDNode:
+-        self = .malforedUseIDRecord
+       case .externalDepNode:
+         self = .malformedExternalDepNodeRecord
+       case .identifierNode:
+@@ -877,8 +873,6 @@ extension ModuleDependencyGraph {
+     struct Visitor: BitstreamVisitor, IncrementalCompilationSynchronizer {
+       private let info: IncrementalCompilationState.IncrementalDependencyAndInputSetup
+       private let internedStringTable: InternedStringTable
+-      var majorVersion: UInt64?
+-      var minorVersion: UInt64?
+       var compilerVersionString: String?
+       var argsHash: String?
+       var buildStartTime: TimePoint = .distantPast
+@@ -886,8 +880,6 @@ extension ModuleDependencyGraph {
+       var inputInfos: [VirtualPath: InputInfo] = [:]
+       var expectedInputInfos: Int = 0
+ 
+-      private var currentDefKey: DependencyKey? = nil
+-      private var nodeUses: [(DependencyKey, Int)] = []
+       private var fingerprintedExternalDependencies = Set<FingerprintedExternalDependency>()
+       private var externalDependencyFileHashes = Dictionary<ExternalDependency, String>()
+       private var externalModulePathMap = Dictionary<String, VirtualPath.Handle>()
+@@ -929,15 +921,6 @@ extension ModuleDependencyGraph {
+                                                           nodeFinder,
+                                                           fingerprintedExternalDependencies,
+                                                           externalDependencyFileHashes)
+-        for (dependencyKey, useID) in self.nodeUses {
+-          guard let use = self.potentiallyUsedNodes[useID] else {
+-            // Don't record uses of defs of removed files.
+-            continue
+-          }
+-          let isNewUse = graph.nodeFinder
+-            .record(def: dependencyKey, use: use)
+-          assert(isNewUse, "Duplicate use def-use arc in graph?")
+-        }
+         graph.setExternalModulePathMap(self.externalModulePathMap)
+         return graph
+       }
+@@ -954,9 +937,9 @@ extension ModuleDependencyGraph {
+ 
+       mutating func didExitBlock() throws {}
+ 
+-      private mutating func finalize(node newNode: Node) {
++      private mutating func finalize(node newNode: Node, removedInput: Bool) {
+         mutationSafetyPrecondition()
+-        if isForRemovedInput(newNode) {
++        if removedInput {
+           // Preserve the mapping of Int to Node for reconstructing def-use links with a placeholder.
+           self.potentiallyUsedNodes.append(nil)
+           return
+@@ -973,10 +956,8 @@ extension ModuleDependencyGraph {
+       /// If the priors were read from an invocation containing a subsequently removed input,
+       /// the nodes defining decls from that input must be culled.
+       ///
+-      /// - Parameter node: The (deserialized) node to test.
+-      /// - Returns: true iff the node corresponds to a definition on a removed source file.
+-      fileprivate func isForRemovedInput(_ node: Node) -> Bool {
+-        guard case let .known(dependencySource) = node.definitionLocation,
++      private func isForRemovedInput(_ location: DefinitionLocation) -> Bool {
++        guard case let .known(dependencySource) = location,
+            dependencySource.typedFile.type == .swift // e.g., could be a .swiftdeps file
+         else {
+           return false
+@@ -991,42 +972,30 @@ extension ModuleDependencyGraph {
+ 
+         var malformedError: ReadError {.init(forMalformed: kind)}
+ 
+-        func stringIndex(field i: Int) throws -> Int {
+-          let u = record.fields[i]
+-          guard u < UInt64(internedStringTable.count) else {
+-            throw malformedError
+-          }
+-          return Int(u)
++        func identifier(_ value: UInt64) throws -> InternedString {
++          guard value < UInt64(internedStringTable.count) else { throw malformedError }
++          return InternedString(deserializedIndex: Int(value))
+         }
+         func internedString(field i: Int) throws -> InternedString {
+-          try InternedString(deserializedIndex: stringIndex(field: i))
++          try identifier(record.fields[i])
+         }
+         func nonemptyInternedString(field i: Int) throws -> InternedString? {
+-          let s = try internedString(field: i)
+-          return s.isEmpty ? nil : s
++          let string = try internedString(field: i)
++          return string.isEmpty ? nil : string
+         }
+-        func dependencyKey(kindCodeField: Int,
+-                           declAspectField: Int,
+-                           contextField: Int,
+-                           identifierField: Int
+-        ) throws -> DependencyKey {
+-          let kindCode = record.fields[kindCodeField]
+-          guard let declAspect = DependencyKey.DeclAspect(record.fields[declAspectField])
+-          else {
+-            throw malformedError
+-          }
+-          let context = try internedString(field: contextField)
+-          let identifier = try internedString(field: identifierField)
++        func dependencyKey(_ kind: UInt64, _ aspect: UInt64, _ context: UInt64,
++                           _ name: UInt64) throws -> DependencyKey {
++          guard let aspect = DependencyKey.DeclAspect(aspect) else { throw malformedError }
+           let designator = try DependencyKey.Designator(
+-            kindCode: kindCode, context: context, name: identifier,
++            kindCode: kind, context: identifier(context), name: identifier(name),
+             internedStringTable: internedStringTable, fileSystem: fileSystem)
+-          return DependencyKey(aspect: declAspect, designator: designator)
++          return DependencyKey(aspect: aspect, designator: designator)
+         }
+ 
+         switch kind {
+         case .metadata:
+           // If we've already read metadata, this is an unexpected duplicate.
+-          guard self.majorVersion == nil, self.minorVersion == nil, self.compilerVersionString == nil else {
++          guard self.compilerVersionString == nil else {
+             throw ReadError.unexpectedMetadataRecord
+           }
+           guard
+@@ -1036,8 +1005,13 @@ extension ModuleDependencyGraph {
+             throw malformedError
+           }
+ 
+-          self.majorVersion = record.fields[0]
+-          self.minorVersion = record.fields[1]
++          guard let major = Int(exactly: record.fields[0]),
++                let minor = Int(exactly: record.fields[1]) else { throw malformedError }
++          let version = Version(major, minor, 0)
++          guard version == ModuleDependencyGraph.serializedGraphVersion else {
++            throw ReadError.mismatchedSerializedGraphVersion(
++              expected: ModuleDependencyGraph.serializedGraphVersion, read: version)
++          }
+           let stringCount = record.fields[2]
+           internedStringTable.reserveCapacity(Int(stringCount))
+           self.compilerVersionString = String(decoding: compilerVersionBlob, as: UTF8.self)
+@@ -1081,47 +1055,36 @@ extension ModuleDependencyGraph {
+           self.inputInfos[VirtualPath.lookup(pathHandle)] = InputInfo(
+             status: status,
+             previousModTime: modTime, hash: hash)
+-        case .moduleDepGraphNode:
+-          guard record.fields.count == 6 else {
+-            throw malformedError
+-          }
+-          let key = try dependencyKey(kindCodeField: 0,
+-                                      declAspectField: 1,
+-                                      contextField: 2,
+-                                      identifierField: 3)
+-          let depSourceFileOrNone = try nonemptyInternedString(field: 4)
+-          let defLoc: DefinitionLocation = try depSourceFileOrNone.map {
+-            internedFile -> DefinitionLocation in
+-            let pathString = internedFile.lookup(in: internedStringTable)
+-            let pathHandle = try VirtualPath.intern(path: pathString)
+-            guard let source =  DependencySource(ifAppropriateFor: pathHandle,
+-                             internedString: internedFile)
+-            else {
+-              throw ReadError.unknownDependencySourceExtension
+-            }
+-            return .known(source)
++        case .nodesAtLocation:
++          guard record.fields.count == 1, case .array(let definitions) = record.payload,
++                !definitions.isEmpty, definitions.count.isMultiple(of: 4) else { throw malformedError }
++          let location: DefinitionLocation
++          if let file = try nonemptyInternedString(field: 0) {
++            let path = try VirtualPath.intern(path: file.lookup(in: internedStringTable))
++            guard let source = DependencySource(ifAppropriateFor: path, internedString: file)
++            else { throw ReadError.unknownDependencySourceExtension }
++            location = .known(source)
++          } else {
++            location = .unknown
+           }
+-          ?? .unknown
+-          let fingerprint = try nonemptyInternedString(field: 5)
+-          self.finalize(node: Node(key: key,
+-                                   fingerprint: fingerprint,
+-                                   definitionLocation: defLoc))
+-        case .dependsOnNode:
+-          guard record.fields.count == 4
+-          else {
+-            throw malformedError
++          let removed = isForRemovedInput(location)
++          for i in stride(from: 0, to: definitions.count, by: 4) {
++            let tag = definitions[i]
++            let key = try dependencyKey(tag >> 1, tag & 1, definitions[i + 1], definitions[i + 2])
++            let fingerprint = try identifier(definitions[i + 3])
++            finalize(node: Node(key: key, fingerprint: fingerprint.isEmpty ? nil : fingerprint,
++                                definitionLocation: location), removedInput: removed)
+           }
+-          self.currentDefKey = try dependencyKey(
+-            kindCodeField: 0,
+-            declAspectField: 1,
+-            contextField: 2,
+-            identifierField: 3)
+-        case .useIDNode:
+-          guard let key = self.currentDefKey,
+-                  record.fields.count == 1 else {
+-            throw malformedError
++        case .usesOfDefinition:
++          guard record.fields.count == 4, case .array(let uses) = record.payload else { throw malformedError }
++          let key = try dependencyKey(record.fields[0], record.fields[1], record.fields[2], record.fields[3])
++          for id in uses {
++            guard id < UInt64(potentiallyUsedNodes.count) else { throw malformedError }
++            // A removed input keeps its ordinal but is absent from the new graph.
++            if let use = potentiallyUsedNodes[Int(id)] {
++              guard nodeFinder.record(def: key, use: use) else { throw malformedError }
++            }
+           }
+-          self.nodeUses.append( (key, Int(record.fields[0])) )
+         case .externalDepNode:
+           guard record.fields.count == 2,
+           case .blob(let hashBlob) = record.payload
+@@ -1162,21 +1125,9 @@ extension ModuleDependencyGraph {
+ 
+     var visitor = Visitor(info)
+     try Bitcode.read(bytes: data, using: &visitor)
+-    guard let major = visitor.majorVersion,
+-          let minor = visitor.minorVersion,
+-          visitor.compilerVersionString != nil
+-    else {
+-      throw ReadError.malformedMetadataRecord
+-    }
+-    let readVersion = Version(Int(major), Int(minor), 0)
+-    // A 1.6 filtered prior may have marked an external change current
+-    // without refreshing the module that publishes its libraries. The
+-    // unfiltered prior already tracked the full fingerprint.
+-    guard readVersion == Self.serializedGraphVersion ||
+-            (readVersion == Version(1, 6, 0) && info.autolinkFilter == nil)
+-    else {
+-      throw ReadError.mismatchedSerializedGraphVersion(
+-        expected: Self.serializedGraphVersion, read: readVersion)
++    guard visitor.compilerVersionString != nil else { throw ReadError.malformedMetadataRecord }
++    guard visitor.argsHash != nil, visitor.inputInfos.count == visitor.expectedInputInfos else {
++      throw ReadError.malformedBuildRecord
+     }
+     return visitor.finalizeGraph()
+   }
+@@ -1247,8 +1198,7 @@ extension ModuleDependencyGraph {
+     let serializedGraphVersion: Version
+     let stream = BitstreamWriter()
+     private var abbreviations = [RecordID: Bitstream.AbbreviationID]()
+-    fileprivate private(set) var nodeIDs = [Node: Int]()
+-    private var lastNodeID: Int = 0
++    private var nodeIDs = [Node: UInt32]()
+ 
+     private init(internedStringTable: InternedStringTable,
+                  buildRecord: BuildRecord,
+@@ -1290,8 +1240,8 @@ extension ModuleDependencyGraph {
+       self.stream.writeBlockInfoBlock {
+         self.emitBlockID(.firstApplicationID, "RECORD_BLOCK")
+         self.emitRecordID(.metadata)
+-        self.emitRecordID(.moduleDepGraphNode)
+-        self.emitRecordID(.useIDNode)
++        self.emitRecordID(.nodesAtLocation)
++        self.emitRecordID(.usesOfDefinition)
+         self.emitRecordID(.externalDepNode)
+         self.emitRecordID(.identifierNode)
+         self.emitRecordID(.buildRecord)
+@@ -1340,16 +1290,7 @@ extension ModuleDependencyGraph {
+       UInt32(string.map {$0.index} ?? 0)
+     }
+ 
+-    private func cacheNodeID(for node: Node) {
+-      defer { self.lastNodeID += 1 }
+-      nodeIDs[node] = self.lastNodeID
+-    }
+-
+-    private func populateCaches(from graph: ModuleDependencyGraph) {
+-      graph.nodeFinder.forEachNode { node in
+-        self.cacheNodeID(for: node)
+-      }
+-
++    private func writeIdentifiers(from graph: ModuleDependencyGraph) {
+       let sortedInputInfo = self.buildRecord.inputInfos.sorted {
+         $0.key.name < $1.key.name
+       }
+@@ -1428,22 +1369,16 @@ extension ModuleDependencyGraph {
+         // file hash
+         .blob,
+       ])
+-      self.abbreviate(.moduleDepGraphNode,
+-        [Bitstream.Abbreviation.Operand.literal(RecordID.moduleDepGraphNode.rawValue)] +
+-        dependencyKeyOperands + [
+-        // swiftdeps path / none if empty
+-        .vbr(chunkBitWidth: 13),
+-        // fingerprint
+-        .vbr(chunkBitWidth: 13),
+-      ])
+-      self.abbreviate(.dependsOnNode,
+-        [.literal(RecordID.dependsOnNode.rawValue)] +
+-        dependencyKeyOperands)
+-      self.abbreviate(.useIDNode, [
+-        .literal(RecordID.useIDNode.rawValue),
+-        // node ID
+-        .vbr(chunkBitWidth: 13),
++      // Each four-element node is (kind and aspect, context, name, fingerprint).
++      self.abbreviate(.nodesAtLocation, [
++        .literal(RecordID.nodesAtLocation.rawValue),
++        .vbr(chunkBitWidth: 13), // definition location
++        .array(.vbr(chunkBitWidth: 9)),
+       ])
++      self.abbreviate(.usesOfDefinition,
++        [.literal(RecordID.usesOfDefinition.rawValue)] + dependencyKeyOperands + [
++          .array(.vbr(chunkBitWidth: 13)), // dependent node ordinals
++        ])
+       self.abbreviate(.externalDepNode, [
+         .literal(RecordID.externalDepNode.rawValue),
+         // path ID
+@@ -1493,7 +1428,7 @@ extension ModuleDependencyGraph {
+ 
+         serializer.writeMetadata()
+ 
+-        serializer.populateCaches(from: graph)
++        serializer.writeIdentifiers(from: graph)
+ 
+         serializer.writeBuildRecord()
+ 
+@@ -1506,29 +1441,31 @@ extension ModuleDependencyGraph {
+                       for: key.designator.name))
+         }
+ 
+-        graph.nodeFinder.forEachNode { node in
+-          serializer.stream.writeRecord(serializer.abbreviations[.moduleDepGraphNode]!) {
+-            $0.append(RecordID.moduleDepGraphNode)
+-            write(key: node.key, to: &$0)
+-            $0.append(serializer.lookupIdentifierCode(
+-                        for: node.definitionLocation.internedFileNameIfAny))
+-            $0.append(serializer.lookupIdentifierCode(for: node.fingerprint))
++        graph.nodeFinder.forEachNodeGroup { location, nodes in
++          guard !nodes.isEmpty else { return }
++          serializer.stream.writeRecord(serializer.abbreviations[.nodesAtLocation]!) { buffer in
++            buffer.append(RecordID.nodesAtLocation)
++            buffer.append(serializer.lookupIdentifierCode(for: location.internedFileNameIfAny))
++            for node in nodes {
++              let ordinal = UInt32(serializer.nodeIDs.count)
++              serializer.nodeIDs[node] = ordinal
++              buffer.append(node.key.designator.code << 1 | node.key.aspect.code)
++              buffer.append(serializer.lookupIdentifierCode(for: node.key.designator.context))
++              buffer.append(serializer.lookupIdentifierCode(for: node.key.designator.name))
++              buffer.append(serializer.lookupIdentifierCode(for: node.fingerprint))
++            }
+           }
+         }
+ 
+-        for key in graph.nodeFinder.usesByDef.keys {
+-          serializer.stream.writeRecord(serializer.abbreviations[.dependsOnNode]!) {
+-            $0.append(RecordID.dependsOnNode)
+-            write(key: key, to: &$0)
+-          }
+-          for use in graph.nodeFinder.usesByDef[key, default: []] {
+-            guard let useID = serializer.nodeIDs[use] else {
+-              fatalError("Node ID was not registered! \(use)")
+-            }
+-
+-            serializer.stream.writeRecord(serializer.abbreviations[.useIDNode]!) {
+-              $0.append(RecordID.useIDNode)
+-              $0.append(UInt32(useID))
++        for (key, uses) in graph.nodeFinder.usesByDef where !uses.isEmpty {
++          serializer.stream.writeRecord(serializer.abbreviations[.usesOfDefinition]!) { buffer in
++            buffer.append(RecordID.usesOfDefinition)
++            write(key: key, to: &buffer)
++            for use in uses {
++              guard let ordinal = serializer.nodeIDs[use] else {
++                preconditionFailure("Unregistered use in serialized dependency graph")
++              }
++              buffer.append(ordinal)
+             }
+           }
+         }
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+index 62a12be3..67790e7e 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+@@ -98,6 +98,11 @@ extension ModuleDependencyGraph.NodeFinder {
+     nodeMap.forEach { visit($1) }
+   }
+ 
++  /// The saved graph gives all definitions at one location consecutive IDs.
++  func forEachNodeGroup(_ visit: (DefinitionLocation, Dictionary<DependencyKey, Graph.Node>.Values) -> Void) {
++    nodeMap.forEachGroup { location, nodes in visit(location, nodes.values) }
++  }
++
+   /// Retrieves the set of uses corresponding to a given node.
+   ///
+   /// - Warning: The order of uses is not defined. It is not sound to iterate
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/TwoDMap.swift b/Sources/SwiftDriver/IncrementalCompilation/TwoDMap.swift
+index 09aaa1a2..bc11a5a4 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/TwoDMap.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/TwoDMap.swift
+@@ -25,6 +25,11 @@ public struct TwoDMap<Key1: Hashable, Key2: Hashable, Value: Equatable>: Mutable
+ 
+   public init() {}
+ 
++  /// Visit each first key and its complete inner map, in unspecified order.
++  func forEachGroup(_ visit: (Key1, [Key2: Value]) -> Void) {
++    map1.forEachGroup(visit)
++  }
++
+   public subscript(position: Index) -> Element {
+     get { map1[position] }
+     set {
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/TwoLevelMap.swift b/Sources/SwiftDriver/IncrementalCompilation/TwoLevelMap.swift
+index 14b41460..3c0acb65 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/TwoLevelMap.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/TwoLevelMap.swift
+@@ -29,6 +29,11 @@ public struct TwoLevelMap<OuterKey: Hashable, InnerKey: Hashable, Value> {
+   public typealias Element = (Key, Value)
+ 
+   private var outerDict = [OuterKey: [InnerKey: Value]]()
++
++  /// Visit each outer key and its complete inner map, in unspecified order.
++  func forEachGroup(_ visit: (OuterKey, [InnerKey: Value]) -> Void) {
++    outerDict.forEach(visit)
++  }
+ }
+ 
+ // MARK: - Indexing
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 4f5f44e1..dbe26d42 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -18,7 +18,7 @@ def sdk_flags():
+     return ["-sdk", sdk] if sdk else []
+ 
+ 
+-def build(driver, directory, module, files, extra=(), *, emit_module=True):
++def build(driver, directory, module, files, extra=(), *, emit_module=True, interrupt=False):
+     names = [f"{module}/{name}.swift" for name in files]
+     outputs = {"": {"swift-dependencies": f"{module}/master.swiftdeps"}}
+     for source in names:
+@@ -35,11 +35,23 @@ def build(driver, directory, module, files, extra=(), *, emit_module=True):
+     frontend = Path(driver).with_name("swift-frontend")
+     if frontend.is_file():
+         env["SWIFT_DRIVER_SWIFT_FRONTEND_EXEC"] = str(frontend)
++    if interrupt:
++        # The package tests run through a temporary swiftc symlink. Preserve
++        # their configured frontend before interposing on the two compile jobs.
++        real_frontend = env.get("SWIFT_DRIVER_SWIFT_FRONTEND_EXEC") or shutil.which("swift-frontend")
++        assert real_frontend and Path(real_frontend).is_file(), "missing fixture frontend"
++        env["REAL_FRONTEND"] = real_frontend
++        env["SWIFT_DRIVER_SWIFT_FRONTEND_EXEC"] = str(Path(__file__).with_name("interrupt-frontend.py"))
++        command = [sys.executable, "-c", "import os, sys; os.environ['INTERRUPT_DRIVER_PID'] = str(os.getpid()); "
++                   "os.execv(sys.argv[1], sys.argv[1:])", *command]
+     print("$", shlex.join(["env", "SWIFT_DRIVER_SWIFT_FRONTEND_EXEC=" +
+                           env.get("SWIFT_DRIVER_SWIFT_FRONTEND_EXEC", ""), *command]), flush=True)
+     result = subprocess.run(command, cwd=directory, env=env, stderr=subprocess.STDOUT,
+-                            stdout=subprocess.PIPE, text=True)
++                            stdout=subprocess.PIPE, text=True, start_new_session=interrupt)
+     print(result.stdout, flush=True)
++    if interrupt:
++        assert result.returncode < 0, result.stdout
++        return
+     result.check_returncode()
+     started = set()
+     for batch in re.findall(r"^remark: Starting Compiling (.*)$", result.stdout, re.M):
+@@ -324,6 +336,102 @@ def lookup(args):
+         assert got == value, (step, got, value)
+ 
+ 
++def new_use(args):
++    work = args.work
++    def api(param):
++        source(work, "A", "api", f"public func read(_ x: {param}) -> Int {{ 1 }}\npublic func stable() {{}}")
++        build(args.driver, work, "A", ["api"])
++    api("Int = 1")
++    source(work, "Bridge", "exports", "@_exported import A")
++    source(work, "B", "reader", "import Bridge\npublic func answer() -> Int { 0 }")
++    source(work, "B", "spare", "import Bridge\npublic func spare() { stable() }")
++    def clients():
++        build(args.driver, work, "Bridge", ["exports"])
++        return build(args.driver, work, "B", ["reader", "spare"])
++    expect(clients()[0], ["reader", "spare"])
++    api("Bool = false")
++    expect(clients()[0], [])
++    source(work, "B", "reader", "import Bridge\npublic func answer() -> Int { read() }")
++    expect(clients()[0], ["reader"])
++    api("String = \"one\"")
++    jobs, remarks = clients()
++    expect(jobs, ["reader"])
++    assert "top-level name 'read'" in remarks, remarks
++    source(work, "B", "reader", "public func answer() -> Int { 0 }")
++    jobs, remarks = clients()
++    # Removing an import changes the unfiltered object's link directives.
++    expect(jobs, ["reader", "spare"])
++    assert "object autolink B" in remarks, remarks
++    api("Double = 1.0")
++    # Updating a still-present source currently retains its earlier use arc.
++    # A change of storage format must preserve this diagnostic and queue too.
++    jobs, remarks = clients()
++    expect(jobs, ["reader"])
++    assert "top-level name 'read'" in remarks, remarks
++    jobs, remarks = build(args.driver, work, "B", ["spare"])
++    expect(jobs, ["spare"])
++    assert "not in this one" in remarks, remarks
++    jobs, remarks = clients()
++    expect(jobs, ["reader", "spare"])
++    assert "Scheduling new" in remarks and "object autolink B" in remarks, remarks
++    api("UInt = 1")
++    expect(clients()[0], [])
++
++
++def operator_set(args):
++    work = args.work
++    fixture = Path(__file__).with_name("operators")
++    flags = ["-D", "GENERIC"]
++    for module in ("A", "B", "C"):
++        shutil.copytree(fixture / module, work / module)
++        names = sorted(p.stem for p in (work / module).glob("*.swift"))
++        expect(build(args.driver, work, module, names, flags)[0], names)
++    api = work / "B/api.swift"
++    original = api.read_text()
++    for contents, value in ((original.replace("#if AFTER_EDIT", "#if true"), "2"), (original, "1")):
++        api.write_text(contents)
++        expect(build(args.driver, work, "B", ["api"], flags)[0], ["api"])
++        jobs, remarks = build(args.driver, work, "C", ["client", "spare"], flags)
++        expect(jobs, ["client"])
++        assert any("Traced:" in line and "<~>" in line and line.endswith("in client.swift")
++                   for line in remarks.splitlines()), remarks
++        objects = sorted(str(p) for p in work.glob("*/*.o"))
++        command = [args.driver, *sdk_flags(), "-I", ".", str(fixture / "main.swift"), *objects, "-o", "client"]
++        subprocess.run(command, cwd=work, check=True)
++        assert subprocess.check_output([str(work / "client")], text=True).strip() == value
++
++
++def interrupted(args):
++    work = args.work
++    names = ["first", "second", "spare"]
++    flags = ["-disable-batch-mode", "-j1"]
++    def write(name, value):
++        source(work, "B", name, f"public func {name}() -> Int {{ {value} }}")
++    for name in names:
++        write(name, 1)
++    def compile_now(*, interrupt=False):
++        return build(args.driver, work, "B", names, flags, interrupt=interrupt)
++    expect(compile_now()[0], names)
++    expect(compile_now()[0], [])
++    for name in names[:2]:
++        write(name, 2)
++    compile_now(interrupt=True)
++    completed = (work / "completed-primary").read_text()
++    pending = (work / "interrupted-primary").read_text()
++    assert {completed, pending} == {"first.swift", "second.swift"}, (completed, pending)
++    jobs, _ = compile_now()
++    assert pending in jobs and "spare.swift" not in jobs, jobs
++    expect(compile_now()[0], [])
++    # The first frontend finished, but the driver never committed a new prior.
++    # Both edited objects must be usable after the retry.
++    main = work / "main.swift"
++    main.write_text("import B\nprint(first(), second(), spare())\n")
++    command = [args.driver, *sdk_flags(), "-I", ".", str(main), *[str(work / "B" / (n + ".o")) for n in names],
++               "-o", str(work / "retry")]
++    subprocess.run(command, cwd=work, check=True)
++    assert subprocess.check_output([str(work / "retry")], cwd=work, text=True).strip() == "2 2 1"
++
++
+ def compatibility(args):
+     # Each pair reads modules emitted by the very same historical producer.
+     # Compare started jobs (including a no-change build) against its own driver.
+@@ -719,6 +827,7 @@ if __name__ == "__main__":
+     from orders import CASES
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
++              "new-use": new_use, "interrupted": interrupted, "operator-set": operator_set,
+               "overlapping-autolink": overlapping_autolink, "disabled-autolink": disabled_autolink, "published-autolink": published_autolink,
+               "published-overlay-autolink": published_overlay_autolink,
+               "edited-input-autolink": local_edit_autolink, "object-only-autolink": local_edit_autolink,
+diff --git a/TestInputs/Incremental/ImportedDeclarations/interrupt-frontend.py b/TestInputs/Incremental/ImportedDeclarations/interrupt-frontend.py
+new file mode 100755
+index 00000000..4bb33c11
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/interrupt-frontend.py
+@@ -0,0 +1,23 @@
++#!/usr/bin/env python3
++"""Interrupt the fixture's driver between two compile jobs."""
++import os
++from pathlib import Path
++import signal
++import subprocess
++import sys
++
++frontend = os.environ["REAL_FRONTEND"]
++arguments = sys.argv[1:]
++if "-c" not in arguments or "-primary-file" not in arguments:
++    os.execv(frontend, [frontend, *arguments])
++
++primary = Path(arguments[arguments.index("-primary-file") + 1]).name
++completed = Path("completed-primary")
++if completed.exists():
++    driver = int(os.environ["INTERRUPT_DRIVER_PID"])
++    assert driver > 1 and driver == os.getsid(0)
++    Path("interrupted-primary").write_text(primary)
++    os.kill(driver, signal.SIGKILL)
++else:
++    subprocess.run([frontend, *arguments], check=True)
++    completed.write_text(primary)
+diff --git a/TestInputs/Incremental/ImportedDeclarations/operators/A/types.swift b/TestInputs/Incremental/ImportedDeclarations/operators/A/types.swift
+new file mode 100644
+index 00000000..a0a4656d
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/operators/A/types.swift
+@@ -0,0 +1,21 @@
++infix operator <~>: ComparisonPrecedence
++
++public protocol Marked {}
++public struct Value: Marked, Equatable {
++  public var value: Int
++  public init(_ value: Int) { self.value = value }
++}
++open class Root { public init() {} }
++public final class Child: Root {}
++
++#if CONVERSION
++public func <~> (_ lhs: AnyObject, _ rhs: AnyObject) -> Int { 1 }
++#elseif PROMOTION
++public func <~> (_ lhs: Any?, _ rhs: Any?) -> Int { 1 }
++#elseif LITERAL
++public func <~> (_ lhs: Double, _ rhs: Double) -> Int { 1 }
++#else
++public func <~> <T>(_ lhs: T, _ rhs: T) -> Int { 1 }
++#endif
++
++public func makeChoice() -> Value { Value(1) }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/operators/B/api.swift b/TestInputs/Incremental/ImportedDeclarations/operators/B/api.swift
+new file mode 100644
+index 00000000..74bff005
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/operators/B/api.swift
+@@ -0,0 +1,51 @@
++import A
++
++public struct Alternate { public init() {} }
++public func makeChoice() -> Alternate { Alternate() }
++public struct Leaf: Equatable {
++  public init() {}
++}
++
++#if AFTER_EDIT
++#if INEQUALITY || PATTERN || ENCLOSING || OPTIONAL || ARRAY
++extension Leaf {
++  @inlinable @inline(__always) public static func == (_ lhs: Leaf, _ rhs: Leaf) -> Bool { false }
++}
++#else
++extension Leaf {
++  @inlinable @inline(__always) public static func == (_ lhs: Leaf, _ rhs: Leaf) -> Bool { true }
++}
++#endif
++#if SPECIFIC
++extension Value {
++  public static func <~> (_ lhs: Value, _ rhs: Value) -> Int { 2 }
++}
++#elseif GENERIC
++public func <~> <T: Marked>(_ lhs: T, _ rhs: T) -> Int { 2 }
++#elseif PROTOCOL_EXTENSION
++extension Marked {
++  public static func <~> (_ lhs: Self, _ rhs: Self) -> Int { 2 }
++}
++#elseif CONVERSION
++public func <~> (_ lhs: Root, _ rhs: Root) -> Int { 2 }
++#elseif PROMOTION
++public func <~> (_ lhs: Value?, _ rhs: Value?) -> Int { 2 }
++#elseif LITERAL
++public func <~> (_ lhs: Int, _ rhs: Int) -> Int { 2 }
++#elseif AMBIGUITY
++extension Alternate: Equatable {}
++#elseif UNRELATED
++public struct Independent: Equatable {
++  public var number: Int
++}
++#elseif CHOSEN_BODY
++@inlinable @inline(__always) public func <~> (_ lhs: Value, _ rhs: Value) -> Int { 3 }
++#endif
++#else
++extension Leaf {
++  @inlinable @inline(__always) public static func == (_ lhs: Leaf, _ rhs: Leaf) -> Bool { true }
++}
++#if REMOVE_CHOSEN || CHOSEN_BODY
++@inlinable @inline(__always) public func <~> (_ lhs: Value, _ rhs: Value) -> Int { 2 }
++#endif
++#endif
+diff --git a/TestInputs/Incremental/ImportedDeclarations/operators/C/client.swift b/TestInputs/Incremental/ImportedDeclarations/operators/C/client.swift
+new file mode 100644
+index 00000000..aac9f1b9
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/operators/C/client.swift
+@@ -0,0 +1,40 @@
++import A
++import B
++
++#if ENCLOSING
++struct Pair: Equatable { var leaf: Leaf }
++#endif
++
++public func result() -> Int {
++#if CONVERSION
++  let x: Child = Child()
++  return x <~> x
++#elseif PROMOTION
++  let x: Value = Value(0)
++  return x <~> x
++#elseif LITERAL
++  return 1 <~> 2
++#elseif AMBIGUITY
++  return makeChoice() == makeChoice() ? 1 : 0
++#elseif INEQUALITY
++  return Leaf() != Leaf() ? 0 : 1
++#elseif PATTERN
++  switch Leaf() {
++  case Leaf(): return 1
++  default: return 0
++  }
++#elseif ENCLOSING
++  return Pair(leaf: Leaf()) == Pair(leaf: Leaf()) ? 1 : 0
++#elseif OPTIONAL
++  let x: Leaf? = Leaf()
++  return x == x ? 1 : 0
++#elseif ARRAY
++  return [Leaf()] == [Leaf()] ? 1 : 0
++#elseif UNRELATED
++  let x: Value = Value(1)
++  return x == x ? 1 : 0
++#else
++  let x: Value = Value(1)
++  return x <~> x
++#endif
++}
+diff --git a/TestInputs/Incremental/ImportedDeclarations/operators/C/spare.swift b/TestInputs/Incremental/ImportedDeclarations/operators/C/spare.swift
+new file mode 100644
+index 00000000..86fbc30c
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/operators/C/spare.swift
+@@ -0,0 +1 @@
++public func spare() {}
+diff --git a/TestInputs/Incremental/ImportedDeclarations/operators/main.swift b/TestInputs/Incremental/ImportedDeclarations/operators/main.swift
+new file mode 100644
+index 00000000..cb614dd4
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/operators/main.swift
+@@ -0,0 +1,2 @@
++import C
++print(result())
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index ab2bf5e3..41b816d4 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -204,6 +204,54 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     }
+   }
+ 
++  func testPriorsGroupNodesByLocationAndUsesByDefinition() throws {
++    struct Groups: BitstreamVisitor {
++      var nodesPerLocation: [Int] = []
++      var usesPerDefinition: [Int] = []
++      var individualRecords = 0
++      func validate(signature: Bitcode.Signature) throws {
++        XCTAssertEqual(signature, .init(string: "DDEP"))
++      }
++      func shouldEnterBlock(id: UInt64) throws -> Bool { true }
++      func didExitBlock() throws {}
++      mutating func visit(record: BitcodeElement.Record) throws {
++        switch (record.id, record.payload) {
++        case (10, .array(let fields)):
++          XCTAssertEqual(fields.count % 4, 0)
++          nodesPerLocation.append(fields.count / 4)
++        case (11, .array(let uses)):
++          usesPerDefinition.append(uses.count)
++        case (2...4, _):
++          individualRecords += 1
++        default:
++          break
++        }
++      }
++    }
++
++    let fixture = MockModuleDependencyGraphCreator(maxIndex: 8)
++    let graph = fixture.mockUpAGraph()
++    graph.simulateLoad(0, [.topLevel: ["shared", "unused"]])
++    for index in 1...8 {
++      graph.simulateLoad(index, [.topLevel: ["own\(index)", "shared->"]])
++    }
++    try graph.blockingConcurrentAccessOrMutation {
++      var counts: [ModuleDependencyGraph.DefinitionLocation: Int] = [:]
++      graph.nodeFinder.forEachNode { counts[$0.definitionLocation, default: 0] += 1 }
++      let uses = graph.nodeFinder.usesByDef.values.map { $0.count }.filter { $0 > 0 }
++      XCTAssertGreaterThanOrEqual(uses.max() ?? 0, 8)
++      let bytes = ModuleDependencyGraph.Serializer.serialize(graph, graph.buildRecord,
++                                                            ModuleDependencyGraph.serializedGraphVersion)
++      var groups = Groups()
++      try Bitcode.read(bytes: bytes, using: &groups)
++      XCTAssertEqual(groups.individualRecords, 0)
++      XCTAssertEqual(groups.nodesPerLocation.sorted(), counts.values.sorted())
++      XCTAssertEqual(groups.usesPerDefinition.sorted(), uses.sorted())
++      let loaded = try ModuleDependencyGraph.deserialize(bytes, info: fixture.info)
++      XCTAssertTrue(graph.matches(loaded))
++    }
++  }
++
+   func testLegacyModulePlaceholderIsReadableButCannotDriveAnIncrementalBuild() throws {
+     let path = try XCTUnwrap(Fixture.fixturePath(
+       at: RelativePath(validating: "Incremental"), for: "hello.swiftmodule"))
+@@ -289,6 +337,18 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("lookup")
+   }
+ 
++  func testSavedGraphTracksANewUseThroughAReexport() throws {
++    try check("new-use")
++  }
++
++  func testSavedGraphTracksNewAndRemovedOperatorOverloads() throws {
++    try check("operator-set")
++  }
++
++  func testInterruptedGraphUpdateRecoversBothObjects() throws {
++    try check("interrupted")
++  }
++
+   func testDeclarationOrderAndPlacement() throws {
+     for scenario in ["functions", "move-function", "move-type", "extensions", "inputs"] {
+       try check(scenario)

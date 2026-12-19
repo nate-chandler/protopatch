@@ -1,0 +1,93 @@
+From f48176423be36a497694e0c2bdf31e4ce21d82b8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:50 -0800
+Subject: [PATCH 51/62] [Tests] Exercise an indexed conditional conformance
+ across two imports
+
+Make the conformance arrive and depart solely through internal imports in other modules. Compare both batch orders with clean optimized clients and require the unrelated primary to skip.
+---
+ .../Incremental/ImportedDeclarations/check.py | 48 +++++++++++++++++++
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 2 files changed, 52 insertions(+)
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index dd03f518..c8011db6 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -736,6 +736,53 @@ public func choose<T: Fits>(_ x: T) -> Int { 2 }
+     assert not failures, failures
+ 
+ 
++def transitive_conditional_conformance(args):
++    flags = ["-O", "-enable-batch-mode", "-driver-batch-count", "1"]
++    failures = []
++    for order in (["reader", "spare"], ["spare", "reader"]):
++        work = args.work / order[0]
++        work.mkdir()
++        source(work, "Core", "api", """
++public protocol Eligible {}
++public protocol Fits {}
++public struct Operand: Eligible { public init() {} }
++public struct Box<Element> { public init(_ element: Element) {} }
++public func choose<T>(_ value: T) -> Int { 1 }
++public func choose<T: Fits>(_ value: T) -> Int { 2 }
++""")
++        source(work, "Provider", "api", """
++import Core
++extension Box: @retroactive Fits where Element: Eligible {}
++""")
++        source(work, "Hop", "api", "internal import Provider")
++        source(work, "Facade", "api", "public func stable() {}")
++        source(work, "Client", "reader", """
++import Core
++import Facade
++public func answer() -> Int { choose(Box(Operand())) }
++""")
++        source(work, "Client", "spare", "public func spare() {}")
++        modules = ("Core", "Provider", "Hop", "Facade")
++        for module in modules:
++            build(args.driver, work, module, ["api"], flags)
++        expect(build(args.driver, work, "Client", order, flags)[0], order)
++        previous = (work / "Client/reader.o").read_bytes()
++        for label, imports in (("arrival", "internal import Hop"), ("departure", "")):
++            source(work, "Facade", "api", imports + "\npublic func stable() {}")
++            build(args.driver, work, "Facade", ["api"], flags)
++            jobs, _ = build(args.driver, work, "Client", order, flags)
++            try:
++                compare_clean_client(args, work, modules, order, flags, label)
++                expect(jobs, ["reader"])
++            except AssertionError as error:
++                failures.append((order, label, sorted(jobs), str(error)))
++            current = (work / ("clean-" + label) / "Client/reader.o").read_bytes()
++            assert previous != current, (order, label, "the independent clean overload did not change")
++            previous = current
++            expect(build(args.driver, work, "Client", order, flags)[0], [])
++    assert not failures, failures
++
++
+ def upgrade_prior(args):
+     names = ["reader", "spare"]
+     # The 1.8 writer recorded the complete name use for == even for a
+@@ -1591,6 +1638,7 @@ if __name__ == "__main__":
+               "missing": missing_provider, "lost": missing_provider,
+               "reimport-retired-provider": reimport_retired_provider,
+               "formerly-imported-conformance": formerly_imported_conformance,
++              "transitive-conditional-conformance": transitive_conditional_conformance,
+               "known-import-no-scan": already_reachable_import,
+               "prebuilt-interface-watch": prebuilt_interface_watch,
+               "retargeted-module-path": retargeted_module_path,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index f3939a2f..7a1b8fec 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -525,6 +525,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("formerly-imported-conformance")
+   }
+ 
++  func testConditionalConformanceChangesLookupAcrossTwoInternalImports() throws {
++    try check("transitive-conditional-conformance")
++  }
++
+   func testRefusedConformanceTracksConformanceChangesAndSkipsAnUnrelatedMethod() throws {
+     try check("refused-conformance")
+   }

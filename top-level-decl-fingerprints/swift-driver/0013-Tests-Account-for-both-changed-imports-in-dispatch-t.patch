@@ -1,7 +1,7 @@
 From b74f7ec6804d3c571250335e311b870dc8e4ee22 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 12:53:06 -0800
-Subject: [PATCH 13/31] [Tests] Account for both changed imports in dispatch
+Subject: [PATCH 13/62] [Tests] Account for both changed imports in dispatch
  traces
 
 Check that the immediate imported nominal changed. When the client also imports the original provider, either changed nominal can reach its primary first. Verify the reported path against those changed providers while retaining the exact scheduling checks.

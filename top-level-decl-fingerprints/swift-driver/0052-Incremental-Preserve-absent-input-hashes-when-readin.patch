@@ -1,0 +1,126 @@
+From 921c65512b1ad642467b9c67f153dbbc8f8f0d93 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:54 -0800
+Subject: [PATCH 52/62] [Incremental] Preserve absent input hashes when reading
+ a prior
+
+---
+ .../ModuleDependencyGraph.swift               |  3 +-
+ .../Incremental/ImportedDeclarations/check.py | 32 ++++++++++++++++++-
+ .../fail-scan-frontend.py                     | 13 ++++++++
+ .../IncrementalImportedDeclarationTests.swift |  4 +++
+ 4 files changed, 50 insertions(+), 2 deletions(-)
+ create mode 100755 TestInputs/Incremental/ImportedDeclarations/fail-scan-frontend.py
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index d7baf64a..a176bbc2 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -1370,7 +1370,8 @@ extension ModuleDependencyGraph {
+           let status = try InputInfo.Status(code: UInt32(record.fields[3]))
+           let pathString = path.lookup(in: internedStringTable)
+           let pathHandle = try VirtualPath.intern(path: pathString)
+-          let hash = String(decoding: hashBlob, as: UTF8.self)
++          // An empty blob is how the writer represents timestamp-only inputs.
++          let hash = hashBlob.isEmpty ? nil : String(decoding: hashBlob, as: UTF8.self)
+           self.inputInfos[VirtualPath.lookup(pathHandle)] = InputInfo(
+             status: status,
+             previousModTime: modTime, hash: hash)
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index c8011db6..85866f8b 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -19,7 +19,8 @@ def sdk_flags():
+     return ["-sdk", sdk] if sdk else []
+ 
+ 
+-def build(driver, directory, module, files, extra=(), *, emit_module=True, interrupt=False, diagnostic=None):
++def build(driver, directory, module, files, extra=(), *, emit_module=True, interrupt=False,
++          trace_scan=False, diagnostic=None):
+     names = [f"{module}/{name}.swift" for name in files]
+     outputs = {"": {"swift-dependencies": f"{module}/master.swiftdeps"}}
+     for source in names:
+@@ -36,6 +37,11 @@ def build(driver, directory, module, files, extra=(), *, emit_module=True, inter
+     frontend = Path(driver).with_name("swift-frontend")
+     if frontend.is_file():
+         env["SWIFT_DRIVER_SWIFT_FRONTEND_EXEC"] = str(frontend)
++    if trace_scan:
++        real_frontend = env.get("SWIFT_DRIVER_SWIFT_FRONTEND_EXEC") or shutil.which("swift-frontend")
++        assert real_frontend and Path(real_frontend).is_file()
++        env["REAL_FRONTEND"] = real_frontend
++        env["SWIFT_DRIVER_SWIFT_FRONTEND_EXEC"] = str(Path(__file__).with_name("fail-scan-frontend.py"))
+     if interrupt:
+         # The package tests run through a temporary swiftc symlink. Preserve
+         # their configured frontend before interposing on the two compile jobs.
+@@ -736,6 +742,29 @@ public func choose<T: Fits>(_ x: T) -> Int { 2 }
+     assert not failures, failures
+ 
+ 
++def unchanged_import_prescan(args):
++    for hashing in (False, True):
++        work = args.work / ("hash" if hashing else "mtime")
++        work.mkdir()
++        flags = ["-nonlib-dependency-scanner", "-parse-stdlib"]
++        if hashing:
++            flags.append("-enable-incremental-file-hashing")
++        names = ["reader", "spare"]
++        def compile():
++            return build(args.driver, work, "Client", names, flags, trace_scan=True)[0]
++        source(work, "Client", "reader", "public func reader() {}")
++        source(work, "Client", "spare", "public func spare() {}")
++        expect(compile(), names)
++        trace = work / "dependency-scans"
++        assert "full" in trace.read_text().splitlines()
++        trace.unlink()
++        expect(compile(), [])
++        assert not trace.exists(), "unchanged inputs triggered " + trace.read_text()
++        source(work, "Client", "reader", "public func changed() {}")
++        expect(compile(), ["reader"])
++        assert trace.read_text().splitlines() == ["prescan"]
++
++
+ def transitive_conditional_conformance(args):
+     flags = ["-O", "-enable-batch-mode", "-driver-batch-count", "1"]
+     failures = []
+@@ -1639,6 +1668,7 @@ if __name__ == "__main__":
+               "reimport-retired-provider": reimport_retired_provider,
+               "formerly-imported-conformance": formerly_imported_conformance,
+               "transitive-conditional-conformance": transitive_conditional_conformance,
++              "unchanged-import-prescan": unchanged_import_prescan,
+               "known-import-no-scan": already_reachable_import,
+               "prebuilt-interface-watch": prebuilt_interface_watch,
+               "retargeted-module-path": retargeted_module_path,
+diff --git a/TestInputs/Incremental/ImportedDeclarations/fail-scan-frontend.py b/TestInputs/Incremental/ImportedDeclarations/fail-scan-frontend.py
+new file mode 100755
+index 00000000..3938f460
+--- /dev/null
++++ b/TestInputs/Incremental/ImportedDeclarations/fail-scan-frontend.py
+@@ -0,0 +1,13 @@
++#!/usr/bin/env python3
++"""Record scanner requests while invoking the real frontend."""
++import os
++from pathlib import Path
++import sys
++
++if "-scan-dependencies" in sys.argv:
++    prescan = "-import-prescan" in sys.argv
++    with Path("dependency-scans").open("a") as log:
++        print("prescan" if prescan else "full", file=log)
++
++frontend = os.environ["REAL_FRONTEND"]
++os.execv(frontend, [frontend, *sys.argv[1:]])
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 7a1b8fec..a5fd24d4 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -529,6 +529,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("transitive-conditional-conformance")
+   }
+ 
++  func testUnchangedInputsDoNotRepeatTheImportPrescan() throws {
++    try check("unchanged-import-prescan")
++  }
++
+   func testRefusedConformanceTracksConformanceChangesAndSkipsAnUnrelatedMethod() throws {
+     try check("refused-conformance")
+   }

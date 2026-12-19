@@ -1,0 +1,310 @@
+From b35e62907801ed2ddc6effe1e55b0797f7b1df59 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 23:00:27 -0800
+Subject: [PATCH 35/62] [Incremental] Discover providers reached through a
+ changed module import
+
+---
+ .../ModuleDependencyScanning.swift            | 10 ++-
+ .../IncrementalDependencyAndInputSetup.swift  |  6 ++
+ .../ModuleDependencyGraph.swift               | 63 ++++++++++++++++-
+ Sources/SwiftDriver/Jobs/Planning.swift       | 18 ++++-
+ .../Incremental/ImportedDeclarations/check.py | 70 ++++++++++++++++++-
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 6 files changed, 164 insertions(+), 7 deletions(-)
+
+diff --git a/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift b/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
+index 2c468b47..2c8a8c40 100644
+--- a/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
++++ b/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
+@@ -315,7 +315,8 @@ public extension Driver {
+       }
+   }
+ 
+-  mutating func performDependencyScan(forVariantModule: Bool = false) throws -> InterModuleDependencyGraph {
++  mutating func performDependencyScan(forVariantModule: Bool = false,
++                                      emitDiagnostics: Bool = true) throws -> InterModuleDependencyGraph {
+     let scannerJob = try dependencyScanningJob(forVariantModule: forVariantModule)
+     let forceResponseFiles = parsedOptions.hasArgument(.driverForceResponseFiles)
+     let dependencyGraph: InterModuleDependencyGraph
+@@ -344,7 +345,11 @@ public extension Driver {
+                                                                           moduleAliases: moduleOutputInfo.aliases,
+                                                                           commandLine: command,
+                                                                           diagnostics: &scanDiagnostics)
+-        try emitScannerDiagnostics(scanDiagnostics)
++        if emitDiagnostics {
++          try emitScannerDiagnostics(scanDiagnostics)
++        } else if scanDiagnostics.contains(where: { $0.severity == .error || $0.severity == .ignored }) {
++          throw DependencyScanningError.dependencyScanFailed("incomplete module scan")
++        }
+       }
+     } else {
+       // Fallback to legacy invocation of the dependency scanner with
+@@ -356,6 +361,7 @@ public extension Driver {
+                                     forceResponseFiles: forceResponseFiles,
+                                     recordedInputMetadata: recordedInputMetadata)
+       } catch let JobExecutionError.jobFailedWithNonzeroExitCode(exitCode, stderr) {
++        guard emitDiagnostics else { throw DependencyScanningError.dependencyScanFailed(stderr) }
+         diagnosticEngine.emit(.error("dependency scan command failed with exit code \(exitCode)\n\(stderr)"))
+         throw ErrorDiagnostics.emitted
+       }
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+index 0a459932..53e386c3 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+@@ -313,6 +313,12 @@ extension IncrementalCompilationState.IncrementalDependencyAndInputSetup {
+     return PriorState(graph: graph, fileSet: inputsInvalidatedByExternals)
+   }
+ 
++  func initialStateForFullBuild() -> IncrementalCompilationState.InitialStateForPlanning {
++    let prior = buildEmptyGraphAndCompileEverything()
++    return .init(graph: prior.graph, buildRecordInfo: buildRecordInfo,
++                 inputsInvalidatedByExternals: prior.fileSet, incrementalOptions: options)
++  }
++
+   private func buildEmptyGraphAndCompileEverything() -> PriorState {
+     let buildRecord = BuildRecord(
+       argsHash: self.buildRecordInfo.currentArgsHash,
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 692f58b7..0040825d 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -15,6 +15,7 @@
+ import SwiftOptions
+ 
+ import protocol TSCBasic.FileSystem
++import struct TSCBasic.AbsolutePath
+ import struct TSCBasic.ByteString
+ import struct TSCBasic.SHA256
+ import class Dispatch.DispatchQueue
+@@ -37,6 +38,9 @@ import struct Foundation.TimeInterval
+   // The set of paths to external dependencies known to be in the graph
+   public internal(set) var fingerprintedExternalDependencies:  Set<FingerprintedExternalDependency>
+ 
++  /// An imported binary changed which modules a frontend can reach through it.
++  private(set) var importedModuleSetChanged = false
++
+   /// Libraries published by these modules changed before this invocation.
+   /// A consumer's filter applies to its objects, not to the module it emits.
+   private(set) var changedAutolinkModules = Set<String>()
+@@ -216,13 +220,15 @@ extension ModuleDependencyGraph {
+       invalidatedNodes.formUnion(self.findNodesInvalidated(
+         by: ExternalIntegrand(fed, shouldBeIn: self)))
+     }
+-    guard info.autolinkFilter != nil else { return changed }
+     let prefix = "module autolink "
+     for node in changed.contents {
+       guard case .known(let source) = node.definitionLocation, source.typedFile.type == .swiftModule,
+             case .potentialMember(let context) = node.key.designator else { continue }
+       let name = context.lookup(in: internedStringTable)
+-      guard name.hasPrefix(prefix) else { continue }
++      if node.key.aspect == .interface, name.hasPrefix("module imports ") {
++        importedModuleSetChanged = true
++      }
++      guard info.autolinkFilter != nil, name.hasPrefix(prefix) else { continue }
+       if node.key.aspect == .implementation {
+         changedAutolinkModules.insert(String(name.dropFirst(prefix.count)))
+       } else if let clients = objectOnlyAutolinkUses(of: node) {
+@@ -233,6 +239,57 @@ extension ModuleDependencyGraph {
+     return changed
+   }
+ 
++  /// Integrate binaries first reached through a changed import, even if no
++  /// source file has recompiled to supply new external dependency arcs.
++  /// A removed provider or an unindexed new binary needs fresh frontend data.
++  func refreshImportedModules(from scan: InterModuleDependencyGraph,
++                              relativeTo workingDirectory: AbsolutePath)
++    -> TransitivelyInvalidatedSwiftSourceFileSet? {
++    mutationSafetyPrecondition()
++    func absolute(_ path: VirtualPath) -> AbsolutePath? {
++      try? AbsolutePath(validating: info.reverseMapPath(path.name), relativeTo: workingDirectory)
++    }
++
++    let knownPaths = Set(fingerprintedExternalDependencies.compactMap { entry in
++      currencyCache.resolvedPath(for: entry.externalDependency).flatMap(absolute)
++    })
++    var binaryPaths = [String: AbsolutePath]()
++    for (id, module) in scan.modules {
++      guard case .swiftPrebuiltExternal(let binary) = module.details else { continue }
++      guard let path = absolute(VirtualPath.lookup(binary.compiledModulePath.path)) else { return nil }
++      binaryPaths[id.moduleName] = path
++    }
++    // A source can lose a conformance or a candidate when a module stops
++    // being reachable, even if the old binary still exists at the same path.
++    for entry in fingerprintedExternalDependencies {
++      guard let source = entry.incrementalDependencySource,
++            let nodes = nodeFinder.findNodes(for: .known(source)),
++            let name = nodes.keys.lazy.compactMap({ key -> String? in
++              guard key.aspect == .interface, case .sourceFileProvide(let name) = key.designator else { return nil }
++              return name.lookup(in: self.internedStringTable)
++            }).first else { continue }
++      if let physical = currencyCache.resolvedPath(for: entry.externalDependency),
++         let path = absolute(physical), binaryPaths[name] == path { continue }
++      return nil
++    }
++
++    var changed = DirectlyInvalidatedNodeSet()
++    for (name, path) in binaryPaths.sorted(by: { $0.key < $1.key }) where !knownPaths.contains(path) {
++      let file = VirtualPath.absolute(path)
++      let spelling = file.name.intern(in: internedStringTable)
++      let source = DependencySource(typedFile: TypedVirtualPath(file: file.intern(), type: .swiftModule),
++                                    internedFileName: spelling)
++      guard let imported = source.read(info: info, internedStringTable: internedStringTable),
++            let fingerprint = imported.sourceFileNodePair.interface.fingerprint else { return nil }
++      let external = ExternalDependency(fileName: spelling, internedStringTable)
++      fingerprintedExternalDependencies.insert(FingerprintedExternalDependency(external, fingerprint))
++      currencyCache.beCurrent(external)
++      info.reporter?.report("Discovered incremental import of " + name)
++      changed.formUnion(Integrator.integrate(from: imported, dependencySource: source, into: self))
++    }
++    return collectInputsInBuildUsingInvalidated(nodes: changed)
++  }
++
+   private var emittedAutolinkKey: DependencyKey? {
+     guard let name = info.moduleName else { return nil }
+     let context = ("emitted autolink " + name).intern(in: internedStringTable)
+@@ -664,7 +721,7 @@ extension ModuleDependencyGraph {
+ 
+     /// Resolve an external dependency to a filesystem path, using the module
+     /// path map for abstract paths.
+-    private func resolvedPath(for externalDependency: ExternalDependency) -> VirtualPath? {
++    fileprivate func resolvedPath(for externalDependency: ExternalDependency) -> VirtualPath? {
+       if let handle = externalModulePathMap[externalDependency.fileNameString] {
+         return VirtualPath.lookup(handle)
+       }
+diff --git a/Sources/SwiftDriver/Jobs/Planning.swift b/Sources/SwiftDriver/Jobs/Planning.swift
+index 885ab8e2..e9508204 100644
+--- a/Sources/SwiftDriver/Jobs/Planning.swift
++++ b/Sources/SwiftDriver/Jobs/Planning.swift
+@@ -66,11 +66,27 @@ extension Driver {
+     // Determine the initial state for incremental compilation that is required during
+     // the planning process. This state contains the module dependency graph and
+     // cross-module dependency information.
+-    let initialIncrementalState =
++    var initialIncrementalState =
+       try IncrementalCompilationState.computeIncrementalStateForPlanning(driver: &self)
+ 
+     // For an explicit build, compute the inter-module dependency graph
+     let explicitModulePlanner = try configureExplicitModulePlanner()
++    if let prior = initialIncrementalState, prior.graph.importedModuleSetChanged {
++      initialIncrementalState = prior.graph.blockingConcurrentAccessOrMutation {
++        guard let cwd = workingDirectory ?? fileSystem.currentWorkingDirectory,
++              let scan = try? explicitModulePlanner?.dependencyGraph ?? performDependencyScan(emitDiagnostics: false),
++              let added = prior.graph.refreshImportedModules(from: scan, relativeTo: cwd) else {
++          prior.graph.info.reporter?.report("Rebuilding to refresh imported module dependencies")
++          return prior.graph.info.initialStateForFullBuild()
++        }
++        var inputs = prior.inputsInvalidatedByExternals
++        inputs.formUnion(added)
++        return IncrementalCompilationState.InitialStateForPlanning(
++          graph: prior.graph, buildRecordInfo: prior.buildRecordInfo,
++          inputsInvalidatedByExternals: inputs, incrementalOptions: prior.incrementalOptions)
++      }
++    }
++
+ 
+     // Compute the set of all jobs required to build this module
+     let jobsInPhases = try computeJobsForPhasedStandardBuild(explicitModulePlanner: explicitModulePlanner,
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index dbe26d42..6dd12f2d 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -336,6 +336,74 @@ def lookup(args):
+         assert got == value, (step, got, value)
+ 
+ 
++def new_import_provider(args):
++    for import_line, addition, value in (
++        ("@_exported import Provider", "public func <~>(_ l: S, _ r: S) -> Int { 3 }", "3"),
++        ("internal import Provider", "extension S: @retroactive Fits {}", "2"),
++    ):
++        work = args.work / ("exported" if value == "3" else "internal")
++        work.mkdir()
++        source(work, "Core", "api", """
++infix operator <~>
++public protocol Fits {}
++public struct S { public init() {} }
++public func make() -> S { S() }
++public func <~><T>(_ l: T, _ r: T) -> Int { 1 }
++public func <~><T: Fits>(_ l: T, _ r: T) -> Int { 2 }
++""")
++        source(work, "Provider", "api", "import Core")
++        source(work, "Facade", "api", "public func stable() {}")
++        source(work, "Client", "reader", "import Core\nimport Facade\npublic func answer() -> Int { make() <~> make() }")
++        source(work, "Client", "spare", "public func spare() {}")
++        main = work / "main.swift"
++        main.write_text("import Client\nprint(answer())\n")
++        flags = ["-O"]
++        names = ["reader", "spare"]
++        objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
++
++        def compare_clean(label):
++            clean = work / ("clean-" + label)
++            (clean / "Client").mkdir(parents=True)
++            for module in ("Core", "Provider", "Facade"):
++                shutil.copyfile(work / (module + ".swiftmodule"), clean / (module + ".swiftmodule"))
++            for name in names:
++                relative = Path("Client") / (name + ".swift")
++                shutil.copyfile(work / relative, clean / relative)
++            expect(build(args.driver, clean, "Client", names, flags)[0], names)
++            for name in names:
++                dump = [objdump, "-d", "-r", "-t", "Client/" + name + ".o"]
++                assert subprocess.check_output(dump, cwd=work) == subprocess.check_output(dump, cwd=clean), name
++
++        def client():
++            return build(args.driver, work, "Client", ["reader", "spare"], flags)[0]
++
++        def check_value(expected):
++            objects = sorted(str(p) for p in work.glob("*/*.o"))
++            subprocess.run([args.driver, *sdk_flags(), "-I", ".", "main.swift", *objects,
++                            "-o", "run-client"], cwd=work, check=True)
++            actual = subprocess.check_output([str(work / "run-client")], text=True).strip()
++            assert actual == expected, (import_line, actual, expected)
++
++        for module in ("Core", "Provider", "Facade"):
++            expect(build(args.driver, work, module, ["api"], flags)[0], ["api"])
++        expect(client(), ["reader", "spare"])
++        check_value("1")
++        source(work, "Facade", "api", import_line + "\npublic func stable() {}")
++        expect(build(args.driver, work, "Facade", ["api"], flags)[0], ["api"])
++        first_jobs, discovery = build(args.driver, work, "Client", names, flags)
++        check_value("1")
++        expect(client(), [])
++        # The intermediate module is deliberately left on disk for both edits.
++        for contents, expected in ((addition, value), ("", "1")):
++            source(work, "Provider", "api", "import Core\n" + contents)
++            expect(build(args.driver, work, "Provider", ["api"], flags)[0], ["api"])
++            expect(client(), ["reader"])
++            check_value(expected)
++            compare_clean(expected)
++        assert "Discovered incremental import of Provider" in discovery, discovery
++        assert "spare.swift" not in first_jobs, sorted(first_jobs)
++
++
+ def new_use(args):
+     work = args.work
+     def api(param):
+@@ -827,7 +895,7 @@ if __name__ == "__main__":
+     from orders import CASES
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
+-              "new-use": new_use, "interrupted": interrupted, "operator-set": operator_set,
++              "new-import-provider": new_import_provider, "new-use": new_use, "interrupted": interrupted, "operator-set": operator_set,
+               "overlapping-autolink": overlapping_autolink, "disabled-autolink": disabled_autolink, "published-autolink": published_autolink,
+               "published-overlay-autolink": published_overlay_autolink,
+               "edited-input-autolink": local_edit_autolink, "object-only-autolink": local_edit_autolink,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 0a2e00bd..0bb650a6 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -427,6 +427,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("lookup")
+   }
+ 
++  func testNewlyReachableProvidersRemainInTheSavedGraph() throws {
++    try check("new-import-provider")
++  }
++
+   func testSavedGraphTracksANewUseThroughAReexport() throws {
+     try check("new-use")
+   }

@@ -1,0 +1,313 @@
+From b2d7867e1a5f335f897e0e82fb76784aef3cb7c1 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:49 -0800
+Subject: [PATCH 49/62] [Incremental] Track the resolved identity of imported
+ Swift binaries
+
+---
+ .../IncrementalDependencyAndInputSetup.swift  |  4 +
+ .../ModuleDependencyGraph.swift               | 82 +++++++++++++++++--
+ .../Incremental/ImportedDeclarations/check.py | 40 +++++++++
+ .../IncrementalImportedDeclarationTests.swift |  4 +
+ 4 files changed, 124 insertions(+), 6 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+index e88e0646..a68e3e96 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+@@ -286,6 +286,10 @@ extension IncrementalCompilationState.IncrementalDependencyAndInputSetup {
+       return buildEmptyGraphAndCompileEverything()
+     }
+ 
++    guard graph.binaryLocationsAreCurrent() else {
++      reporter?.report("Rebuilding because an imported module resolves to a different file")
++      return buildEmptyGraphAndCompileEverything()
++    }
+     let sourceFiles = SourceFiles(
+       inputFiles: inputFiles,
+       buildRecord: graph.buildRecord)
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 760e97b7..5700d7c2 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -73,6 +73,11 @@ import struct Foundation.TimeInterval
+     didSet { interfaceBinaries.removeAll() }
+   }
+   private var interfaceBinaries = [InternedString: [ExternalDependency]]()
++  // A frontend watches its own spelling. Definitions read through two
++  // spellings of one binary must nevertheless have a single location.
++  private var moduleAliases = [InternedString: InternedString]()
++  private var resolvedBinaries = [InternedString: AbsolutePath]()
++  private var integratedBinaries = Set<DependencySource>()
+   private var previousImportTables = [InternedString: SourceFileDependencyGraph.BinaryImports]()
+   private var examinedImportTables = Set<InternedString>()
+   private var importsKnownReachable = Set<String>()
+@@ -126,9 +131,44 @@ import struct Foundation.TimeInterval
+   /// propagate it to the currency cache for filesystem resolution.
+   func setExternalModulePathMap(_ map: [String: VirtualPath.Handle]) {
+     mutationSafetyPrecondition()
++    resolvedBinaries.removeAll()
+     self.currencyCache.externalModulePathMap = map
+   }
+ 
++  private func binaryPath(_ external: ExternalDependency) -> AbsolutePath? {
++    if let cached = resolvedBinaries[external.fileName] { return cached }
++    guard let cwd = info.workingDirectory, let file = currencyCache.resolvedPath(for: external),
++          let path = try? AbsolutePath(validating: file.name, relativeTo: cwd) else { return nil }
++    let resolved = (try? resolveSymlinks(path)) ?? path
++    resolvedBinaries[external.fileName] = resolved
++    return resolved
++  }
++
++  /// A retargeted search directory can expose a different module whose
++  /// timestamp predates the build. Validate identities before checking dates.
++  func binaryLocationsAreCurrent() -> Bool {
++    for entry in fingerprintedExternalDependencies where entry.fingerprint != nil {
++      let external = entry.externalDependency
++      guard external.isSwiftModule, let resolved = binaryPath(external) else { continue }
++      let expected = (moduleAliases[external.fileName] ?? external.fileName).lookup(in: internedStringTable)
++      if expected != resolved.pathString { return false }
++    }
++    return true
++  }
++
++  private func binarySource(for entry: FingerprintedExternalDependency) -> DependencySource? {
++    guard let raw = entry.incrementalDependencySource else { return nil }
++    let external = entry.externalDependency
++    guard let resolved = binaryPath(external) else { return raw }
++    let name = resolved.pathString.intern(in: internedStringTable)
++    if name != external.fileName { moduleAliases[external.fileName] = name }
++    let file = TypedVirtualPath(file: VirtualPath.absolute(resolved).intern(), type: .swiftModule)
++    // Priors recognize the kind of a definition location by its suffix.
++    return DependencySource(typedFile: file,
++                            internedFileName: resolved.extension == FileType.swiftModule.rawValue
++                              ? name : external.fileName)
++  }
++
+   /// The phase when the graph was created. Used to help diagnose later failures
+   let creationPhase: Phase
+ 
+@@ -411,13 +451,14 @@ extension ModuleDependencyGraph {
+     var retired = DirectlyInvalidatedNodeSet()
+     var changed = DirectlyInvalidatedNodeSet()
+     for entry in fingerprintedExternalDependencies where !removedNames.isEmpty {
+-      guard let source = entry.incrementalDependencySource,
++      guard let source = binarySource(for: entry),
+             let nodes = nodeFinder.findNodes(for: .known(source)),
+             let name = nodes.keys.lazy.compactMap({ key -> String? in
+               guard key.aspect == .interface, case .sourceFileProvide(let name) = key.designator else { return nil }
+               return name.lookup(in: self.internedStringTable)
+             }).first, removedNames.contains(name) else { continue }
+       removed.insert(entry)
++      integratedBinaries.remove(source)
+       toRetire.remove(name)
+       retired.formUnion(nodes.values)
+     }
+@@ -435,6 +476,7 @@ extension ModuleDependencyGraph {
+     if !removed.isEmpty {
+       let watched = Set(fingerprintedExternalDependencies.map(\.externalDependency))
+       for external in Set(removed.map(\.externalDependency)).subtracting(watched) {
++        moduleAliases.removeValue(forKey: external.fileName)
+         nodeFinder.removeUses(of: DependencyKey(aspect: .interface, designator: .externalDepend(external)))
+       }
+     }
+@@ -463,6 +505,7 @@ extension ModuleDependencyGraph {
+         _ = nodeFinder.record(def: key, use: primary)
+       }
+       currencyCache.beCurrent(external)
++      integratedBinaries.insert(source)
+       info.reporter?.report("Discovered incremental import of " + name)
+       let additions = Integrator.integrate(from: imported, dependencySource: source, into: self)
+       changed.formUnion(additions.contents.filter(affectsLookupOnVisibilityChange))
+@@ -859,14 +902,18 @@ extension ModuleDependencyGraph {
+     _ why: ExternalDependency.InvalidationReason
+   ) -> DirectlyInvalidatedNodeSet? {
+     mutationSafetyPrecondition()
+-    guard
+-      let source = fed.incrementalDependencySource,
+-      let unserializedDepGraph = source.read(info: info,
++    guard let source = binarySource(for: fed) else { return nil }
++    if integratedBinaries.contains(source) {
++      currencyCache.beCurrent(fed.externalDependency)
++      return DirectlyInvalidatedNodeSet()
++    }
++    guard let unserializedDepGraph = source.read(info: info,
+                                              internedStringTable: internedStringTable)
+     else {
+       return nil
+     }
+     info.reporter?.report("Integrating \(why) incremental import", fed)
++    integratedBinaries.insert(source)
+     // When doing incremental imports, never read the same swiftmodule twice
+     self.currencyCache.beCurrent(fed.externalDependency)
+     let invalidatedNodes = Integrator.integrate(
+@@ -1006,7 +1053,8 @@ extension ModuleDependencyGraph {
+   /// - Minor number 12: retain the direct imports of indexed binaries for the next planning pass.
+   /// - Minor number 13: distinguish refused conformance queries from resolved uses.
+   /// - Minor number 14: watch scanned prebuilt binaries for sources that read their interfaces.
+-  @_spi(Testing) public static let serializedGraphVersion = Version(1, 14, 0)
++  /// - Minor number 15: identify indexed modules by their resolved path and retain their aliases.
++  @_spi(Testing) public static let serializedGraphVersion = Version(1, 15, 0)
+ 
+   /// The IDs of the records used by the module dependency graph.
+   fileprivate enum RecordID: UInt64 {
+@@ -1022,6 +1070,7 @@ extension ModuleDependencyGraph {
+ 
+     case importClosure           = 12
+     case moduleImports           = 13
++    case moduleAlias             = 14
+ 
+     /// The human-readable name of this record.
+     ///
+@@ -1050,6 +1099,8 @@ extension ModuleDependencyGraph {
+         return "IMPORT_CLOSURE"
+       case .moduleImports:
+         return "MODULE_IMPORTS"
++      case .moduleAlias:
++        return "MODULE_ALIAS"
+       }
+     }
+   }
+@@ -1091,7 +1142,7 @@ extension ModuleDependencyGraph {
+         self = .malformedBuildRecord
+       case .inputInfo:
+         self = .malformedInputInfo
+-      case .externalModulePathNode, .importClosure, .moduleImports:
++      case .externalModulePathNode, .importClosure, .moduleImports, .moduleAlias:
+         self = .malformedMapRecord
+       }
+     }
+@@ -1136,6 +1187,7 @@ extension ModuleDependencyGraph {
+       private var fingerprintedExternalDependencies = Set<FingerprintedExternalDependency>()
+       private var externalDependencyFileHashes = Dictionary<ExternalDependency, String>()
+       private var externalModulePathMap = Dictionary<String, VirtualPath.Handle>()
++      private var moduleAliases = [InternedString: InternedString]()
+       private var importClosure: ImportClosure?
+       private var importTables = [InternedString: SourceFileDependencyGraph.BinaryImports]()
+ 
+@@ -1177,6 +1229,7 @@ extension ModuleDependencyGraph {
+                                                           fingerprintedExternalDependencies,
+                                                           externalDependencyFileHashes)
+         graph.setExternalModulePathMap(self.externalModulePathMap)
++        graph.moduleAliases = moduleAliases
+         graph.importClosure = importClosure
+         graph.previousImportTables = importTables
+         return graph
+@@ -1394,6 +1447,12 @@ extension ModuleDependencyGraph {
+             guard modules.insert(module).inserted else { throw malformedError }
+           }
+           importClosure = ImportClosure(modules: modules, sourceImports: roots)
++        case .moduleAlias:
++          guard record.fields.count == 2 else { throw malformedError }
++          let name = try internedString(field: 0)
++          let target = try internedString(field: 1)
++          guard (try? AbsolutePath(validating: target.lookup(in: internedStringTable))) != nil,
++                moduleAliases.updateValue(target, forKey: name) == nil else { throw malformedError }
+         case .externalModulePathNode:
+           guard record.fields.count == 2 else {
+             throw malformedError
+@@ -1535,6 +1594,7 @@ extension ModuleDependencyGraph {
+         self.emitRecordID(.externalModulePathNode)
+         self.emitRecordID(.importClosure)
+         self.emitRecordID(.moduleImports)
++        self.emitRecordID(.moduleAlias)
+       }
+     }
+ 
+@@ -1696,6 +1756,9 @@ extension ModuleDependencyGraph {
+         .literal(RecordID.importClosure.rawValue), .vbr(chunkBitWidth: 8),
+         .array(.vbr(chunkBitWidth: 13)),
+       ])
++      self.abbreviate(.moduleAlias, [
++        .literal(RecordID.moduleAlias.rawValue), .vbr(chunkBitWidth: 13), .vbr(chunkBitWidth: 13),
++      ])
+       self.abbreviate(.externalModulePathNode, [
+         .literal(RecordID.externalModulePathNode.rawValue),
+         // abstract path ID
+@@ -1809,6 +1872,13 @@ extension ModuleDependencyGraph {
+             }
+           }
+         }
++        for (name, target) in graph.moduleAliases.sorted(by: { $0.key.index < $1.key.index }) {
++          serializer.stream.writeRecord(serializer.abbreviations[.moduleAlias]!) {
++            $0.append(RecordID.moduleAlias)
++            $0.append(serializer.lookupIdentifierCode(for: name))
++            $0.append(serializer.lookupIdentifierCode(for: target))
++          }
++        }
+         for (abstractPath, resolvedHandle) in graph.currencyCache.externalModulePathMap.sorted(by: { $0.key < $1.key }) {
+           let abstractInternedString = abstractPath.intern(in: graph.internedStringTable)
+           let resolvedInternedString = VirtualPath.lookup(resolvedHandle).name.intern(in: graph.internedStringTable)
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 7e37bbb9..398d306f 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -575,6 +575,45 @@ def prebuilt_interface_watch(args):
+     expect(build(args.driver, work, "Client", names, flags)[0], [])
+ 
+ 
++def retargeted_module_path(args):
++    work = args.work
++    for subdirectory, word in (("first", "UInt8"), ("second", "UInt64")):
++        directory = work / subdirectory
++        directory.mkdir()
++        source(directory, "Leaf", "api", "public typealias Word = " + word)
++        build(args.driver, directory, "Leaf", ["api"])
++    link = work / "Modules"
++    link.symlink_to(work / "first", target_is_directory=True)
++    # Both binaries predate every client build, including after the link changes.
++    time.sleep(1.1)
++    flags = ["-I", str(link), "-O", "-enable-batch-mode", "-driver-batch-count", "1"]
++    failures = []
++    for order in (["reader", "spare"], ["spare", "reader"]):
++        directory = work / order[0]
++        directory.mkdir()
++        source(directory, "Client", "reader",
++               "import Leaf\npublic func width() -> Int { MemoryLayout<Word>.size }")
++        source(directory, "Client", "spare", "public func spare() {}")
++        expect(build(args.driver, directory, "Client", order, flags)[0], order)
++        expect(build(args.driver, directory, "Client", order, flags)[0], [])
++        compare_clean_client(args, directory, (), order, flags, "initial")
++        parent = (directory / "Client/reader.o").read_bytes()
++        alternate = work / "alternate"
++        alternate.symlink_to(work / "second", target_is_directory=True)
++        alternate.replace(link)
++        jobs, _ = build(args.driver, directory, "Client", order, flags)
++        try:
++            compare_clean_client(args, directory, (), order, flags, "retargeted")
++            assert "reader.swift" in jobs, jobs
++        except AssertionError as error:
++            failures.append((order, sorted(jobs), str(error)))
++        assert parent != (directory / "clean-retargeted/Client/reader.o").read_bytes()
++        expect(build(args.driver, directory, "Client", order, flags)[0], [])
++        alternate.symlink_to(work / "first", target_is_directory=True)
++        alternate.replace(link)
++    assert not failures, failures
++
++
+ def removed_import_provider(args):
+     work = args.work
+     source(work, "Narrow", "api", "public typealias Word = UInt16")
+@@ -1511,6 +1550,7 @@ if __name__ == "__main__":
+               "formerly-imported-conformance": formerly_imported_conformance,
+               "known-import-no-scan": already_reachable_import,
+               "prebuilt-interface-watch": prebuilt_interface_watch,
++              "retargeted-module-path": retargeted_module_path,
+               "refused-conformance": refused_conformance,
+               "changed-clang-conformance": changed_clang_conformance,
+               "reexported-clang-header": reexported_clang_header,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 6c8bbeeb..fbf9e8f8 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -532,6 +532,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("prebuilt-interface-watch")
+   }
+ 
++  func testRetargetedSearchPathRechecksThePreviouslyReadModule() throws {
++    try check("retargeted-module-path")
++  }
++
+   func testTextualInterfaceReadersWatchTheScannedAndAdjacentBinaries() throws {
+     try withTemporaryDirectory { directory in
+       let diagnostics = DiagnosticsEngine()

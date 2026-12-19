@@ -1,7 +1,7 @@
 From c2ddbe3bdb030628491ae108cb7743e8120ecfd5 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 00:47:32 -0800
-Subject: [PATCH 02/31] [Tests] Check type-scoped invalidation for imported
+Subject: [PATCH 02/62] [Tests] Check type-scoped invalidation for imported
  members
 
 Edit class and struct extensions independently and check the exact primaries that rebuild. Changing member visibility on S must leave clients that only use T up to date.

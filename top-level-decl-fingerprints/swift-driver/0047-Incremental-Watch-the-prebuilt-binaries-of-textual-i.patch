@@ -1,0 +1,317 @@
+From 4ed533bf378b6a3926936ff3893d5e40ef50e458 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:46 -0800
+Subject: [PATCH 47/62] [Incremental] Watch the prebuilt binaries of textual
+ interface readers
+
+Use the scanned module paths for SDK prebuilt caches outside the interface directory. Keep adjacent binary and interface watches per reader, resolve relative interfaces against the driver working directory, and reuse the lookup across primaries. Rebuild older graphs that can lack those watches.
+---
+ .../IncrementalDependencyAndInputSetup.swift  |  8 ++-
+ .../ModuleDependencyGraph.swift               | 50 ++++++++++++--
+ .../Integrator.swift                          | 17 +----
+ .../Incremental/ImportedDeclarations/check.py | 65 +++++++++++++++++++
+ .../IncrementalImportedDeclarationTests.swift | 39 +++++++++++
+ 5 files changed, 156 insertions(+), 23 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+index 53e386c3..e88e0646 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalDependencyAndInputSetup.swift
+@@ -64,7 +64,8 @@ extension IncrementalCompilationState {
+       driver.inputFiles,
+       driver.fileSystem,
+       driver.diagnosticEngine,
+-      prefixMapping: driver.prefixMapping
++      prefixMapping: driver.prefixMapping,
++      workingDirectory: driver.workingDirectory
+     )
+     setup.autolinkFilter = autolinkFilter
+     setup.moduleName = driver.moduleOutputInfo.name
+@@ -140,6 +141,7 @@ extension IncrementalCompilationState {
+     var moduleName: String?
+     @_spi(Testing) public let inputFiles: [TypedVirtualPath]
+     @_spi(Testing) public let fileSystem: FileSystem
++    let workingDirectory: AbsolutePath?
+ 
+     /// Prefix mapping from the driver, used to reverse-map paths in .swiftdeps
+     /// files that were written with prefix mapping active.
+@@ -179,7 +181,8 @@ extension IncrementalCompilationState {
+       _ inputFiles: [TypedVirtualPath],
+       _ fileSystem: FileSystem,
+       _ diagnosticEngine: DiagnosticsEngine,
+-      prefixMapping: [(AbsolutePath, AbsolutePath)] = []
++      prefixMapping: [(AbsolutePath, AbsolutePath)] = [],
++      workingDirectory: AbsolutePath? = nil
+     ) {
+       self.outputFileMap = outputFileMap
+       self.buildRecordInfo = buildRecordInfo
+@@ -187,6 +190,7 @@ extension IncrementalCompilationState {
+       self.options = options
+       self.inputFiles = inputFiles
+       self.fileSystem = fileSystem
++      self.workingDirectory = workingDirectory ?? fileSystem.currentWorkingDirectory
+       self.prefixMapping = prefixMapping
+       assert(outputFileMap.onlySourceFilesHaveSwiftDeps())
+       self.diagnosticEngine = diagnosticEngine
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index cdc44b7a..760e97b7 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -52,12 +52,27 @@ import struct Foundation.TimeInterval
+     let path: AbsolutePath
+   }
+ 
+-  struct ImportClosure {
++  final class ImportClosure {
+     let modules: Set<ImportedModule>
+     let sourceImports: Set<String>
++
++    init(modules: Set<ImportedModule>, sourceImports: Set<String>) {
++      self.modules = modules
++      self.sourceImports = sourceImports
++    }
++
++    // On unchanged builds the serialized closure needs no name lookup.
++    private lazy var byName = Dictionary(grouping: modules, by: \.name)
++
++    func modules(named name: String) -> [ImportedModule] {
++      byName[name] ?? []
++    }
+   }
+ 
+-  var importClosure: ImportClosure?
++  var importClosure: ImportClosure? {
++    didSet { interfaceBinaries.removeAll() }
++  }
++  private var interfaceBinaries = [InternedString: [ExternalDependency]]()
+   private var previousImportTables = [InternedString: SourceFileDependencyGraph.BinaryImports]()
+   private var examinedImportTables = Set<InternedString>()
+   private var importsKnownReachable = Set<String>()
+@@ -80,9 +95,8 @@ import struct Foundation.TimeInterval
+     guard old.names.allSatisfy({ new.names[$0.key] == $0.value }) else { return }
+     for (imported, controls) in new.names where old.names[imported] == nil {
+       let target = imported.lookup(in: internedStringTable)
+-      let matchingModules = lastBuild.modules.lazy.filter { $0.name == target }.prefix(2)
+       guard controls & SourceFileDependencyGraph.BinaryImports.exported == 0,
+-            matchingModules.count == 1 else { return }
++            lastBuild.modules(named: target).count == 1 else { return }
+     }
+     importsKnownReachable.insert(name)
+   }
+@@ -326,6 +340,31 @@ extension ModuleDependencyGraph {
+     return ImportClosure(modules: modules, sourceImports: sourceImports)
+   }
+ 
++  /// A source that reads an SDK interface can use its validated binary from
++  /// a separate prebuilt cache. Keep the interface watch and attach the same
++  /// readers to the scanned binary and to any installed adjacent companion.
++  func binaryCompanions(of interface: ExternalDependency) -> [ExternalDependency] {
++    guard interface.fileNameString.hasSuffix(".swiftinterface") else { return [] }
++    if let found = interfaceBinaries[interface.fileName] { return found }
++    guard let candidate = ExternalDependency.binaryPath(forInterface: interface.fileNameString),
++          let cwd = info.workingDirectory,
++          let path = try? AbsolutePath(validating: info.reverseMapPath(candidate), relativeTo: cwd)
++    else { return [] }
++    // Installed interfaces are either M.swiftinterface or
++    // M.swiftmodule/<target>[.private|.package].swiftinterface.
++    let parent = path.parentDirectory
++    let name = parent.extension == FileType.swiftModule.rawValue ? parent.basenameWithoutExt : path.basenameWithoutExt
++    var binaries = Set((importClosure?.modules(named: name) ?? []).compactMap {
++      $0.kind == .binary ? $0.path : nil
++    })
++    if info.fileSystem.isFile(path) { binaries.insert(path) }
++    let companions = binaries.sorted().map {
++      ExternalDependency(fileName: $0.pathString.intern(in: internedStringTable), internedStringTable)
++    }
++    interfaceBinaries[interface.fileName] = companions
++    return companions
++  }
++
+   func isEmptyConformanceView(_ key: DependencyKey, _ fingerprint: InternedString?) -> Bool {
+     switch (key.designator, key.aspect) {
+     case (.potentialMember, .implementation):
+@@ -966,7 +1005,8 @@ extension ModuleDependencyGraph {
+   /// - Minor number 11: save the previous reachable Swift binaries, interfaces and Clang module maps.
+   /// - Minor number 12: retain the direct imports of indexed binaries for the next planning pass.
+   /// - Minor number 13: distinguish refused conformance queries from resolved uses.
+-  @_spi(Testing) public static let serializedGraphVersion = Version(1, 13, 0)
++  /// - Minor number 14: watch scanned prebuilt binaries for sources that read their interfaces.
++  @_spi(Testing) public static let serializedGraphVersion = Version(1, 14, 0)
+ 
+   /// The IDs of the records used by the module dependency graph.
+   fileprivate enum RecordID: UInt64 {
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index 62afe2f4..f4dcb30b 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -12,8 +12,6 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
+-import TSCBasic
+-
+ extension ModuleDependencyGraph {
+ 
+   // MARK: Integrator - state & creation
+@@ -330,7 +328,7 @@ extension ModuleDependencyGraph.Integrator {
+       recordInvalidations(
+         from: FingerprintedExternalDependency(externalDependency, def.fingerprint),
+         isNewUse: isNewUse)
+-      if let binary = binaryCompanion(of: externalDependency) {
++      for binary in destination.binaryCompanions(of: externalDependency) {
+         let key = DependencyKey(aspect: .interface, designator: .externalDepend(binary))
+         let newBinaryUse = destination.nodeFinder.record(def: key, use: moduleUseNode)
+         recordInvalidations(from: FingerprintedExternalDependency(binary, nil), isNewUse: newBinaryUse)
+@@ -338,19 +336,6 @@ extension ModuleDependencyGraph.Integrator {
+     }
+   }
+ 
+-  /// A frontend can load a text interface beside an installed binary that
+-  /// the scanner reports as prebuilt. Record the binary for the same users
+-  /// while its existence is known. A later scan must still discover modules
+-  /// that really are new, including a binary installed after this build.
+-  private func binaryCompanion(of interface: ExternalDependency) -> ExternalDependency? {
+-    guard let candidate = ExternalDependency.binaryPath(forInterface: interface.fileNameString),
+-          let cwd = destination.info.fileSystem.currentWorkingDirectory else { return nil }
+-    guard let path = try? AbsolutePath(validating: destination.info.reverseMapPath(candidate), relativeTo: cwd),
+-          destination.info.fileSystem.isFile(path) else { return nil }
+-    return ExternalDependency(fileName: path.pathString.intern(in: destination.internedStringTable),
+-                              destination.internedStringTable)
+-  }
+-
+   // A `moduleGraphUseNode` is used by an externalDependency key being integrated.
+   // Remember the dependency for later processing in externalDependencies, and
+   // also return it in results.
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 36834216..98fea9e4 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -511,6 +511,70 @@ def already_reachable_import(args):
+     expect(build(args.driver, work, "Client", names, flags)[0], [])
+ 
+ 
++def prebuilt_interface_watch(args):
++    work = args.work
++    sdk = work / "Fixture.sdk"
++    sdk.mkdir()
++    for item in Path(sdk_flags()[1]).iterdir():
++        (sdk / item.name).symlink_to(item, target_is_directory=item.is_dir())
++
++    def run(*args):
++        command = list(map(str, args))
++        print("$", shlex.join(command), flush=True)
++        return subprocess.check_output(command, cwd=work, text=True)
++
++    frontend = Path(args.driver).with_name("swift-frontend")
++    if not frontend.is_file():
++        frontend = os.environ.get("SWIFT_DRIVER_SWIFT_FRONTEND_EXEC") or shutil.which("swift-frontend")
++    target = json.loads(run(args.driver, "-print-target-info"))["target"]
++    sdk_modules = sdk / "Fixtures"
++    sdk_module = sdk_modules / "Leaf.swiftmodule"
++    binary_module = work / "Prebuilt" / "Leaf.swiftmodule"
++    sdk_module.mkdir(parents=True)
++    binary_module.mkdir(parents=True)
++    interface = sdk_module / (target["moduleTriple"] + ".swiftinterface")
++    binary = binary_module / (target["moduleTriple"] + ".swiftmodule")
++    source(work, "Leaf", "api", "public struct Token { public init() {} }")
++    run(frontend, "-emit-module", "-parse-as-library", "-sdk", sdk, "-target", target["triple"],
++        "-swift-version", "5", "-enable-library-evolution", "-module-name", "Leaf", "Leaf/api.swift",
++        "-emit-module-interface-path", interface, "-o", "Leaf/unused.swiftmodule")
++    run(frontend, "-compile-module-from-interface", interface, "-sdk", sdk,
++        "-target", target["triple"], "-module-name", "Leaf", "-o", binary)
++
++    source(work, "Facade", "api", "public func stable() {}")
++    source(work, "Client", "reader", "import Leaf\nimport Facade\npublic func value() -> Token { stable(); return Token() }")
++    source(work, "Client", "spare", "public func spare() {}")
++    frontend_flags = ["-module-load-mode", "prefer-interface", "-prebuilt-module-cache-path", str(binary_module.parent)]
++    flags = ["-sdk", str(sdk), "-I", str(sdk_modules), "-j", "1", "-enable-batch-mode", "-driver-batch-count", "1"]
++    for option in frontend_flags:
++        flags.extend(["-Xfrontend", option])
++    build(args.driver, work, "Facade", ["api"], flags)
++    names = ["reader", "spare"]
++    expect(build(args.driver, work, "Client", names, flags)[0], names)
++    raw = (work / "Client/reader.swiftdeps").read_bytes()
++    assert str(interface).encode() in raw, "source primary did not watch the SDK interface"
++
++    scan = json.loads(run(frontend, "-scan-dependencies", "-scanner-module-validation", "-sdk", sdk,
++                          "-target", target["triple"], "-module-name", "Client", "-I", sdk_modules, "-I", ".",
++                          *frontend_flags, "Client/reader.swift", "Client/spare.swift", "-o", "-"))
++    prebuilt = [m["details"]["swiftPrebuiltExternal"].get("compiledModulePath") for m in scan["modules"]
++                if "swiftPrebuiltExternal" in m.get("details", {})]
++    assert str(binary) in prebuilt, ("expected the validated non-adjacent binary", prebuilt)
++
++    source(work, "Facade", "api", "internal import Leaf\npublic func stable() {}")
++    build(args.driver, work, "Facade", ["api"], flags)
++    jobs, log = build(args.driver, work, "Client", names, flags)
++    compare_clean_client(args, work, ("Facade",), names, flags, "reachable-cache")
++    os.utime(binary)
++    time.sleep(1.1)
++    refreshed, _ = build(args.driver, work, "Client", names, flags)
++    compare_clean_client(args, work, ("Facade",), names, flags, "changed-cache")
++    assert "reader.swift" in refreshed, ("the changed prebuilt binary had no reader", refreshed)
++    assert "Rebuilding to refresh imported module dependencies" not in log, log
++    expect(jobs, [])
++    expect(build(args.driver, work, "Client", names, flags)[0], [])
++
++
+ def removed_import_provider(args):
+     work = args.work
+     source(work, "Narrow", "api", "public typealias Word = UInt16")
+@@ -1443,6 +1507,7 @@ if __name__ == "__main__":
+               "reimport-retired-provider": reimport_retired_provider,
+               "formerly-imported-conformance": formerly_imported_conformance,
+               "known-import-no-scan": already_reachable_import,
++              "prebuilt-interface-watch": prebuilt_interface_watch,
+               "refused-conformance": refused_conformance,
+               "changed-clang-conformance": changed_clang_conformance,
+               "reexported-clang-header": reexported_clang_header,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 1a63c1cd..c2c106a9 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -541,6 +541,45 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("known-import-no-scan")
+   }
+ 
++  func testSDKInterfaceKeepsTheNonAdjacentPrebuiltModuleWatched() throws {
++    try check("prebuilt-interface-watch")
++  }
++
++  func testTextualInterfaceReadersWatchTheScannedAndAdjacentBinaries() throws {
++    try withTemporaryDirectory { directory in
++      let diagnostics = DiagnosticsEngine()
++      let outputs = OutputFileMap.mock(maxIndex: 2)
++      let record = BuildRecordInfo.mock(diagnosticEngine: diagnostics, outputFileMap: outputs,
++                                        compilerVersion: "test")
++      let info = IncrementalCompilationState.IncrementalDependencyAndInputSetup(
++        [], outputs, record, nil, [], localFileSystem, diagnostics, workingDirectory: directory)
++      let graph = ModuleDependencyGraph.createForBuildingFromSwiftDeps(record.buildRecord([], []), info)
++      let sdk = directory.appending(components: "SDK", "Leaf.swiftmodule")
++      try localFileSystem.createDirectory(sdk, recursive: true)
++      let adjacent = sdk.appending(component: "target.swiftmodule")
++      let prebuilt = directory.appending(components: "Prebuilt", "Leaf.swiftmodule")
++      try localFileSystem.writeFileContents(adjacent, bytes: ByteString([]))
++      graph.blockingConcurrentAccessOrMutation {
++        graph.importClosure = .init(modules: [.init(kind: .binary, name: "Leaf", path: prebuilt)],
++                                    sourceImports: ["Leaf"])
++      }
++      let spelling = "SDK/Leaf.swiftmodule/target.private.swiftinterface"
++      graph.simulateLoad(0, [.externalDepend: [spelling + "->"]])
++      graph.simulateLoad(1, [.externalDepend: [spelling + "->"]])
++      graph.simulateLoad(2, [.topLevel: ["unused"]])
++      graph.blockingConcurrentAccessOrMutation {
++        let table = graph.internedStringTable
++        for path in [spelling, adjacent.pathString, prebuilt.pathString] {
++          let external = ExternalDependency(fileName: path.intern(in: table), table)
++          XCTAssertTrue(graph.fingerprintedExternalDependencies.contains(.init(external, nil)), path)
++          let key = DependencyKey(aspect: .interface, designator: .externalDepend(external))
++          let readers = graph.nodeFinder.usesByDef[key, default: []]
++          XCTAssertEqual(readers.count, 2, path)
++        }
++      }
++    }
++  }
++
+   func testClangCategoryCanChangeLookupThroughAnInternalImport() throws {
+     try check("changed-clang-conformance")
+   }

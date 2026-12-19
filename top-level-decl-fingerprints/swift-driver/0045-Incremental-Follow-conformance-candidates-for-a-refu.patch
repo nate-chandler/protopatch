@@ -1,0 +1,290 @@
+From 2cedb719ea3595eafe7368ea704c3121a8fa1f7a Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:42 -0800
+Subject: [PATCH 45/62] [Incremental] Follow conformance candidates for a
+ refused lookup
+
+A primary that only tested a conformance can skip a change to an unrelated method. Preserve the full type dependency when a binary lacks a separate conformance table or a source sibling introduces the conformance.
+---
+ .../DependencyKey.swift                       |  1 +
+ .../ModuleDependencyGraph.swift               | 23 ++++++++--
+ .../Integrator.swift                          | 13 ++++--
+ .../ModuleDependencyGraphParts/Node.swift     |  1 +
+ .../NodeFinder.swift                          | 24 +++++++++++
+ .../Incremental/ImportedDeclarations/check.py | 43 +++++++++++++++++++
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 7 files changed, 103 insertions(+), 6 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+index dbe3fa3a..33a45cf3 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+@@ -143,6 +143,7 @@ public struct DependencyKey {
+   static let serializedOperatorContextPrefix = "operator module "
+   /// The binary module's operator table, indexed by declared spelling.
+   static let unqualifiedOperatorContext = "operator lookup unqualified"
++  static let conformanceCandidates = "conformance candidates"
+ 
+   /// Captures which facet of the dependency structure a dependency key represents.
+   ///
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 1723648f..cdc44b7a 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -326,6 +326,18 @@ extension ModuleDependencyGraph {
+     return ImportClosure(modules: modules, sourceImports: sourceImports)
+   }
+ 
++  func isEmptyConformanceView(_ key: DependencyKey, _ fingerprint: InternedString?) -> Bool {
++    switch (key.designator, key.aspect) {
++    case (.potentialMember, .implementation):
++      break
++    case (.member(_, let name), .interface) where name == nodeFinder.conformanceCandidates:
++      break
++    default:
++      return false
++    }
++    return fingerprint?.lookup(in: internedStringTable) == "00000000000000000000000000000000"
++  }
++
+   func refreshImportedModules(from current: ImportClosure)
+     -> TransitivelyInvalidatedSwiftSourceFileSet? {
+     mutationSafetyPrecondition()
+@@ -346,6 +358,10 @@ extension ModuleDependencyGraph {
+       }?.value
+     }
+ 
++    func affectsLookupOnVisibilityChange(_ node: Node) -> Bool {
++      !isEmptyConformanceView(node.key, node.fingerprint)
++    }
++
+     let removedNames = Set(departures.map(\.name))
+     let addedNames = Set(arrivals.map(\.name))
+     // A different binary under an old name can use a different target or
+@@ -370,7 +386,7 @@ extension ModuleDependencyGraph {
+ 
+     // Old-to-old edges can carry layout or conformance dependencies through
+     // several retired modules. Traverse them before removing any providers.
+-    let disappeared = retired
++    let disappeared = DirectlyInvalidatedNodeSet(retired.contents.filter(affectsLookupOnVisibilityChange))
+     ensureGraphWillRetrace(disappeared)
+     guard var inputs = collectInputsInBuildUsingInvalidated(nodes: disappeared) else { return nil }
+     for name in removedNames { previousImportTables.removeValue(forKey: name.intern(in: internedStringTable)) }
+@@ -410,7 +426,7 @@ extension ModuleDependencyGraph {
+       currencyCache.beCurrent(external)
+       info.reporter?.report("Discovered incremental import of " + name)
+       let additions = Integrator.integrate(from: imported, dependencySource: source, into: self)
+-      changed.formUnion(additions)
++      changed.formUnion(additions.contents.filter(affectsLookupOnVisibilityChange))
+     }
+     ensureGraphWillRetrace(changed)
+     guard let added = collectInputsInBuildUsingInvalidated(nodes: changed) else { return nil }
+@@ -949,7 +965,8 @@ extension ModuleDependencyGraph {
+   /// - Minor number 10: associate scanned binaries with the sources to invalidate if their index disappears.
+   /// - Minor number 11: save the previous reachable Swift binaries, interfaces and Clang module maps.
+   /// - Minor number 12: retain the direct imports of indexed binaries for the next planning pass.
+-  @_spi(Testing) public static let serializedGraphVersion = Version(1, 12, 0)
++  /// - Minor number 13: distinguish refused conformance queries from resolved uses.
++  @_spi(Testing) public static let serializedGraphVersion = Version(1, 13, 0)
+ 
+   /// The IDs of the records used by the module dependency graph.
+   fileprivate enum RecordID: UInt64 {
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index cf54ca2f..62afe2f4 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -120,6 +120,7 @@ extension ModuleDependencyGraph.Integrator {
+     // Classify the old nodes while their companions and edges still exist.
+     for node in disappearedNodes.values {
+       node.hadIndependentConformanceView = destination.nodeFinder.hasIndependentConformanceView(of: node)
++      node.hadConformanceCandidates = destination.nodeFinder.hasConformanceCandidates(for: node)
+       if !isEmptyConformanceView(node.key, node.fingerprint) ||
+           !destination.nodeFinder.defsUsing(node).isEmpty {
+         addDisappeared(node)
+@@ -249,9 +250,8 @@ extension ModuleDependencyGraph.Integrator {
+   /// so readers can distinguish an empty contribution from a legacy binary.
+   /// With no incoming dependency, its arrival or departure changes no witness.
+   private func isEmptyConformanceView(_ key: DependencyKey, _ fingerprint: InternedString?) -> Bool {
+-    guard sourceType == .swiftModule, key.aspect == .implementation,
+-          case .potentialMember = key.designator, let fingerprint else { return false }
+-    return fingerprint.lookup(in: destination) == "00000000000000000000000000000000"
++    guard sourceType == .swiftModule else { return false }
++    return destination.isEmptyConformanceView(key, fingerprint)
+   }
+ 
+   private func addsConformanceOrOtherDefinition(_ node: SourceFileDependencyGraph.Node) -> Bool {
+@@ -300,9 +300,14 @@ extension ModuleDependencyGraph.Integrator {
+     _ moduleUseNode: Graph.Node
+   ) {
+     var preciseOperators = Set<InternedString>()
++    var refusedConformances = Set<InternedString>()
+     if sourceFileUseNode.defsIDependUpon.count > 1 {
+       sourceGraph.forEachDefDependedUpon(by: sourceFileUseNode) { def in
+         guard def.key.aspect == .interface, case .member(let context, let name) = def.key.designator else { return }
++        if sourceType == .swift && name == destination.nodeFinder.conformanceCandidates {
++          refusedConformances.insert(context)
++          return
++        }
+         let owner = context.lookup(in: destination)
+         if owner == DependencyKey.unqualifiedOperatorContext ||
+              (sourceType == .swiftModule && owner.hasPrefix(DependencyKey.serializedOperatorContextPrefix)) {
+@@ -316,6 +321,8 @@ extension ModuleDependencyGraph.Integrator {
+       // precise use, including earlier source and serialized module graphs.
+       if def.key.aspect == .interface, case .topLevel(let name) = def.key.designator,
+          preciseOperators.contains(name) { return }
++      if def.key.aspect == .implementation, case .potentialMember(let owner) = def.key.designator,
++         refusedConformances.contains(owner) { return }
+       let isNewUse = destination.nodeFinder.record(def: def.key,
+                                                    use: moduleUseNode)
+       guard let externalDependency = def.key.designator.externalDependency else { return }
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Node.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Node.swift
+index 2c4fb64f..1992293b 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Node.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Node.swift
+@@ -43,6 +43,7 @@ extension ModuleDependencyGraph {
+     /// A removed nominal can still be the root of an invalidation trace. Keep
+     /// its old conformance-view relationship until that trace has finished.
+     var hadIndependentConformanceView = false
++    var hadConformanceCandidates = false
+ 
+     /// When integrating a change, the driver finds untraced nodes so it can kick off jobs that have not been
+     /// kicked off yet. (Within any one driver invocation, compiling a source file is idempotent.)
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+index e3cd5198..1150c5cd 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+@@ -28,6 +28,7 @@ extension ModuleDependencyGraph {
+     /// Use the name in the binary graph. The file can be named for the target architecture.
+     private var operatorContexts = [DefinitionLocation: InternedString]()
+     private var unqualifiedOperatorContext: InternedString?
++    private(set) var conformanceCandidates: InternedString?
+ 
+     /// Since dependency keys use baseNames, they are coarser than individual
+     /// decls. So two decls might map to the same key. Given a use, which is
+@@ -56,6 +57,7 @@ extension ModuleDependencyGraph.NodeFinder {
+     guard key.aspect == .interface, case .sourceFileProvide(let name) = key.designator else { return }
+     if unqualifiedOperatorContext == nil {
+       unqualifiedOperatorContext = DependencyKey.unqualifiedOperatorContext.intern(in: table)
++      conformanceCandidates = DependencyKey.conformanceCandidates.intern(in: table)
+     }
+     guard case .known(let source) = location, source.typedFile.type == .swiftModule else { return }
+     let context = DependencyKey.serializedOperatorContextPrefix + name.lookup(in: table)
+@@ -77,6 +79,21 @@ extension ModuleDependencyGraph.NodeFinder {
+     return implementation
+   }
+ 
++  private func conformanceLookup(for def: Graph.Node) -> DependencyKey? {
++    guard let name = conformanceCandidates else { return nil }
++    switch (def.key.designator, def.key.aspect) {
++    case (.nominal(let owner), .interface), (.potentialMember(let owner), .implementation):
++      return DependencyKey(aspect: .interface, designator: .member(context: owner, name: name))
++    default:
++      return nil
++    }
++  }
++
++  func hasConformanceCandidates(for def: Graph.Node) -> Bool {
++    guard let key = conformanceLookup(for: def) else { return false }
++    return findNode((def.definitionLocation, key))?.fingerprint != nil
++  }
++
+   func hasIndependentConformanceView(of def: Graph.Node) -> Bool {
+     guard def.key.aspect == .interface, case .nominal(let context) = def.key.designator,
+           case .known(let source) = def.definitionLocation, source.typedFile.type == .swiftModule
+@@ -128,6 +145,13 @@ extension ModuleDependencyGraph.NodeFinder {
+   ///            definition node.
+   func uses(of def: Graph.Node) -> Set<Graph.Node> {
+     var uses = usesByDef[def.key, default: Set()]
++    // A removed extension can have its own candidate table even after both
++    // definitions have left the graph. Trace the table itself for a real
++    // conformance change. Keep the fallback for siblings and older binaries.
++    if !def.hadConformanceCandidates, let lookup = conformanceLookup(for: def),
++       let clients = usesByDef[lookup], findNode((def.definitionLocation, lookup))?.fingerprint == nil {
++      uses.formUnion(clients)
++    }
+     if def.key.aspect == .interface, let context = unqualifiedOperatorContext {
+       let location = def.definitionLocation
+       func addBoundUses(_ name: InternedString) {
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 2992cef0..3d8943c4 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -360,6 +360,9 @@ public protocol Tag {}
+         (extension + "\n" + conformance, True, "2"),
+         (extension, True, "1"),
+         ("", False, "1"),
++        # Drop the last extension and its conformance table together.
++        (conformance, True, "2"),
++        ("", True, "1"),
+     ]:
+         source(work, "Ext", "api", "import Core\n@inlinable public func stable() -> Int { 17 }\n" + addition)
+         build(args.driver, work, "Ext", ["api"], ["-O"])
+@@ -376,6 +379,45 @@ public protocol Tag {}
+         assert subprocess.check_output([str(work / "run-client")], text=True).strip() == answer
+ 
+ 
++def refused_conformance(args):
++    work = args.work
++    flags = ["-O", "-enable-batch-mode", "-driver-batch-count", "1"]
++    source(work, "B", "wrapper", """import A
++public struct W { public var t: T; public init() { t = T(1) } }""")
++    source(work, "Client", "copy", """import B
++public func copy() -> Int { let w = W(); let other = w; return MemoryLayout.size(ofValue: other) }""")
++    source(work, "Client", "reader", """import A
++public func value() -> Int { pick(T(1)) }""")
++    (work / "main.swift").write_text("import Client\nprint(value())\n")
++    names = ["copy", "reader"]
++    for label, method, conformance in [
++        ("initial", "", ""), ("method", "public func added() {}", ""),
++        ("adopt", "public func added() {}", "extension T: Tag {}"),
++        ("remove", "public func added() {}", ""),
++    ]:
++        source(work, "A", "api", """public protocol Tag {}
++public struct T { public var x: Int; public init(_ x: Int) { self.x = x }
++""" + method + "\n}\n" + conformance + """
++@inlinable public func pick<U>(_ x: U) -> Int { 1 }
++@inlinable public func pick<U: Tag>(_ x: U) -> Int { 2 }""")
++        build(args.driver, work, "A", ["api"], flags)
++        build(args.driver, work, "B", ["wrapper"], flags)
++        jobs, _ = build(args.driver, work, "Client", names, flags)
++        compare_clean_client(args, work, ["A", "B"], names, flags, label)
++        objects = [work / name for name in ("A/api.o", "B/wrapper.o", "Client/copy.o", "Client/reader.o")]
++        subprocess.run([args.driver, *sdk_flags(), "-I", ".", "main.swift", *objects, "-o", "run-client"],
++                       cwd=work, check=True)
++        answer = subprocess.check_output([str(work / "run-client")], text=True).strip()
++        assert answer == ("2" if label == "adopt" else "1"), (label, answer)
++        if label == "initial":
++            expect(jobs, names)
++        elif label == "method":
++            assert "copy.swift" not in jobs, jobs
++        else:
++            assert "reader.swift" in jobs, jobs
++        expect(build(args.driver, work, "Client", names, flags)[0], [])
++
++
+ def implicit_import_closure(args):
+     # Isolate the support module that unoptimized object emission imports.
+     # Reading a new binary must not make that module appear to arrive with it.
+@@ -1393,6 +1435,7 @@ if __name__ == "__main__":
+               "reimport-retired-provider": reimport_retired_provider,
+               "formerly-imported-conformance": formerly_imported_conformance,
+               "known-import-no-scan": already_reachable_import,
++              "refused-conformance": refused_conformance,
+               "changed-clang-conformance": changed_clang_conformance,
+               "reexported-clang-header": reexported_clang_header,
+               "discovered-provider-loses-index": discovered_provider_loses_index,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 4b457052..1a63c1cd 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -533,6 +533,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("formerly-imported-conformance")
+   }
+ 
++  func testRefusedConformanceTracksConformanceChangesAndSkipsAnUnrelatedMethod() throws {
++    try check("refused-conformance")
++  }
++
+   func testAddingAnAlreadyReachableImportDoesNotScanTheClientAgain() throws {
+     try check("known-import-no-scan")
+   }

@@ -1,7 +1,7 @@
 From 281b127cc3891ce0a33242ef0d2f851b02f78cfe Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 6 Dec 2026 16:49:42 -0800
-Subject: [PATCH 15/31] [Incremental] Report shortest paths from changed
+Subject: [PATCH 15/62] [Incremental] Report shortest paths from changed
  dependencies
 
 Seed the traversal with every changed definition before visiting their users. Cache each reported node description and follow predecessor indices to explain the shortest path. A cycle can no longer inflate the path printed for a direct consumer.

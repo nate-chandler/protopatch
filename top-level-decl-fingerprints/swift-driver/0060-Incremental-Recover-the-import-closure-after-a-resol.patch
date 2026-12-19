@@ -1,0 +1,132 @@
+From 2a78b87da528a9714ba6ec3eed339ec2660a3ba6 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 15 Dec 2026 23:02:59 -0800
+Subject: [PATCH 60/62] [Incremental] Recover the import closure after a
+ resolver failure
+
+A transient failure of the path query should not invalidate the
+following build. Try the existing scanner on failure so that the next
+edit can use the same closure as an older frontend. If neither query
+works, continue to rebuild conservatively.
+---
+ .../ModuleDependencyScanning.swift            | 14 +++++--
+ .../Incremental/ImportedDeclarations/check.py | 42 +++++++++++++++++++
+ .../ImportedDeclarations/trace-imports.py     |  4 ++
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 4 files changed, 61 insertions(+), 3 deletions(-)
+
+diff --git a/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift b/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
+index 8582d610..b9f22592 100644
+--- a/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
++++ b/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
+@@ -131,9 +131,17 @@ extension Driver {
+                   tool: try toolchain.resolvedTool(.swiftCompiler), commandLine: commandLine,
+                   displayInputs: sources, inputs: inputs + sources, primaryInputs: [],
+                   outputs: [TypedVirtualPath(file: .standardOutput, type: .jsonDependencies)])
+-    let files = try executor.execute(job: job, capturingJSONOutputAs: [ResolvedModule].self,
+-                                     forceResponseFiles: parsedOptions.hasArgument(.driverForceResponseFiles),
+-                                     recordedInputMetadata: recordedInputMetadata)
++    // Resolving the imports can fail even when the dependency scanner
++    // can still discover the full set. Keep a usable closure for the next
++    // edit instead of saving a prior that forces a second full build.
++    guard let files = try? executor.execute(
++      job: job, capturingJSONOutputAs: [ResolvedModule].self,
++      forceResponseFiles: parsedOptions.hasArgument(.driverForceResponseFiles),
++      recordedInputMetadata: recordedInputMetadata
++    ) else {
++      let scan = try performDependencyScan(emitDiagnostics: false)
++      return graph.importClosure(from: scan, sourceImports: sourceImports, relativeTo: cwd)
++    }
+     var modules = Set<ModuleDependencyGraph.ImportedModule>()
+     for file in files {
+       guard !file.name.isEmpty, !file.path.isEmpty else { return nil }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 5c8d9bfd..f794ea31 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -1029,6 +1029,47 @@ public func answer() -> Int { choose(S()) }
+     assert not failures, failures
+ 
+ 
++def resolver_recovery(args):
++    """A failed import resolver must not discard the next usable closure."""
++    work = args.work
++    names = ["reader", "spare"]
++    wrapper = Path(__file__).resolve().with_name("trace-imports.py")
++    flags = ["-driver-use-frontend-path", str(wrapper)]
++    frontend = Path(args.driver).with_name("swift-frontend")
++    if not frontend.is_file():
++        frontend = os.environ.get("SWIFT_DRIVER_SWIFT_FRONTEND_EXEC") or shutil.which("swift-frontend")
++    if "-dump-imported-module-paths-for-codegen" not in subprocess.check_output(
++            [frontend, "-help-hidden"], text=True):
++        # This frontend only supports the full dependency scanner.
++        return
++    source(work, "Client", "spare", "public func spare() {}")
++    source(work, "Client", "reader", "public func answer() -> Int32 { 0 }")
++    (work / "module.modulemap").write_text('module CLate { header "Late.h" }\n')
++    (work / "Late.h").write_text("static inline int answerFromC(void) { return 1; }\n")
++    # Avoid making these unchanged inputs look newer on coarse clocks.
++    for path in (work / "module.modulemap", work / "Late.h"):
++        os.utime(path, (1_000_000_000, 1_000_000_000))
++    expect(build(args.driver, work, "Client", names, flags)[0], names)
++    expect(build(args.driver, work, "Client", names, flags)[0], [])
++
++    # First import of a Clang module, with a failure confined to the
++    # resolver. The compile jobs can still build correct objects.
++    changed = "import CLate\npublic func answer() -> Int32 { answerFromC() }"
++    source(work, "Client", "reader", changed)
++    failure = work / "fail-resolver"
++    failure.touch()
++    jobs, _ = build(args.driver, work, "Client", names, flags)
++    assert not failure.exists(), "the resolver did not run"
++    expect(jobs, names)
++    compare_clean_client(args, work, (), names, ["-I", str(work)], "added")
++
++    source(work, "Client", "reader", changed.replace("answerFromC()", "answerFromC() + 1"))
++    recovered, _ = build(args.driver, work, "Client", names, flags)
++    compare_clean_client(args, work, (), names, ["-I", str(work)], "recovered")
++    expect(build(args.driver, work, "Client", names, flags)[0], [])
++    expect(recovered, ["reader"])
++
++
+ def removed_local_autolink(args):
+     objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
+     failures = []
+@@ -2085,6 +2126,7 @@ if __name__ == "__main__":
+               "formerly-imported-conformance": formerly_imported_conformance,
+               "uniform-autolink": uniform_autolink,
+               "restored-indirect-import": restored_indirect_import,
++              "resolver-recovery": resolver_recovery,
+               "removed-local-autolink": removed_local_autolink,
+               "transitive-conditional-conformance": transitive_conditional_conformance,
+               "transitive-scan-failure": transitive_conditional_conformance,
+diff --git a/TestInputs/Incremental/ImportedDeclarations/trace-imports.py b/TestInputs/Incremental/ImportedDeclarations/trace-imports.py
+index f7001068..8cf32438 100755
+--- a/TestInputs/Incremental/ImportedDeclarations/trace-imports.py
++++ b/TestInputs/Incremental/ImportedDeclarations/trace-imports.py
+@@ -9,6 +9,10 @@ frontend = os.environ.get("SWIFT_DRIVER_SWIFT_FRONTEND_EXEC") or shutil.which("s
+ assert frontend, "missing fixture frontend"
+ arguments = sys.argv[1:]
+ if "-dump-imported-module-paths-for-codegen" in arguments:
++    failure = Path("fail-resolver")
++    if failure.exists():
++        failure.unlink()
++        sys.exit(1)
+     assert "-resolve-imports" in arguments
+     assert "-track-system-dependencies" not in arguments
+     with Path("import-resolution").open("a") as trace:
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 848ae98f..9e7620bc 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -631,6 +631,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("restored-indirect-import")
+   }
+ 
++  func testRecoverAfterResolverFailure() throws {
++    try check("resolver-recovery")
++  }
++
+   func testRemovingLocalImportUpdatesOnlyObjectsWithChangedLinkDirectives() throws {
+     try check("removed-local-autolink")
+   }

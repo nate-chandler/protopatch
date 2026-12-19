@@ -1,0 +1,76 @@
+From 7386d580c6b8c4fdbe0b71104f28f07b57b5bedf Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:48 -0800
+Subject: [PATCH 48/62] [Incremental] Exercise operator priors with their
+ original writer
+
+---
+ .../Incremental/ImportedDeclarations/check.py | 11 +++++++----
+ .../IncrementalImportedDeclarationTests.swift | 19 +++----------------
+ 2 files changed, 10 insertions(+), 20 deletions(-)
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 98fea9e4..7e37bbb9 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -697,14 +697,17 @@ public func choose<T: Fits>(_ x: T) -> Int { 2 }
+     assert not failures, failures
+ 
+ 
+-def upgrade_discovered_import_prior(args):
++def upgrade_prior(args):
+     names = ["reader", "spare"]
+-    source(args.work, "Client", "reader", "public func reader() -> Int { 1 }")
++    # The 1.8 writer recorded the complete name use for == even for a
++    # resolved expression. Build a genuine graph containing that dependency.
++    source(args.work, "Client", "reader", "public func equal(_ l: Int, _ r: Int) -> Bool { l == r }")
+     source(args.work, "Client", "spare", "public func spare() {}")
+     expect(build(args.producer, args.work, "Client", names)[0], names)
+     expect(build(args.producer, args.work, "Client", names)[0], [])
+     jobs, report = build(args.driver, args.work, "Client", names)
+-    assert "wrong version of priors" in report and "1.9" in report, report
++    prior = "1.8" if args.case == "upgrade-operator-prior" else "1.9"
++    assert "wrong version of priors" in report and prior in report, report
+     expect(jobs, names)
+     jobs, report = build(args.driver, args.work, "Client", names)
+     expect(jobs, [])
+@@ -1512,7 +1515,7 @@ if __name__ == "__main__":
+               "changed-clang-conformance": changed_clang_conformance,
+               "reexported-clang-header": reexported_clang_header,
+               "discovered-provider-loses-index": discovered_provider_loses_index,
+-              "upgrade-discovered-import-prior": upgrade_discovered_import_prior}
++              "upgrade-discovered-import-prior": upgrade_prior, "upgrade-operator-prior": upgrade_prior}
+     parser.add_argument("case", choices=checks)
+     parser.add_argument("work", type=Path)
+     parser.add_argument("driver")
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index c2c106a9..6c8bbeeb 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -283,23 +283,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+   }
+ 
+   func testPriorsFromBeforeOperatorUseFilteringRequireARebuild() throws {
+-    let fixture = MockModuleDependencyGraphCreator(maxIndex: 1)
+-    let graph = fixture.mockUpAGraph()
+-    graph.simulateLoad(0, [.topLevel: ["=="]])
+-    graph.simulateLoad(1, [.topLevel: ["use", "==->"]])
+-    try graph.blockingConcurrentAccessOrMutation {
+-      // Version 1.8 encoded the same groups but retained all full-name
+-      // operator uses. Neither driver can interpret the other set of arcs.
+-      let previous = Version(1, 8, 0)
+-      let data = ModuleDependencyGraph.Serializer.serialize(graph, graph.buildRecord, previous)
+-      XCTAssertThrowsError(try ModuleDependencyGraph.deserialize(data, info: fixture.info)) { error in
+-        guard case let ModuleDependencyGraph.ReadError.mismatchedSerializedGraphVersion(expected, read) = error else {
+-          return XCTFail("Expected an incompatible graph version, got \(error)")
+-        }
+-        XCTAssertEqual(read, previous)
+-        XCTAssertEqual(expected, ModuleDependencyGraph.serializedGraphVersion)
+-      }
++    guard let writer = ProcessInfo.processInfo.environment["SWIFT_DRIVER_TEST_1_8_SWIFTC"] else {
++      throw XCTSkip("Set SWIFT_DRIVER_TEST_1_8_SWIFTC to a driver writing version 1.8 priors")
+     }
++    try check("upgrade-operator-prior", producer: writer)
+   }
+ 
+   func testOperatorLookupUsesTheIndexOnlyWhenTheProducerPublishesIt() throws {

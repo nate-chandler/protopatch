@@ -1,7 +1,7 @@
 From 2ef6f0f440fbe7a86a396c3b6805a027dcf01e1f Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 10:48:24 -0800
-Subject: [PATCH 11/31] [Incremental] Trace imported nominal representations
+Subject: [PATCH 11/62] [Incremental] Trace imported nominal representations
  independently
 
 A module can supply separate fingerprints for source lookups on a nominal and its lowered representation. Trace changes to each fingerprint directly while preserving the implicit covering edge for source files and older module graphs.

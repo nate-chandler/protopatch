@@ -1,7 +1,7 @@
 From 7bb35e0c3d48a21bbc4f1bcf380191ef7e3b1b41 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 7 Dec 2026 08:33:19 -0800
-Subject: [PATCH 22/31] [Incremental] Make autolink-only recompilation opt-in
+Subject: [PATCH 22/62] [Incremental] Make autolink-only recompilation opt-in
 
 ---
  ...crementalCompilationState+Extensions.swift |  2 ++

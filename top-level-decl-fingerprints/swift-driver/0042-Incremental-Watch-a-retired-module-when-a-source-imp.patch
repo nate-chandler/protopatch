@@ -1,0 +1,183 @@
+From a4dc587dae9fe76f662b6946ae04741210952f14 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 07:14:38 -0800
+Subject: [PATCH 42/62] [Incremental] Watch a retired module when a source
+ imports it again
+
+Reestablish the external dependency when a frontend reports an import whose old use arc survived removal. Check the installed binary companion the same way. Exercise a direct reimport after a re-export disappears and compare the next typealias edit with independent clean objects in both batch orders.
+---
+ .../Integrator.swift                          | 21 +++---
+ .../Incremental/ImportedDeclarations/check.py | 73 +++++++++++++++----
+ .../IncrementalImportedDeclarationTests.swift |  4 +
+ 3 files changed, 71 insertions(+), 27 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index 297e1aa9..c85d41c0 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -317,20 +317,15 @@ extension ModuleDependencyGraph.Integrator {
+          preciseOperators.contains(name) { return }
+       let isNewUse = destination.nodeFinder.record(def: def.key,
+                                                    use: moduleUseNode)
+-      guard
+-        isNewUse,
+-        let externalDependency = def.key.designator.externalDependency
+-      else {
+-        return
+-      }
++      guard let externalDependency = def.key.designator.externalDependency else { return }
+ 
+       recordInvalidations(
+-        from: FingerprintedExternalDependency(externalDependency, def.fingerprint))
++        from: FingerprintedExternalDependency(externalDependency, def.fingerprint),
++        isNewUse: isNewUse)
+       if let binary = binaryCompanion(of: externalDependency) {
+         let key = DependencyKey(aspect: .interface, designator: .externalDepend(binary))
+-        if destination.nodeFinder.record(def: key, use: moduleUseNode) {
+-          recordInvalidations(from: FingerprintedExternalDependency(binary, nil))
+-        }
++        let newBinaryUse = destination.nodeFinder.record(def: key, use: moduleUseNode)
++        recordInvalidations(from: FingerprintedExternalDependency(binary, nil), isNewUse: newBinaryUse)
+       }
+     }
+   }
+@@ -353,8 +348,12 @@ extension ModuleDependencyGraph.Integrator {
+   // also return it in results.
+   // Also the use node has changed.
+   private mutating func recordInvalidations(
+-    from externalDependency: FingerprintedExternalDependency
++    from externalDependency: FingerprintedExternalDependency, isNewUse: Bool
+   ) {
++    // Retiring an imported module removes its watch, but a saved graph may
++    // still contain this source's old arc. A fresh frontend use restores the
++    // watch even when the same primary imports the module again.
++    guard isNewUse || !destination.fingerprintedExternalDependencies.contains(externalDependency) else { return }
+     let integrand = ModuleDependencyGraph.ExternalIntegrand(externalDependency, in: destination)
+     let invalidated = destination.findNodesInvalidated(by: integrand)
+     recordUsesOfSomeExternal(invalidated)
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index ac174373..1dbb534b 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -441,6 +441,44 @@ def removed_import_provider(args):
+             expect(build(args.driver, work, "Client", names, ["-O"])[0], [])
+ 
+ 
++def reimport_retired_provider(args):
++    failures = []
++    for order in (["reader", "spare"], ["spare", "reader"]):
++        work = args.work / order[0]
++        work.mkdir()
++        flags = ["-O", "-enable-batch-mode", "-driver-batch-count", "1"]
++        source(work, "Leaf", "api", "public typealias Word = UInt8")
++        source(work, "Facade", "api", "@_exported import Leaf")
++        source(work, "Client", "reader",
++               "import Facade\npublic func width() -> Int { MemoryLayout<Word>.size }")
++        source(work, "Client", "spare", "public func spare() {}")
++        for module in ("Leaf", "Facade"):
++            build(args.driver, work, module, ["api"], flags)
++        expect(build(args.driver, work, "Client", order, flags)[0], order)
++
++        # Retire Leaf, leaving its binary on disk. Then import it directly
++        # from the same primary that previously reached it through Facade.
++        source(work, "Facade", "api", "public typealias Word = UInt16")
++        build(args.driver, work, "Facade", ["api"], flags)
++        jobs, _ = build(args.driver, work, "Client", order, flags)
++        assert "reader.swift" in jobs, jobs
++        source(work, "Client", "reader",
++               "import Facade\nimport Leaf\npublic func width() -> Int { MemoryLayout<Leaf.Word>.size }")
++        expect(build(args.driver, work, "Client", order, flags)[0], ["reader"])
++        expect(build(args.driver, work, "Client", order, flags)[0], [])
++
++        source(work, "Leaf", "api", "public typealias Word = UInt64")
++        build(args.driver, work, "Leaf", ["api"], flags)
++        jobs, _ = build(args.driver, work, "Client", order, flags)
++        try:
++            compare_clean_client(args, work, ("Leaf", "Facade"), order, flags, "wider")
++            expect(jobs, ["reader"])
++        except AssertionError as error:
++            failures.append((order, sorted(jobs), str(error)))
++        expect(build(args.driver, work, "Client", order, flags)[0], [])
++    assert not failures, failures
++
++
+ def removed_unindexed_import(args):
+     work = args.work
+     source(work, "Core", "api", """
+@@ -492,6 +530,22 @@ public func choose<T: Fits>(_ x: T) -> Int { 2 }
+         expect(build(args.driver, work, "Client", names, ["-O"])[0], [])
+ 
+ 
++def compare_clean_client(args, work, modules, names, flags, label):
++    """Compile the same client sources without a prior and compare every primary."""
++    clean = work / ("clean-" + label)
++    (clean / "Client").mkdir(parents=True)
++    for module in modules:
++        shutil.copyfile(work / (module + ".swiftmodule"), clean / (module + ".swiftmodule"))
++    for name in names:
++        relative = Path("Client") / (name + ".swift")
++        shutil.copyfile(work / relative, clean / relative)
++    expect(build(args.driver, clean, "Client", names, flags)[0], names)
++    objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
++    for name in names:
++        dump = [objdump, "-d", "-r", "-t", "Client/" + name + ".o"]
++        assert subprocess.check_output(dump, cwd=work) == subprocess.check_output(dump, cwd=clean), name
++
++
+ def new_import_provider(args):
+     for import_line, addition, value in (
+         ("@_exported import Provider", "public func <~>(_ l: S, _ r: S) -> Int { 3 }", "3"),
+@@ -515,20 +569,6 @@ public func <~><T: Fits>(_ l: T, _ r: T) -> Int { 2 }
+         main.write_text("import Client\nprint(answer())\n")
+         flags = ["-O"]
+         names = ["reader", "spare"]
+-        objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
+-
+-        def compare_clean(label):
+-            clean = work / ("clean-" + label)
+-            (clean / "Client").mkdir(parents=True)
+-            for module in ("Core", "Provider", "Facade"):
+-                shutil.copyfile(work / (module + ".swiftmodule"), clean / (module + ".swiftmodule"))
+-            for name in names:
+-                relative = Path("Client") / (name + ".swift")
+-                shutil.copyfile(work / relative, clean / relative)
+-            expect(build(args.driver, clean, "Client", names, flags)[0], names)
+-            for name in names:
+-                dump = [objdump, "-d", "-r", "-t", "Client/" + name + ".o"]
+-                assert subprocess.check_output(dump, cwd=work) == subprocess.check_output(dump, cwd=clean), name
+ 
+         def client():
+             return build(args.driver, work, "Client", ["reader", "spare"], flags)[0]
+@@ -555,7 +595,7 @@ public func <~><T: Fits>(_ l: T, _ r: T) -> Int { 2 }
+             expect(build(args.driver, work, "Provider", ["api"], flags)[0], ["api"])
+             expect(client(), ["reader"])
+             check_value(expected)
+-            compare_clean(expected)
++            compare_clean_client(args, work, ("Core", "Provider", "Facade"), names, flags, expected)
+         assert "Discovered incremental import of Provider" in discovery, discovery
+         assert "spare.swift" not in first_jobs, sorted(first_jobs)
+ 
+@@ -1087,7 +1127,8 @@ if __name__ == "__main__":
+               "edited-input-autolink": local_edit_autolink, "object-only-autolink": local_edit_autolink,
+               "no-graph": coarse_import, "scope": coarse_import, "unsupported": unreadable_graph,
+               "bad-digest": unreadable_graph, "added-source-autolink": added_source_autolink,
+-              "missing": missing_provider, "lost": missing_provider}
++              "missing": missing_provider, "lost": missing_provider,
++              "reimport-retired-provider": reimport_retired_provider}
+     parser.add_argument("case", choices=checks)
+     parser.add_argument("work", type=Path)
+     parser.add_argument("driver")
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 44740cc6..ce1aa597 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -516,5 +516,9 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     }
+     try check("legacy", producer: producer)
+   }
++
++  func testDirectImportWatchesARetiredProviderAgain() throws {
++    try check("reimport-retired-provider")
++  }
+ }
+ #endif

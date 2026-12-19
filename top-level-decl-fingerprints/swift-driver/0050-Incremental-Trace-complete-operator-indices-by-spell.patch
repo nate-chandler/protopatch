@@ -1,0 +1,113 @@
+From 852992a840f30f476eaf31bdd9add66fe807d271 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:36 -0800
+Subject: [PATCH 50/62] [Incremental] Trace complete operator indices by
+ spelling on import changes
+
+Integrate all the named definitions when a module becomes visible or leaves the import closure. Trace its general operator marker only for indices that can have unenumerated contributions. Retire every definition after tracing the old graph.
+---
+ .../ModuleDependencyGraph.swift               | 11 ++++-
+ .../Incremental/ImportedDeclarations/check.py | 43 +++++++++++++++++++
+ .../IncrementalImportedDeclarationTests.swift |  5 +++
+ 3 files changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 5700d7c2..d7baf64a 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -437,8 +437,17 @@ extension ModuleDependencyGraph {
+       }?.value
+     }
+ 
++    // A complete operator index publishes every spelling it contributes. Its
++    // arrival or departure cannot change lookup of an unrelated spelling.
++    // A legacy or incomplete index still invalidates the unqualified lookup.
+     func affectsLookupOnVisibilityChange(_ node: Node) -> Bool {
+-      !isEmptyConformanceView(node.key, node.fingerprint)
++      if isEmptyConformanceView(node.key, node.fingerprint) { return false }
++      guard case .potentialMember(let context) = node.key.designator,
++            context.lookup(in: internedStringTable) == DependencyKey.unqualifiedOperatorContext,
++            let key = node.key.correspondingImplementation,
++            let index = nodeFinder.findNode((node.definitionLocation, key)),
++            let fingerprint = index.fingerprint else { return true }
++      return fingerprint.lookup(in: internedStringTable) != "00000000000000000000000000000000"
+     }
+ 
+     let removedNames = Set(departures.map(\.name))
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 398d306f..dd03f518 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -960,6 +960,48 @@ def compare_clean_client(args, work, modules, names, flags, label, *, client="Cl
+         assert subprocess.check_output(dump, cwd=work) == subprocess.check_output(dump, cwd=clean), name
+ 
+ 
++def indexed_import_arrival(args):
++    # Adding a previously unreachable binary introduces an operator used by
++    # one primary. The other uses an operator that the binary does not define.
++    extra = []
++    complete = args.case == "indexed-import-arrival"
++    for order in (["reader", "spare"], ["spare", "reader"]):
++        work = args.work / order[0]
++        work.mkdir()
++        flags = ["-O", "-enable-batch-mode", "-driver-batch-count", "1"]
++        source(work, "Core", "api", """
++infix operator <~>
++public struct S { public init() {} }
++public func <~><T>(_ l: T, _ r: T) -> Int { 1 }
++""")
++        imports = "import Core" if complete else "import Core\n@_exported import struct Core.S"
++        source(work, "Provider", "api", imports + "\npublic func <~>(_ l: S, _ r: S) -> Int { 3 }")
++        source(work, "Facade", "api", "public func stable() {}")
++        source(work, "Client", "reader",
++               "import Core\nimport Facade\npublic func answer() -> Int { S() <~> S() }")
++        source(work, "Client", "spare", "public func sum(_ x: Int, _ y: Int) -> Int { x &+ y }")
++        modules = ["Core", "Provider", "Facade"]
++        for module in modules:
++            build(args.driver, work, module, ["api"], flags)
++        expect(build(args.driver, work, "Client", order, flags)[0], order)
++        (work / "main.swift").write_text("import Client\nprint(answer(), sum(1, 2))\n")
++        for stage, declaration, expected in (("add", "@_exported import Provider", "3 3"),
++                                             ("remove", "", "1 3")):
++            source(work, "Facade", "api", declaration + "\npublic func stable() {}")
++            build(args.driver, work, "Facade", ["api"], flags)
++            jobs, _ = build(args.driver, work, "Client", order, flags)
++            compare_clean_client(args, work, modules, order, flags, stage)
++            objects = sorted(str(p) for p in work.glob("*/*.o"))
++            subprocess.run([args.driver, *sdk_flags(), "-I", ".", "main.swift", *objects, "-o", "run-client"],
++                           cwd=work, check=True)
++            assert subprocess.check_output([str(work / "run-client")], text=True).strip() == expected
++            wanted = {"reader.swift"} if complete else {"reader.swift", "spare.swift"}
++            if jobs != wanted:
++                extra.append((order, stage, sorted(jobs), sorted(wanted)))
++            expect(build(args.driver, work, "Client", order, flags)[0], [])
++    assert not extra, extra
++
++
+ def new_import_provider(args):
+     for import_line, addition, value in (
+         ("@_exported import Provider", "public func <~>(_ l: S, _ r: S) -> Int { 3 }", "3"),
+@@ -1539,6 +1581,7 @@ if __name__ == "__main__":
+               "implicit-import-closure": implicit_import_closure, "resolve-on-reset": resolve_on_reset,
+               "empty-extension-conformance": empty_extension_conformance, "reachable-import": already_reachable_import,
+               "removed-unindexed-import": removed_unindexed_import, "changed-textual-import": removed_unindexed_import,
++              "indexed-import-arrival": indexed_import_arrival, "incomplete-index-arrival": indexed_import_arrival,
+               "removed-import-provider": removed_import_provider, "new-import-provider": new_import_provider, "new-use": new_use, "interrupted": interrupted, "operator-set": operator_set,
+               "overlapping-autolink": overlapping_autolink, "disabled-autolink": disabled_autolink, "published-autolink": published_autolink,
+               "published-overlay-autolink": published_overlay_autolink,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index fbf9e8f8..f3939a2f 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -472,6 +472,11 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("changed-textual-import")
+   }
+ 
++  func testNewlyReachableIndexedOperatorsQueueTheirReaders() throws {
++    try check("indexed-import-arrival")
++    try check("incomplete-index-arrival")
++  }
++
+   func testNewlyReachableProvidersRemainInTheSavedGraph() throws {
+     try check("new-import-provider")
+   }

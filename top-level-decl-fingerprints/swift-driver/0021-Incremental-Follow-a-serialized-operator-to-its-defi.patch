@@ -1,7 +1,7 @@
 From 0476fedbf2ce99f0f06bfe4201bda7b5a5668f1d Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 7 Dec 2026 07:20:59 -0800
-Subject: [PATCH 21/31] [Incremental] Follow a serialized operator to its
+Subject: [PATCH 21/62] [Incremental] Follow a serialized operator to its
  defining module
 
 ---

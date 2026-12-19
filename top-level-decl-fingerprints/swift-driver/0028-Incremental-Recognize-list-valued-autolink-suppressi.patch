@@ -1,7 +1,7 @@
 From 5fec97238896ddc5c6b4c9c71fc42e1aba5b60bc Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 01:48:57 -0800
-Subject: [PATCH 28/31] [Incremental] Recognize list-valued autolink
+Subject: [PATCH 28/62] [Incremental] Recognize list-valued autolink
  suppression
 
 Project ordered library directives through both spellings of the frontend option. The default invocation still compares its entire autolink fingerprint.

@@ -1,0 +1,30 @@
+From 0c00938aa55c6258e52320aa3a6248f540397fcb Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 15 Dec 2026 23:02:59 -0800
+Subject: [PATCH 61/62] [Incremental] Check the complete queue for conformance
+ addition and removal
+
+Both readers can consult Int conformances. Pin the queue on both
+transitions, including removal of the final extension, alongside the
+executable and independent object checks.
+---
+ TestInputs/Incremental/ImportedDeclarations/check.py | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index f794ea31..a8ed33df 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -377,9 +377,9 @@ public protocol Tag {}
+         jobs, _ = build(args.driver, work, "Client", ["reader", "other"], ["-O"])
+         compare_clean_client(args, work, ("Core", "Ext"), ["reader", "other"], ["-O"], str(step))
+         if changed_conformance:
+-            # Any primary that queried a conformance of Int may be queued.
+-            # A real addition or removal must at least reach the overload user.
+-            assert "reader.swift" in jobs, jobs
++            # Both primaries use Int and can observe a changed conformance
++            # set, including when the last extension disappears.
++            expect(jobs, ["reader", "other"])
+         else:
+             expect(jobs, ["reader", "other"] if changed_conformance is None else [])
+         objects = sorted(str(p) for p in work.glob("*/*.o"))

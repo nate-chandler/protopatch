@@ -1,7 +1,7 @@
 From c06da28078855adab342955d01de73525888536d Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 07:03:19 -0800
-Subject: [PATCH 05/31] [Incremental] Invalidate imported providers without
+Subject: [PATCH 05/62] [Incremental] Invalidate imported providers without
  fingerprints through their covering key
 
 ---

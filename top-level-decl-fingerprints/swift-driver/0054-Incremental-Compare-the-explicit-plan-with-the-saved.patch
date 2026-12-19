@@ -1,0 +1,166 @@
+From 48cd92130fa45e5628398ded58ca35754a2ca3a3 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:52 -0800
+Subject: [PATCH 54/62] [Incremental] Compare the explicit plan with the saved
+ import closure
+
+---
+ Sources/SwiftDriver/Jobs/Planning.swift       |  8 +++-
+ .../Incremental/ImportedDeclarations/check.py | 43 +++++++++++++++++++
+ .../IncrementalExplicitBuildTests.swift       | 24 ++++++++++-
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 4 files changed, 76 insertions(+), 3 deletions(-)
+
+diff --git a/Sources/SwiftDriver/Jobs/Planning.swift b/Sources/SwiftDriver/Jobs/Planning.swift
+index 9a65a4b0..a5a2553a 100644
+--- a/Sources/SwiftDriver/Jobs/Planning.swift
++++ b/Sources/SwiftDriver/Jobs/Planning.swift
+@@ -85,10 +85,14 @@ extension Driver {
+         // Do not open modules on an unchanged build. If a source changed,
+         // the import prescan needs only the source text; a body edit can
+         // reuse the last closure even though the file must be compiled.
+-        if !sourcesChanged && !graph.importedModuleSetChanged { return prior }
++        // An explicit build already scanned. Its fresh plan can select a
++        // different file even when every previously watched path is current.
++        let hasExplicitScan = explicitModulePlanner != nil
++        if !hasExplicitScan && !sourcesChanged && !graph.importedModuleSetChanged { return prior }
+         var roots = previous?.sourceImports
+         if sourcesChanged || roots == nil { roots = try? Set(performImportPrescan().imports) }
+-        if let roots, let previous, roots == previous.sourceImports, graph.canReuseImportClosure {
++        if !hasExplicitScan, let roots, let previous,
++           roots == previous.sourceImports, graph.canReuseImportClosure {
+           if graph.importedModuleSetChanged { graph.info.reporter?.report("Reusing the saved import closure") }
+           return prior
+         }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index c9c6d952..511ebc98 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -583,6 +583,48 @@ def prebuilt_interface_watch(args):
+     expect(build(args.driver, work, "Client", names, flags)[0], [])
+ 
+ 
++def explicit_module_search_path(args):
++    work = args.work
++    low, high, staging = (work / name for name in ("low", "high", "staging"))
++    for directory in (low, high, staging):
++        directory.mkdir()
++    producer_flags = ["-parse-stdlib", "-O"]
++    for directory, symbol in ((low, "firstImplementation"), (staging, "secondImplementation")):
++        source(directory, "Leaf", "api", """
++@_silgen_name("firstImplementation") public func firstImplementation()
++@_silgen_name("secondImplementation") public func secondImplementation()
++@inlinable public func choose() { """ + symbol + "() }")
++        build(args.driver, directory, "Leaf", ["api"], producer_flags)
++    time.sleep(1.1)
++    flags = [*producer_flags, "-explicit-module-build", "-j1", "-I", str(high), "-I", str(low),
++             "-enable-batch-mode", "-driver-batch-count", "1"]
++    failures = []
++    for order in (["reader", "spare"], ["spare", "reader"]):
++        directory = work / order[0]
++        directory.mkdir()
++        source(directory, "Client", "reader", "import Leaf\npublic func answer() { choose() }")
++        source(directory, "Client", "spare", "public func spare() {}")
++        expect(build(args.driver, directory, "Client", order, flags)[0], order)
++        expect(build(args.driver, directory, "Client", order, flags)[0], [])
++        compare_clean_client(args, directory, (), order, flags, "initial")
++        # The previous file still exists at the same path and date. Only the
++        # fresh planner's mapping identifies the older binary now selected.
++        shutil.copy2(staging / "Leaf.swiftmodule", high / "Leaf.swiftmodule")
++        jobs, _ = build(args.driver, directory, "Client", order, flags)
++        try:
++            compare_clean_client(args, directory, (), order, flags, "shadowed")
++            assert "reader.swift" in jobs, jobs
++        except AssertionError as error:
++            failures.append((order, sorted(jobs), str(error)))
++        original = (directory / "clean-initial/Client/reader.o").read_bytes()
++        changed = (directory / "clean-shadowed/Client/reader.o").read_bytes()
++        assert b"firstImplementation" in original and b"secondImplementation" in changed
++        assert original != changed
++        expect(build(args.driver, directory, "Client", order, flags)[0], [])
++        (high / "Leaf.swiftmodule").unlink()
++    assert not failures, failures
++
++
+ def retargeted_module_path(args):
+     work = args.work
+     for subdirectory, word in (("first", "UInt8"), ("second", "UInt64")):
+@@ -1687,6 +1729,7 @@ if __name__ == "__main__":
+               "known-import-no-scan": already_reachable_import,
+               "prebuilt-interface-watch": prebuilt_interface_watch,
+               "retargeted-module-path": retargeted_module_path,
++              "explicit-module-search-path": explicit_module_search_path,
+               "refused-conformance": refused_conformance,
+               "changed-clang-conformance": changed_clang_conformance,
+               "reexported-clang-header": reexported_clang_header,
+diff --git a/Tests/SwiftDriverTests/IncrementalExplicitBuildTests.swift b/Tests/SwiftDriverTests/IncrementalExplicitBuildTests.swift
+index 3c856241..0011f580 100644
+--- a/Tests/SwiftDriverTests/IncrementalExplicitBuildTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalExplicitBuildTests.swift
+@@ -338,6 +338,10 @@ struct IncrementalExplicitBuildTests: DiagVerifiable {
+     try! localFileSystem.removeFileTree(
+       try AbsolutePath(validating: h.explicitSwiftDependenciesPath.appending(component: "G.swiftinterface").pathString)
+     )
++    // The saved build start is rounded down to the second. A binary
++    // produced in that same second would count as a new dependency.
++    // Keep G strictly older so only the dependency below is touched.
++    try h.setModTime(of: .absolute(newPathToGModule), to: Date(timeIntervalSinceNow: -2))
+     try await h.buildInitialState(checkDiagnostics: false)
+ 
+     // Touch one of the inputs to actually trigger the incremental build.
+@@ -375,6 +379,9 @@ struct IncrementalExplicitBuildTests: DiagVerifiable {
+       reading(deps: "other")
+       schedulingPostCompileJobs
+       linking
++    }.withModuleDependencyGraph { graph in
++      let binaryTime = try localFileSystem.lastModificationTime(for: .absolute(newPathToGModule))
++      #expect(binaryTime < graph.buildRecord.buildStartTime)
+     }
+   }
+ 
+@@ -397,7 +404,16 @@ struct IncrementalExplicitBuildTests: DiagVerifiable {
+     try! localFileSystem.removeFileTree(
+       try AbsolutePath(validating: h.explicitSwiftDependenciesPath.appending(component: "G.swiftinterface").pathString)
+     )
+-    try await h.buildInitialState(checkDiagnostics: false)
++    // The plan resolves symlinks. Interface readers also watch the
++    // adjacent binary at its original spelling, which may differ.
++    let binaryPaths = Set([newPathToGModule, try resolveSymlinks(newPathToGModule)])
++    try await h.buildInitialState(checkDiagnostics: false).withModuleDependencyGraph { graph in
++      let table = graph.internedStringTable
++      for path in binaryPaths {
++        let binary = ExternalDependency(fileName: path.pathString.intern(in: table), table)
++        #expect(graph.fingerprintedExternalDependencies.contains(.init(binary, nil)))
++      }
++    }
+ 
+     // Touch one of the inputs to actually trigger the incremental build.
+     try h.touch("other")
+@@ -421,6 +437,12 @@ struct IncrementalExplicitBuildTests: DiagVerifiable {
+       noFingerprintInSwiftModule("G.swiftinterface")
+       dependencyNewerThanNode("G.swiftinterface")
+       dependencyNewerThanNode("G.swiftinterface")  // FIXME: Why do we see this twice?
++      // Binary diagnostics display the enclosing directory's name.
++      for path in binaryPaths {
++        noFingerprintInSwiftModule(path.parentDirectory.basename)
++        dependencyNewerThanNode(path.parentDirectory.basename)
++        dependencyNewerThanNode(path.parentDirectory.basename)
++      }
+       maySkip("main")
+       explicitDependencyModuleOlderThanInput("J")
+       moduleWillBeRebuiltOutOfDate("J")
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 4e673355..b321d0db 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -537,6 +537,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("unchanged-import-prescan")
+   }
+ 
++  func testExplicitModuleSearchPathFindsAnOlderHigherPriorityBinary() throws {
++    try check("explicit-module-search-path")
++  }
++
+   func testRefusedConformanceTracksConformanceChangesAndSkipsAnUnrelatedMethod() throws {
+     try check("refused-conformance")
+   }

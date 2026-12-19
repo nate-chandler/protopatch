@@ -1,7 +1,7 @@
 From 13c8d3795de452111c5a20ab60631051419165ed Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 07:02:23 -0800
-Subject: [PATCH 04/31] [Incremental] Reject unreadable embedded dependency
+Subject: [PATCH 04/62] [Incremental] Reject unreadable embedded dependency
  graphs before integration
 
 ---

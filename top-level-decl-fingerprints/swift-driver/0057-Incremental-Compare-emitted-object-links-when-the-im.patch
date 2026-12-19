@@ -1,0 +1,404 @@
+From d0971e4cc96bf9742be6bd3e01edb86696ae10e4 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 15 Dec 2026 23:02:58 -0800
+Subject: [PATCH 57/62] [Incremental] Compare emitted object links when the
+ import closure changes
+
+Compare terminal object link dependencies with the next compiler job for a local source edit or a binary import change. Keep declaration edges on the normal traversal. Check the full order of implicit libraries, explicit library removal and the unaffected sibling of a restored conformance.
+
+A disassembly omits the Mach-O linker options. Compare ordered commands
+for every object, including skipped siblings, and exercise removing a
+re-exported use in both file orders.
+
+A primary that skipped an earlier import edit can have no shared
+autolink node to lose when it restores uniform imports. Compare the new
+ordered directives to the saved objects even in that case. Check each
+distinct sequence just once per invocation.
+
+Removing a Swift input whose imports duplicate the remaining roots
+leaves the ordered object directives unchanged. The strict diagnostic
+verifier rejects fingerprint changes for either of the remaining inputs.
+---
+ .../ModuleDependencyGraph.swift               |  69 ++++++++-
+ .../Incremental/ImportedDeclarations/check.py | 143 +++++++++++++++++-
+ .../Helpers/IncrementalTestHarness.swift      |   9 +-
+ .../IncrementalImportedDeclarationTests.swift |   8 +
+ 4 files changed, 216 insertions(+), 13 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index a176bbc2..c432f441 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -113,6 +113,7 @@ import struct Foundation.TimeInterval
+   // library. Preserve each object's last emitted fingerprint until the
+   // separate module job has resolved the complete set of imports.
+   var pendingAutolinkInputs = [SwiftSourceFile: InternedString]()
++  private var comparedObjectAutolink: InternedString?
+ 
+   /// A lot of initial state that it's handy to have around.
+   @_spi(Testing) public let info: IncrementalCompilationState.IncrementalDependencyAndInputSetup
+@@ -430,6 +431,16 @@ extension ModuleDependencyGraph {
+           departures.allSatisfy({ $0.kind == .binary }) else { return nil }
+     if arrivals.isEmpty && departures.isEmpty { return .init() }
+ 
++    // An edited source will publish the client's shared object directives
++    // when it compiles. A change to a binary's own imports has no such
++    // source job and must still propagate through its link records.
++    let localAutolink: DependencyKey? =
++      previous.sourceImports != current.sourceImports && !importedModuleSetChanged
++      ? info.moduleName.map {
++        DependencyKey(aspect: .interface, designator: .potentialMember(
++          context: ("object autolink " + $0).intern(in: internedStringTable)))
++      } : nil
++
+     func primaryNode(for source: DependencySource) -> Node? {
+       nodeFinder.findNodes(for: .known(source))?.first { key, _ in
+         guard key.aspect == .implementation, case .sourceFileProvide = key.designator else { return false }
+@@ -442,8 +453,27 @@ extension ModuleDependencyGraph {
+     // A legacy or incomplete index still invalidates the unqualified lookup.
+     func affectsLookupOnVisibilityChange(_ node: Node) -> Bool {
+       if isEmptyConformanceView(node.key, node.fingerprint) { return false }
+-      guard case .potentialMember(let context) = node.key.designator,
+-            context.lookup(in: internedStringTable) == DependencyKey.unqualifiedOperatorContext,
++      guard case .potentialMember(let context) = node.key.designator else { return true }
++      let name = context.lookup(in: internedStringTable)
++      if node.key.aspect == .interface, name.hasPrefix("module autolink "),
++         let clients = objectOnlyAutolinkUses(of: node), !clients.isEmpty {
++        // A newly reachable module can request libraries the client already
++        // emits. Compare each old object with the next module or compile job.
++        pendingAutolinkInputs.merge(clients) { existing, _ in existing }
++        return false
++      }
++      if let localAutolink, name.hasPrefix("module autolink "),
++         let observed = nodeFinder.usesByDef[localAutolink] {
++        let paired = nodeFinder.findCorrespondingImplementation(of: node)
++        if nodeFinder.uses(of: node).allSatisfy({ use in
++          if use == paired { return nodeFinder.uses(of: use).isEmpty }
++          guard use.key.aspect == .implementation, case .sourceFileProvide = use.key.designator,
++                case .known(let input) = use.definitionLocation,
++                input.typedFile.type == .swift else { return false }
++          return observed.contains(use) && nodeFinder.uses(of: use).isEmpty
++        }) { return false }
++      }
++      guard name == DependencyKey.unqualifiedOperatorContext,
+             let key = node.key.correspondingImplementation,
+             let index = nodeFinder.findNode((node.definitionLocation, key)),
+             let fingerprint = index.fingerprint else { return true }
+@@ -715,11 +745,42 @@ extension ModuleDependencyGraph {
+           because: "malformed dependencies file '\((try? dependencySource.fileToRead(info: info))?.file.name ?? "none?!")'"))
+       return nil
+     }
+-    let invalidatedNodes = Integrator.integrate(
++    var invalidatedNodes = Integrator.integrate(
+       from: sourceGraph,
+       dependencySource: dependencySource,
+       into: self)
+-    return collectInputsInBuildUsingInvalidated(nodes: invalidatedNodes)
++
++    // An unedited sibling may have skipped the edit that first published
++    // the shared key. When it restores uniform imports, it has no node to
++    // lose. Compare the actual records even without a node change.
++    var changedObjects = Set<SwiftSourceFile>()
++    if let key = emittedAutolinkKey, let current = sourceGraph.definedFingerprint(for: key) {
++      // Each compile sees the module's full set of directives. Do not
++      // repeat the scan of all saved objects for each primary in a batch.
++      if comparedObjectAutolink != current {
++        comparedObjectAutolink = current
++        for (location, record) in nodeFinder.findNodes(for: key) ?? [:] {
++          guard record.fingerprint != current, case .known(let source) = location,
++                let sibling = SwiftSourceFile(ifSource: source.typedFile),
++                info.isPartOfBuild(sibling) else { continue }
++          changedObjects.insert(sibling)
++        }
++      }
++      // Keep the normal trace unless every use is a terminal edge to
++      // an object whose emitted record we can compare.
++      if !invalidatedNodes.contents.isEmpty, let name = info.moduleName {
++        let local = DependencyKey(aspect: .interface, designator: .potentialMember(
++          context: ("object autolink " + name).intern(in: internedStringTable)))
++        if let node = invalidatedNodes.first(where: {
++             $0.key == local && $0.definitionLocation == .known(dependencySource)
++           }), objectOnlyAutolinkUses(of: node) != nil {
++          invalidatedNodes.contents.remove(node)
++        }
++      }
++    }
++    guard var inputs = collectInputsInBuildUsingInvalidated(nodes: invalidatedNodes) else { return nil }
++    inputs.formUnion(changedObjects)
++    return inputs
+   }
+ 
+   /// Computes the set of inputs that must be recompiled as a result of the
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 705d4535..a9764eee 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -767,7 +767,7 @@ public func choose<T: Fits>(_ x: T) -> Int { 2 }
+         assert answer() == "2"
+ 
+         source(work, "Client", "reader", body)
+-        assert "reader.swift" in build(args.driver, work, "Client", order, flags)[0]
++        expect(build(args.driver, work, "Client", order, flags)[0], ["reader"])
+         compare_clean_client(args, work, modules, order, flags, "dropped")
+         assert answer() == "1"
+         expect(build(args.driver, work, "Client", order, flags)[0], [])
+@@ -779,13 +779,104 @@ public func choose<T: Fits>(_ x: T) -> Int { 2 }
+         try:
+             compare_clean_client(args, work, modules, order, flags, "reached")
+             assert answer() == "2"
+-            assert "reader.swift" in jobs
++            expect(jobs, ["reader"])
+         except AssertionError as error:
+             failures.append((order, sorted(jobs), str(error)))
+         expect(build(args.driver, work, "Client", order, flags)[0], [])
+     assert not failures, failures
+ 
+ 
++def uniform_autolink(args):
++    """The file that makes all lists equal may have skipped the unequal state."""
++    failures = []
++    flags = ["-enable-batch-mode", "-driver-batch-count", "1"]
++    objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
++
++    def directives(root, name):
++        headers = subprocess.check_output([objdump, "--macho", "--private-headers",
++                                           root / "Client" / (name + ".o")], text=True)
++        return re.findall(r"^\s*string #\d+ (.+)$", headers, re.M)
++
++    for order in (["a", "c"], ["c", "a"]):
++        for reorder in (False, True):
++            work = args.work / (order[0] + ("-swap" if reorder else "-drop"))
++            work.mkdir()
++            modules = ("X", "Y") if reorder else ("X", "P")
++            for mod in modules:
++                if mod == "P":
++                    source(work, mod, "api", "internal import X\npublic func p() {}")
++                    build(args.driver, work, mod, ["api"])
++                else:
++                    source(work, mod, "api", f"public func use{mod}() {{}}")
++                    build(args.driver, work, mod, ["api"], ["-module-link-name", mod])
++            first = "import X\nimport " + modules[1]
++            last = "import Y\nimport X" if reorder else "import P"
++
++            def edit(name, imports):
++                source(work, "Client", name, imports + f"\npublic func {name}() {{}}")
++
++            for name in order:
++                edit(name, first)
++            expect(build(args.driver, work, "Client", order, flags)[0], order)
++            for name in ("a", "c"):
++                sibling = "c" if name == "a" else "a"
++                before = directives(work, sibling)
++                edit(name, last)
++                jobs, _ = build(args.driver, work, "Client", order, flags)
++                try:
++                    compare_clean_client(args, work, modules, order, flags, name)
++                    after = directives(work / ("clean-" + name), sibling)
++                    print(work.name, name, sorted(jobs), before, after)
++                    if name == "c" and not reorder:
++                        assert "-lX" in before and "-lX" not in after
++                    if not args.products_only:
++                        expect(jobs, [name] if before == after else order)
++                except AssertionError as error:
++                    failures.append((work.name, name, sorted(jobs), str(error)))
++            expect(build(args.driver, work, "Client", order, flags)[0], [])
++    assert not failures, failures
++
++
++def removed_local_autolink(args):
++    objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
++    failures = []
++    unchanged = []
++    for order in (["reader", "spare"], ["spare", "reader"]):
++        for linked in (False, True):
++            work = args.work / (order[0] + ("-link" if linked else "-ordinary"))
++            work.mkdir()
++            source(work, "Provider", "api", "public func stable() {}")
++            build(args.producer, work, "Provider", ["api"],
++                  ["-module-link-name", "TestProviderLibrary"] if linked else [])
++            body = "public func reader() {}"
++            source(work, "Client", "reader", "import Provider\n" + body)
++            source(work, "Client", "spare", "public func spare() {}")
++            flags = ["-enable-batch-mode", "-driver-batch-count", "1"]
++            def directives(directory):
++                dump = subprocess.check_output([objdump, "--macho", "--private-headers",
++                                                directory / "Client/spare.o"], text=True)
++                return re.findall(r"^\s*string #\d+ (.+)$", dump, re.M)
++            expect(build(args.driver, work, "Client", order, flags)[0], order)
++            before = directives(work)
++            assert ("-lTestProviderLibrary" in before) == linked
++            source(work, "Client", "reader", body)
++            jobs, _ = build(args.driver, work, "Client", order, flags)
++            try:
++                compare_clean_client(args, work, ("Provider",), order, flags, "removed")
++                clean = directives(work / "clean-removed")
++                assert directives(work) == clean and "-lTestProviderLibrary" not in clean
++                # Changing the order of implicit libraries also changes the
++                # Mach-O load commands, even without a provider link name.
++                if before == clean:
++                    unchanged.append(order)
++                expect(jobs, ["reader"] if before == clean else order)
++            except AssertionError as error:
++                failures.append((order, linked, sorted(jobs), str(error)))
++            expect(build(args.driver, work, "Client", order, flags)[0], [])
++    assert unchanged, "no edit preserved the sibling's linker directives"
++    assert not failures, failures
++
++
+ def unchanged_import_prescan(args):
+     for hashing in (False, True):
+         work = args.work / ("hash" if hashing else "mtime")
+@@ -1130,8 +1221,19 @@ def compare_clean_client(args, work, modules, names, flags, label, *, client="Cl
+     expect(jobs, names)
+     objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
+     for name in names:
+-        dump = [objdump, "-d", "-r", "-t", "-s", str(Path(client) / (name + ".o"))]
++        obj = str(Path(client) / (name + ".o"))
++        dump = [objdump, "-d", "-r", "-t", "-s", obj]
+         assert subprocess.check_output(dump, cwd=work) == subprocess.check_output(dump, cwd=clean), name
++        if sys.platform == "darwin":
++            # The section dump excludes the load commands. Compare both
++            # the order of the options and their grouping into directives.
++            def options(root):
++                headers = subprocess.check_output(
++                    [objdump, "--macho", "--private-headers", obj], cwd=root, text=True)
++                commands = re.split(r"^Load command \d+$", headers, flags=re.M)
++                return [cmd for cmd in commands if "LC_LINKER_OPTION" in cmd]
++            actual, expected = options(work), options(clean)
++            assert actual == expected, (name, actual, expected)
+ 
+ 
+ def indexed_import_arrival(args):
+@@ -1231,7 +1333,13 @@ public func <~><T: Fits>(_ l: T, _ r: T) -> Int { 2 }
+ 
+ 
+ def new_use(args):
+-    work = args.work
++    for order in (["reader", "spare"], ["spare", "reader"]):
++        check_new_use(args, order)
++
++
++def check_new_use(args, order):
++    work = args.work / order[0]
++    work.mkdir()
+     def api(param):
+         source(work, "A", "api", f"public func read(_ x: {param}) -> Int {{ 1 }}\npublic func stable() {{}}")
+         build(args.driver, work, "A", ["api"])
+@@ -1241,7 +1349,7 @@ def new_use(args):
+     source(work, "B", "spare", "import Bridge\npublic func spare() { stable() }")
+     def clients():
+         build(args.driver, work, "Bridge", ["exports"])
+-        return build(args.driver, work, "B", ["reader", "spare"])
++        return build(args.driver, work, "B", order)
+     expect(clients()[0], ["reader", "spare"])
+     api("Bool = false")
+     expect(clients()[0], [])
+@@ -1251,10 +1359,22 @@ def new_use(args):
+     jobs, remarks = clients()
+     expect(jobs, ["reader"])
+     assert "top-level name 'read'" in remarks, remarks
++    def spare_options(root):
++        objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
++        headers = subprocess.check_output([objdump, "--macho", "--private-headers", root / "B/spare.o"],
++                                          text=True)
++        return re.findall(r"^\s*string #\d+ (.+)$", headers, re.M)
++
++    before = spare_options(work)
+     source(work, "B", "reader", "public func answer() -> Int { 0 }")
+     jobs, remarks = clients()
+-    # Removing an import changes the unfiltered object's link directives.
+-    expect(jobs, ["reader", "spare"])
++    compare_clean_client(args, work, ("A", "Bridge"), order, [], "drop", client="B")
++    # Import order can change the order of implicit directives. The
++    # independent client determines whether the sibling has to change.
++    after = spare_options(work / "clean-drop")
++    print(order, "drop", before, after, sorted(jobs))
++    if not args.products_only:
++        expect(jobs, ["reader"] if before == after else order)
+     assert "object autolink B" in remarks, remarks
+     api("Double = 1.0")
+     # Updating a still-present source currently retains its earlier use arc.
+@@ -1265,8 +1385,13 @@ def new_use(args):
+     jobs, remarks = build(args.driver, work, "B", ["spare"])
+     expect(jobs, ["spare"])
+     assert "not in this one" in remarks, remarks
++    before = spare_options(work)
+     jobs, remarks = clients()
+-    expect(jobs, ["reader", "spare"])
++    compare_clean_client(args, work, ("A", "Bridge"), order, [], "restore", client="B")
++    after = spare_options(work / "clean-restore")
++    print(order, "restore", before, after, sorted(jobs))
++    if not args.products_only:
++        expect(jobs, ["reader"] if before == after else order)
+     assert "Scheduling new" in remarks and "object autolink B" in remarks, remarks
+     api("UInt = 1")
+     expect(clients()[0], [])
+@@ -1765,6 +1890,8 @@ if __name__ == "__main__":
+               "missing": missing_provider, "lost": missing_provider,
+               "reimport-retired-provider": reimport_retired_provider,
+               "formerly-imported-conformance": formerly_imported_conformance,
++              "uniform-autolink": uniform_autolink,
++              "removed-local-autolink": removed_local_autolink,
+               "transitive-conditional-conformance": transitive_conditional_conformance,
+               "transitive-scan-failure": transitive_conditional_conformance,
+               "testable-implementation-import": testable_implementation_import,
+diff --git a/Tests/SwiftDriverTests/Helpers/IncrementalTestHarness.swift b/Tests/SwiftDriverTests/Helpers/IncrementalTestHarness.swift
+index 03e47140..b8c3e807 100644
+--- a/Tests/SwiftDriverTests/Helpers/IncrementalTestHarness.swift
++++ b/Tests/SwiftDriverTests/Helpers/IncrementalTestHarness.swift
+@@ -31,6 +31,7 @@ final class IncrementalTestHarness {
+   }
+ 
+   let module = "theModule"
++  private var recordsEmittedAutolink = false
+   var OFM: AbsolutePath {
+     tempDir.appending(component: "OFM.json")
+   }
+@@ -479,6 +480,8 @@ extension IncrementalTestHarness {
+     try await buildInitialState(checkDiagnostics: true).withModuleDependencyGraph { initial in
+       initial.ensureOmits(sourceBasenameWithoutExt: newInput)
+       initial.ensureOmits(name: topLevelName)
++      // Only compilers writing the Darwin object link record report it.
++      recordsEmittedAutolink = initial.contains(name: "emitted autolink \(module)")
+     }
+ 
+     write("let \(topLevelName) = foo", to: newInput)
+@@ -520,6 +523,9 @@ extension IncrementalTestHarness {
+       reading(deps: newInput)
+       newDefinitionOfSourceFile(.interface, newInput)
+       newDefinitionOfSourceFile(.implementation, newInput)
++      if recordsEmittedAutolink {
++        "Incremental compilation: New definition: implementation of potential members of 'emitted autolink \(module)' in \(newInput).swift"
++      }
+       newDefinitionOfTopLevelName(.interface, name: topLevelName, input: newInput)
+       newDefinitionOfTopLevelName(.implementation, name: topLevelName, input: newInput)
+       schedLinking
+@@ -728,7 +734,8 @@ extension IncrementalTestHarness {
+   ) -> [Diagnostic.Message] {
+     fingerprintsChanged("main")
+     fingerprintsMissingOfTopLevelName(name: "foo", "main")
+-
++    // Removing a file with the same implicit imports does not change
++    // the link record of either surviving file.
+     for input in affectedInputs {
+       trace {
+         TraceStep(.interface, sourceFileProvide: "main")
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index ce025cb1..4992e1e2 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -577,6 +577,14 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("formerly-imported-conformance")
+   }
+ 
++  func testSharedAutolinkKeyAfterSkippedSibling() throws {
++    try check("uniform-autolink")
++  }
++
++  func testRemovingLocalImportUpdatesOnlyObjectsWithChangedLinkDirectives() throws {
++    try check("removed-local-autolink")
++  }
++
+   func testConditionalConformanceChangesLookupAcrossTwoInternalImports() throws {
+     try check("transitive-conditional-conformance")
+   }

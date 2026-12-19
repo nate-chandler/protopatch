@@ -1,7 +1,7 @@
 From 3f0eee33b1394ff75df06bae08ee0362202c3a37 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 05:45:46 -0800
-Subject: [PATCH 03/31] [Tests] Expect importers to skip an unused new type
+Subject: [PATCH 03/62] [Tests] Expect importers to skip an unused new type
 
 B calls the unchanged fromC() before it has any use of CStruct. Require only the defining module to compile when that name first appears. Keep the transitive rebuild assertion for the later change to the embedded layout.
 ---

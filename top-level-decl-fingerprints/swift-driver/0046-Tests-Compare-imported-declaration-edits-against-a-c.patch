@@ -1,0 +1,85 @@
+From c93c2334aace0c74d183d651b6768fa3aaac121a Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:01:44 -0800
+Subject: [PATCH 46/62] [Tests] Compare imported declaration edits against a
+ clean client
+
+---
+ .../Incremental/ImportedDeclarations/check.py | 22 +++++++++++++------
+ 1 file changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index 3d8943c4..36834216 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -354,7 +354,7 @@ public protocol Tag {}
+     conformance = "extension Int: @retroactive Tag {}"
+     main = work / "main.swift"
+     main.write_text("import Client\nprint(value())\n")
+-    for addition, changed_conformance, answer in [
++    for step, (addition, changed_conformance, answer) in enumerate([
+         ("", None, "1"),
+         (extension, False, "1"),
+         (extension + "\n" + conformance, True, "2"),
+@@ -363,10 +363,11 @@ public protocol Tag {}
+         # Drop the last extension and its conformance table together.
+         (conformance, True, "2"),
+         ("", True, "1"),
+-    ]:
++    ]):
+         source(work, "Ext", "api", "import Core\n@inlinable public func stable() -> Int { 17 }\n" + addition)
+         build(args.driver, work, "Ext", ["api"], ["-O"])
+         jobs, _ = build(args.driver, work, "Client", ["reader", "other"], ["-O"])
++        compare_clean_client(args, work, ("Core", "Ext"), ["reader", "other"], ["-O"], str(step))
+         if changed_conformance:
+             # Any primary that queried a conformance of Int may be queued.
+             # A real addition or removal must at least reach the overload user.
+@@ -530,6 +531,7 @@ def removed_import_provider(args):
+         source(work, "Facade", "api", "@_exported import " + module)
+         build(args.driver, work, "Facade", ["api"])
+         jobs, _ = build(args.driver, work, "Client", names, ["-O"])
++        compare_clean_client(args, work, ("Narrow", "Wide", "Facade"), names, ["-O"], size)
+         expect(jobs, expected)
+         objects = sorted(str(p) for p in work.glob("*/*.o"))
+         subprocess.run([args.driver, *sdk_flags(), "-I", ".", "main.swift", *objects, "-o", "run-client"],
+@@ -830,22 +832,25 @@ public func choose<T: Fits>(_ x: T) -> Int { 2 }
+         expect(build(args.driver, work, "Client", names, ["-O"])[0], [])
+ 
+ 
+-def compare_clean_client(args, work, modules, names, flags, label):
++def compare_clean_client(args, work, modules, names, flags, label, *, client="Client", diagnostic=None):
+     """Compile the same client sources without a prior and compare every primary."""
+     clean = work / ("clean-" + label)
+-    (clean / "Client").mkdir(parents=True)
++    (clean / client).mkdir(parents=True)
+     for module in modules:
+         for suffix in (".swiftmodule", ".swiftinterface", ".private.swiftinterface", ".package.swiftinterface"):
+             product = work / (module + suffix)
+             if product.is_file():
+                 shutil.copyfile(product, clean / product.name)
+     for name in names:
+-        relative = Path("Client") / (name + ".swift")
++        relative = Path(client) / (name + ".swift")
+         shutil.copyfile(work / relative, clean / relative)
+-    expect(build(args.driver, clean, "Client", names, flags)[0], names)
++    jobs, _ = build(args.driver, clean, client, names, flags, diagnostic=diagnostic)
++    if diagnostic is not None:
++        return
++    expect(jobs, names)
+     objdump = subprocess.check_output(["xcrun", "--find", "llvm-objdump"], text=True).strip()
+     for name in names:
+-        dump = [objdump, "-d", "-r", "-t", "-s", "Client/" + name + ".o"]
++        dump = [objdump, "-d", "-r", "-t", "-s", str(Path(client) / (name + ".o"))]
+         assert subprocess.check_output(dump, cwd=work) == subprocess.check_output(dump, cwd=clean), name
+ 
+ 
+@@ -980,6 +985,9 @@ def operator_set(args):
+             expect(build(args.driver, work, "B", ["api"], flags)[0], ["api"])
+             jobs, remarks = build(args.driver, work, "C", ["client", "spare"], flags,
+                                   diagnostic="ambiguous" if value is None else None)
++            compare_clean_client(args, work, ("A", "B"), ["client", "spare"], flags,
++                                 "changed" if contents != original else "restored", client="C",
++                                 diagnostic="ambiguous" if value is None else None)
+             expect(jobs, [] if variant == "UNRELATED" else ["client"])
+             if variant == "GENERIC":
+                 assert any("Traced:" in line and "<~>" in line and line.endswith("in client.swift")

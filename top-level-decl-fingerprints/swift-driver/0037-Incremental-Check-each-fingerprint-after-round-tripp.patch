@@ -1,0 +1,65 @@
+From 313d4d84d07f76d1984fd74a684a231f864c6df1 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 23:03:50 -0800
+Subject: [PATCH 37/62] [Incremental] Check each fingerprint after
+ round-tripping a saved dependency graph
+
+---
+ .../IncrementalImportedDeclarationTests.swift | 34 +++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 744dfbe3..30494387 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -231,11 +231,21 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+ 
+     let fixture = MockModuleDependencyGraphCreator(maxIndex: 8)
+     let graph = fixture.mockUpAGraph()
+-    graph.simulateLoad(0, [.topLevel: ["shared", "unused"]])
++    graph.simulateLoad(0, [.topLevel: ["shared@100", "unused@200"]])
+     for index in 1...8 {
+-      graph.simulateLoad(index, [.topLevel: ["own\(index)", "shared->"]])
++      graph.simulateLoad(index, [.topLevel: ["own\(index)@\(300 + index)", "shared->", "absent->"]])
+     }
+     try graph.blockingConcurrentAccessOrMutation {
++      let table = graph.internedStringTable
++      let unresolved = DependencyKey(aspect: .interface, designator: .topLevel(name: "absent".intern(in: table)))
++      _ = graph.nodeFinder.insert(ModuleDependencyGraph.Node(key: unresolved, fingerprint: nil,
++                                                             definitionLocation: .unknown))
++      let path = "/dependencies/Fixture.swiftmodule"
++      let binary = DependencySource(typedFile: .init(file: try VirtualPath.intern(path: path), type: .swiftModule),
++                                    internedFileName: path.intern(in: table))
++      let exported = DependencyKey(aspect: .interface, designator: .topLevel(name: "exported".intern(in: table)))
++      _ = graph.nodeFinder.insert(ModuleDependencyGraph.Node(key: exported, fingerprint: "720".intern(in: table),
++                                                             definitionLocation: .known(binary)))
+       var counts: [ModuleDependencyGraph.DefinitionLocation: Int] = [:]
+       graph.nodeFinder.forEachNode { counts[$0.definitionLocation, default: 0] += 1 }
+       let uses = graph.nodeFinder.usesByDef.values.map { $0.count }.filter { $0 > 0 }
+@@ -249,6 +259,26 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+       XCTAssertEqual(groups.usesPerDefinition.sorted(), uses.sorted())
+       let loaded = try ModuleDependencyGraph.deserialize(bytes, info: fixture.info)
+       XCTAssertTrue(graph.matches(loaded))
++
++      struct Record: Hashable {
++        let key: String
++        let location: String?
++        let fingerprint: String?
++      }
++      func records(_ graph: ModuleDependencyGraph) -> Set<Record> {
++        var records: Set<Record> = []
++        graph.nodeFinder.forEachNode { node in
++          records.insert(Record(key: node.key.description(in: graph),
++                                location: node.definitionLocation.internedFileNameIfAny?.lookup(in: graph),
++                                fingerprint: node.fingerprint?.lookup(in: graph)))
++        }
++        return records
++      }
++      let expected = records(graph)
++      XCTAssertGreaterThanOrEqual(Set(expected.compactMap { $0.fingerprint }).count, 10)
++      XCTAssertTrue(expected.contains { $0.location == nil && $0.fingerprint == nil })
++      XCTAssertTrue(expected.contains { $0.location == path && $0.fingerprint == "720" })
++      XCTAssertEqual(expected, records(loaded))
+     }
+   }
+ 

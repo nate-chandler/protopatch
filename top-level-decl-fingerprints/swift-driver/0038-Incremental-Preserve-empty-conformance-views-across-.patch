@@ -1,0 +1,221 @@
+From 91b0358e9b1d53c24e4ef1495bc125bff2f02f8a Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 23:47:24 -0800
+Subject: [PATCH 38/62] [Incremental] Preserve empty conformance views across
+ extension edits
+
+---
+ .../Integrator.swift                          | 35 ++++++++++++++++--
+ .../ModuleDependencyGraphParts/Node.swift     |  4 ++
+ .../NodeFinder.swift                          | 24 ++++++++----
+ .../Incremental/ImportedDeclarations/check.py | 37 +++++++++++++++++++
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 5 files changed, 92 insertions(+), 12 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index bc5edfc3..55811000 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -114,8 +114,15 @@ extension ModuleDependencyGraph.Integrator {
+     sourceGraph.forEachNode { integrate(oneNode: $0) }
+   }
+   private mutating func handleDisappearedNodes() {
+-    for (_, node) in disappearedNodes {
+-      addDisappeared(node)
++    // Classify the old nodes while their companions and edges still exist.
++    for node in disappearedNodes.values {
++      node.hadIndependentConformanceView = destination.nodeFinder.hasIndependentConformanceView(of: node)
++      if !isEmptyConformanceView(node.key, node.fingerprint) ||
++          !destination.nodeFinder.defsUsing(node).isEmpty {
++        addDisappeared(node)
++      }
++    }
++    for node in disappearedNodes.values {
+       destination.nodeFinder.remove(node)
+     }
+   }
+@@ -181,6 +188,11 @@ extension ModuleDependencyGraph.Integrator {
+     disappearedNodes.removeValue(forKey: matchHere.key)
+     if let fingerprint = integrand.fingerprint {
+       if fingerprint != matchHere.fingerprint {
++        if isEmptyConformanceView(integrand.key, fingerprint) && integrand.defsIDependUpon.isEmpty {
++          // The last conformance disappeared. Its former witnesses are no
++          // longer inputs to the empty view saved for the next build.
++          destination.nodeFinder.removeDependencies(of: matchHere)
++        }
+         matchHere.setFingerprint(fingerprint)
+         addChanged(matchHere)
+         reporter?.report("Fingerprint changed for existing \(matchHere.description(in: destination))")
+@@ -224,10 +236,25 @@ extension ModuleDependencyGraph.Integrator {
+       .replace(nodeWithNoDefinitionLocation,
+                newDependencySource: self.dependencySource,
+                newFingerprint: integrand.fingerprint)
+-    addPatriated(integratedNode)
++    if addsConformanceOrOtherDefinition(integrand) {
++      addPatriated(integratedNode)
++    }
+     return integratedNode
+   }
+ 
++  /// A member-only foreign extension publishes a zero resolved fingerprint
++  /// so readers can distinguish an empty contribution from a legacy binary.
++  /// With no incoming dependency, its arrival or departure changes no witness.
++  private func isEmptyConformanceView(_ key: DependencyKey, _ fingerprint: InternedString?) -> Bool {
++    guard sourceType == .swiftModule, key.aspect == .implementation,
++          case .potentialMember = key.designator, let fingerprint else { return false }
++    return fingerprint.lookup(in: destination) == "00000000000000000000000000000000"
++  }
++
++  private func addsConformanceOrOtherDefinition(_ node: SourceFileDependencyGraph.Node) -> Bool {
++    return !node.defsIDependUpon.isEmpty || !isEmptyConformanceView(node.key, node.fingerprint)
++  }
++
+   /// A new source can publish the same ordered object link options as its
+   /// siblings. Nothing observed through this module-wide key has changed.
+   private func repeatsObjectAutolink(_ node: Graph.Node) -> Bool {
+@@ -252,7 +279,7 @@ extension ModuleDependencyGraph.Integrator {
+       key: integrand.key,
+       fingerprint: integrand.fingerprint,
+       definitionLocation: .known(dependencySource))
+-    let shouldInvalidate = isUpdating && !repeatsObjectAutolink(newNode)
++    let shouldInvalidate = isUpdating && addsConformanceOrOtherDefinition(integrand) && !repeatsObjectAutolink(newNode)
+     let oldNode = destination.nodeFinder.insert(newNode)
+     assert(oldNode == nil, "Should be new!")
+     if shouldInvalidate {
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Node.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Node.swift
+index 6f15a663..2c4fb64f 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Node.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Node.swift
+@@ -40,6 +40,10 @@ extension ModuleDependencyGraph {
+     /*@_spi(Testing)*/ public var key: DependencyKey { keyAndFingerprint.key }
+     /*@_spi(Testing)*/ public var fingerprint: InternedString? { keyAndFingerprint.fingerprint }
+ 
++    /// A removed nominal can still be the root of an invalidation trace. Keep
++    /// its old conformance-view relationship until that trace has finished.
++    var hadIndependentConformanceView = false
++
+     /// When integrating a change, the driver finds untraced nodes so it can kick off jobs that have not been
+     /// kicked off yet. (Within any one driver invocation, compiling a source file is idempotent.)
+     /// When reading a serialized, prior graph, *don't* recover this state, since it will be a new driver
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+index 802d0485..b10a5b7d 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+@@ -77,6 +77,17 @@ extension ModuleDependencyGraph.NodeFinder {
+     return implementation
+   }
+ 
++  func hasIndependentConformanceView(of def: Graph.Node) -> Bool {
++    guard def.key.aspect == .interface, case .nominal(let context) = def.key.designator,
++          case .known(let source) = def.definitionLocation, source.typedFile.type == .swiftModule
++    else { return false }
++    let members = DependencyKey.Designator.potentialMember(context: context)
++    let lookup = DependencyKey(aspect: .interface, designator: members)
++    let resolved = DependencyKey(aspect: .implementation, designator: members)
++    return hasDistinctFingerprints(findNode((def.definitionLocation, lookup)),
++                                   findNode((def.definitionLocation, resolved)))
++  }
++
+   private func hasDistinctFingerprints(_ lookup: Graph.Node?, _ implementation: Graph.Node?) -> Bool {
+     guard let first = lookup?.fingerprint, let second = implementation?.fingerprint else {
+       return false
+@@ -149,12 +160,9 @@ extension ModuleDependencyGraph.NodeFinder {
+        case .known(let source) = def.definitionLocation, source.typedFile.type == .swiftModule {
+       let members = DependencyKey.Designator.potentialMember(context: context)
+       let resolved = DependencyKey(aspect: .implementation, designator: members)
+-      if let clients = usesByDef[resolved] {
+-        let lookup = DependencyKey(aspect: .interface, designator: members)
+-        if !hasDistinctFingerprints(findNode((def.definitionLocation, lookup)),
+-                                    findNode((def.definitionLocation, resolved))) {
+-          uses.formUnion(clients)
+-        }
++      if let clients = usesByDef[resolved], !def.hadIndependentConformanceView,
++         !hasIndependentConformanceView(of: def) {
++        uses.formUnion(clients)
+       }
+     }
+     #if DEBUG
+@@ -206,11 +214,11 @@ extension ModuleDependencyGraph.NodeFinder {
+ extension ModuleDependencyGraph.NodeFinder {
+   mutating func remove(_ nodeToErase: Graph.Node) {
+     // uses first preserves invariant that every used node is in nodeMap
+-    removeUsings(of: nodeToErase)
++    removeDependencies(of: nodeToErase)
+     removeMapping(of: nodeToErase)
+   }
+ 
+-  private mutating func removeUsings(of nodeToNotUse: Graph.Node) {
++  mutating func removeDependencies(of nodeToNotUse: Graph.Node) {
+     usesByDef.removeOccurrences(of: nodeToNotUse)
+     assert(defsUsing(nodeToNotUse).isEmpty)
+   }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index ec2c5d0d..5cf34257 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -339,6 +339,42 @@ def lookup(args):
+         assert got == value, (step, got, value)
+ 
+ 
++def empty_extension_conformance(args):
++    work = args.work
++    source(work, "Core", "api", """
++public protocol Tag {}
++@inlinable public func pick<T>(_ x: T) -> Int { 1 }
++@inlinable public func pick<T: Tag>(_ x: T) -> Int { 2 }
++""")
++    source(work, "Client", "reader", "import Core\nimport Ext\npublic func value() -> Int { pick(17) }")
++    source(work, "Client", "other", "import Ext\npublic func other() -> Int { stable() }")
++    build(args.driver, work, "Core", ["api"], ["-O"])
++    extension = "public extension Int { func extraMember() {} }"
++    conformance = "extension Int: @retroactive Tag {}"
++    main = work / "main.swift"
++    main.write_text("import Client\nprint(value())\n")
++    for addition, changed_conformance, answer in [
++        ("", None, "1"),
++        (extension, False, "1"),
++        (extension + "\n" + conformance, True, "2"),
++        (extension, True, "1"),
++        ("", False, "1"),
++    ]:
++        source(work, "Ext", "api", "import Core\n@inlinable public func stable() -> Int { 17 }\n" + addition)
++        build(args.driver, work, "Ext", ["api"], ["-O"])
++        jobs, _ = build(args.driver, work, "Client", ["reader", "other"], ["-O"])
++        if changed_conformance:
++            # Any primary that queried a conformance of Int may be queued.
++            # A real addition or removal must at least reach the overload user.
++            assert "reader.swift" in jobs, jobs
++        else:
++            expect(jobs, ["reader", "other"] if changed_conformance is None else [])
++        objects = sorted(str(p) for p in work.glob("*/*.o"))
++        subprocess.run([args.driver, *sdk_flags(), "-I", ".", "main.swift", *objects, "-o", "run-client"],
++                       cwd=work, check=True)
++        assert subprocess.check_output([str(work / "run-client")], text=True).strip() == answer
++
++
+ def new_import_provider(args):
+     for import_line, addition, value in (
+         ("@_exported import Provider", "public func <~>(_ l: S, _ r: S) -> Int { 3 }", "3"),
+@@ -926,6 +962,7 @@ if __name__ == "__main__":
+     from orders import CASES
+ 
+     checks = {**dict.fromkeys(CASES, check_order), "lookup": lookup, "legacy": compatibility,
++              "empty-extension-conformance": empty_extension_conformance,
+               "new-import-provider": new_import_provider, "new-use": new_use, "interrupted": interrupted, "operator-set": operator_set,
+               "overlapping-autolink": overlapping_autolink, "disabled-autolink": disabled_autolink, "published-autolink": published_autolink,
+               "published-overlay-autolink": published_overlay_autolink,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 30494387..5dbd488e 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -457,6 +457,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("lookup")
+   }
+ 
++  func testEmptyExtensionConformanceDoesNotInvalidateResolvedUses() throws {
++    try check("empty-extension-conformance")
++  }
++
+   func testNewlyReachableProvidersRemainInTheSavedGraph() throws {
+     try check("new-import-provider")
+   }

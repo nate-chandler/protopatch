@@ -1,7 +1,7 @@
 From 022b243988b0111e5bb984b34afd0f3051c003b2 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 00:00:22 -0800
-Subject: [PATCH 31/31] [Incremental] Retain the full autolink key for Clang
+Subject: [PATCH 31/62] [Incremental] Retain the full autolink key for Clang
  pragmas
 
 Pragma comment directives can survive Swift autolink suppression. Honor the optional marker in a published module by using its original fingerprint. An empty list of ordinary library records can still be projected.

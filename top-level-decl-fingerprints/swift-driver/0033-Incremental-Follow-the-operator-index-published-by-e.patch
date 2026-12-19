@@ -1,0 +1,204 @@
+From ac11fe8a8bd545571c03275c02aa535be64096aa Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 12:22:55 -0800
+Subject: [PATCH 33/62] [Incremental] Follow the operator index published by
+ each module
+
+Use the named operator provider when a consumer records that lookup and its producer supplies the index. Older producers and source siblings still invalidate unqualified lookups through the full name. Keep calls bound in serialized modules tied to the selected producer.
+---
+ .../DependencyKey.swift                       |  2 +
+ .../Integrator.swift                          | 17 +++--
+ .../NodeFinder.swift                          | 36 +++++++---
+ .../IncrementalImportedDeclarationTests.swift | 70 +++++++++++++++++++
+ 4 files changed, 110 insertions(+), 15 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+index 7fa47e0b..56f8b126 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/DependencyKey.swift
+@@ -132,6 +132,8 @@ extension FingerprintedExternalDependency {
+ public struct DependencyKey {
+   /// A foreign free operator already chosen in serialized SIL.
+   static let serializedOperatorContextPrefix = "operator module "
++  /// The binary module's operator table, indexed by declared spelling.
++  static let unqualifiedOperatorContext = "operator lookup unqualified"
+ 
+   /// Captures which facet of the dependency structure a dependency key represents.
+   ///
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index d1379e1d..bc5edfc3 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -269,20 +269,23 @@ extension ModuleDependencyGraph.Integrator {
+     _ sourceFileUseNode: SourceFileDependencyGraph.Node,
+     _ moduleUseNode: Graph.Node
+   ) {
+-    var selectedOperators = Set<InternedString>()
+-    if sourceType == .swiftModule && sourceFileUseNode.defsIDependUpon.count > 1 {
++    var preciseOperators = Set<InternedString>()
++    if sourceFileUseNode.defsIDependUpon.count > 1 {
+       sourceGraph.forEachDefDependedUpon(by: sourceFileUseNode) { def in
+-        if def.key.aspect == .interface, case .member(let context, let name) = def.key.designator,
+-           context.lookup(in: destination).hasPrefix(DependencyKey.serializedOperatorContextPrefix) {
+-          selectedOperators.insert(name)
++        guard def.key.aspect == .interface, case .member(let context, let name) = def.key.designator else { return }
++        let owner = context.lookup(in: destination)
++        if owner == DependencyKey.unqualifiedOperatorContext ||
++             (sourceType == .swiftModule && owner.hasPrefix(DependencyKey.serializedOperatorContextPrefix)) {
++          preciseOperators.insert(name)
+         }
+       }
+     }
+     sourceGraph.forEachDefDependedUpon(by: sourceFileUseNode) { def in
+       // The frontend emits both keys for compatibility with older drivers.
+-      // Keep ordinary source lookups and binaries without a binding unqualified.
++      // Keep a full lookup from any consumer without the corresponding
++      // precise use, including earlier source and serialized module graphs.
+       if def.key.aspect == .interface, case .topLevel(let name) = def.key.designator,
+-         selectedOperators.contains(name) { return }
++         preciseOperators.contains(name) { return }
+       let isNewUse = destination.nodeFinder.record(def: def.key,
+                                                    use: moduleUseNode)
+       guard
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+index 67790e7e..802d0485 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/NodeFinder.swift
+@@ -27,6 +27,7 @@ extension ModuleDependencyGraph {
+ 
+     /// Use the name in the binary graph. The file can be named for the target architecture.
+     private var operatorContexts = [DefinitionLocation: InternedString]()
++    private var unqualifiedOperatorContext: InternedString?
+ 
+     /// Since dependency keys use baseNames, they are coarser than individual
+     /// decls. So two decls might map to the same key. Given a use, which is
+@@ -52,8 +53,11 @@ extension ModuleDependencyGraph.NodeFinder {
+   }
+   mutating func recordModuleRoot(_ key: DependencyKey, at location: DefinitionLocation,
+                                  in table: InternedStringTable) {
+-    guard key.aspect == .interface, case .sourceFileProvide(let name) = key.designator,
+-          case .known(let source) = location, source.typedFile.type == .swiftModule else { return }
++    guard key.aspect == .interface, case .sourceFileProvide(let name) = key.designator else { return }
++    if unqualifiedOperatorContext == nil {
++      unqualifiedOperatorContext = DependencyKey.unqualifiedOperatorContext.intern(in: table)
++    }
++    guard case .known(let source) = location, source.typedFile.type == .swiftModule else { return }
+     let context = DependencyKey.serializedOperatorContextPrefix + name.lookup(in: table)
+     operatorContexts[location] = context.intern(in: table)
+   }
+@@ -113,12 +117,28 @@ extension ModuleDependencyGraph.NodeFinder {
+   ///            definition node.
+   func uses(of def: Graph.Node) -> Set<Graph.Node> {
+     var uses = usesByDef[def.key, default: Set()]
+-    // A producer from any compiler can provide an operator by its unqualified
+-    // name. Calls bound in another binary can use only this producer's overloads.
+-    if def.key.aspect == .interface, case .topLevel(let name) = def.key.designator,
+-       let context = operatorContexts[def.definitionLocation] {
+-      let bound = DependencyKey(aspect: .interface, designator: .member(context: context, name: name))
+-      if let clients = usesByDef[bound] { uses.formUnion(clients) }
++    if def.key.aspect == .interface, let context = unqualifiedOperatorContext {
++      let location = def.definitionLocation
++      func addBoundUses(_ name: InternedString) {
++        guard let module = operatorContexts[location] else { return }
++        let bound = DependencyKey(aspect: .interface, designator: .member(context: module, name: name))
++        if let clients = usesByDef[bound] { uses.formUnion(clients) }
++      }
++      switch def.key.designator {
++      case .topLevel(let name):
++        // Source siblings and older binaries publish just the full lookup.
++        // A module with an index reports its actual operator changes there.
++        let marker = DependencyKey(aspect: .interface, designator: .potentialMember(context: context))
++        if findNode((location, marker))?.fingerprint == nil {
++          let lookup = DependencyKey(aspect: .interface, designator: .member(context: context, name: name))
++          if let clients = usesByDef[lookup] { uses.formUnion(clients) }
++          addBoundUses(name)
++        }
++      case .member(let owner, let name) where owner == context:
++        addBoundUses(name)
++      default:
++        break
++      }
+     }
+     if let impl = findCorrespondingImplementation(of: def) {
+       uses.insert(impl)
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 41b816d4..92552b7b 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -252,6 +252,76 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     }
+   }
+ 
++  func testOperatorLookupUsesTheIndexOnlyWhenTheProducerPublishesIt() throws {
++    let fixture = MockModuleDependencyGraphCreator(maxIndex: 1)
++    let graph = fixture.mockUpAGraph()
++    try graph.blockingConcurrentAccessOrMutation {
++      typealias Designator = DependencyKey.Designator
++      let table = graph.internedStringTable
++      let name = "<~>".intern(in: table)
++      let context = "operator lookup unqualified".intern(in: table)
++      let full = Designator.topLevel(name: name)
++      let marker = Designator.potentialMember(context: context)
++      let actual = Designator.member(context: context, name: name)
++      let precise = Designator.topLevel(name: "precise".intern(in: table))
++      let legacy = Designator.topLevel(name: "legacy".intern(in: table))
++      func load(_ module: String, _ file: String, _ type: FileType,
++                _ entries: [(Designator, DefinitionVsUse, [Int])]) throws
++      -> ModuleDependencyGraph.DefinitionLocation {
++        let path = "/modules/" + file
++        let source = DependencySource(
++          typedFile: TypedVirtualPath(file: try VirtualPath.intern(path: path), type: type),
++          internedFileName: path.intern(in: table))
++        let root = Designator.sourceFileProvide(name: module.intern(in: table))
++        let rows = [(root, DefinitionVsUse.definition, [Int]()), (root, .definition, [])] + entries
++        let nodes = try rows.enumerated().map { index, row in
++          try SourceFileDependencyGraph.Node(
++            key: DependencyKey(aspect: index == 1 ? .implementation : .interface, designator: row.0),
++            fingerprint: row.1 == .definition ? "digest".intern(in: table) : nil,
++            sequenceNumber: index, defsIDependUpon: row.2, definitionVsUse: row.1)
++        }
++        let input = SourceFileDependencyGraph(nodesForTesting: nodes, internedStringTable: table)
++        _ = ModuleDependencyGraph.Integrator.integrate(from: input, dependencySource: source, into: graph)
++        return .known(source)
++      }
++      let indexed = try load("Indexed", "Indexed.swiftmodule", .swiftModule,
++                             [(full, .definition, []), (marker, .definition, []), (actual, .definition, [])])
++      let old = try load("Older", "Older.swiftmodule", .swiftModule, [(full, .definition, [])])
++      let sibling = try load("Sibling", "Sibling.swift", .swift, [(full, .definition, [])])
++      let client = try load("Client", "Client.swift", .swift, [
++        (full, .use, []), (marker, .use, []), (actual, .use, []),
++        (precise, .definition, [2, 3, 4]), (legacy, .definition, [2]),
++      ])
++      // A call in serialized SIL is already bound to one provider module.
++      let bound = Designator.member(context: "operator module Indexed".intern(in: table), name: name)
++      let entry = Designator.topLevel(name: "boundCall".intern(in: table))
++      let serialized = try load("Serialized", "Serialized.swiftmodule", .swiftModule, [
++        (full, .use, []), (bound, .use, []), (entry, .definition, [2, 3]),
++      ])
++      func node(_ location: ModuleDependencyGraph.DefinitionLocation, _ designator: Designator) throws
++      -> ModuleDependencyGraph.Node {
++        try XCTUnwrap(graph.nodeFinder.findNode((location, DependencyKey(aspect: .interface,
++                                                                         designator: designator))))
++      }
++      let lookup = try node(client, precise)
++      let broad = try node(client, legacy)
++      let aliasChange = try graph.nodeFinder.uses(of: node(indexed, full))
++      XCTAssertFalse(aliasChange.contains(lookup))
++      XCTAssertTrue(aliasChange.contains(broad))
++      let boundClient = try node(serialized, entry)
++      XCTAssertFalse(aliasChange.contains(boundClient))
++      XCTAssertTrue(try graph.nodeFinder.uses(of: node(indexed, actual)).contains(boundClient))
++      XCTAssertTrue(try graph.nodeFinder.uses(of: node(indexed, actual)).contains(lookup))
++      XCTAssertTrue(try graph.nodeFinder.uses(of: node(indexed, marker)).contains(lookup))
++      for provider in [old, sibling] {
++        let uses = try graph.nodeFinder.uses(of: node(provider, full))
++        XCTAssertTrue(uses.contains(lookup))
++        XCTAssertTrue(uses.contains(broad))
++        XCTAssertFalse(uses.contains(boundClient))
++      }
++    }
++  }
++
+   func testLegacyModulePlaceholderIsReadableButCannotDriveAnIncrementalBuild() throws {
+     let path = try XCTUnwrap(Fixture.fixturePath(
+       at: RelativePath(validating: "Incremental"), for: "hello.swiftmodule"))
