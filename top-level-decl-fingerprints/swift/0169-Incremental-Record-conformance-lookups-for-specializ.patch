@@ -1,0 +1,247 @@
+From bd1842fefcbfc60267e651282a5b71a8d939551c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:43 -0800
+Subject: [PATCH 169/173] [Incremental] Record conformance lookups for
+ specialized protocol casts
+
+A cast folded during optimization can depend on a conformance even when
+another primary populated the cache. Record the subject and constraints
+for the primary that asked. Check both primaries in both orders.
+
+Exercise casts folded through specialized generic arguments and the
+header change of an actor with a custom executor. Assert the prior
+dependencies in addition to checking the independently compiled
+products.
+
+An optimized client inlines the getter and must track the actor layout.
+Both clients call the named function in source, but the debug object
+calls it out of line. Assert the function dependency for both modes and
+the layout for the optimized object.
+---
+ include/swift/AST/SourceFileExtras.h          |  3 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 37 +++++++++++++------
+ lib/SIL/Utils/DynamicCasts.cpp                | 12 ++++++
+ .../cross-module-specialized-class-cast.swift | 26 +++++++++++++
+ ...oss-module-specialized-protocol-cast.swift | 31 ++++++++++++++++
+ .../cross-module-stored-default-actor.swift   | 28 ++++++++++++++
+ 6 files changed, 126 insertions(+), 11 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-specialized-class-cast.swift
+ create mode 100644 test/InterfaceHash/cross-module-specialized-protocol-cast.swift
+ create mode 100644 test/InterfaceHash/cross-module-stored-default-actor.swift
+
+diff --git a/include/swift/AST/SourceFileExtras.h b/include/swift/AST/SourceFileExtras.h
+index 0fc83d31a1e..a8c1859559a 100644
+--- a/include/swift/AST/SourceFileExtras.h
++++ b/include/swift/AST/SourceFileExtras.h
+@@ -26,6 +26,9 @@ class TypeBase;
+ /// Extra information associated with a source file that is lazily created and
+ /// stored in a separately-allocated side structure.
+ struct SourceFileExtras {
++  /// Subjects of protocol casts classified while optimizing this primary.
++  llvm::SmallSetVector<TypeBase *, 4> CastConformanceQueries;
++
+   /// Composite values whose properties SIL consumed in this primary.
+   llvm::SmallSetVector<TypeBase *, 8> SILLayoutQueries;
+ 
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 7e965423eda..742da094a7d 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -1126,7 +1126,7 @@ class UsedDeclEnumerator {
+   llvm::SmallDenseSet<DeclBaseName, 4> qualifiers;
+   llvm::SmallPtrSet<const NominalTypeDecl *, 4> qualifierTypes;
+   llvm::SmallPtrSet<const NominalTypeDecl *, 8> resolvedUses;
+-  llvm::SmallSetVector<NominalTypeDecl *, 8> refusedConformances;
++  llvm::SmallSetVector<NominalTypeDecl *, 8> conformanceQueries;
+ 
+ public:
+   UsedDeclEnumerator(const SourceFile *SF, StringRef swiftDeps)
+@@ -1294,7 +1294,19 @@ public:
+         enumerateUse(privilegedImportKey(module), enumerator);
+       }
+     }
+-    for (auto *nominal : refusedConformances) {
++    // A cast can become unconditional or cease to be so. Substitutions
++    // of the subject can satisfy conditional requirements. A superclass
++    // can provide a conformance on behalf of a subclass.
++    for (auto *type : SF->getExtras().CastConformanceQueries) {
++      Type(type).findIf([&](Type component) {
++        if (auto *subject = component->getAnyNominal()) {
++          enumerateUse(memberKey(subject, "conformance candidates"), enumerator);
++          recordConformanceQuery(subject, enumerator);
++        }
++        return false;
++      });
++    }
++    for (auto *nominal : conformanceQueries) {
+       if (nominal->getModuleContext() == SF->getParentModule() ||
+           resolvedUses.contains(nominal))
+         continue;
+@@ -1323,6 +1335,17 @@ private:
+     createDefUse(key, sourceFileImplementation);
+   }
+ 
++  // A sibling can extend a local base without declaring any member of
++  // the subclass. The direct adoptee already has a lookup edge.
++  void recordConformanceQuery(NominalTypeDecl *nominal, UseEnumerator enumerator) {
++    while (nominal && conformanceQueries.insert(nominal)) {
++      auto *cls = dyn_cast<ClassDecl>(nominal);
++      nominal = cls ? cls->getSuperclassDecl() : nullptr;
++      if (nominal && nominal->getModuleContext() == SF->getParentModule())
++        enumerateUse(memberKey(nominal, "conformance candidates"), enumerator);
++    }
++  }
++
+   void enumerateReference(const evaluator::DependencyCollector::Reference &ref,
+                           UseEnumerator enumerator) {
+     auto *subject = ref.subject;
+@@ -1343,15 +1366,7 @@ private:
+       return;
+     }
+     if (ref.kind == ReferenceKind::MissingConformance) {
+-      // An extension on an ancestor can make a subclass satisfy a requirement.
+-      while (nominal && refusedConformances.insert(nominal)) {
+-        auto *cls = dyn_cast<ClassDecl>(nominal);
+-        nominal = cls ? cls->getSuperclassDecl() : nullptr;
+-        // A sibling can extend a local base without declaring any member
+-        // of the subclass. The direct adoptee already has a lookup edge.
+-        if (nominal && nominal->getModuleContext() == SF->getParentModule())
+-          enumerateUse(memberKey(nominal, "conformance candidates"), enumerator);
+-      }
++      recordConformanceQuery(nominal, enumerator);
+       return;
+     }
+     bool resolvedImport =
+diff --git a/lib/SIL/Utils/DynamicCasts.cpp b/lib/SIL/Utils/DynamicCasts.cpp
+index 47f2900eaa4..348c181fb12 100644
+--- a/lib/SIL/Utils/DynamicCasts.cpp
++++ b/lib/SIL/Utils/DynamicCasts.cpp
+@@ -15,6 +15,8 @@
+ #include "swift/AST/ExistentialLayout.h"
+ #include "swift/AST/Module.h"
+ #include "swift/AST/ProtocolConformance.h"
++#include "swift/AST/SourceFile.h"
++#include "swift/AST/SourceFileExtras.h"
+ #include "swift/AST/Types.h"
+ #include "swift/SIL/SILArgument.h"
+ #include "swift/SIL/SILBuilder.h"
+@@ -135,6 +137,16 @@ classifyDynamicCastToProtocol(SILFunction *function, CanType source, CanType tar
+   if (isa<ParameterizedProtocolType>(unwrapExistential(target)))
+     return DynamicCastFeasibility::MaySucceed;
+ 
++  // A specialization in another primary can have populated the
++  // conformance cache. This primary also depends on whether the cast
++  // can be folded, including the requirements of a conditional conformance.
++  auto &module = function->getModule();
++  if (module.getASTContext().LangOpts.RecordRequestReferences) {
++    auto *file = module.getAssociatedContext()->getParentSourceFile();
++    if (file && file->isPrimary())
++      file->getExtras().CastConformanceQueries.insert(source.getPointer());
++  }
++
+   // If checkConformance() returns a valid conformance, then all conditional
+   // requirements were satisfied.
+   if (auto conformance = checkConformance(source, TargetProtocol)) {
+diff --git a/test/InterfaceHash/cross-module-specialized-class-cast.swift b/test/InterfaceHash/cross-module-specialized-class-cast.swift
+new file mode 100644
+index 00000000000..296e449ee9e
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-specialized-class-cast.swift
+@@ -0,0 +1,26 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN:   --primaries Reader.swift --observe Reader.swift --must-change-optimized Reader.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift potentialMember/implementation/1U5ChildC/ */parent-Reader.swiftdeps
++
++// Folding a cast relies on the inheritance chain at this specialization.
++
++//--- U.swift
++open class Root { public init() {} }
++open class Middle: Root {}
++#if CHANGED
++public final class Child: Middle {}
++#else
++public final class Child: Root {}
++#endif
++public func make() -> Child { Child() }
++@inlinable public func isMiddle<T: AnyObject>(_ x: T) -> Bool { x is Middle }
++
++//--- Reader.swift
++import U
++public func check() -> Bool { isMiddle(make()) }
+diff --git a/test/InterfaceHash/cross-module-specialized-protocol-cast.swift b/test/InterfaceHash/cross-module-specialized-protocol-cast.swift
+new file mode 100644
+index 00000000000..f19918908b0
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-specialized-protocol-cast.swift
+@@ -0,0 +1,31 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN:   --primaries Reader.swift Second.swift --observe Reader.swift Second.swift --must-change-optimized Reader.swift Second.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift 'member/interface/1U5ChildV/conformance candidates' forward/parent-Reader.swiftdeps reverse/parent-Reader.swiftdeps debug-forward/parent-Reader.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Second.swift 'member/interface/1U5ChildV/conformance candidates' forward/parent-Second.swiftdeps reverse/parent-Second.swiftdeps debug-reverse/parent-Second.swiftdeps
++
++// At -Onone the second primary never specializes this cast. The first
++// also records the conformance while checking the type. At -O both do.
++// A specialized cast can rely on the existence of an imported conformance.
++
++//--- U.swift
++public protocol P {}
++public struct Child { public init() {} }
++#if !CHANGED
++extension Child: P {}
++#endif
++public func make() -> Child { Child() }
++@inlinable public func conforms<T>(_ x: T) -> Bool { x is any P }
++
++//--- Reader.swift
++import U
++public func check() -> Bool { conforms(make()) }
++
++//--- Second.swift
++import U
++public func second() -> Bool { conforms(make()) }
+diff --git a/test/InterfaceHash/cross-module-stored-default-actor.swift b/test/InterfaceHash/cross-module-stored-default-actor.swift
+new file mode 100644
+index 00000000000..a4a26c1a67d
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-stored-default-actor.swift
+@@ -0,0 +1,28 @@
++// REQUIRES: PTRSIZE=64, concurrency
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN:   --primaries Reader.swift --observe Reader.swift --must-change-optimized Reader.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift topLevel/interface//labelOf */parent-Reader.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift nominal/implementation/1U7CounterC/ forward/parent-Reader.swiftdeps
++
++// A custom serial executor removes the default actor header before the label.
++
++//--- U.swift
++public actor Counter {
++  public nonisolated let label: String
++  public init(label: String) { self.label = label }
++#if CHANGED
++  public nonisolated var unownedExecutor: UnownedSerialExecutor {
++    MainActor.sharedUnownedExecutor
++  }
++#endif
++}
++@inlinable public func labelOf(_ c: Counter) -> String { c.label }
++
++//--- Reader.swift
++import U
++public func read(_ c: Counter) -> String { labelOf(c) }

@@ -1,7 +1,7 @@
 From 1dda3077804a3d2cd5df4b9d936e3cb4c5cb92dc Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 23:53:08 -0800
-Subject: [PATCH 108/108] [Incremental] Track Clang pragma linker options in
+Subject: [PATCH 108/173] [Incremental] Track Clang pragma linker options in
  imported modules
 
 COFF and LTO clients can emit pragma comment records from their imported Clang translation unit. An importer can use LTO independently of its producer. Make the producer key reflect the records and keep unfilterable comments in the full fingerprint.

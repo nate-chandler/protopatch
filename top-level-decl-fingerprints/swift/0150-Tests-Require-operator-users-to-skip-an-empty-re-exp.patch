@@ -1,0 +1,40 @@
+From 98f43b679d2269f9296e41f4bd2c149b2d02f4b9 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:20 -0800
+Subject: [PATCH 150/173] [Tests] Require operator users to skip an empty
+ re-export
+
+---
+ .../cross-module-transitive-reexport-lookup.swift        | 9 +++------
+ 1 file changed, 3 insertions(+), 6 deletions(-)
+
+diff --git a/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift b/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
+index 2191709c860..24b52e8db1d 100644
+--- a/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
++++ b/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
+@@ -23,9 +23,8 @@
+ // RUN: %{scope} > after.scope && cmp before.scope after.scope
+ // RUN: %{key} topLevel/interface//pick --fingerprint > after.pick
+ // RUN: not cmp before.pick after.pick
+-// R is newly reachable. B performs operator lookup for its addition. The
+-// same named calls in Plain perform no operator lookup.
+-// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=OPERATOR
++// R has no operators. Its arrival cannot change B's addition.
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
+ // RUN: %{plain} 2>&1 | %FileCheck %s --check-prefix=PLAIN
+ // RUN: %{ir} -module-name B B.swift -o - > child.ll && cmp stable.ll child.ll
+ // RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
+@@ -43,12 +42,10 @@
+ // RUN: %{A} -D DIRECT && %{scope} > direct.scope && cmp after.scope direct.scope
+ // RUN: %{key} topLevel/interface//pick --fingerprint > direct.pick && cmp after.pick direct.pick
+ // RUN: %{M} && %{A} && %{scope} > restored.scope && cmp before.scope restored.scope
+-// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=OPERATOR
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
+ // RUN: %{plain} 2>&1 | %FileCheck %s --check-prefix=PLAIN
+ // RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
+ // RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=GENERIC
+-// OPERATOR: Traced: {{.*}}'operator lookup unqualified'{{.*}} in B.swift
+-// OPERATOR: Queuing {{.*}}B.swift
+ // PLAIN-NOT: Queuing {{.*}}Plain.swift
+ // PLAIN: Skipping input: {{.*}}Plain.swift
+ // SKIP-NOT: Queuing {{.*}}B.swift

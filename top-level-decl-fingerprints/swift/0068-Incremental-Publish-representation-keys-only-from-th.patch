@@ -1,7 +1,7 @@
 From fa9e8a279a8231710737a90d1e7c270b3fc68519 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 9 Dec 2026 23:35:46 -0800
-Subject: [PATCH 068/108] [Incremental] Publish representation keys only from
+Subject: [PATCH 068/173] [Incremental] Publish representation keys only from
  the nominal owner
 
 An extension supplies new lookup candidates and can introduce a conformance. Adding an extension with only named methods does not change the storage or resolved conformances of its extended type. Emit those providers only when the module contributes to them.

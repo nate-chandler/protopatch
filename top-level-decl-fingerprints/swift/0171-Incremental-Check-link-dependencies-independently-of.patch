@@ -1,0 +1,291 @@
+From bde056c3ecc01cda6327991013a918f470b30cca Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:48 -0800
+Subject: [PATCH 171/173] [Incremental] Check link dependencies independently
+ of the driver queue
+
+Compare both declaration graphs and actual directives, including
+separate frontend jobs. A planner fallback can hide missing module
+import edges. Distinguish adding a top-level Clang module from adding
+one of its submodules, which can also alter sibling lookup.
+---
+ .../Inputs/compare-clang-link-edits.py        | 36 +++++++++++++------
+ .../Inputs/compare-export-as-edits.py         | 26 +++++++++-----
+ .../Inputs/module-fingerprint-dependencies.py | 16 +++++++++
+ .../cross-module-export-as-link-name.swift    |  2 +-
+ ...s-module-export-as-loaded-dependency.swift |  2 +-
+ ...ed-clang-pragma-client-configuration.swift |  2 +-
+ .../shared-clang-pragma-coff.swift            |  2 +-
+ .../shared-clang-pragma-elf-full.swift        |  2 +-
+ .../shared-clang-pragma-elf-thin.swift        |  2 +-
+ 9 files changed, 65 insertions(+), 25 deletions(-)
+
+diff --git a/test/InterfaceHash/Inputs/compare-clang-link-edits.py b/test/InterfaceHash/Inputs/compare-clang-link-edits.py
+index f62acaf92ca..e8280318b70 100644
+--- a/test/InterfaceHash/Inputs/compare-clang-link-edits.py
++++ b/test/InterfaceHash/Inputs/compare-clang-link-edits.py
+@@ -10,7 +10,7 @@ import subprocess
+ import sys
+ 
+ 
+-def scenario(mode, edit, names, frontend, driver, readobj, dis, dep_tool):
++def scenario(mode, edit, names, frontend, driver, readobj, dis, dep_tool, graph):
+     directory = Path(mode + "-" + edit + "-" + names[0])
+     directory.mkdir()
+     for name in ("Main.swift", "Other.swift", "Leaf.swift", "Vendor.h", "module.modulemap"):
+@@ -108,6 +108,8 @@ def scenario(mode, edit, names, frontend, driver, readobj, dis, dep_tool):
+     emit("parent-module", edit in ("direct", "remove"))
+     client("initial")
+     initial = directives("initial-directives")
++    for name in names:
++        shutil.copyfile(directory / (name + ".swiftdeps"), directory / ("parent-" + name + ".swiftdeps"))
+     header_watches = {}
+     if edit == "header":
+         header_watches["initial_main"] = watches_vendor("initial-dependencies", "Main")
+@@ -142,7 +144,12 @@ def scenario(mode, edit, names, frontend, driver, readobj, dis, dep_tool):
+         (directory / "Other.swift").write_text(original + "\nimport Leaf\n")
+     else:
+         (directory / "Other.swift").write_text(original)
+-    client("incremental")
++    log = client("incremental")
++    compiled = []
++    for line in log.splitlines():
++        if "-primary-file" in line and "-frontend " in line:
++            words = shlex.split(line)
++            compiled.extend(Path(words[i + 1]).name for i, w in enumerate(words) if w == "-primary-file")
+     incremental = directives("incremental-directives")
+     for entries in outputs.values():
+         for path in entries.values():
+@@ -150,19 +157,26 @@ def scenario(mode, edit, names, frontend, driver, readobj, dis, dep_tool):
+     shutil.rmtree(directory / "Cache", ignore_errors=True)
+     client("clean")
+     clean = directives("clean-directives")
++    modules = {"producer": ["Leaf"], "producer-conditional": ["Leaf"],
++               "direct": ["Leaf"], "transitive": ["Middle", "Leaf"]}.get(edit, [])
++    for name in names:
++        run("graph-" + name, [sys.executable, graph, dep_tool, "--check-link-edit", name + ".swift",
++                              "parent-" + name + ".swiftdeps", name + ".swiftdeps", *modules])
+     errors = []
+     def contains_vendor(options):
+         return "vendor.lib" in json.dumps(options).lower()
+ 
+-    if edit == "header" and header_watches != {
+-        "initial_main": False, "neutral_main": False, "neutral_other": True
+-    }:
+-        errors.append("the late header must initially be watched only by the edited primary")
++    if sorted(compiled) != ["Main.swift", "Other.swift"]:
++        errors.append("a change to both objects' linker options must update both primaries")
++    if edit == "header" and (header_watches["initial_main"] or not header_watches["neutral_other"]):
++        errors.append("the new submodule must install a watch for the importing primary")
+     if neutral and "Other.swift" not in neutral_compiled:
+         errors.append("Other.swift did not compile after its import changed")
+-    # A newly visible top-level Clang module can change name resolution and
+-    # requires fresh watches. The submodule and producer cases pin the skip.
+-    if neutral and edit != "new-module-header" and "Main.swift" in neutral_compiled:
++    # A new Clang import can change sibling lookup without changing linker
++    # options. Do not require a skip when a submodule becomes visible.
++    if edit == "new-module-header" and "Main.swift" not in neutral_compiled:
++        errors.append("a new top-level Clang module must refresh Main's watches")
++    if neutral and edit not in ("header", "new-module-header") and "Main.swift" in neutral_compiled:
+         errors.append("Main.swift was recompiled on the link-neutral edit")
+     if set(map(contains_vendor, initial.values())) != {edit == "remove"}:
+         errors.append("unexpected options in parent objects")
+@@ -175,6 +189,7 @@ def scenario(mode, edit, names, frontend, driver, readobj, dis, dep_tool):
+     if incremental != clean:
+         errors.append("incremental linker options differ from clean")
+     return dict(mode=mode, edit=edit, order=names, initial=initial, link_neutral_compiled=neutral_compiled,
++                compiled=compiled,
+                 header_watches=header_watches,
+                 incremental=incremental, clean=clean, differences=errors, commands=commands)
+ 
+@@ -187,9 +202,10 @@ def main():
+     parser.add_argument("readobj")
+     parser.add_argument("dis")
+     parser.add_argument("dep_tool")
++    parser.add_argument("graph")
+     parser.add_argument("--edits", nargs="+", default=("producer", "direct", "remove", "header", "new-module-header", "transitive", "bridge"))
+     args = parser.parse_args(sys.argv[1:front])
+-    results = [scenario(args.mode, edit, names, sys.argv[front + 1:drv], sys.argv[drv + 1:], args.readobj, args.dis, args.dep_tool)
++    results = [scenario(args.mode, edit, names, sys.argv[front + 1:drv], sys.argv[drv + 1:], args.readobj, args.dis, args.dep_tool, args.graph)
+                for edit in args.edits for names in (("Main", "Other"), ("Other", "Main"))]
+     Path("observations.json").write_text(json.dumps(results, indent=2) + "\n")
+     errors = [r["edit"] + ": " + msg for r in results for msg in r["differences"]]
+diff --git a/test/InterfaceHash/Inputs/compare-export-as-edits.py b/test/InterfaceHash/Inputs/compare-export-as-edits.py
+index 1aefb77b66e..4e5ba38b077 100644
+--- a/test/InterfaceHash/Inputs/compare-export-as-edits.py
++++ b/test/InterfaceHash/Inputs/compare-export-as-edits.py
+@@ -9,8 +9,8 @@ import subprocess
+ import sys
+ 
+ 
+-def check_order(names, objdump, frontend, driver):
+-    directory = Path(names[0])
++def check_order(names, objdump, frontend, driver, batch, dep_tool, graph):
++    directory = Path(("batch-" if batch else "separate-") + names[0])
+     directory.mkdir()
+     for source in Path.cwd().glob("*.swift"):
+         shutil.copyfile(source, directory / source.name)
+@@ -40,18 +40,19 @@ def check_order(names, objdump, frontend, driver):
+                 for product in entry.values():
+                     (directory / product).unlink(missing_ok=True)
+         log = run(label, [*driver, "-v", "-c", "-incremental", "-parse-as-library",
+-                          "-enable-batch-mode", "-driver-batch-count", "1",
++                          *(["-enable-batch-mode", "-driver-batch-count", "1"] if batch else ["-disable-batch-mode"]),
+                           "-module-cache-path", "ModuleCache", "-I", ".", "-F", frameworks,
+                           "-module-name", "Client", "-driver-show-incremental",
+                           "-output-file-map", "map.json", *(n + ".swift" for n in names)])
+-        if clean:
+-            batches = []
++        batches = []
++        if log:
+             for line in log.splitlines():
+                 if "-frontend " in line and "-primary-file " in line:
+                     args = shlex.split(line)
+                     batches.append([Path(args[i + 1]).stem for i, arg in enumerate(args)
+                                     if arg == "-primary-file"])
+-            if batches != [list(names)]:
++            expected = [list(names)] if batch else [[name] for name in names]
++            if sorted(batches) != sorted(expected):
+                 raise AssertionError((label, names, batches))
+         options = {}
+         for name in names:
+@@ -71,9 +72,15 @@ def check_order(names, objdump, frontend, driver):
+     parent = client("parent", clean=True)
+     edits, differences = [], []
+     for label, changed in (("added", True), ("removed", False)):
++        for name in names:
++            shutil.copyfile(directory / (name + ".swiftdeps"), directory / ("parent-" + name + ".swiftdeps"))
+         producer(label + "-module", changed)
+         incremental = client(label + "-incremental")
+         clean = client(label + "-clean", clean=True)
++        for name in names:
++            run(label + "-graph-" + name, [sys.executable, graph, dep_tool, "--check-link-edit",
++                                            name + ".swift", "parent-" + name + ".swiftdeps",
++                                            name + ".swiftdeps", "P"])
+         edits.append(dict(edit=label, incremental=incremental, clean=clean))
+         if incremental != clean:
+             differences.append(label + " incremental options differ from clean")
+@@ -84,14 +91,15 @@ def check_order(names, objdump, frontend, driver):
+                 differences.append(label + " did not change the FooCore framework option in " + name)
+         if not changed and clean != parent:
+             differences.append("restoring the producer did not restore both original option sequences")
+-    return dict(order=names, parent=parent, edits=edits, differences=differences, commands=commands)
++    return dict(order=names, batch=batch, parent=parent, edits=edits, differences=differences, commands=commands)
+ 
+ 
+ if __name__ == "__main__":
+     objdump = sys.argv[1]
+     frontend, driver = sys.argv.index("--frontend"), sys.argv.index("--driver")
+-    results = [check_order(order, objdump, sys.argv[frontend + 1:driver], sys.argv[driver + 1:])
+-               for order in permutations(("Importer", "Other"))]
++    results = [check_order(order, objdump, sys.argv[frontend + 1:driver], sys.argv[driver + 1:],
++                           batch, sys.argv[2], sys.argv[3])
++               for batch in (True, False) for order in permutations(("Importer", "Other"))]
+     Path("observations.json").write_text(json.dumps(results, indent=2) + "\n")
+     errors = [" ".join(row["order"]) + ": " + error for row in results for error in row["differences"]]
+     if errors:
+diff --git a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+index 5b8d7d954db..3141321e6ef 100644
+--- a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
++++ b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+@@ -23,6 +23,22 @@ def dependencies_of(nodes, provider):
+     return sorted(nodes[int(number)][0] for number in dependencies)
+ 
+ 
++if sys.argv[2] == "--check-link-edit":
++    tool, _, source, before, after, *modules = sys.argv[1:]
++    provider = "sourceFileProvide/implementation//" + source
++    key = "potentialMember/interface/object autolink Client/"
++    left, old = read_graph(tool, before)
++    right, new = read_graph(tool, after)
++    # A file can start or stop providing the shared key when the first
++    # pragma arrives or the last one disappears.
++    assert old.get(key) != new.get(key), (source, before, after, old.get(key))
++    for nodes in (left, right):
++        assert key in dependencies_of(nodes, provider), (source, key)
++    for module in modules:
++        edge = "potentialMember/interface/module imports " + module + "/"
++        assert edge in dependencies_of(right, provider), (source, after, edge)
++    sys.exit(0)
++
+ if sys.argv[2] in ("--require-provider", "--forbid-provider"):
+     tool, _, provider, *modules = sys.argv[1:]
+     assert modules
+diff --git a/test/InterfaceHash/cross-module-export-as-link-name.swift b/test/InterfaceHash/cross-module-export-as-link-name.swift
+index af1966741d1..ba9138ef43e 100644
+--- a/test/InterfaceHash/cross-module-export-as-link-name.swift
++++ b/test/InterfaceHash/cross-module-export-as-link-name.swift
+@@ -4,7 +4,7 @@
+ // RUN: split-file %s %t
+ // RUN: cd %t
+ // RUN: touch -t 200001010000 Frameworks/*.framework/Modules/module.modulemap Frameworks/*.framework/Headers/*.h
+-// RUN: %{python} %S/Inputs/compare-export-as-edits.py llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-export-as-edits.py llvm-objdump %swift-dependency-tool %S/Inputs/module-fingerprint-dependencies.py --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+ // Loading another framework can cause Clang to substitute the export_as
+ // framework for a previously loaded framework's own link directive.
+diff --git a/test/InterfaceHash/cross-module-export-as-loaded-dependency.swift b/test/InterfaceHash/cross-module-export-as-loaded-dependency.swift
+index a6de27a4fe3..72f47de35c0 100644
+--- a/test/InterfaceHash/cross-module-export-as-loaded-dependency.swift
++++ b/test/InterfaceHash/cross-module-export-as-loaded-dependency.swift
+@@ -4,7 +4,7 @@
+ // RUN: split-file %s %t
+ // RUN: cd %t
+ // RUN: touch -t 200001010000 Frameworks/*.framework/Modules/module.modulemap Frameworks/*.framework/Headers/*.h
+-// RUN: %{python} %S/Inputs/compare-export-as-edits.py llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-export-as-edits.py llvm-objdump %swift-dependency-tool %S/Inputs/module-fingerprint-dependencies.py --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+ // Loading another framework can cause Clang to substitute the export_as
+ // framework for a previously loaded framework's own link directive.
+diff --git a/test/InterfaceHash/shared-clang-pragma-client-configuration.swift b/test/InterfaceHash/shared-clang-pragma-client-configuration.swift
+index 52d7f3e3b54..a8df08951ba 100644
+--- a/test/InterfaceHash/shared-clang-pragma-client-configuration.swift
++++ b/test/InterfaceHash/shared-clang-pragma-client-configuration.swift
+@@ -3,7 +3,7 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-clang-link-edits.py coff llvm-readobj %llvm-dis %swift-dependency-tool --edits producer-conditional --frontend %target-swift-frontend --driver %swiftc_driver
++// RUN: %{python} %S/Inputs/compare-clang-link-edits.py coff llvm-readobj %llvm-dis %swift-dependency-tool %S/Inputs/module-fingerprint-dependencies.py --edits producer-conditional --frontend %target-swift-frontend --driver %swiftc_driver
+ 
+ // A pragma in the shared Clang translation unit affects each primary,
+ // including one last compiled before the import was added.
+diff --git a/test/InterfaceHash/shared-clang-pragma-coff.swift b/test/InterfaceHash/shared-clang-pragma-coff.swift
+index 0745673620e..2a8b0c78eb2 100644
+--- a/test/InterfaceHash/shared-clang-pragma-coff.swift
++++ b/test/InterfaceHash/shared-clang-pragma-coff.swift
+@@ -3,7 +3,7 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-clang-link-edits.py coff llvm-readobj %llvm-dis %swift-dependency-tool --frontend %target-swift-frontend --driver %swiftc_driver
++// RUN: %{python} %S/Inputs/compare-clang-link-edits.py coff llvm-readobj %llvm-dis %swift-dependency-tool %S/Inputs/module-fingerprint-dependencies.py --frontend %target-swift-frontend --driver %swiftc_driver
+ 
+ // A pragma in the shared Clang translation unit affects each primary,
+ // including one last compiled before the import was added.
+diff --git a/test/InterfaceHash/shared-clang-pragma-elf-full.swift b/test/InterfaceHash/shared-clang-pragma-elf-full.swift
+index 9ec2a114b07..ec471f13e88 100644
+--- a/test/InterfaceHash/shared-clang-pragma-elf-full.swift
++++ b/test/InterfaceHash/shared-clang-pragma-elf-full.swift
+@@ -3,7 +3,7 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-clang-link-edits.py elf-full llvm-readobj %llvm-dis %swift-dependency-tool --frontend %target-swift-frontend --driver %swiftc_driver
++// RUN: %{python} %S/Inputs/compare-clang-link-edits.py elf-full llvm-readobj %llvm-dis %swift-dependency-tool %S/Inputs/module-fingerprint-dependencies.py --frontend %target-swift-frontend --driver %swiftc_driver
+ 
+ // A pragma in the shared Clang translation unit affects each primary,
+ // including one last compiled before the import was added.
+diff --git a/test/InterfaceHash/shared-clang-pragma-elf-thin.swift b/test/InterfaceHash/shared-clang-pragma-elf-thin.swift
+index 97c78560946..da123ee4ef0 100644
+--- a/test/InterfaceHash/shared-clang-pragma-elf-thin.swift
++++ b/test/InterfaceHash/shared-clang-pragma-elf-thin.swift
+@@ -3,7 +3,7 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-clang-link-edits.py elf-thin llvm-readobj %llvm-dis %swift-dependency-tool --frontend %target-swift-frontend --driver %swiftc_driver
++// RUN: %{python} %S/Inputs/compare-clang-link-edits.py elf-thin llvm-readobj %llvm-dis %swift-dependency-tool %S/Inputs/module-fingerprint-dependencies.py --frontend %target-swift-frontend --driver %swiftc_driver
+ 
+ // A pragma in the shared Clang translation unit affects each primary,
+ // including one last compiled before the import was added.

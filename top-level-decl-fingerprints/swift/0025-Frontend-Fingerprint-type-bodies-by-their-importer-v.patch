@@ -1,7 +1,7 @@
 From 6246d35fc2b9fc9334d5fa42ca0ec2adcaa35ae8 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 00:47:28 -0800
-Subject: [PATCH 025/108] [Frontend] Fingerprint type bodies by their
+Subject: [PATCH 025/173] [Frontend] Fingerprint type bodies by their
  importer-visible members
 
 Publish the semantic form of each nominal and its extensions in the module dependency graph. Keep layout, dispatch and serialized member bodies on the type, and route module-wide changes to all lookup providers. Source-file dependency graphs continue to use their parser fingerprints.

@@ -1,7 +1,7 @@
 From 684d06fcabc4021482ff11db3105ff3002fb9049 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 6 Dec 2026 18:33:31 -0800
-Subject: [PATCH 048/108] [Incremental] Associate Objective-C initializer
+Subject: [PATCH 048/173] [Incremental] Associate Objective-C initializer
  thunks with their class
 
 Match serialized initializing, allocating and Objective-C dispatch entry points to their constructor. This preserves the dependency on the class for callers and avoids attaching hidden required initializers to every user of the module. Exercise direct and merged modules with an enum edit and a clean client.

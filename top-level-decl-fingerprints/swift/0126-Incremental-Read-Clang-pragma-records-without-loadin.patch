@@ -1,0 +1,85 @@
+From f3fd20d6fcd5bd8288c95f4cdee682167bb98e10 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:48:00 -0800
+Subject: [PATCH 126/173] [Incremental] Read Clang pragma records without
+ loading unrelated declarations
+
+---
+ lib/AST/Module.cpp                            | 29 ++++++++++++++-----
+ ...ang-pragma-selective-deserialization.swift | 20 +++++++++++++
+ 2 files changed, 42 insertions(+), 7 deletions(-)
+ create mode 100644 test/InterfaceHash/clang-pragma-selective-deserialization.swift
+
+diff --git a/lib/AST/Module.cpp b/lib/AST/Module.cpp
+index bed561a5479..e7e78dc8d95 100644
+--- a/lib/AST/Module.cpp
++++ b/lib/AST/Module.cpp
+@@ -54,6 +54,7 @@
+ #include "swift/Strings.h"
+ #include "clang/AST/ASTContext.h"
+ #include "clang/AST/Decl.h"
++#include "clang/AST/ExternalASTSource.h"
+ #include "clang/Basic/Module.h"
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/DenseSet.h"
+@@ -2316,13 +2317,27 @@ void swift::collectClangPragmaLinkerOptions(
+   if (!clangCtx.getLangOpts().MicrosoftExt && !triple.isOSBinFormatELF() &&
+       !triple.isOSAIX())
+     return;
+-  for (auto *decl : clangCtx.getTranslationUnitDecl()->decls()) {
+-    if (auto *pragma = dyn_cast<clang::PragmaCommentDecl>(decl)) {
+-      auto kind = pragma->getCommentKind();
+-      if (kind == clang::PCK_Lib || kind == clang::PCK_Linker)
+-        visit(kind == clang::PCK_Lib, pragma->getArg());
+-    }
+-  }
++  auto record = [&](const clang::PragmaCommentDecl *pragma) {
++    auto kind = pragma->getCommentKind();
++    if (kind == clang::PCK_Lib || kind == clang::PCK_Linker)
++      visit(kind == clang::PCK_Lib, pragma->getArg());
++  };
++  auto *unit = clangCtx.getTranslationUnitDecl();
++  if (unit->hasExternalLexicalStorage()) {
++    // Clang prepends external declarations to the lexical chain. Ask its
++    // reader for the pragma records only, in the same order.
++    auto *source = clangCtx.getExternalSource();
++    clang::ExternalASTSource::Deserializing reading(source);
++    SmallVector<clang::Decl *, 4> external;
++    source->FindExternalLexicalDecls(
++        unit, [](clang::Decl::Kind kind) { return kind == clang::Decl::PragmaComment; },
++        external);
++    for (auto *decl : external)
++      record(cast<clang::PragmaCommentDecl>(decl));
++  }
++  for (auto *decl : unit->noload_decls())
++    if (auto *pragma = dyn_cast<clang::PragmaCommentDecl>(decl))
++      record(pragma);
+ }
+ 
+ void swift::collectClangAutolinkOverlays(
+diff --git a/test/InterfaceHash/clang-pragma-selective-deserialization.swift b/test/InterfaceHash/clang-pragma-selective-deserialization.swift
+new file mode 100644
+index 00000000000..2bbc342ddc7
+--- /dev/null
++++ b/test/InterfaceHash/clang-pragma-selective-deserialization.swift
+@@ -0,0 +1,20 @@
++// REQUIRES: CODEGENERATOR=X86
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %target-swift-frontend -target x86_64-unknown-linux-gnu -parse-stdlib -I . -emit-module -parse-as-library -module-name Producer Producer.swift -o Producer.swiftmodule -experimental-skip-non-inlinable-function-bodies-without-types -Xcc -Xclang -Xcc -dump-deserialized-decls > loaded.log 2>&1
++// RUN: %llvm-bcanalyzer -dump Producer.swiftmodule | %FileCheck %s
++// RUN: not grep -F unusedByProducer loaded.log
++// CHECK: <UNPROJECTABLE_PRAGMA
++
++// Linux producers must preserve pragmas for consumers that enable LTO.
++// Querying these records should leave unrelated PCM declarations unloaded.
++
++//--- module.modulemap
++module C { header "C.h" }
++//--- C.h
++#pragma comment(lib, "required")
++extern void unusedByProducer(void);
++//--- Producer.swift
++import C
++public func value() {}

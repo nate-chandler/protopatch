@@ -1,0 +1,288 @@
+From 1d00bdf45d8d418ccdcb268175a058d9213922d2 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:23 -0800
+Subject: [PATCH 153/173] [Incremental] Fingerprint recovered Clang storage in
+ a Swift value
+
+A serialized hidden type describes its storage, calling convention, spare bits, and field layouts even when the client cannot import its C definition. Include this representation when publishing the enclosing type. The test changes the underlying C record with the Swift source held constant and checks the clean code, incremental client, and enclosing representation.
+
+A Swift wrapper built with an internal bridging header sees Clang
+fields, while its clients may see only an abstract layout. Include the
+original size, alignment and bit offsets even when no imported property
+changed.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 107 ++++++++++++++++++
+ ...s-module-hidden-clang-representation.swift |  49 ++++++++
+ .../cross-module-packed-clang-layout.swift    |  56 +++++++++
+ 3 files changed, 212 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-hidden-clang-representation.swift
+ create mode 100644 test/InterfaceHash/cross-module-packed-clang-layout.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index fcc3438dcba..0170e43fa5c 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -14,6 +14,7 @@
+ #include "swift/AST/ASTContext.h"
+ #include "swift/AST/ASTMangler.h"
+ #include "swift/AST/ASTPrinter.h"
++#include "swift/AST/AbstractLayout.h"
+ #include "swift/AST/ActorIsolation.h"
+ #include "swift/AST/ConformanceLookup.h"
+ #include "swift/AST/Decl.h"
+@@ -26,6 +27,7 @@
+ #include "swift/AST/Module.h"
+ #include "swift/AST/ParameterList.h"
+ #include "swift/AST/ProtocolConformance.h"
++#include "swift/AST/SerializableHiddenTypeInfoRepresentation.h"
+ #include "swift/AST/SubstitutionMap.h"
+ #include "swift/AST/Type.h"
+ #include "swift/AST/TypeWalker.h"
+@@ -43,6 +45,9 @@
+ #include "swift/SIL/SILVTableVisitor.h"
+ #include "swift/SIL/TypeLowering.h"
+ #include "swift/Serialization/SerializationOptions.h"
++#include "clang/AST/ASTContext.h"
++#include "clang/AST/Decl.h"
++#include "clang/AST/RecordLayout.h"
+ #include "llvm/ADT/MapVector.h"
+ #include "llvm/ADT/ScopeExit.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+@@ -779,6 +784,83 @@ class ModuleFingerprint {
+     return result;
+   }
+ 
++  static void
++  hiddenStorageType(FormHasher &hash,
++                    const SerializableLLVMTypeRepresentation &storage) {
++    hash.combine(storage.kind, storage.payload, storage.packed,
++                 storage.children.size());
++    for (const auto &child : storage.children)
++      hiddenStorageType(hash, *child);
++  }
++
++  // With a hidden Clang definition, IRGen recovers the lowered storage,
++  // calling convention and field records directly from the imported module.
++  void hiddenLayout(FormHasher &hash,
++                    const SerializableHiddenTypeInfoRepresentation &info) {
++    using Kind = SerializableHiddenTypeInfoKind;
++    hash.combine(info.getKind(), info.bits.OpaqueBits);
++    hiddenStorageType(hash, *info.storageType);
++    switch (info.getKind()) {
++    case Kind::LoadableClangRecord: {
++      auto &record = static_cast<
++          const SerializableLoadableClangRecordTypeInfoRepresentation &>(info);
++      hash.combine(record.hasReferenceField, record.aggLoweringInputs.size());
++      for (const auto &input : record.aggLoweringInputs) {
++        hash.combine(input.begin, input.end, bool(input.type));
++        if (input.type)
++          hiddenStorageType(hash, *input.type);
++      }
++      [[fallthrough]];
++    }
++    case Kind::LoadableStruct:
++    case Kind::LoadableRecord: {
++      auto &record =
++          static_cast<const SerializableLoadableRecordTypeInfoRepresentation &>(
++              info);
++      hash.combine(record.fieldsAreABIAccessible, record.explosionSize,
++                   record.fields.size());
++      for (const auto &field : record.fields) {
++        hash.combine(field.layout.ByteOffset, field.layout.ByteOffsetForLayout,
++                     field.layout.Index, field.layout.IsTriviallyDestroyable,
++                     field.layout.TheKind, field.storage.Begin,
++                     field.storage.End);
++        // A resolved field uses its own lowering. Otherwise IRGen rebuilds
++        // the nested type info supplied by the producer.
++        if (field.type)
++          hash.combine(layout(field.type));
++        else
++          hiddenLayout(hash, *field.typeInfo);
++      }
++      [[fallthrough]];
++    }
++    case Kind::Loadable:
++    case Kind::Primitive:
++    case Kind::OpaqueStorage: {
++      auto &loadable =
++          static_cast<const SerializableLoadableTypeInfoRepresentation &>(info);
++      hash.combine(loadable.schema.size());
++      for (const auto &element : loadable.schema) {
++        hash.combine(element.aggregateAlignment);
++        hiddenStorageType(hash, *element.type);
++      }
++      [[fallthrough]];
++    }
++    case Kind::Fixed: {
++      auto &fixed =
++          static_cast<const SerializableFixedTypeInfoRepresentation &>(info);
++      hash.combine(fixed.spareBits.size());
++      if (!fixed.spareBits.empty()) {
++        const auto &bits = fixed.spareBits.asAPInt();
++        for (unsigned i = 0; i < bits.getNumWords(); ++i)
++          hash.combine(bits.getRawData()[i]);
++      }
++      [[fallthrough]];
++    }
++    case Kind::TypeInfo:
++      break;
++    }
++  }
++
+   Digest computeLayout(CanType t, Digest fingerprint) {
+     FormHasher hash;
+     hash.combine(fingerprint);
+@@ -816,11 +898,36 @@ class ModuleFingerprint {
+     } else if (auto borrow = t->getAs<BuiltinBorrowType>()) {
+       // IRGen can pass a fixed, bitwise-borrowable referent inline.
+       hash.combine(layout(borrow->getReferentType()));
++    } else if (auto hidden = t->getAs<HiddenType>()) {
++      auto *abstract = hidden->getLayoutInfoDecl()->Layout;
++      hash.combine(hashText(hidden->getMangledName()),
++                   abstract->typeProperties.Flags);
++      if (auto counting = abstract->referenceCountingSystem)
++        hash.combine(*counting);
++      hiddenLayout(hash, *abstract->typeInfoRepresentation);
+     } else if (auto nominal = t->getAnyNominal()) {
+       if (nominal->isResilient(module, ResilienceExpansion::Minimal))
+         return fingerprint;
+       layoutAttributes(hash, nominal, t);
+       if (isa<StructDecl>(nominal)) {
++        // The imported properties need not include bit fields or unnamed
++        // fields. Packing can also move fields without changing their types.
++        if (auto *record =
++                dyn_cast_or_null<clang::RecordDecl>(nominal->getClangDecl())) {
++          if (auto *def = record->getDefinition();
++              def && !def->isInvalidDecl() && !def->isDependentContext()) {
++            const auto &storage = def->getASTContext().getASTRecordLayout(def);
++            hash.combine(storage.getSize().getQuantity(),
++                         storage.getAlignment().getQuantity(),
++                         storage.getFieldCount());
++            for (auto *field : def->fields()) {
++              hash.combine(storage.getFieldOffset(field->getFieldIndex()),
++                           field->isBitField());
++              if (field->isBitField())
++                hash.combine(field->getBitWidthValue());
++            }
++          }
++        }
+         for (auto *field : nominal->getStoredProperties())
+           hash.combine(name(field),
+                        storedPropertyLayout(field, t->getTypeOfMember(field)));
+diff --git a/test/InterfaceHash/cross-module-hidden-clang-representation.swift b/test/InterfaceHash/cross-module-hidden-clang-representation.swift
+new file mode 100644
+index 00000000000..ced1576dacb
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-clang-representation.swift
+@@ -0,0 +1,49 @@
++// REQUIRES: swift_feature_SerializeAbstractTypeLayoutForHiddenTypes
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{frontend} = %target-swift-frontend -parse-as-library -enable-experimental-feature SerializeAbstractTypeLayoutForHiddenTypes
++// DEFINE: %{library} = %{frontend} -emit-module -module-name Library -internal-import-bridging-header Record.h Library.swift -o Library.swiftmodule
++// DEFINE: %{middle} = %{frontend} -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -I . A.swift -o A.swiftmodule
++// DEFINE: %{client} = %{frontend} -O -emit-ir -module-name Client -I . Client.swift
++// DEFINE: %{build} = %target-swiftc_driver -enable-experimental-feature SerializeAbstractTypeLayoutForHiddenTypes -O -c -incremental -parse-as-library -module-name Client -I . -output-file-map map.json Client.swift
++// DEFINE: %{object} = llvm-objdump -d -r -t -s Client.o
++// DEFINE: %{shape} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule nominal/implementation/1A8EnvelopeV/ --fingerprint
++// RUN: cp small.h Record.h && %{library} && %{middle} && %{client} > parent.ll
++// RUN: %{build} && %{object} > parent.object
++// RUN: cp wide.h Record.h && %{library} && %{middle} && %{client} > changed.ll
++// RUN: %{build} && %{object} > incremental.object
++// RUN: rm -f Client.o Client.swiftdeps master.priors master.swiftdeps
++// RUN: %{build} && %{object} > clean.object
++// RUN: %FileCheck %s --check-prefix=SMALL < parent.ll
++// RUN: %FileCheck %s --check-prefix=WIDE < changed.ll
++// RUN: not cmp parent.object clean.object
++// RUN: cmp incremental.object clean.object
++// RUN: %{shape} > changed
++// RUN: cp small.h Record.h && %{library} && %{middle} && %{shape} > parent
++// RUN: not cmp parent changed
++
++//--- small.h
++typedef struct { unsigned char value; } HiddenRecord;
++//--- wide.h
++typedef struct { unsigned long long value; } HiddenRecord;
++//--- map.json
++{"": {"swift-dependencies": "master.swiftdeps"}, "Client.swift": {"object": "Client.o", "swift-dependencies": "Client.swiftdeps"}}
++//--- Library.swift
++public struct Raw {
++  var record: HiddenRecord
++}
++//--- A.swift
++import Library
++public struct Envelope {
++  var value: Raw
++  var trailer: UInt8
++}
++//--- Client.swift
++import A
++public func size() -> Int { MemoryLayout<Envelope>.size }
++// SMALL-LABEL: define{{.*}}size
++// SMALL: ret {{i32|i64}} 2
++// WIDE-LABEL: define{{.*}}size
++// WIDE: ret {{i32|i64}} 9
+diff --git a/test/InterfaceHash/cross-module-packed-clang-layout.swift b/test/InterfaceHash/cross-module-packed-clang-layout.swift
+new file mode 100644
+index 00000000000..218eab547f3
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-packed-clang-layout.swift
+@@ -0,0 +1,56 @@
++// REQUIRES: swift_feature_SerializeAbstractTypeLayoutForHiddenTypes
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{frontend} = %target-swift-frontend -parse-as-library -enable-experimental-feature SerializeAbstractTypeLayoutForHiddenTypes
++// DEFINE: %{library} = %{frontend} -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -module-name Library -internal-import-bridging-header Record.h Library.swift -o Library.swiftmodule
++// DEFINE: %{middle} = %{frontend} -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -I . A.swift -o A.swiftmodule
++// DEFINE: %{client} = %{frontend} -O -emit-ir -module-name Client -I . Client.swift
++// DEFINE: %{build} = %target-swiftc_driver -enable-experimental-feature SerializeAbstractTypeLayoutForHiddenTypes -O -c -incremental -parse-as-library -module-name Client -I . -output-file-map map.json Client.swift
++// DEFINE: %{object} = llvm-objdump -d -r -t -s Client.o
++// DEFINE: %{shape} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule nominal/implementation/1A8EnvelopeV/ --fingerprint
++// DEFINE: %{raw} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Library.swiftmodule nominal/implementation/7Library3RawV/ --fingerprint
++// RUN: cp small.h Record.h && %{library} && %{middle} && %{client} > parent.ll
++// RUN: %{raw} > raw-parent
++// RUN: %{build} && %{object} > parent.object
++// RUN: cp wide.h Record.h && %{library} && %{middle} && %{client} > changed.ll
++// RUN: %{raw} > raw-changed
++// RUN: %{build} && %{object} > incremental.object
++// RUN: rm -f Client.o Client.swiftdeps master.priors master.swiftdeps
++// RUN: %{build} && %{object} > clean.object
++// RUN: %FileCheck %s --check-prefix=SMALL < parent.ll
++// RUN: %FileCheck %s --check-prefix=WIDE < changed.ll
++// RUN: not cmp parent.object clean.object
++// RUN: cmp incremental.object clean.object
++// RUN: %{shape} > changed
++// RUN: cp small.h Record.h && %{library} && %{middle} && %{shape} > parent
++// RUN: not cmp parent changed
++// RUN: not cmp raw-parent raw-changed
++
++// Check the defining module as well as the client. Independently
++// re-emitting the middle module can hide a stale definition of Raw.
++
++//--- small.h
++typedef struct { unsigned char a; unsigned int b; } HiddenRecord;
++//--- wide.h
++typedef struct __attribute__((packed)) { unsigned char a; unsigned int b; } HiddenRecord;
++//--- map.json
++{"": {"swift-dependencies": "master.swiftdeps"}, "Client.swift": {"object": "Client.o", "swift-dependencies": "Client.swiftdeps"}}
++//--- Library.swift
++public struct Raw {
++  var record: HiddenRecord
++}
++//--- A.swift
++import Library
++public struct Envelope {
++  var value: Raw
++  var trailer: UInt8
++}
++//--- Client.swift
++import A
++public func size() -> Int { MemoryLayout<Envelope>.size }
++// SMALL-LABEL: define{{.*}}size
++// SMALL: ret {{i32|i64}} 9
++// WIDE-LABEL: define{{.*}}size
++// WIDE: ret {{i32|i64}} 6

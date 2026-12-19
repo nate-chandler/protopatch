@@ -1,0 +1,74 @@
+From 674ec4d9b87d0aab35c11de960671489fe8f837e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:47:11 -0800
+Subject: [PATCH 122/173] [Incremental] Test overload resolution after
+ superclass and refinement edits
+
+---
+ ...-module-overload-protocol-refinement.swift | 24 ++++++++++++++++++
+ ...oss-module-overload-superclass-query.swift | 25 +++++++++++++++++++
+ 2 files changed, 49 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-overload-protocol-refinement.swift
+ create mode 100644 test/InterfaceHash/cross-module-overload-superclass-query.swift
+
+diff --git a/test/InterfaceHash/cross-module-overload-protocol-refinement.swift b/test/InterfaceHash/cross-module-overload-protocol-refinement.swift
+new file mode 100644
+index 00000000000..5b44292cd53
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-overload-protocol-refinement.swift
+@@ -0,0 +1,24 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --clean-error ambiguous --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Both conformances are still declared, but dropping protocol refinement can make the call ambiguous.
++
++//--- A.swift
++infix operator <~>
++public protocol Q {}
++#if CHANGED
++public protocol P {}
++#else
++public protocol P: Q {}
++#endif
++extension Q { public static func <~>(_ l: Self, _ r: Self) -> Int { 1 } }
++extension P { public static func <~>(_ l: Self, _ r: Self) -> Int { 2 } }
++public struct S: P, Q { public init() {} }
++
++//--- Client.swift
++import A
++public func choose() -> Int { S() <~> S() }
+diff --git a/test/InterfaceHash/cross-module-overload-superclass-query.swift b/test/InterfaceHash/cross-module-overload-superclass-query.swift
+new file mode 100644
+index 00000000000..b7295f870e1
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-overload-superclass-query.swift
+@@ -0,0 +1,25 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --must-change Client.swift --must-compile Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Changing the superclass alters the overload selected for two inferred Child values.
++
++//--- A.swift
++infix operator <~>
++open class Root { public init() {} }
++open class Middle: Root {}
++#if CHANGED
++public final class Child: Middle {}
++#else
++public final class Child: Root {}
++#endif
++public func make() -> Child { Child() }
++public func <~>(_ l: Root, _ r: Root) -> Int { 1 }
++public func <~>(_ l: Middle, _ r: Middle) -> Int { 2 }
++
++//--- Client.swift
++import A
++public func choose() -> Int { make() <~> make() }

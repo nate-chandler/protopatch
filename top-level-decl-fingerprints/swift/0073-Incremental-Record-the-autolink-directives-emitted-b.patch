@@ -1,7 +1,7 @@
 From 77fe3f10b89d456f6816a4d2059b879b295906ef Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 10 Dec 2026 00:10:28 -0800
-Subject: [PATCH 073/108] [Incremental] Record the autolink directives emitted
+Subject: [PATCH 073/173] [Incremental] Record the autolink directives emitted
  by a Darwin consumer
 
 Record the same private fingerprint in a primary's dependency graph and a separate module emission. Include the consumer's filtering policy and import roots, and hash Darwin linker directives and force-load references in first-use order.

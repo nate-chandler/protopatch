@@ -1,0 +1,138 @@
+From 428e220e0c72bf73f971da8a08752fd2574c3c45 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 23:54:33 -0800
+Subject: [PATCH 128/173] [Incremental] Distinguish conformance and storage
+ edges in layout tests
+
+---
+ test/InterfaceHash/Inputs/check-type-body.py  | 33 ++++++++++++++-----
+ .../cross-module-type-body.swift              |  5 +--
+ ...cross-module-value-destructor-lookup.swift | 10 +++++-
+ 3 files changed, 37 insertions(+), 11 deletions(-)
+
+diff --git a/test/InterfaceHash/Inputs/check-type-body.py b/test/InterfaceHash/Inputs/check-type-body.py
+index 07c178a8b56..e58e274f66d 100644
+--- a/test/InterfaceHash/Inputs/check-type-body.py
++++ b/test/InterfaceHash/Inputs/check-type-body.py
+@@ -8,8 +8,8 @@ import sys
+ 
+ def build(module, sources):
+     command = [
+-        *sys.argv[1:], "-c", "-parse-as-library", "-incremental",
+-        "-enable-batch-mode", "-driver-show-job-lifecycle", "-emit-module",
++        *sys.argv[2:], "-c", "-parse-as-library", "-incremental",
++        "-enable-batch-mode", "-driver-show-job-lifecycle", "-driver-show-incremental", "-emit-module",
+         "-module-name", module, "-emit-module-path", module + ".swiftmodule",
+         "-I", ".", "-output-file-map", module + ".json", *map(str, sources),
+     ]
+@@ -17,9 +17,9 @@ def build(module, sources):
+                             stderr=subprocess.STDOUT, text=True)
+     if output.returncode:
+         sys.exit(output.stdout)
+-    return {file for batch in re.findall(r"^remark: Starting Compiling (.+)$",
+-                                          output.stdout, re.M)
++    jobs = {file for batch in re.findall(r"^remark: Starting Compiling (.+)$", output.stdout, re.M)
+             for file in batch.split(", ")}
++    return jobs, output.stdout
+ 
+ 
+ modules = {module: sorted(Path(module).glob("*.swift")) for module in "ABC"}
+@@ -29,7 +29,18 @@ for module, sources in modules.items():
+         mapping[str(source)] = {"object": str(source.with_suffix(".o")),
+                                 "swift-dependencies": str(source.with_suffix(".swiftdeps"))}
+     Path(module + ".json").write_text(json.dumps(mapping))
+-    assert build(module, sources) == {source.name for source in sources}
++    assert build(module, sources)[0] == {source.name for source in sources}
++
++graph = Path(__file__).with_name("module-fingerprint-dependencies.py")
++def dependencies(file, key, *options):
++    return subprocess.check_output([sys.executable, graph, sys.argv[1], file, key, *options], text=True)
++
++direct = dependencies("C/Copy.swiftdeps", "sourceFileProvide/implementation//C/Copy.swift").splitlines()
++assert "nominal/implementation/1B1WV/" in direct
++assert "potentialMember/implementation/1A1TV/" in direct
++assert "nominal/implementation/1A1TV/" not in direct
++layout = "nominal/implementation/1A1TV/"
++initial_layout = dependencies("A.swiftmodule", layout, "--fingerprint")
+ 
+ source = Path("A/Types.swift")
+ original = source.read_text()
+@@ -39,8 +50,9 @@ errors = []
+ for marker, member, expected_b, expected_c in [
+     ("PRIVATE_METHOD", "private func hidden() {}", set(), set()),
+     ("PRIVATE_EXTENSION_METHOD", "private func helper() {}", set(), set()),
+-    # Copy only uses the representation of W. It does not look up a member of T.
+-    ("PUBLIC_METHOD", "public func added() {}", users, set()),
++    # A method in the body changes the resolved view used by conformance
++    # queries. Copy still observes W's storage independently.
++    ("PUBLIC_METHOD", "public func added() {}", users, copies),
+     # B looks up init and twice. The extension introduces a different base name.
+     ("PUBLIC_EXTENSION_METHOD", "public func extra() {}", set(), set()),
+     ("FIELD", "private var bits: Int = 0", users, copies),
+@@ -50,7 +62,12 @@ for marker, member, expected_b, expected_c in [
+         source.write_text(text)
+         for module, expected in [("A", {"Types.swift"}), ("B", expected_b),
+                                  ("C", expected_c)]:
+-            actual = build(module, modules[module])
++            actual, remarks = build(module, modules[module])
++            if module == "A":
++                same_layout = dependencies("A.swiftmodule", layout, "--fingerprint") == initial_layout
++                assert same_layout == (marker != "FIELD" or action == "remove"), (action, marker)
++            if module == "C" and marker == "PUBLIC_METHOD":
++                assert "implementation of potential members of '1A1TV' -> implementation of source file Copy" in remarks, remarks
+             if actual != expected:
+                 errors.append(f"{action} {marker}, {module}: expected "
+                               f"{sorted(expected)}, compiled {sorted(actual)}")
+diff --git a/test/InterfaceHash/cross-module-type-body.swift b/test/InterfaceHash/cross-module-type-body.swift
+index 43333cae169..7a8888b0d24 100644
+--- a/test/InterfaceHash/cross-module-type-body.swift
++++ b/test/InterfaceHash/cross-module-type-body.swift
+@@ -1,10 +1,11 @@
+ // UNSUPPORTED: legacy_swift_driver
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+-// RUN: cd %t && %{python} %S/Inputs/check-type-body.py %target-swiftc_driver
++// RUN: cd %t && %{python} %S/Inputs/check-type-body.py %swift-dependency-tool %target-swiftc_driver
+ 
+ // UsesT and Wrapper depend on T. Copy depends on its representation through
+-// W without naming T. The other two primaries depend only on U.
++// W without naming T. Conformance queries also record T's resolved view.
++// The other two primaries depend only on U.
+ //--- A/Types.swift
+ public struct T {
+   public var x: Int
+diff --git a/test/InterfaceHash/cross-module-value-destructor-lookup.swift b/test/InterfaceHash/cross-module-value-destructor-lookup.swift
+index c044ceef156..18c4721a4a1 100644
+--- a/test/InterfaceHash/cross-module-value-destructor-lookup.swift
++++ b/test/InterfaceHash/cross-module-value-destructor-lookup.swift
+@@ -7,6 +7,9 @@
+ // DEFINE: %{read} = %target-swift-frontend -emit-ir -parse-as-library -I . -module-name Client -primary-file Delegate.swift Observer.swift -o -
+ // DEFINE: %{observe} = %target-swift-frontend -emit-ir -O -parse-as-library -I . -module-name Client Delegate.swift -primary-file Observer.swift -o -
+ // RUN: %{emit} && %{client}
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Delegate.swiftdeps sourceFileProvide/implementation//Delegate.swift > delegate.deps
++// RUN: %FileCheck %s --check-prefix=STORAGE < delegate.deps
++// RUN: not grep -F nominal/implementation/1U9WorkspaceV4PaneV/ delegate.deps
+ // RUN: %{read} > before.ll
+ // RUN: %{observe} | %FileCheck %s --check-prefix=OLD
+ // RUN: %{emit} -D WIDE
+@@ -17,7 +20,10 @@
+ // RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=DESTROY
+ // RUN: %{emit} -D WIDE -D DEINIT -D MOVE
+ // RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=DESTROY
+-// WIDTH-DAG: Skipping input: {{.*}}Delegate.swift
++// STORAGE-DAG: nominal/implementation/1U9WorkspaceV/
++// STORAGE-DAG: potentialMember/implementation/1U9WorkspaceV4PaneV/
++// WIDTH-DAG: Traced: implementation of potential members of '1U9WorkspaceV4PaneV' -> implementation of source file Delegate
++// WIDTH-DAG: Queuing {{.*}}Delegate.swift
+ // WIDTH-DAG: Queuing {{.*}}Observer.swift
+ // OLD: ret {{i[0-9]+}} 8
+ // NEW: ret {{i[0-9]+}} 16
+@@ -25,6 +31,8 @@
+ 
+ // The optional Workspace has the same representation when an element behind
+ // its array changes. Its implicit destruction does not call Pane's witnesses.
++// Conformance queries about Pane still use the resolved nominal view. A width
++// change invalidates this broader key even though Delegate's IR is identical.
+ // A move-only value can gain a destructor. Losing Copyable also lets a
+ // formerly copyable value acquire one. Both edits affect the consuming caller.
+ 

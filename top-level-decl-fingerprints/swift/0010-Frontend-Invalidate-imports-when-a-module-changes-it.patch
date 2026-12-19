@@ -1,7 +1,7 @@
 From e229cf8d0438124e6cf60305615a8cdfd34c4520 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 17:07:31 -0800
-Subject: [PATCH 010/108] [Frontend] Invalidate imports when a module changes
+Subject: [PATCH 010/173] [Frontend] Invalidate imports when a module changes
  its allowable clients
 
 Include the canonical set of permitted client names in the module root so the loader rechecks an import whose access was withdrawn.

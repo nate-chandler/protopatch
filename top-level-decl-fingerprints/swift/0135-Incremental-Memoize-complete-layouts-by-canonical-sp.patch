@@ -1,0 +1,500 @@
+From f4ff65bb334bdbacb6625cfb7dd657a6cf05ccd1 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:21:57 -0800
+Subject: [PATCH 135/173] [Incremental] Memoize complete layouts by canonical
+ specialization
+
+Distinguish nested calls to the same opaque declaration. Stop genuine
+cycles and growing witness substitutions, and keep path-dependent
+digests out of the cache. A replacement and its field can share a
+complete layout even inside another opaque result.
+---
+ include/swift/Basic/Statistics.def            |   3 +
+ lib/FrontendTool/ModuleFingerprint.cpp        | 143 ++++++++++++++++--
+ .../cross-module-opaque-repeat-key.swift      |  33 ++++
+ ...clic-opaque-layout-declaration-order.swift |  43 ++++++
+ test/InterfaceHash/opaque-layout-chain.swift  |  48 ++++++
+ .../opaque-layout-growing-witness.swift       |   9 ++
+ .../opaque-layout-recursive-witness.swift     |  25 +++
+ test/InterfaceHash/opaque-layout-reuse.swift  |  14 ++
+ 8 files changed, 305 insertions(+), 13 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-opaque-repeat-key.swift
+ create mode 100644 test/InterfaceHash/cyclic-opaque-layout-declaration-order.swift
+ create mode 100644 test/InterfaceHash/opaque-layout-chain.swift
+ create mode 100644 test/InterfaceHash/opaque-layout-growing-witness.swift
+ create mode 100644 test/InterfaceHash/opaque-layout-recursive-witness.swift
+ create mode 100644 test/InterfaceHash/opaque-layout-reuse.swift
+
+diff --git a/include/swift/Basic/Statistics.def b/include/swift/Basic/Statistics.def
+index 2ff10034b06..f5a9be07c54 100644
+--- a/include/swift/Basic/Statistics.def
++++ b/include/swift/Basic/Statistics.def
+@@ -83,6 +83,9 @@ FRONTEND_STATISTIC(Frontend, NumProcessFailures)
+ /// Total instructions-executed count in each frontend process.
+ FRONTEND_STATISTIC(Frontend, NumInstructionsExecuted)
+ 
++/// Opaque representation fingerprints computed from underlying substitutions.
++FRONTEND_STATISTIC(Frontend, NumOpaqueLayoutFingerprintComputations)
++
+ /// Total processor cycles-executed count in each frontend process.
+ FRONTEND_STATISTIC(Frontend, NumCyclesExecuted)
+ 
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index c9b5978e8fb..e77c3900000 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -31,6 +31,7 @@
+ #include "swift/AST/TypeWalker.h"
+ #include "swift/Basic/Fingerprint.h"
+ #include "swift/Basic/Platform.h"
++#include "swift/Basic/Statistic.h"
+ #include "swift/Demangling/Demangler.h"
+ #include "swift/SIL/ApplySite.h"
+ #include "swift/SIL/DeclVisibility.h"
+@@ -43,6 +44,7 @@
+ #include "swift/SIL/TypeLowering.h"
+ #include "swift/Serialization/SerializationOptions.h"
+ #include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/ScopeExit.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/TypeSwitch.h"
+ #include "llvm/Support/MathExtras.h"
+@@ -93,6 +95,12 @@ public:
+     (add(fields), ...);
+   }
+ 
++  ArrayRef<uint64_t> encodedWords() const { return words; }
++
++  void appendEncoded(ArrayRef<uint64_t> fields) {
++    llvm::append_range(words, fields);
++  }
++
+   Digest finish() const {
+     return hashBytes({reinterpret_cast<const uint8_t *>(words.data()),
+                       words.size() * sizeof(uint64_t)});
+@@ -266,14 +274,67 @@ public:
+   }
+ };
+ 
++// Both import views hash the same bytes for an opaque declaration at the
++// same substitutions. Cache the encoded contribution to preserve its digest.
++using OpaqueLayoutCache =
++    llvm::DenseMap<std::pair<OpaqueTypeDecl *, SubstitutionMap>,
++                   SmallVector<uint64_t, 4>>;
++
+ class ModuleFingerprint {
+   ModuleDecl *module;
+   DeclVisibility visibility;
++  OpaqueLayoutCache &opaqueLayouts;
+   PrintOptions options;
+   llvm::DenseMap<CanType, Digest> types;
+   llvm::DenseMap<CanType, SmallString<32>> silTypeNames;
+   llvm::DenseMap<CanType, Digest> layouts;
+   llvm::DenseMap<ClassDecl *, Digest> classLayouts;
++
++  // A repeated declaration need not be a cycle: f(f(x)) reaches two
++  // different specializations of f. A recursive associated type, however,
++  // may build an unbounded sequence such as Impl<T>, Impl<[T]>, ... .
++  // Compare the sizes only when a declaration recurs with new arguments.
++  struct LayoutExpansion {
++    LayoutExpansion *parent;
++    const void *owner;
++    CanType instance;
++    SubstitutionMap arguments;
++    bool complete = true;
++
++    unsigned size() const {
++      struct Counter : TypeWalker {
++        llvm::SmallPtrSet<TypeBase *, 8> seen;
++
++        Action walkToTypePre(Type type) override {
++          return seen.insert(type.getPointer()).second ? Action::Continue
++                                                      : Action::SkipNode;
++        }
++      } counter;
++      if (instance)
++        instance.walk(counter);
++      if (arguments)
++        for (auto argument : arguments.getReplacementTypes())
++          argument.walk(counter);
++      return counter.seen.size();
++    }
++
++    bool recurs() const {
++      for (auto *prev = parent; prev; prev = prev->parent) {
++        if (owner != prev->owner)
++          continue;
++        if ((instance != prev->instance || arguments != prev->arguments) &&
++            size() <= prev->size())
++          continue;
++        // Only members of this cycle depend on the entry point. A caller
++        // outside it can reuse the entire closed subtree.
++        for (auto *entry = parent; entry != prev->parent; entry = entry->parent)
++          entry->complete = false;
++        return true;
++      }
++      return false;
++    }
++  };
++  LayoutExpansion *expanding = nullptr;
+   llvm::DenseMap<GenericSignature, Digest> signatures;
+   llvm::DenseMap<const PrecedenceGroupDecl *, Digest> precedenceGroups;
+   SmallVector<Digest, 32> contributions;
+@@ -531,10 +592,41 @@ class ModuleFingerprint {
+     return hash.finish();
+   }
+ 
++  Digest opaqueReference(OpaqueTypeDecl *opaque, SubstitutionMap outer) {
++    FormHasher reference;
++    Mangle::ASTMangler mangler(module->getASTContext());
++    reference.combine(hashText("recursive opaque layout"),
++                      hashText(mangler.mangleOpaqueTypeDecl(opaque)));
++    if (outer)
++      for (auto argument : outer.getReplacementTypes())
++        reference.combine(type(argument));
++    return reference.finish();
++  }
++
+   /// An importer can specialize a serialized opaque substitution, including
+   /// the associated values it obtains through that substitution's conformances.
+   void opaqueLayout(FormHasher &hash, OpaqueTypeDecl *opaque,
+                     SubstitutionMap outer = {}) {
++    // Walking a type can also discover hidden SIL bodies. A cached digest
++    // cannot stand in for that work, or for a path-dependent recursive edge.
++    const bool canReuse = hiddenBodies.empty();
++    auto key = std::make_pair(opaque, outer.getCanonical());
++    LayoutExpansion frame{expanding, opaque, CanType(), key.second};
++    if (frame.recurs()) {
++      hash.combine(opaqueReference(opaque, outer));
++      return;
++    }
++    if (canReuse) {
++      auto found = opaqueLayouts.find(key);
++      if (found != opaqueLayouts.end()) {
++        hash.appendEncoded(found->second);
++        return;
++      }
++    }
++    llvm::SaveAndRestore<LayoutExpansion *> scope(expanding, &frame);
++    if (auto *stats = module->getASTContext().Stats)
++      ++stats->getFrontendCounters().NumOpaqueLayoutFingerprintComputations;
++    auto start = hash.encodedWords().size();
+     auto add = [&](SubstitutionMap subs) {
+       if (outer)
+         subs = subs.subst(outer);
+@@ -578,6 +670,10 @@ class ModuleFingerprint {
+     else if (opaque->hasConditionallyAvailableSubstitutions())
+       for (auto *alternative : opaque->getConditionallyAvailableSubstitutions())
+         add(alternative->getSubstitutions());
++    if (canReuse && frame.complete) {
++      auto fields = hash.encodedWords().drop_front(start);
++      opaqueLayouts.try_emplace(key, fields.begin(), fields.end());
++    }
+   }
+ 
+   // A field can have a private or imported value type whose name stays the
+@@ -589,10 +685,24 @@ class ModuleFingerprint {
+       return Digest{};
+     auto t = value->getCanonicalType();
+     auto fingerprint = type(t);
+-    auto found = layouts.find(t);
+-    if (found != layouts.end())
++    if (auto found = layouts.find(t); found != layouts.end())
+       return found->second;
+-    layouts.try_emplace(t, fingerprint);
++    LayoutExpansion frame{expanding, t.getPointer(), CanType(), {}};
++    if (frame.recurs()) {
++      if (auto opaque = t->getAs<OpaqueTypeArchetypeType>())
++        return opaqueReference(opaque->getDecl(), opaque->getSubstitutions());
++      return fingerprint;
++    }
++    llvm::SaveAndRestore<LayoutExpansion *> scope(expanding, &frame);
++    auto result = computeLayout(t, fingerprint);
++    // A back edge is relative to the current root. Reusing an intermediate
++    // result would make the next declaration's digest depend on visit order.
++    if (frame.complete)
++      layouts.try_emplace(t, result);
++    return result;
++  }
++
++  Digest computeLayout(CanType t, Digest fingerprint) {
+     FormHasher hash;
+     hash.combine(fingerprint);
+     if (auto archetype = t->getAs<OpaqueTypeArchetypeType>()) {
+@@ -671,9 +781,7 @@ class ModuleFingerprint {
+     } else {
+       return fingerprint;
+     }
+-    auto result = hash.finish();
+-    layouts.find(t)->second = result;
+-    return result;
++    return hash.finish();
+   }
+ 
+   Digest storedPropertyLayout(VarDecl *field, Type fieldType) {
+@@ -683,9 +791,12 @@ class ModuleFingerprint {
+   }
+ 
+   Digest classLayout(ClassDecl *cls) {
+-    auto found = classLayouts.find(cls);
+-    if (found != classLayouts.end())
++    LayoutExpansion frame{expanding, cls, CanType(), {}};
++    if (frame.recurs())
++      return type(cls->getDeclaredInterfaceType());
++    if (auto found = classLayouts.find(cls); found != classLayouts.end())
+       return found->second;
++    llvm::SaveAndRestore<LayoutExpansion *> scope(expanding, &frame);
+     FormHasher hash;
+     layoutAttributes(hash, cls, cls->getDeclaredInterfaceType());
+     hash.combine(type(cls->getSuperclass()));
+@@ -697,7 +808,10 @@ class ModuleFingerprint {
+       hash.combine(name(field),
+                    storedPropertyLayout(field, field->getInterfaceType()));
+     VTableFingerprint(hash).addVTableEntries(cls);
+-    return classLayouts.try_emplace(cls, hash.finish()).first->second;
++    auto result = hash.finish();
++    if (frame.complete)
++      classLayouts.try_emplace(cls, result);
++    return result;
+   }
+ 
+   Digest requirement(Requirement req) {
+@@ -1729,8 +1843,9 @@ class ModuleFingerprint {
+   }
+ 
+ public:
+-  ModuleFingerprint(ModuleDecl *module, DeclVisibility::Importer importer)
+-      : module(module), visibility(module, importer),
++  ModuleFingerprint(ModuleDecl *module, DeclVisibility::Importer importer,
++                    OpaqueLayoutCache &opaqueLayouts)
++      : module(module), visibility(module, importer), opaqueLayouts(opaqueLayouts),
+         collectProviders(importer == DeclVisibility::Importer::Ordinary) {
+     options.FullyQualifiedTypes = true;
+     options.UseModuleSelectors = true;
+@@ -1776,7 +1891,8 @@ public:
+     // Both views share module options and the bodies reachable from them.
+     std::optional<Digest> privilegedDecls;
+     if (module->isTestingEnabled() || module->arePrivateImportsEnabled()) {
+-      ModuleFingerprint widened(module, DeclVisibility::Importer::AllEnabled);
++      ModuleFingerprint widened(module, DeclVisibility::Importer::AllEnabled,
++                                opaqueLayouts);
+       for (auto *decl : decls)
+         widened.visit(decl, {});
+       FormHasher declarations;
+@@ -2050,6 +2166,7 @@ public:
+ fine_grained_dependencies::ModuleDependencyInfo
+ swift::computeModuleDependencyInfo(ModuleDecl *module, SILModule &sil,
+                                    SerializationOptions &opts) {
+-  return ModuleFingerprint(module, DeclVisibility::Importer::Ordinary)
++  OpaqueLayoutCache opaqueLayouts;
++  return ModuleFingerprint(module, DeclVisibility::Importer::Ordinary, opaqueLayouts)
+       .compute(sil, opts);
+ }
+diff --git a/test/InterfaceHash/cross-module-opaque-repeat-key.swift b/test/InterfaceHash/cross-module-opaque-repeat-key.swift
+new file mode 100644
+index 00000000000..df852fc1b18
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-opaque-repeat-key.swift
+@@ -0,0 +1,33 @@
++// REQUIRES: objc_interop
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies --must-change-optimized Reader.swift --primaries Reader.swift --observe Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{key} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool U.swiftmodule topLevel/interface//nested --fingerprint
++// RUN: %{emit} && %{key} > before
++// RUN: %{emit} -D CHANGED && %{key} > after
++// RUN: not cmp before after
++
++// Two applications of the same function are distinct specializations.
++// The client's copies reach the reference stored inside both wrappers.
++
++//--- U.swift
++import Foundation
++public protocol P {}
++public struct Box<T>: P {
++  public var value: T
++  public init(_ value: T) { self.value = value }
++}
++#if CHANGED
++public final class Token: NSObject {}
++#else
++public final class Token {}
++#endif
++@inlinable public func wrap<T>(_ v: T) -> some P { Box(v) }
++public let nested: some P = wrap(wrap(Token()))
++
++//--- Reader.swift
++import U
++public func copies() -> (Any, Any) { let c = nested; return (c, c) }
+diff --git a/test/InterfaceHash/cyclic-opaque-layout-declaration-order.swift b/test/InterfaceHash/cyclic-opaque-layout-declaration-order.swift
+new file mode 100644
+index 00000000000..29ee9f18676
+--- /dev/null
++++ b/test/InterfaceHash/cyclic-opaque-layout-declaration-order.swift
+@@ -0,0 +1,43 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -module-name U -o U.swiftmodule
++// DEFINE: %{start} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool U.swiftmodule topLevel/interface//start --fingerprint
++// RUN: %{emit} Even.swift Odd.swift Start.swift
++// RUN: %{start} > forward
++// RUN: %{emit} Odd.swift Even.swift Start.swift
++// RUN: %{start} > reverse
++// RUN: cmp forward reverse
++// RUN: %{emit} Even.swift Odd.swift Start.swift -D WIDE
++// RUN: %{start} > wide-forward
++// RUN: %{emit} Odd.swift Even.swift Start.swift -D WIDE
++// RUN: %{start} > wide-reverse
++// RUN: cmp wide-forward wide-reverse
++// RUN: not cmp forward wide-forward
++
++// The Next witnesses form a finite cycle. Starting from either declaration
++// must expose the stored representation that a client can reach through start.
++
++//--- Start.swift
++public protocol Step {
++  associatedtype Next: Step
++  func next() -> Next
++}
++public let start: some Step = Even().next()
++
++//--- Even.swift
++public struct Even: Step {
++  #if WIDE
++  var value: UInt64 = 0
++  #else
++  var value: UInt8 = 0
++  #endif
++  public init() {}
++  @inlinable public func next() -> some Step { Odd() }
++}
++
++//--- Odd.swift
++public struct Odd: Step {
++  public init() {}
++  @inlinable public func next() -> some Step { Even() }
++}
+diff --git a/test/InterfaceHash/opaque-layout-chain.swift b/test/InterfaceHash/opaque-layout-chain.swift
+new file mode 100644
+index 00000000000..5776ca97561
+--- /dev/null
++++ b/test/InterfaceHash/opaque-layout-chain.swift
+@@ -0,0 +1,48 @@
++// RUN: %empty-directory(%t)
++// RUN: %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -module-name M %s -o %t/M.swiftmodule -stats-output-dir %t
++// RUN: %{python} -c "import json, sys; n = json.load(open(sys.argv[1]))['Frontend.NumOpaqueLayoutFingerprintComputations']; assert 0 < n <= 21, n" %t/stats-*.json
++
++// Each specialization is reachable through both the replacement type and
++// the field of the underlying type. Traverse the shared subtree only once.
++public protocol P {}
++public struct W1<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m1<T>(_ x: T) -> some P { W1(x) }
++public struct W2<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m2<T>(_ x: T) -> some P { W2(x) }
++public struct W3<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m3<T>(_ x: T) -> some P { W3(x) }
++public struct W4<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m4<T>(_ x: T) -> some P { W4(x) }
++public struct W5<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m5<T>(_ x: T) -> some P { W5(x) }
++public struct W6<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m6<T>(_ x: T) -> some P { W6(x) }
++public struct W7<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m7<T>(_ x: T) -> some P { W7(x) }
++public struct W8<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m8<T>(_ x: T) -> some P { W8(x) }
++public struct W9<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m9<T>(_ x: T) -> some P { W9(x) }
++public struct W10<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m10<T>(_ x: T) -> some P { W10(x) }
++public struct W11<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m11<T>(_ x: T) -> some P { W11(x) }
++public struct W12<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m12<T>(_ x: T) -> some P { W12(x) }
++public struct W13<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m13<T>(_ x: T) -> some P { W13(x) }
++public struct W14<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m14<T>(_ x: T) -> some P { W14(x) }
++public struct W15<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m15<T>(_ x: T) -> some P { W15(x) }
++public struct W16<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m16<T>(_ x: T) -> some P { W16(x) }
++public struct W17<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m17<T>(_ x: T) -> some P { W17(x) }
++public struct W18<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m18<T>(_ x: T) -> some P { W18(x) }
++public struct W19<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m19<T>(_ x: T) -> some P { W19(x) }
++public struct W20<T>: P { public let item: T; public init(_ x: T) { item = x } }
++@inlinable public func m20<T>(_ x: T) -> some P { W20(x) }
++public let value: some P = m20(m19(m18(m17(m16(m15(m14(m13(m12(m11(m10(m9(m8(m7(m6(m5(m4(m3(m2(m1(0))))))))))))))))))))
+diff --git a/test/InterfaceHash/opaque-layout-growing-witness.swift b/test/InterfaceHash/opaque-layout-growing-witness.swift
+new file mode 100644
+index 00000000000..009d472733d
+--- /dev/null
++++ b/test/InterfaceHash/opaque-layout-growing-witness.swift
+@@ -0,0 +1,9 @@
++// RUN: %empty-directory(%t)
++// RUN: %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -module-name M %s -o %t/M.swiftmodule
++
++// The associated witness returns to the method with a larger argument.
++public protocol P { associatedtype Next: P; func next() -> Next }
++public struct Impl<T>: P {
++  public init() {}
++  @inlinable public func next() -> some P { Impl<[T]>() }
++}
+diff --git a/test/InterfaceHash/opaque-layout-recursive-witness.swift b/test/InterfaceHash/opaque-layout-recursive-witness.swift
+new file mode 100644
+index 00000000000..4fc242f054b
+--- /dev/null
++++ b/test/InterfaceHash/opaque-layout-recursive-witness.swift
+@@ -0,0 +1,25 @@
++// RUN: %empty-directory(%t)
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -module-name U %s -o %t/U.swiftmodule
++// RUN: %{emit}
++// DEFINE: %{key} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool %t/U.swiftmodule
++// RUN: %{key} topLevel/interface//start --fingerprint > %t/a
++// RUN: %{emit} -D UNRELATED
++// RUN: %{key} topLevel/interface//start --fingerprint > %t/b
++// RUN: cmp %t/a %t/b
++
++public protocol Step {
++  associatedtype Next: Step
++  func next() -> Next
++}
++
++public struct Repeating<Element>: Step {
++  public let value: Element
++  public init(_ value: Element) { self.value = value }
++  @inlinable public func next() -> some Step { self }
++}
++
++@inlinable public func start<T>(_ value: T) -> some Step { Repeating(value) }
++
++#if UNRELATED
++public func other() {}
++#endif
+diff --git a/test/InterfaceHash/opaque-layout-reuse.swift b/test/InterfaceHash/opaque-layout-reuse.swift
+new file mode 100644
+index 00000000000..3e09b71fc9b
+--- /dev/null
++++ b/test/InterfaceHash/opaque-layout-reuse.swift
+@@ -0,0 +1,14 @@
++// RUN: %empty-directory(%t)
++// RUN: mkdir %t/ordinary %t/widened
++// DEFINE: %{compile} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -module-name M %s
++// RUN: %{compile} -stats-output-dir %t/ordinary -o %t/ordinary/M.swiftmodule
++// RUN: %{compile} -enable-testing -stats-output-dir %t/widened -o %t/widened/M.swiftmodule
++// RUN: %{python} -c "import json,sys; a,b=[json.load(open(f)) for f in sys.argv[1:]]; k='Frontend.NumOpaqueLayoutFingerprintComputations'; assert a[k] == b[k] and a[k] > 0, (a[k], b[k])" %t/ordinary/stats-*.json %t/widened/stats-*.json
++
++// Ordinary and testable clients observe the same representation of this
++// result. Enabling the second import view must not repeat the witness walk.
++public protocol Shape {
++  associatedtype Element
++}
++public struct Box<Element>: Shape {}
++public let shape: some Shape = Box<Int>()

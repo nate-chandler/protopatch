@@ -1,7 +1,7 @@
 From 65df72fe4a6e78408a04ea40a969345cfe0a189b Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 9 Dec 2026 23:46:24 -0800
-Subject: [PATCH 071/108] [Incremental] Attach imported initializer bodies to
+Subject: [PATCH 071/173] [Incremental] Attach imported initializer bodies to
  their global
 
 A global initializer can materialize a client-emitted function without itself being serialized. Track the referenced body and its callees on each visible global initialized by the once function. Keep unrelated lookups independent when an imported helper changes.

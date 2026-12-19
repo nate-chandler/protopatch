@@ -1,7 +1,7 @@
 From d302e5d5041fcf64fa0de46142bafe0c5a9e6d57 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 9 Dec 2026 08:20:33 -0800
-Subject: [PATCH 061/108] [SILOptimizer] Keep shared specializations callable
+Subject: [PATCH 061/173] [SILOptimizer] Keep shared specializations callable
  from every primary
 
 A module-wide lowering query has no defining source file of its own. Looking through a same-module opaque return type here could select a direct parameter for a specialization whose caller must pass it indirectly. This made an optimized batch issue a load_borrow on an address-only value. Keep that parameter indirect in primary-file builds and retain concrete lowering under whole-module compilation.

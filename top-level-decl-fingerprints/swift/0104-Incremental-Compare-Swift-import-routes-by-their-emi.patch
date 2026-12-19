@@ -1,7 +1,7 @@
 From c707d716eaa83a5da5cd29d145b57fadc44858ff Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 20:27:40 -0800
-Subject: [PATCH 104/108] [Incremental] Compare Swift import routes by their
+Subject: [PATCH 104/173] [Incremental] Compare Swift import routes by their
  emitted link directives
 
 A Swift library can move between a direct import and a re-export without changing the ordered Darwin linker directives or force-load references. Compare the emitted records and retain the ordered roots for Clang metadata, C++ interop and LTO. Exercise the separate-module and primary records against the actual Mach-O options.

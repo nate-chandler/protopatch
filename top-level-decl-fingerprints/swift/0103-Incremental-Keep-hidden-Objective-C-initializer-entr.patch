@@ -1,7 +1,7 @@
 From d446eb6ffe9d1fbb9864ef9a8e1831018b589138 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 17:24:02 -0800
-Subject: [PATCH 103/108] [Incremental] Keep hidden Objective-C initializer
+Subject: [PATCH 103/173] [Incremental] Keep hidden Objective-C initializer
  entries on their class
 
 An ordinary client calling through a visible superclass dispatches to

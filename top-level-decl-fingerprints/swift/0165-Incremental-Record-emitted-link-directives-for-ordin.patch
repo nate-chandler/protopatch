@@ -1,0 +1,185 @@
+From 2a7599965442e97bf9e5bbb647ad788520b90e0a Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:39 -0800
+Subject: [PATCH 165/173] [Incremental] Record emitted link directives for
+ ordinary Darwin objects
+
+An additional source file can repeat an import without changing the
+object. Keep the first occurrence of each Clang or overlay root in order
+along with the ordered directives. Retain Swift roots for C++ interop
+and LTO.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 41 ++++++++-----------
+ .../InterfaceHash/autolink-import-roots.swift |  6 +++
+ .../unfiltered-object-autolink.swift          | 21 ++++++++++
+ .../uniform-object-autolink.swift             | 30 ++++++++++++++
+ 4 files changed, 74 insertions(+), 24 deletions(-)
+ create mode 100644 test/InterfaceHash/unfiltered-object-autolink.swift
+ create mode 100644 test/InterfaceHash/uniform-object-autolink.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 7be18c8a010..7e965423eda 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -405,14 +405,10 @@ static bool sourceFilesShareImports(const ModuleDecl *module,
+   return true;
+ }
+ 
+-static bool hasComparableDarwinAutolink(const ModuleDecl *module,
+-                                        const IRGenOptions &opts) {
++static bool hasComparableDarwinAutolink(const ModuleDecl *module) {
+   const auto &lang = module->getASTContext().LangOpts;
+   return lang.Target.isOSBinFormatMachO() && !lang.DebuggerSupport &&
+-         !lang.hasFeature(Feature::Embedded) &&
+-         (opts.DisableAllAutolinking || opts.DisableFrameworkAutolinking ||
+-          !opts.DisableAutolinkLibraries.empty() ||
+-          !opts.DisableAutolinkFrameworks.empty());
++         !lang.hasFeature(Feature::Embedded);
+ }
+ 
+ static void hashDarwinAutolink(StableHasher &hash, const ModuleDecl *module,
+@@ -444,7 +440,7 @@ fingerprintLinkLibraries(const ModuleDecl *module, const IRGenOptions &opts,
+   const auto &lang = module->getASTContext().LangOpts;
+   if (lang.DebuggerSupport || lang.hasFeature(Feature::Embedded))
+     return Fingerprint(std::move(hasher));
+-  if (hasComparableDarwinAutolink(module, opts)) {
++  if (hasComparableDarwinAutolink(module)) {
+     hashDarwinAutolink(hasher, module, opts, source);
+     return Fingerprint(std::move(hasher));
+   }
+@@ -466,7 +462,7 @@ fingerprintLinkLibraries(const ModuleDecl *module, const IRGenOptions &opts,
+ std::optional<Fingerprint>
+ fine_grained_dependencies::getEmittedAutolinkFingerprint(
+     const ModuleDecl *module, const IRGenOptions &opts) {
+-  if (!hasComparableDarwinAutolink(module, opts))
++  if (!hasComparableDarwinAutolink(module))
+     return std::nullopt;
+ 
+   const auto &lang = module->getASTContext().LangOpts;
+@@ -481,33 +477,30 @@ fine_grained_dependencies::getEmittedAutolinkFingerprint(
+     hash.combine(StringRef("disable library"), library);
+   for (const auto &framework : opts.DisableAutolinkFrameworks)
+     hash.combine(StringRef("disable framework"), framework);
+-  // Swift imports contribute their directives and force-load references
+-  // through collectLinkLibraries. The route to a library is immaterial
+-  // when the resulting sequence is the same. Keep the roots that can also
+-  // contribute Clang codegen metadata. C++ interop also consults the loaded
+-  // overlays for runtime libraries and LTO emits Clang pragma comments.
++  // Keep roots that can supply Clang metadata, in first import order.
++  // An additional file can repeat an implicit or explicit import without
++  // adding a root. C++ interop and LTO can also consult Swift imports.
+   auto addRoots = [&](ModuleDecl::ImportFilter filter) {
+-    SmallVector<ImportedModule, 16> roots;
+-    module->getImportedModules(roots, filter);
+-    if (!lang.EnableCXXInterop && opts.LLVMLTOKind == IRGenLLVMLTOKind::None) {
+-      llvm::erase_if(roots, [](const ImportedModule &root) {
+-        auto *import = root.importedModule;
+-        return !import->isNonSwiftModule() &&
+-               !import->getUnderlyingModuleIfOverlay();
+-      });
++    SmallVector<ImportedModule, 16> imports;
++    module->getImportedModules(imports, filter);
++    llvm::SmallSetVector<ModuleDecl *, 16> roots;
++    for (const auto &entry : imports) {
++      auto *root = entry.importedModule;
++      if (lang.EnableCXXInterop || opts.LLVMLTOKind != IRGenLLVMLTOKind::None ||
++          root->isNonSwiftModule() || root->getUnderlyingModuleIfOverlay())
++        roots.insert(root);
+     }
+     hash.combine(uint64_t(roots.size()));
+-    for (auto &root : roots) {
++    for (auto *root : roots) {
+       SmallString<64> name;
+       llvm::raw_svector_ostream stream(name);
+-      root.importedModule->getReverseFullModuleName().printForward(stream);
++      root->getReverseFullModuleName().printForward(stream);
+       hash.combine(StringRef(name));
+     }
+   };
+   using Kind = ModuleDecl::ImportFilterKind;
+   addRoots(ModuleDecl::getImportFilterLocal());
+   addRoots({Kind::Exported, Kind::Default});
+-
+   hashDarwinAutolink(hash, module, opts);
+   if (opts.LLVMLTOKind != IRGenLLVMLTOKind::None)
+     collectClangPragmaLinkerOptions(module, [&](bool library, StringRef option) {
+diff --git a/test/InterfaceHash/autolink-import-roots.swift b/test/InterfaceHash/autolink-import-roots.swift
+index e8c177f1e02..ea02e71a9d4 100644
+--- a/test/InterfaceHash/autolink-import-roots.swift
++++ b/test/InterfaceHash/autolink-import-roots.swift
+@@ -42,6 +42,12 @@
+ // Clang root visible even when the Swift traversal finds the same library.
+ // RUN: echo 'import ClangAlpha' > Imports.swift
+ // RUN: %{capture} && cp options clang.options && cp object.fp clang.fp
++// A second file can import the same Clang root without introducing a
++// new source of metadata or changing any linker option.
++// RUN: cp Spare.swift Saved.swift
++// RUN: echo 'import ClangAlpha' >> Spare.swift
++// RUN: %{capture} && diff clang.options options && diff clang.fp object.fp
++// RUN: mv Saved.swift Spare.swift
+ // RUN: echo 'import ClangBeta' > Imports.swift
+ // RUN: %{capture} && diff clang.options options && not cmp clang.fp object.fp
+ 
+diff --git a/test/InterfaceHash/unfiltered-object-autolink.swift b/test/InterfaceHash/unfiltered-object-autolink.swift
+new file mode 100644
+index 00000000000..07d5aebf01c
+--- /dev/null
++++ b/test/InterfaceHash/unfiltered-object-autolink.swift
+@@ -0,0 +1,21 @@
++// REQUIRES: OS=macosx
++// RUN: %empty-directory(%t)
++// RUN: split-file %S/object-autolink-fingerprint.swift %t
++// RUN: cd %t
++// DEFINE: %{module} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -I .
++// DEFINE: %{provider} = %{module} -module-name P P.swift -o P.swiftmodule
++// DEFINE: %{object} = %target-swift-frontend -emit-object -parse-as-library -I . -module-name C -primary-file C.swift Sibling.swift -emit-reference-dependencies-path C.swiftdeps -o C.o
++// DEFINE: %{emit} = %{module} -module-name C C.swift Sibling.swift -o C.swiftmodule
++// DEFINE: %{fp} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// DEFINE: %{key} = "potentialMember/implementation/emitted autolink C/"
++// DEFINE: %{capture} = %{object} && %{emit} && %{fp} C.swiftdeps %{key} --fingerprint > fp && %{fp} C.swiftmodule %{key} --fingerprint > module.fp && cmp fp module.fp && llvm-objdump --macho --private-headers C.o | grep 'string #' > links
++// RUN: %{module} -module-name Q Q.swift -o Q.swiftmodule -module-link-name Kept
++// RUN: %{provider} && %{capture} && cp fp initial.fp && cp links initial.links
++// RUN: %{provider} -module-link-name Kept && %{capture} && cmp initial.fp fp && cmp initial.links links
++// RUN: %{provider} -module-link-name Another && %{capture} && not cmp initial.fp fp && not cmp initial.links links
++// RUN: %FileCheck %s < links
++// CHECK-DAG: -lKept
++// CHECK-DAG: -lAnother
++
++// Ordinary Darwin builds also need an ordered value for each object's link
++// directives. A second request for a library already emitted is immaterial.
+diff --git a/test/InterfaceHash/uniform-object-autolink.swift b/test/InterfaceHash/uniform-object-autolink.swift
+new file mode 100644
+index 00000000000..4a075bafd5f
+--- /dev/null
++++ b/test/InterfaceHash/uniform-object-autolink.swift
+@@ -0,0 +1,30 @@
++// REQUIRES: OS=macosx
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{module} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -I .
++// DEFINE: %{record} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool C.swiftdeps "potentialMember/implementation/emitted autolink C/" --fingerprint
++// DEFINE: %{object} = %target-swift-frontend -emit-object -parse-as-library -I . -module-name C -primary-file C.swift -emit-reference-dependencies-path C.swiftdeps -o C.o
++// DEFINE: %{options} = llvm-objdump --macho --private-headers C.o | grep 'string #'
++// RUN: %{module} -module-name P P.swift -module-link-name Kept -o P.swiftmodule
++// RUN: %{object} && %{record} > one.fp && %{options} > one.links
++// RUN: %{object} Spare.swift && %{record} > two.fp && %{options} > two.links
++// RUN: cmp one.links two.links && cmp one.fp two.fp
++// RUN: %{module} -module-name P P.swift -module-link-name Changed -o P.swiftmodule
++// RUN: %{object} Spare.swift && %{record} > changed.fp && %{options} > changed.links
++// RUN: not cmp two.links changed.links
++// RUN: not cmp two.fp changed.fp
++
++// Repeating the same explicit and implicit imports in another file
++// preserves the order and contents of the object's link directives.
++
++//--- P.swift
++public func p() {}
++
++//--- C.swift
++import P
++public func c() {}
++
++//--- Spare.swift
++import P
++public func spare() {}

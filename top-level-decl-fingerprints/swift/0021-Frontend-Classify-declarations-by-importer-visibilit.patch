@@ -1,7 +1,7 @@
 From 5baca47a36c0ecee5845d69bd8a8b29bcc8fbe16 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 23:07:12 -0800
-Subject: [PATCH 021/108] [Frontend] Classify declarations by importer
+Subject: [PATCH 021/173] [Frontend] Classify declarations by importer
  visibility
 
 Share the export scope and fragile-body rules with serialization. Track the storage layouts a client can compute and use the SIL vtable visitor for dispatch entries. Model testable and file-specific private imports explicitly, and query their union for the existing whole-module fingerprint.

@@ -1,7 +1,7 @@
 From 368b9151f48ec3aac2c8b7f31a03ec1c6c226dff Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 7 Dec 2026 01:39:31 -0800
-Subject: [PATCH 053/108] [Incremental] Attribute imported default generators
+Subject: [PATCH 053/173] [Incremental] Attribute imported default generators
  to their serialized callers
 
 ---

@@ -1,7 +1,7 @@
 From 053c757a68d246e464e7bb3355c1e470dc1b7db0 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 20:37:15 -0800
-Subject: [PATCH 017/108] [Frontend] Fingerprint resolved operator precedence
+Subject: [PATCH 017/173] [Frontend] Fingerprint resolved operator precedence
  groups
 
 Identify a precedence group by its defining module and name. Include

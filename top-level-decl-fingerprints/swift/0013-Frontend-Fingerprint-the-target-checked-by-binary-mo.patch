@@ -1,7 +1,7 @@
 From 40334e3de5ad4db6b8264bce7a94f93cf0826a73 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 18:53:37 -0800
-Subject: [PATCH 013/108] [Frontend] Fingerprint the target checked by binary
+Subject: [PATCH 013/173] [Frontend] Fingerprint the target checked by binary
  module imports
 
 A non-resilient module can become too new for its importer even when

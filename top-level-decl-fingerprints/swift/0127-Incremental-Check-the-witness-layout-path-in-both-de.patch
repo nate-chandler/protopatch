@@ -1,0 +1,37 @@
+From e2bf2857cb68bf769225543adf80d723c94d1922 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 23:46:55 -0800
+Subject: [PATCH 127/173] [Incremental] Check the witness layout path in both
+ dependency graphs
+
+---
+ .../cross-module-extension-witness-layout.swift          | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/test/InterfaceHash/cross-module-extension-witness-layout.swift b/test/InterfaceHash/cross-module-extension-witness-layout.swift
+index 80cf9e9f19c..b087f75e6b1 100644
+--- a/test/InterfaceHash/cross-module-extension-witness-layout.swift
++++ b/test/InterfaceHash/cross-module-extension-witness-layout.swift
+@@ -22,7 +22,11 @@
+ // RUN: %{client} > changed.log 2>&1
+ // RUN: %{direct-link} -o incremental && %target-run %t/direct/incremental | %FileCheck %s --check-prefix=GROWN
+ // RUN: %FileCheck %s --check-prefix=QUEUE < changed.log
+-// RUN: %FileCheck %s --check-prefix=MEMBER < changed.log
++// A directly recorded use can be a shorter trace than the route through
++// the witness. Check both edges of that route in the actual graphs.
++// DEFINE: %{deps} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{deps} Status.swiftmodule member/interface/6ValuesAAV/systemStatusClient | %FileCheck %s --check-prefix=LAYOUT
++// RUN: %{deps} Witness.swiftdeps sourceFileProvide/implementation//Witness.swift | %FileCheck %s --check-prefix=MEMBER
+ // RUN: cd ..
+ // RUN: %{model}
+ // RUN: %{compile} -module-name Values Values.swift -o Values.o
+@@ -44,7 +48,8 @@
+ // caller can fold its width even when Bridge itself is never rebuilt.
+ // PARENT: {{^8$}}
+ // GROWN: {{^24$}}
+-// MEMBER: implementation of type '{{[^']+}}' -> interface of member 'systemStatusClient' of '{{[^']+}}' -> implementation of source file Witness
++// LAYOUT: nominal/implementation/6Status06SystemA6ClientV/
++// MEMBER: member/interface/6ValuesAAV/systemStatusClient
+ // QUEUE-DAG: Queuing {{.*}}Witness.swift
+ // QUEUE-DAG: Skipping input: {{.*}}Unrelated.swift
+ 

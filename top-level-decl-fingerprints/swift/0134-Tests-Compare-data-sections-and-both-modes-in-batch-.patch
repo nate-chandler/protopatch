@@ -1,0 +1,259 @@
+From 00efe7e4be8161aeea368ece2f00c0073ed1f9e7 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 15 Dec 2026 21:10:26 -0800
+Subject: [PATCH 134/173] [Tests] Compare data sections and both modes in batch
+ invalidation tests
+
+Run both primary orders and all six orders of three files. Check skip controls, compare section contents, and emit a merged module when testing full producer bodies. Require real changes to both clients of a forwarded opaque result.
+---
+ .../Inputs/compare-batch-edit.py              | 86 +++++++++++++++----
+ .../Inputs/module-fingerprint-dependencies.py | 45 +++++++---
+ ...cross-module-forwarded-opaque-layout.swift |  2 +-
+ 3 files changed, 103 insertions(+), 30 deletions(-)
+
+diff --git a/test/InterfaceHash/Inputs/compare-batch-edit.py b/test/InterfaceHash/Inputs/compare-batch-edit.py
+index 79ac8f6d278..9f969206cd1 100644
+--- a/test/InterfaceHash/Inputs/compare-batch-edit.py
++++ b/test/InterfaceHash/Inputs/compare-batch-edit.py
+@@ -1,6 +1,7 @@
+-"""Compare both primary orders of a native batch with an independent clean compile."""
++"""Compare an incremental batch with a clean compile in each primary order and optimization mode."""
+ import argparse
+ import hashlib
++from itertools import permutations
+ import json
+ from pathlib import Path
+ import shlex
+@@ -13,7 +14,7 @@ def digest(data):
+     return hashlib.sha256(data).hexdigest()
+ 
+ 
+-def check_order(directory, names, args, frontend, driver):
++def check_order(directory, names, mode, args, frontend, driver, *, client_flags=()):
+     directory.mkdir()
+     for source in Path.cwd().glob("*.swift"):
+         shutil.copyfile(source, directory / source.name)
+@@ -34,12 +35,20 @@ def check_order(directory, names, args, frontend, driver):
+         return output
+ 
+     def emit(label, module, *flags):
+-        module_flags = [] if args.full_producer else ["-experimental-skip-non-inlinable-function-bodies-without-types"]
+-        run(label, [*frontend, "-emit-module", "-parse-as-library", "-I", ".",
+-                    *module_flags, *args.emit_flag, *flags, "-module-name", module, module + ".swift", "-o", module + ".swiftmodule"])
++        command = [*frontend, "-emit-module", "-parse-as-library", "-I", ".",
++                   *args.emit_flag, *flags, "-module-name", module]
++        if args.full_producer:
++            # Both the separate emit-module job and a merge can embed the
++            # dependency graph. Only the latter retains all checked bodies.
++            partial = module + "~partial.swiftmodule"
++            run(label + "-partial", [*command, "-primary-file", module + ".swift", "-o", partial])
++            run(label, [*command, "-merge-modules", partial, "-o", module + ".swiftmodule"])
++        else:
++            run(label, [*command, "-experimental-skip-non-inlinable-function-bodies-without-types",
++                        module + ".swift", "-o", module + ".swiftmodule"])
+ 
+     def build(label, allow_failure=False):
+-        return run(label, [*driver, "-O", "-c", "-incremental", "-parse-as-library", "-enable-batch-mode",
++        return run(label, [*driver, *client_flags, mode, "-c", "-incremental", "-parse-as-library", "-enable-batch-mode",
+                            "-driver-batch-count", "1", "-driver-show-incremental", "-v", "-I", ".",
+                            "-module-name", "Client", "-output-file-map", "map.json", *names], allow_failure).decode(errors="replace")
+ 
+@@ -58,7 +67,9 @@ def check_order(directory, names, args, frontend, driver):
+             obj = Path(name).with_suffix(".o").name
+             product = (directory / obj).read_bytes()
+             disassembly = run(label + "-" + name, [args.objdump, "-d", "-r", "-t", obj])
+-            result[name] = {"object": digest(product), "code_symbols_relocations": digest(disassembly)}
++            sections = run(label + "-sections-" + name, [args.objdump, "-s", obj])
++            result[name] = {"object": digest(product), "code_symbols_relocations": digest(disassembly),
++                            "sections": digest(sections)}
+         return result
+ 
+     for support in args.support:
+@@ -67,6 +78,17 @@ def check_order(directory, names, args, frontend, driver):
+     if args.middle:
+         emit("host-parent", args.middle)
+     first = build("first")
++    if args.save_typecheck_dependencies:
++        command = [*frontend, *client_flags, "-typecheck", "-parse-as-library", "-I", ".", "-module-name", "Client"]
++        for name in names:
++            command += ["-primary-file", name]
++        for name in names:
++            command += ["-emit-reference-dependencies-path", "typecheck-" + outputs[name]["swift-dependencies"]]
++        run("typecheck-parent", command)
++    if args.save_prior_dependencies or args.save_typecheck_dependencies:
++        for name in args.observe:
++            artifact = outputs[name]["swift-dependencies"]
++            shutil.copyfile(directory / artifact, directory / ("parent-" + artifact))
+     parent = objects("parent")
+     if args.append:
+         source, addition = args.append
+@@ -90,9 +112,14 @@ def check_order(directory, names, args, frontend, driver):
+     if orders != [[names], [names]]:
+         raise RuntimeError("expected one frontend job in the requested order: " + repr(orders))
+     updated = {name for batch in batch_order(update) for name in batch}
+-    observations = {"order": names, "initial_and_clean_batches": orders, "compiled_after_edit": sorted(updated),
++    observations = {"order": names, "mode": mode, "initial_and_clean_batches": orders, "compiled_after_edit": sorted(updated),
+                     "parent": parent, "incremental": incremental, "clean": clean, "commands": commands}
+     failures = []
++    if args.parent_warning:
++        if args.parent_warning not in first:
++            failures.append("parent did not diagnose " + args.parent_warning)
++        if any(args.parent_warning in log for log in (update, clean_log)):
++            failures.append("the child still diagnosed " + args.parent_warning)
+     observations["incremental_exit"] = update_exit
+     observations["clean_exit"] = clean_exit
+     if clean_exit or update_exit or args.clean_error:
+@@ -106,13 +133,17 @@ def check_order(directory, names, args, frontend, driver):
+     for name in args.observe:
+         if update_exit or clean_exit:
+             continue
+-        key = "code_symbols_relocations"
+-        if incremental[name][key] != clean[name][key]:
+-            failures.append(name + " differs from the clean build in code, symbols or relocations")
+-        if name in args.must_change and parent[name][key] == clean[name][key]:
++        keys = ("code_symbols_relocations", "sections")
++        for key in keys:
++            if incremental[name][key] != clean[name][key]:
++                failures.append(f"{name} differs from the clean build in {key}")
++        must_change = name in args.must_change or (mode == "-O" and name in args.must_change_optimized)
++        if must_change and all(parent[name][k] == clean[name][k] for k in keys):
+             failures.append(name + " did not change between independent parent and child")
+         if name in args.must_compile and name not in updated:
+             failures.append(name + " was skipped")
++        if name in args.must_skip and name in updated:
++            failures.append(name + " was recompiled")
+     observations["differences"] = failures
+     return observations
+ 
+@@ -121,6 +152,7 @@ def main():
+     frontend_start = sys.argv.index("--frontend")
+     driver_start = sys.argv.index("--driver")
+     parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--also-define", metavar="NAME", help="repeat each client with this compilation condition")
+     parser.add_argument("--producer", required=True)
+     parser.add_argument("--support", action="append", default=[], help="unchanged producer dependency")
+     parser.add_argument("--append", nargs=2, metavar=("SOURCE", "ADDITION"), help="edit one client source")
+@@ -128,10 +160,18 @@ def main():
+     parser.add_argument("--reemit-middle", action="store_true")
+     parser.add_argument("--emit-flag", action="append", default=[])
+     parser.add_argument("--full-producer", action="store_true", help="also type-check non-inlinable producer bodies")
++    parser.add_argument("--save-prior-dependencies", action="store_true",
++                        help="keep the initial dependency file for each observed primary")
++    parser.add_argument("--save-typecheck-dependencies", action="store_true",
++                        help="also save the prior graph produced by type checking the same batch")
++    parser.add_argument("--parent-warning", help="require a diagnostic that disappears after the edit")
+     parser.add_argument("--primaries", nargs="+", required=True)
+     parser.add_argument("--observe", nargs="+", required=True)
+     parser.add_argument("--must-compile", nargs="+", default=[])
++    parser.add_argument("--must-skip", nargs="+", default=[])
+     parser.add_argument("--must-change", nargs="+", default=[])
++    parser.add_argument("--must-change-optimized", nargs="+", default=[],
++                        help="require this clean object to change when the optimizer specializes the client")
+     diagnostics = parser.add_mutually_exclusive_group()
+     diagnostics.add_argument("--clean-error", help="require both children to diagnose this error")
+     diagnostics.add_argument("--allow-error", help="compare children whether the edit succeeds or diagnoses this error")
+@@ -140,10 +180,26 @@ def main():
+     frontend = sys.argv[frontend_start + 1:driver_start]
+     driver = sys.argv[driver_start + 1:]
+     results = []
+-    for label, names in (("forward", args.primaries), ("reverse", args.primaries[::-1])):
+-        results.append(check_order(Path(label), names, args, frontend, driver))
++    assertions = args.must_change + args.must_change_optimized + args.must_compile + args.must_skip
++    if not set(assertions) <= set(args.observe) <= set(args.primaries):
++        parser.error("all asserted primaries must be observed and all observed primaries must be built")
++    orders = {"forward": args.primaries}
++    if len(args.primaries) > 1:
++        orders["reverse"] = args.primaries[::-1]
++    if len(args.primaries) == 3:
++        for index, order in enumerate(permutations(args.primaries)):
++            if list(order) not in orders.values():
++                orders[f"order-{index + 1}"] = list(order)
++    for mode, prefix in (("-O", ""), ("-Onone", "debug-")):
++        for label, names in orders.items():
++            results.append(check_order(Path(prefix + label), names, mode, args, frontend, driver))
++            if args.also_define:
++                extra = check_order(Path("conditional-" + prefix + label), names, mode, args, frontend, driver,
++                                    client_flags=("-D", args.also_define))
++                extra["client_condition"] = args.also_define
++                results.append(extra)
+     Path("observations.json").write_text(json.dumps(results, indent=2) + "\n")
+-    failures = [f"{r['order']}: {problem}" for r in results for problem in r["differences"]]
++    failures = [f"{r['mode']} {r['order']}: {problem}" for r in results for problem in r["differences"]]
+     if failures:
+         raise SystemExit("\n".join(failures))
+ 
+diff --git a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+index 2abc729621a..3bc8e2524f6 100644
+--- a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
++++ b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+@@ -3,19 +3,37 @@ import re
+ import subprocess
+ import sys
+ 
+-tool, module, provider, *options = sys.argv[1:]
+-graph = subprocess.check_output(
+-    [tool, "--to-yaml", "--input-filename=" + module, "--output-filename=-"], text=True)
+-nodes = {}
+-providers = {}
+-for block in graph.split("  - key:")[1:]:
+-    fields = dict(re.findall(r"^\s*(\w+):[ \t]*(.*?)$", block, re.MULTILINE))
+-    key = "/".join(fields[k].strip("'") for k in ("kind", "aspect", "context", "name"))
+-    if fields["isProvides"] == "true":
+-        providers[key] = fields.get("fingerprint", "").strip("'")
+-    dependencies = re.search(r"defsIDependUpon:\s*\[([^]]*)\]", block).group(1)
+-    nodes[int(fields["sequenceNumber"])] = key, re.findall(r"\d+", dependencies)
++def read_graph(tool, module):
++    graph = subprocess.check_output(
++        [tool, "--to-yaml", "--input-filename=" + module, "--output-filename=-"], text=True)
++    nodes = {}
++    providers = {}
++    for block in graph.split("  - key:")[1:]:
++        fields = dict(re.findall(r"^\s*(\w+):[ \t]*(.*?)$", block, re.MULTILINE))
++        key = "/".join(fields[k].strip("'") for k in ("kind", "aspect", "context", "name"))
++        if fields["isProvides"] == "true":
++            providers[key] = fields.get("fingerprint", "").strip("'")
++        dependencies = re.search(r"defsIDependUpon:\s*\[([^]]*)\]", block).group(1)
++        nodes[int(fields["sequenceNumber"])] = key, re.findall(r"\d+", dependencies)
++    return nodes, providers
++
++
++def dependencies_of(nodes, provider):
++    dependencies, = (edges for key, edges in nodes.values() if key == provider)
++    return sorted(nodes[int(number)][0] for number in dependencies)
++
+ 
++if sys.argv[2] in ("--require-use", "--forbid-use"):
++    tool, operation, provider, dependency, *modules = sys.argv[1:]
++    assert modules
++    for module in modules:
++        nodes, _ = read_graph(tool, module)
++        uses = dependencies_of(nodes, provider)
++        assert (dependency in uses) == (operation == "--require-use"), (module, provider, dependency, uses)
++    sys.exit(0)
++
++tool, module, provider, *options = sys.argv[1:]
++nodes, providers = read_graph(tool, module)
+ if options == ["--fingerprint"]:
+     fingerprint = providers.get(provider)
+     assert fingerprint and re.fullmatch(r"[0-9a-f]{32}", fingerprint), provider
+@@ -24,6 +42,5 @@ if options == ["--fingerprint"]:
+ if options == ["--not-provided"]:
+     sys.exit(int(provider in providers))
+ assert not options
+-dependencies, = (edges for key, edges in nodes.values() if key == provider)
+-for key in sorted(nodes[int(number)][0] for number in dependencies):
++for key in dependencies_of(nodes, provider):
+     print(key)
+diff --git a/test/InterfaceHash/cross-module-forwarded-opaque-layout.swift b/test/InterfaceHash/cross-module-forwarded-opaque-layout.swift
+index 7527bbbc5ec..3cfa8a05a7f 100644
+--- a/test/InterfaceHash/cross-module-forwarded-opaque-layout.swift
++++ b/test/InterfaceHash/cross-module-forwarded-opaque-layout.swift
+@@ -3,7 +3,7 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --primaries Forwarded.swift Field.swift --observe Forwarded.swift Field.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --full-producer --must-change Forwarded.swift Field.swift --primaries Forwarded.swift Field.swift --observe Forwarded.swift Field.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+ // Forwarding an opaque result and storing it in a field both expose its underlying layout.
+ 

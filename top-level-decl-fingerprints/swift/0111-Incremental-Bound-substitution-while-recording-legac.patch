@@ -1,0 +1,125 @@
+From e17ebea469ff049d4b0db68db8e520c2c1d82fe5 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 21:31:37 -0800
+Subject: [PATCH 111/173] [Incremental] Bound substitution while recording
+ legacy storage
+
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 31 ++++++++++---
+ .../inline-storage-unindexed-module.swift     | 45 +++++++++++++++++++
+ 2 files changed, 70 insertions(+), 6 deletions(-)
+ create mode 100644 test/InterfaceHash/inline-storage-unindexed-module.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index cec864d01f5..183e40f3c6b 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -42,6 +42,7 @@
+ #include "swift/Basic/LLVM.h"
+ #include "swift/Basic/ReferenceDependencyKeys.h"
+ #include "llvm/ADT/DenseSet.h"
++#include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/StringSet.h"
+ #include "llvm/Support/SaveAndRestore.h"
+@@ -773,12 +774,27 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
+ 
+ namespace {
+ /// Record imported values physically stored in a type. Stop at reference,
+-/// function and indirect storage; a generic argument matters only if the
+-/// instantiated value stores it. A module without dependency information
+-/// cannot describe its storage, so conservatively visit its generic arguments.
++/// function and indirect storage. An older module can still expose fixed
++/// layout even though it cannot publish a dependency key for its own type.
+ class InlineLayoutUses {
+   ModuleDecl *module;
+   llvm::SmallPtrSet<TypeBase *, 16> seen;
++  SmallVector<CanType, 4> unindexedArguments;
++
++  bool shouldVisitArguments(CanType type, NominalTypeDecl *nominal) const {
++    for (CanType ancestor : llvm::reverse(unindexedArguments)) {
++      if (ancestor->getAnyNominal() == nominal) {
++        // An argument of an unindexed container need not be stored inline.
++        // On re-entry, descend only into a specialization already present in
++        // the enclosing type. Substituting storage fields can otherwise grow
++        // that type indefinitely. Its actual inline fields are visited below.
++        return ancestor.findIf([&](CanType component) {
++          return component == type;
++        });
++      }
++    }
++    return true;
++  }
+ 
+ public:
+   llvm::SmallSetVector<NominalTypeDecl *, 8> imports;
+@@ -810,12 +826,15 @@ public:
+     if (!isa<StructDecl, EnumDecl>(nominal))
+       return;
+     if (nominal->getModuleContext() != module) {
+-      if (!nominal->getModuleContext()->hasIncrementalInfo()) {
++      if (nominal->getModuleContext()->hasIncrementalInfo()) {
++        imports.insert(nominal);
++      } else if (!instance->getGenericArgs().empty() &&
++                 shouldVisitArguments(t, nominal)) {
++        unindexedArguments.push_back(t);
+         for (auto arg : instance->getGenericArgs())
+           record(arg);
+-        return;
++        unindexedArguments.pop_back();
+       }
+-      imports.insert(nominal);
+       if (nominal->isResilient(module, ResilienceExpansion::Minimal))
+         return;
+     }
+diff --git a/test/InterfaceHash/inline-storage-unindexed-module.swift b/test/InterfaceHash/inline-storage-unindexed-module.swift
+new file mode 100644
+index 00000000000..a26d4345108
+--- /dev/null
++++ b/test/InterfaceHash/inline-storage-unindexed-module.swift
+@@ -0,0 +1,45 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -I .
++// DEFINE: %{indexed} = %{emit} -experimental-skip-non-inlinable-function-bodies-without-types
++// RUN: %{indexed} -module-name U U.swift -o U.swiftmodule
++// RUN: %{emit} -module-name Legacy Legacy.swift -o Legacy.swiftmodule
++// RUN: %{indexed} -module-name H H.swift -o H.swiftmodule
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool H.swiftmodule nominal/implementation/1H4HostC/ | %FileCheck %s
++// CHECK-DAG: nominal/implementation/1U7PayloadV/
++// CHECK-DAG: nominal/implementation/1U6MarkerV/
++// RUN: %target-swift-frontend -typecheck -parse-as-library -module-name Client -I . -primary-file Reader.swift Tree.swift -emit-reference-dependencies-path Reader.swiftdeps
++
++// A module can expose fixed layout without embedding dependency records.
++// Follow the physical fields of its aggregate and retain the conservative
++// argument dependencies of nested instances of the same legacy container.
++
++//--- U.swift
++public struct Payload { public var value: Int; public init() { value = 0 } }
++public struct Marker { public init() {} }
++
++//--- Legacy.swift
++import U
++public struct Container<Element> { public init() {} }
++public struct Storage { public var value = Payload(); public init() {} }
++
++//--- H.swift
++import U
++import Legacy
++public final class Host {
++  public var storage = Storage()
++  public var tag = Container<Container<Marker>>()
++  public init() {}
++}
++
++//--- Tree.swift
++import U
++struct Tree<Element> {
++  var children: [Tree<Element>]
++  var payload: Element
++}
++
++//--- Reader.swift
++import U
++func count(_ tree: Tree<Payload>) -> Int { tree.children.count }

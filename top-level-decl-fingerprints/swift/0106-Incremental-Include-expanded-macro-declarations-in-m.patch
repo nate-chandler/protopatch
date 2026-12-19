@@ -1,7 +1,7 @@
 From ae5bcef624702fec9a00763cafab7835b2546720 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 23:53:07 -0800
-Subject: [PATCH 106/108] [Incremental] Include expanded macro declarations in
+Subject: [PATCH 106/173] [Incremental] Include expanded macro declarations in
  member fingerprints
 
 Visit the same semantic member lists the serializer writes. Attached peer and freestanding declaration macros can introduce a more specific overload without supplying any serialized body.

@@ -1,0 +1,33 @@
+From c60e1d70d6c8eb8b671ca471c869617a91ff12b3 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 00:41:31 -0800
+Subject: [PATCH 131/173] [Incremental] Test recursive generic storage with a
+ growing argument
+
+---
+ .../growing-generic-storage-dependencies.swift   | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+ create mode 100644 test/InterfaceHash/growing-generic-storage-dependencies.swift
+
+diff --git a/test/InterfaceHash/growing-generic-storage-dependencies.swift b/test/InterfaceHash/growing-generic-storage-dependencies.swift
+new file mode 100644
+index 00000000000..4b135c057ae
+--- /dev/null
++++ b/test/InterfaceHash/growing-generic-storage-dependencies.swift
+@@ -0,0 +1,16 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: %target-swift-frontend -typecheck -parse-as-library -module-name Shapes -primary-file %t/Use.swift %t/Types.swift -emit-reference-dependencies-path %t/Use.swiftdeps
++// RUN: test -s %t/Use.swiftdeps
++
++// Recording the layout of Nest<Int> visits its Array field. Walking the
++// element's substituted storage again would grow the argument at each step.
++
++//--- Types.swift
++public struct Nest<T> {
++  public var items: [Nest<[T]>] = []
++  public init() {}
++}
++
++//--- Use.swift
++public func use(_ n: Nest<Int>) -> Int { n.items.count }

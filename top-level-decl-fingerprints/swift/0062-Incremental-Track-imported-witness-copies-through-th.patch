@@ -1,7 +1,7 @@
 From 665cb14f1b84bd7e4ee1bfd54bc06165b8442e31 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 9 Dec 2026 22:55:37 -0800
-Subject: [PATCH 062/108] [Incremental] Track imported witness copies through
+Subject: [PATCH 062/173] [Incremental] Track imported witness copies through
  their callers
 
 A shared serialized witness from another module does not introduce a conformance here. Keep its direct callers and concrete conformance lookups dependent on the defining module without adding its copy to every lookup in the importer.

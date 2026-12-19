@@ -1,7 +1,7 @@
 From be9a2ffe5c8d34a4ef8c63f4a381abe111074590 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 05:27:44 -0800
-Subject: [PATCH 094/108] [Incremental] Isolate wrapper key-path lookup during
+Subject: [PATCH 094/173] [Incremental] Isolate wrapper key-path lookup during
  field layout
 
 Distinguish the getter selected in a wrapper initializer from the field

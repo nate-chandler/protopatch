@@ -1,7 +1,7 @@
 From 7aafd8311f4356352de6363a71ad9d5a83582f69 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 7 Dec 2026 08:47:11 -0800
-Subject: [PATCH 057/108] [Incremental] Keep autolink records out of widened
+Subject: [PATCH 057/173] [Incremental] Keep autolink records out of widened
  declaration fingerprints
 
 ---

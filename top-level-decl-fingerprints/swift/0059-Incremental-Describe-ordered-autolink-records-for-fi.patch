@@ -1,7 +1,7 @@
 From 89cabcb1f0afd034ed18ca31cfc45b03f2e9761b Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 7 Dec 2026 09:11:08 -0800
-Subject: [PATCH 059/108] [Incremental] Describe ordered autolink records for
+Subject: [PATCH 059/173] [Incremental] Describe ordered autolink records for
  filtered clients
 
 Use the same library selection as IRGen for shared source dependencies.

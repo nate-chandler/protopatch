@@ -1,7 +1,7 @@
 From 602f21c069771a86c16a6d313c1585819dd0c58b Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 9 Dec 2026 23:18:14 -0800
-Subject: [PATCH 065/108] [Incremental] Keep foreign extensions out of
+Subject: [PATCH 065/173] [Incremental] Keep foreign extensions out of
  representation dependencies
 
 ---

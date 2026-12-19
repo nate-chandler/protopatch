@@ -1,0 +1,381 @@
+From 18b29c5605ff65435c9aea7edaba7c6b2aa4bea2 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:37:26 -0800
+Subject: [PATCH 112/173] [Incremental] Record the value types materialized by
+ each primary
+
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  16 ++-
+ .../Inputs/compare-batch-edit.py              | 124 ++++++++++++++++++
+ .../Inputs/imported-batch-layout.swift        |  22 ++++
+ .../cross-module-batch-cast-layout.swift      |  40 ++++++
+ ...-module-batch-imported-method-values.swift |  22 ++++
+ .../cross-module-batch-imported-values.swift  |  22 ++++
+ ...dule-batch-inferred-generic-argument.swift |  22 ++++
+ ...ss-module-batch-sibling-opaque-value.swift |  20 +++
+ 8 files changed, 286 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/Inputs/compare-batch-edit.py
+ create mode 100644 test/InterfaceHash/Inputs/imported-batch-layout.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-cast-layout.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-imported-method-values.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-imported-values.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-inferred-generic-argument.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-sibling-opaque-value.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 183e40f3c6b..a1c3b542fa7 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -34,6 +34,7 @@
+ #include "swift/AST/Module.h"
+ #include "swift/AST/ModuleLoader.h"
+ #include "swift/AST/NameLookup.h"
++#include "swift/AST/Pattern.h"
+ #include "swift/AST/SourceFile.h"
+ #include "swift/AST/SubstitutionMap.h"
+ #include "swift/AST/TypeWalker.h"
+@@ -884,8 +885,9 @@ class PrimaryTypeUses : public ASTWalker, private TypeWalker {
+         if (nominal->getModuleContext()->hasIncrementalInfo()) {
+           if (isa<NominalTypeDecl>(nominal->getDeclContext()))
+             nestedValueTypes.insert(nominal);
+-          if (fromSibling)
+-            importedLayouts.insert(nominal);
++          // The selected expression or declaration materializes this type in
++          // this primary, even if a sibling first lowered the same type.
++          importedLayouts.insert(nominal);
+         }
+       } else if (nominal->getParentSourceFile() != file) {
+         siblingStorage.record(type);
+@@ -922,8 +924,18 @@ public:
+     bool fromSibling = scope && scope != file &&
+                        scope->getParentModule() == file->getParentModule();
+     record(expr->getType(), fromSibling);
++    if (auto *cast = dyn_cast<ExplicitCastExpr>(expr))
++      record(cast->getCastType());
+     return ASTWalker::Action::Continue(expr);
+   }
++
++  PreWalkResult<Pattern *> walkToPatternPre(Pattern *pattern) override {
++    if (pattern->hasType())
++      record(pattern->getType());
++    if (auto *cast = dyn_cast<IsPattern>(pattern))
++      record(cast->getCastType());
++    return ASTWalker::Action::Continue(pattern);
++  }
+ };
+ 
+ /// Extracts uses out of a SourceFile
+diff --git a/test/InterfaceHash/Inputs/compare-batch-edit.py b/test/InterfaceHash/Inputs/compare-batch-edit.py
+new file mode 100644
+index 00000000000..c1f1536c7a4
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/compare-batch-edit.py
+@@ -0,0 +1,124 @@
++"""Compare both primary orders of a native batch with an independent clean compile."""
++import argparse
++import hashlib
++import json
++from pathlib import Path
++import shlex
++import shutil
++import subprocess
++import sys
++
++
++def digest(data):
++    return hashlib.sha256(data).hexdigest()
++
++
++def check_order(directory, names, args, frontend, driver):
++    directory.mkdir()
++    for source in Path.cwd().glob("*.swift"):
++        shutil.copyfile(source, directory / source.name)
++    outputs = {"": {"swift-dependencies": "Client.priors"}}
++    for name in names:
++        stem = Path(name).stem
++        outputs[name] = {"object": stem + ".o", "swift-dependencies": stem + ".swiftdeps"}
++    (directory / "map.json").write_text(json.dumps(outputs))
++    commands = []
++
++    def run(label, argv):
++        result = subprocess.run(argv, cwd=directory, capture_output=True)
++        output = result.stdout + result.stderr
++        (directory / (label + ".log")).write_bytes(output)
++        commands.append({"command": argv, "exit": result.returncode, "log": label + ".log"})
++        if result.returncode:
++            raise RuntimeError(label + ": " + output.decode(errors="replace"))
++        return output
++
++    def emit(label, module, *flags):
++        run(label, [*frontend, "-emit-module", "-parse-as-library", "-I", ".",
++                    "-experimental-skip-non-inlinable-function-bodies-without-types",
++                    *args.emit_flag, *flags, "-module-name", module, module + ".swift", "-o", module + ".swiftmodule"])
++
++    def build(label):
++        return run(label, [*driver, "-O", "-c", "-incremental", "-parse-as-library", "-enable-batch-mode",
++                           "-driver-batch-count", "1", "-driver-show-incremental", "-v", "-I", ".",
++                           "-module-name", "Client", "-output-file-map", "map.json", *names]).decode(errors="replace")
++
++    def batch_order(log):
++        batches = []
++        for text in log.splitlines():
++            if "-primary-file " not in text or "-frontend " not in text:
++                continue
++            words = shlex.split(text)
++            batches.append([Path(words[i + 1]).name for i, word in enumerate(words) if word == "-primary-file"])
++        return batches
++
++    def objects(label):
++        result = {}
++        for name in args.observe:
++            obj = Path(name).with_suffix(".o").name
++            product = (directory / obj).read_bytes()
++            disassembly = run(label + "-" + name, [args.objdump, "-d", "-r", "-t", obj])
++            result[name] = {"object": digest(product), "code_symbols_relocations": digest(disassembly)}
++        return result
++
++    emit("producer-parent", args.producer)
++    if args.middle:
++        emit("host-parent", args.middle)
++    first = build("first")
++    parent = objects("parent")
++    emit("producer-child", args.producer, "-D", "CHANGED")
++    if args.middle and args.reemit_middle:
++        emit("host-child", args.middle)
++    update = build("incremental")
++    incremental = objects("incremental")
++    for files in outputs.values():
++        for artifact in files.values():
++            (directory / artifact).unlink(missing_ok=True)
++    clean_log = build("clean")
++    clean = objects("clean")
++    orders = [batch_order(first), batch_order(clean_log)]
++    if orders != [[names], [names]]:
++        raise RuntimeError("expected one frontend job in the requested order: " + repr(orders))
++    updated = {name for batch in batch_order(update) for name in batch}
++    observations = {"order": names, "initial_and_clean_batches": orders, "compiled_after_edit": sorted(updated),
++                    "parent": parent, "incremental": incremental, "clean": clean, "commands": commands}
++    failures = []
++    for name in args.observe:
++        key = "code_symbols_relocations"
++        if incremental[name][key] != clean[name][key]:
++            failures.append(name + " differs from the clean build in code, symbols or relocations")
++        if name in args.must_change and parent[name][key] == clean[name][key]:
++            failures.append(name + " did not change between independent parent and child")
++        if name in args.must_compile and name not in updated:
++            failures.append(name + " was skipped")
++    observations["differences"] = failures
++    return observations
++
++
++def main():
++    frontend_start = sys.argv.index("--frontend")
++    driver_start = sys.argv.index("--driver")
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--producer", required=True)
++    parser.add_argument("--middle")
++    parser.add_argument("--reemit-middle", action="store_true")
++    parser.add_argument("--emit-flag", action="append", default=[])
++    parser.add_argument("--primaries", nargs="+", required=True)
++    parser.add_argument("--observe", nargs="+", required=True)
++    parser.add_argument("--must-compile", nargs="+", default=[])
++    parser.add_argument("--must-change", nargs="+", default=[])
++    parser.add_argument("--objdump", required=True)
++    args = parser.parse_args(sys.argv[1:frontend_start])
++    frontend = sys.argv[frontend_start + 1:driver_start]
++    driver = sys.argv[driver_start + 1:]
++    results = []
++    for label, names in (("forward", args.primaries), ("reverse", args.primaries[::-1])):
++        results.append(check_order(Path(label), names, args, frontend, driver))
++    Path("observations.json").write_text(json.dumps(results, indent=2) + "\n")
++    failures = [f"{r['order']}: {problem}" for r in results for problem in r["differences"]]
++    if failures:
++        raise SystemExit("\n".join(failures))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/test/InterfaceHash/Inputs/imported-batch-layout.swift b/test/InterfaceHash/Inputs/imported-batch-layout.swift
+new file mode 100644
+index 00000000000..1aa90e4ed8c
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/imported-batch-layout.swift
+@@ -0,0 +1,22 @@
++public protocol Measurable {}
++public struct Store: Measurable {
++  public var a: Int64 = 1
++  #if CHANGED
++  public var b: Int64 = 2
++  public var c: Int64 = 3
++  public var d: Int64 = 4
++  public var e: Int64 = 5
++  #endif
++  public init() {}
++}
++public func makeStore() -> Store { Store() }
++public func weigh(_ s: Store) -> Int { Int(s.a) }
++public enum Factory {
++  public static func make() -> Store { Store() }
++  public static func weigh(_ s: Store) -> Int { Int(s.a) }
++}
++public final class Box<Element> {
++  public let element: Element
++  public init(_ v: Element) { element = v }
++}
++public func box() -> Box<Store> { Box(Store()) }
+diff --git a/test/InterfaceHash/cross-module-batch-cast-layout.swift b/test/InterfaceHash/cross-module-batch-cast-layout.swift
+new file mode 100644
+index 00000000000..79f82a3a062
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-cast-layout.swift
+@@ -0,0 +1,40 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Other.swift Check.swift Pattern.swift --observe Check.swift Pattern.swift --must-compile Check.swift Pattern.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// A checked cast materializes its destination even if the result type of the
++// expression is Bool. Using that nominal as a qualifier elsewhere in the
++// same primary cannot turn its only dependency into a name-only one.
++
++//--- U.swift
++public struct Store {
++  public var a: UInt64 = 1
++  #if CHANGED
++  public var b: UInt64 = 2
++  public var c: UInt64 = 3
++  public var d: UInt64 = 4
++  #endif
++  public struct Query {}
++}
++
++//--- Other.swift
++import U
++public func storeSize() -> Int { MemoryLayout<Store>.size }
++
++//--- Check.swift
++import U
++public func accept(_ q: Store.Query) {}
++public func matches(_ value: Any) -> Bool { value is Store }
++
++//--- Pattern.swift
++import U
++public func take(_ q: Store.Query) {}
++public func match(_ value: Any) -> Bool {
++  switch value {
++  case is Store: return true
++  default: return false
++  }
++}
+diff --git a/test/InterfaceHash/cross-module-batch-imported-method-values.swift b/test/InterfaceHash/cross-module-batch-imported-method-values.swift
+new file mode 100644
+index 00000000000..8dbff4957ce
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-imported-method-values.swift
+@@ -0,0 +1,22 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cp %S/Inputs/imported-batch-layout.swift %t/U.swift
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Method1.swift Method2.swift Method3.swift --observe Method1.swift Method2.swift Method3.swift --must-compile Method1.swift Method2.swift Method3.swift --must-change Method1.swift Method2.swift Method3.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Each caller materializes the argument using the imported calling convention.
++// Request caching across primaries must preserve each caller’s own layout use.
++
++//--- Method1.swift
++import U
++public func f1() -> Int { Factory.weigh(Factory.make()) }
++
++//--- Method2.swift
++import U
++public func f2() -> Int { Factory.weigh(Factory.make()) }
++
++//--- Method3.swift
++import U
++public func f3() -> Int { Factory.weigh(Factory.make()) }
+diff --git a/test/InterfaceHash/cross-module-batch-imported-values.swift b/test/InterfaceHash/cross-module-batch-imported-values.swift
+new file mode 100644
+index 00000000000..915c9f87f80
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-imported-values.swift
+@@ -0,0 +1,22 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cp %S/Inputs/imported-batch-layout.swift %t/U.swift
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Call1.swift Call2.swift Call3.swift --observe Call1.swift Call2.swift Call3.swift --must-compile Call1.swift Call2.swift Call3.swift --must-change Call1.swift Call2.swift Call3.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Each caller materializes the argument using the imported calling convention.
++// Request caching across primaries must preserve each caller’s own layout use.
++
++//--- Call1.swift
++import U
++public func f1() -> Int { weigh(makeStore()) }
++
++//--- Call2.swift
++import U
++public func f2() -> Int { weigh(makeStore()) }
++
++//--- Call3.swift
++import U
++public func f3() -> Int { weigh(makeStore()) }
+diff --git a/test/InterfaceHash/cross-module-batch-inferred-generic-argument.swift b/test/InterfaceHash/cross-module-batch-inferred-generic-argument.swift
+new file mode 100644
+index 00000000000..57ce3ff0e86
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-inferred-generic-argument.swift
+@@ -0,0 +1,22 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cp %S/Inputs/imported-batch-layout.swift %t/U.swift
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Box1.swift Box2.swift Box3.swift --observe Box1.swift Box2.swift Box3.swift --must-compile Box1.swift Box2.swift Box3.swift --must-change Box1.swift Box2.swift Box3.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Each caller materializes the argument using the imported calling convention.
++// Request caching across primaries must preserve each caller’s own layout use.
++
++//--- Box1.swift
++import U
++public func f1() -> Int { weigh(box().element) }
++
++//--- Box2.swift
++import U
++public func f2() -> Int { weigh(box().element) }
++
++//--- Box3.swift
++import U
++public func f3() -> Int { weigh(box().element) }
+diff --git a/test/InterfaceHash/cross-module-batch-sibling-opaque-value.swift b/test/InterfaceHash/cross-module-batch-sibling-opaque-value.swift
+new file mode 100644
+index 00000000000..c3d3147d36c
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-sibling-opaque-value.swift
+@@ -0,0 +1,20 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cp %S/Inputs/imported-batch-layout.swift %t/U.swift
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Maker.swift First.swift Second.swift --observe First.swift Second.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Each caller materializes the argument using the imported calling convention.
++// Request caching across primaries must preserve each caller’s own layout use.
++
++//--- Maker.swift
++import U
++func localStore() -> some Measurable { makeStore() }
++
++//--- First.swift
++public func first() -> Int { MemoryLayout.size(ofValue: localStore()) }
++
++//--- Second.swift
++public func second() -> Int { MemoryLayout.size(ofValue: localStore()) }

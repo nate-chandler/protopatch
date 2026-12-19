@@ -1,0 +1,238 @@
+From 6f13b39d6fef8faea42ba38c5d0b7c0b87052292 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:43:16 -0800
+Subject: [PATCH 114/173] [Incremental] Fingerprint forwarded opaque
+ substitutions and associated layouts
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 77 ++++++++++++++-----
+ ...cross-module-forwarded-opaque-global.swift | 32 ++++++++
+ ...cross-module-forwarded-opaque-layout.swift | 34 ++++++++
+ ...ross-module-opaque-associated-layout.swift | 29 +++++++
+ 4 files changed, 151 insertions(+), 21 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-forwarded-opaque-global.swift
+ create mode 100644 test/InterfaceHash/cross-module-forwarded-opaque-layout.swift
+ create mode 100644 test/InterfaceHash/cross-module-opaque-associated-layout.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 74abb787106..602a1e13438 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -15,6 +15,7 @@
+ #include "swift/AST/ASTMangler.h"
+ #include "swift/AST/ASTPrinter.h"
+ #include "swift/AST/ActorIsolation.h"
++#include "swift/AST/ConformanceLookup.h"
+ #include "swift/AST/Decl.h"
+ #include "swift/AST/ExistentialLayout.h"
+ #include "swift/AST/Expr.h"
+@@ -530,6 +531,55 @@ class ModuleFingerprint {
+     return hash.finish();
+   }
+ 
++  /// An importer can specialize a serialized opaque substitution, including
++  /// the associated values it obtains through that substitution's conformances.
++  void opaqueLayout(FormHasher &hash, OpaqueTypeDecl *opaque,
++                    SubstitutionMap outer = {}) {
++    auto add = [&](SubstitutionMap subs) {
++      if (outer)
++        subs = subs.subst(outer);
++      for (auto replacement : subs.getReplacementTypes()) {
++        hash.combine(layout(replacement));
++        if (auto *cls = replacement->getClassDecl())
++          if (!cls->hasClangNode() &&
++              !cls->isResilient(module, ResilienceExpansion::Minimal))
++            hash.combine(classLayout(cls));
++      }
++      SmallVector<Digest, 8> witnesses;
++      if (auto signature = subs.getGenericSignature()) {
++        for (auto requirement : signature.getRequirements()) {
++          if (requirement.getKind() != RequirementKind::Conformance)
++            continue;
++          auto replacement = requirement.getFirstType().subst(subs);
++          requirement.getProtocolDecl()->walkInheritedProtocols(
++              [&](ProtocolDecl *protocol) {
++                // Only a protocol that declares an associated type has a
++                // witness to record here. Look it up on the substituted type.
++                if (!protocol->getAssociatedTypeMembers().empty()) {
++                  auto conformance = lookupConformance(replacement, protocol);
++                  if (conformance.isConcrete())
++                    conformance.getConcrete()->forEachTypeWitness(
++                        [&](AssociatedTypeDecl *assoc, Type witness, TypeDecl *) {
++                          FormHasher item;
++                          item.combine(type(protocol->getDeclaredInterfaceType()),
++                                       name(assoc), layout(witness));
++                          witnesses.push_back(item.finish());
++                          return false;
++                        }, /*useResolver=*/true);
++                }
++                return TypeWalker::Action::Continue;
++              });
++        }
++      }
++      combineSet(hash, witnesses);
++    };
++    if (auto subs = opaque->getUniqueUnderlyingTypeSubstitutions())
++      add(*subs);
++    else if (opaque->hasConditionallyAvailableSubstitutions())
++      for (auto *alternative : opaque->getConditionallyAvailableSubstitutions())
++        add(alternative->getSubstitutions());
++  }
++
+   // A field can have a private or imported value type whose name stays the
+   // same while its representation changes. Follow inline storage through
+   // substitutions, tuples, fixed arrays and enum payloads. Reference and
+@@ -545,7 +595,9 @@ class ModuleFingerprint {
+     layouts.try_emplace(t, fingerprint);
+     FormHasher hash;
+     hash.combine(fingerprint);
+-    if (auto storage = t->getAs<ReferenceStorageType>()) {
++    if (auto archetype = t->getAs<OpaqueTypeArchetypeType>()) {
++      opaqueLayout(hash, archetype->getDecl(), archetype->getSubstitutions());
++    } else if (auto storage = t->getAs<ReferenceStorageType>()) {
+       hash.combine(layout(storage->getReferentType()));
+     } else if (t->getClassDecl()) {
+       // A class field has a fixed size, but value witnesses must retain and
+@@ -1024,26 +1076,9 @@ class ModuleFingerprint {
+       if (auto sig = alias->getGenericSignature())
+         hash.combine(signature(sig));
+     }
+-    if (interfaceType && interfaceType->hasOpaqueArchetype()) {
+-      if (auto *opaque = value->getOpaqueResultTypeDecl()) {
+-        // Clients can specialize operations using a serialized substitution,
+-        // including allocating a concrete class through a protocol initializer.
+-        auto addUnderlying = [&](SubstitutionMap substitutions) {
+-          for (auto t : substitutions.getReplacementTypes()) {
+-            hash.combine(layout(t));
+-            if (auto *cls = t->getClassDecl())
+-              if (!cls->hasClangNode() &&
+-                  !cls->isResilient(module, ResilienceExpansion::Minimal))
+-                hash.combine(classLayout(cls));
+-          }
+-        };
+-        if (auto subs = opaque->getUniqueUnderlyingTypeSubstitutions())
+-          addUnderlying(*subs);
+-        else if (opaque->hasConditionallyAvailableSubstitutions())
+-          for (auto *alt : opaque->getConditionallyAvailableSubstitutions())
+-            addUnderlying(alt->getSubstitutions());
+-      }
+-    }
++    if (interfaceType && interfaceType->hasOpaqueArchetype())
++      if (auto *opaque = value->getOpaqueResultTypeDecl())
++        opaqueLayout(hash, opaque);
+     if (auto *macro = dyn_cast<MacroDecl>(value)) {
+       auto def = macro->getDefinition();
+       hash.combine(def.kind, signature(macro->getGenericSignature()));
+diff --git a/test/InterfaceHash/cross-module-forwarded-opaque-global.swift b/test/InterfaceHash/cross-module-forwarded-opaque-global.swift
+new file mode 100644
+index 00000000000..f1cc075f511
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-forwarded-opaque-global.swift
+@@ -0,0 +1,32 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --must-change Forwarded.swift Field.swift --primaries Forwarded.swift Field.swift --observe Forwarded.swift Field.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Forwarding an opaque result and storing it in a field both expose its underlying layout.
++
++//--- U.swift
++public protocol P {}
++public struct Small: P { var a: Int64 = 1; public init() {} }
++public struct Large: P { var a: Int64 = 1; var b: Int64 = 2; public init() {} }
++#if CHANGED
++public let inner: some P = Large()
++#else
++public let inner: some P = Small()
++#endif
++public let outer: some P = inner
++public struct Screen {
++  public var content: some P = inner
++  public var count = 7
++  public init() {}
++}
++
++//--- Forwarded.swift
++import U
++public func size() -> Int { MemoryLayout.size(ofValue: outer) }
++
++//--- Field.swift
++import U
++public func read(_ s: Screen) -> Int { s.count }
+diff --git a/test/InterfaceHash/cross-module-forwarded-opaque-layout.swift b/test/InterfaceHash/cross-module-forwarded-opaque-layout.swift
+new file mode 100644
+index 00000000000..7527bbbc5ec
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-forwarded-opaque-layout.swift
+@@ -0,0 +1,34 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --primaries Forwarded.swift Field.swift --observe Forwarded.swift Field.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Forwarding an opaque result and storing it in a field both expose its underlying layout.
++
++//--- U.swift
++public protocol P {}
++public struct Small: P { var a: Int64 = 1; public init() {} }
++public struct Large: P { var a: Int64 = 1; var b: Int64 = 2; public init() {} }
++public func inner() -> some P {
++  #if CHANGED
++  Large()
++  #else
++  Small()
++  #endif
++}
++public func outer() -> some P { inner() }
++public struct Screen {
++  public var content: some P = inner()
++  public var count = 7
++  public init() {}
++}
++
++//--- Forwarded.swift
++import U
++public func size() -> Int { MemoryLayout.size(ofValue: outer()) }
++
++//--- Field.swift
++import U
++public func read(_ s: Screen) -> Int { s.count }
+diff --git a/test/InterfaceHash/cross-module-opaque-associated-layout.swift b/test/InterfaceHash/cross-module-opaque-associated-layout.swift
+new file mode 100644
+index 00000000000..ee36ccc433e
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-opaque-associated-layout.swift
+@@ -0,0 +1,29 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --must-change Witness.swift Element.swift --primaries Witness.swift Element.swift --observe Witness.swift Element.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// The specialized client uses the associated type of the underlying conformance.
++
++//--- U.swift
++public protocol HasItem { associatedtype Item; func item() -> Item }
++struct ItemValue {
++  var a: Int64 = 1
++  #if CHANGED
++  var b: Int64 = 2
++  var c: Int64 = 3
++  #endif
++}
++struct Impl: HasItem { func item() -> ItemValue { ItemValue() } }
++public let sample: some HasItem = Impl()
++public let sequence: some Collection = [ItemValue()]
++
++//--- Witness.swift
++import U
++public func size() -> Int { MemoryLayout.size(ofValue: sample.item()) }
++
++//--- Element.swift
++import U
++public func elementSize() -> Int { MemoryLayout.size(ofValue: sequence.first!) }

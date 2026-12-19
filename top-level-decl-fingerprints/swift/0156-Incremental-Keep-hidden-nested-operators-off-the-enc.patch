@@ -1,0 +1,84 @@
+From 04658ac49e16ac0de55eae0c3701cd8242a16c99 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:26 -0800
+Subject: [PATCH 156/173] [Incremental] Keep hidden nested operators off the
+ enclosing type key
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  6 ++++
+ .../Inputs/check-nested-operator-parent.py    |  1 +
+ ...ss-module-nested-operator-outer-type.swift | 30 +++++++++++++++++++
+ 3 files changed, 37 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-nested-operator-outer-type.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 374d16b6526..b6ab66ddc2d 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1367,6 +1367,7 @@ class ModuleFingerprint {
+ 
+   void visit(Decl *decl, Digest parent) {
+     if (!visibility.isVisible(decl)) {
++      auto start = contributions.size();
+       forEachVisibleNestedOperator(decl, visibility, [&](FuncDecl *op) {
+         auto *dc = op->getDeclContext();
+         FormHasher context;
+@@ -1374,6 +1375,11 @@ class ModuleFingerprint {
+                         signature(dc->getGenericSignatureOfContext()));
+         visit(op, context.finish());
+       });
++      // Ordinary unqualified lookup sees the operator, but lookup on the
++      // enclosing type cannot see its hidden member. The widened module
++      // view still collects all declarations visible to that importer.
++      if (collectProviders)
++        contributions.resize(start);
+       return;
+     }
+     if (auto *op = dyn_cast<FuncDecl>(decl); op && op->isOperator()) {
+diff --git a/test/InterfaceHash/Inputs/check-nested-operator-parent.py b/test/InterfaceHash/Inputs/check-nested-operator-parent.py
+index 2e66ba95c59..f3eb4f701ef 100644
+--- a/test/InterfaceHash/Inputs/check-nested-operator-parent.py
++++ b/test/InterfaceHash/Inputs/check-nested-operator-parent.py
+@@ -40,5 +40,6 @@ Path("observations.json").write_text(json.dumps(observations, indent=2) + "\n")
+ for variant in ("parent", "changed"):
+     assert all(row[variant] == observations[0][variant] for row in observations), observations
+ for row in observations:
++    assert not row["parent"]["publishes_hidden_name"] and not row["changed"]["publishes_hidden_name"], row
+     assert row["parent"]["operator"] == row["changed"]["operator"], row
+     assert row["parent"]["owner"] != row["changed"]["owner"], row
+diff --git a/test/InterfaceHash/cross-module-nested-operator-outer-type.swift b/test/InterfaceHash/cross-module-nested-operator-outer-type.swift
+new file mode 100644
+index 00000000000..9645dbb2f6e
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-nested-operator-outer-type.swift
+@@ -0,0 +1,30 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Operator.swift Outer.swift --observe Operator.swift Outer.swift --must-change Operator.swift --must-skip Outer.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{outer} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule nominal/interface/1A5OuterV/ --fingerprint
++// RUN: %{emit} && %{outer} > parent
++// RUN: %{emit} -D CHANGED && %{outer} > changed
++// RUN: cmp parent changed
++
++//--- A.swift
++infix operator <~>
++public struct Outer {
++  public init() {}
++  struct Token: ExpressibleByStringLiteral {
++    init(stringLiteral value: String) {}
++    #if CHANGED
++    public static func <~>(_ l: Token, _ r: Token) -> UInt64 { 0 }
++    #else
++    public static func <~>(_ l: Token, _ r: Token) -> UInt8 { 0 }
++    #endif
++  }
++}
++//--- Operator.swift
++import A
++public func width() -> Int { MemoryLayout.size(ofValue: "a" <~> "b") }
++//--- Outer.swift
++import A
++public func pass(_ value: Outer) -> Outer { value }

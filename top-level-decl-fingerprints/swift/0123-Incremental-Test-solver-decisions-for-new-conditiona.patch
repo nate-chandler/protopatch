@@ -1,0 +1,146 @@
+From fd3801b3829f1cc50fcfa69f01cac31788a58000 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:47:18 -0800
+Subject: [PATCH 123/173] [Incremental] Test solver decisions for new
+ conditional and Sendable conformances
+
+---
+ ...module-cgfloat-conformance-selection.swift | 27 ++++++++++++++++++
+ ...odule-optional-conformance-selection.swift | 26 +++++++++++++++++
+ .../cross-module-sendable-crossing.swift      | 28 +++++++++++++++++++
+ ...s-module-sendable-overload-selection.swift | 24 ++++++++++++++++
+ 4 files changed, 105 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift
+ create mode 100644 test/InterfaceHash/cross-module-optional-conformance-selection.swift
+ create mode 100644 test/InterfaceHash/cross-module-sendable-crossing.swift
+ create mode 100644 test/InterfaceHash/cross-module-sendable-overload-selection.swift
+
+diff --git a/test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift b/test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift
+new file mode 100644
+index 00000000000..9930addfe49
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift
+@@ -0,0 +1,27 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --support A --producer B --primaries Client.swift --observe Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// An implicit Double to CGFloat conversion can interact with a retroactive conformance.
++
++//--- A.swift
++import Foundation
++public protocol Fits {}
++public func convert<T: Fits>(_ x: T) -> T { x }
++public func convert(_ x: Double) -> CGFloat { CGFloat(x + 1) }
++
++//--- B.swift
++import Foundation
++import A
++#if CHANGED
++extension CGFloat: @retroactive Fits {}
++#endif
++
++//--- Client.swift
++import Foundation
++import A
++import B
++public func convertValue() -> CGFloat { let x: Double = 2.5; let out: CGFloat = convert(x); return out }
+diff --git a/test/InterfaceHash/cross-module-optional-conformance-selection.swift b/test/InterfaceHash/cross-module-optional-conformance-selection.swift
+new file mode 100644
+index 00000000000..ac932dab0fa
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-optional-conformance-selection.swift
+@@ -0,0 +1,26 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --support A --producer B --primaries Client.swift --observe Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Compare the selected overload before and after Optional gains the constrained conformance.
++
++//--- A.swift
++infix operator <~>
++public protocol Fits {}
++public struct Value { public init() {} }
++public func <~><T: Fits>(_ l: T, _ r: T) -> T { l }
++public func <~>(_ l: Any?, _ r: Any?) -> Value? { nil }
++
++//--- B.swift
++import A
++#if CHANGED
++extension Optional: @retroactive Fits where Wrapped == Value {}
++#endif
++
++//--- Client.swift
++import A
++import B
++public func choose() -> Value? { let v = Value(); let out: Value? = v <~> v; return out }
+diff --git a/test/InterfaceHash/cross-module-sendable-crossing.swift b/test/InterfaceHash/cross-module-sendable-crossing.swift
+new file mode 100644
+index 00000000000..2942cf5115f
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-sendable-crossing.swift
+@@ -0,0 +1,28 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --allow-error sending --objdump llvm-objdump --frontend %target-swift-frontend -swift-version 6 --driver %target-swiftc_driver -swift-version 6
++
++// Dropping Sendable can introduce a diagnostic when the caller reuses a value after an actor crossing.
++
++//--- A.swift
++public final class Payload {
++  public var value: Int = 1
++  public init() {}
++}
++#if !CHANGED
++extension Payload: @unchecked Sendable {}
++#endif
++public func make() -> Payload { Payload() }
++public func inspect(_ value: Payload) -> Int { value.value }
++public actor Sink { public func accept(_ value: Payload) -> Int { value.value } }
++
++//--- Client.swift
++import A
++public func cross(_ sink: Sink) async -> Int {
++  let value = make()
++  let first = await sink.accept(value)
++  return first + inspect(value)
++}
+diff --git a/test/InterfaceHash/cross-module-sendable-overload-selection.swift b/test/InterfaceHash/cross-module-sendable-overload-selection.swift
+new file mode 100644
+index 00000000000..b8464a9da60
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-sendable-overload-selection.swift
+@@ -0,0 +1,24 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Compare overload ranking when an inferred value acquires an explicit Sendable conformance.
++
++//--- A.swift
++public struct Value {
++  private var storage: Int = 1
++  public init() {}
++}
++public func make() -> Value { Value() }
++public func choose<T>(_ x: T) -> Int { 1 }
++public func choose<T: Sendable>(_ x: T) -> Int { 2 }
++#if CHANGED
++extension Value: Sendable {}
++#endif
++
++//--- Client.swift
++import A
++public func pick() -> Int { choose(make()) }

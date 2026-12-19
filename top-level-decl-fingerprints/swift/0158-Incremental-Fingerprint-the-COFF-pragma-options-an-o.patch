@@ -1,0 +1,145 @@
+From f9182c5644ddbedbe2fc0f6065280d90e4126712 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:29 -0800
+Subject: [PATCH 158/173] [Incremental] Fingerprint the COFF pragma options an
+ object emits
+
+Use the Clang code generation policy for a client's linker options and preserve the order of their first occurrences. ELF LTO can still emit dependent libraries when Clang autolinking is disabled.
+---
+ include/swift/AST/ClangModuleLoader.h         |  4 ++
+ include/swift/ClangImporter/ClangImporter.h   |  2 +-
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 19 ++++++++--
+ .../object-autolink-pragma-emission.swift     | 37 +++++++++++++++++++
+ 4 files changed, 58 insertions(+), 4 deletions(-)
+ create mode 100644 test/InterfaceHash/object-autolink-pragma-emission.swift
+
+diff --git a/include/swift/AST/ClangModuleLoader.h b/include/swift/AST/ClangModuleLoader.h
+index b0a71e9644c..2825fd48378 100644
+--- a/include/swift/AST/ClangModuleLoader.h
++++ b/include/swift/AST/ClangModuleLoader.h
+@@ -23,6 +23,7 @@
+ 
+ namespace clang {
+ class ASTContext;
++class CodeGenOptions;
+ class CompilerInstance;
+ class CXXConstructorDecl;
+ class Decl;
+@@ -184,6 +185,9 @@ public:
+   virtual clang::Preprocessor &getClangPreprocessor() const = 0;
+   virtual clang::Sema &getClangSema() const = 0;
+   virtual const clang::CompilerInstance &getClangInstance() const = 0;
++  /// The options used to generate Clang code in the Swift object. The module
++  /// loading instance can have a separate invocation with -clang-target.
++  virtual clang::CodeGenOptions &getCodeGenOpts() const = 0;
+   virtual void printStatistics() const = 0;
+   virtual void dumpSwiftLookupTables() const = 0;
+ 
+diff --git a/include/swift/ClangImporter/ClangImporter.h b/include/swift/ClangImporter/ClangImporter.h
+index 557cbe80e4d..294c780886b 100644
+--- a/include/swift/ClangImporter/ClangImporter.h
++++ b/include/swift/ClangImporter/ClangImporter.h
+@@ -633,7 +633,7 @@ public:
+   /// `getModuleAvailabilityTarget` should be used instead by module-loading
+   /// clients.
+   clang::TargetInfo &getTargetInfo() const;
+-  clang::CodeGenOptions &getCodeGenOpts() const;
++  clang::CodeGenOptions &getCodeGenOpts() const override;
+ 
+   std::string computeClangContextHash() const;
+ 
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 90ec16a4459..183739ba5a4 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -21,6 +21,7 @@
+ #include "swift/AST/ASTContext.h"
+ #include "swift/AST/ASTMangler.h"
+ #include "swift/AST/ASTWalker.h"
++#include "swift/AST/ClangModuleLoader.h"
+ #include "swift/AST/AbstractSourceFileDepGraphFactory.h"
+ #include "swift/AST/Decl.h"
+ #include "swift/AST/DeclExportabilityVisitor.h"
+@@ -46,6 +47,7 @@
+ #include "swift/Basic/FileSystem.h"
+ #include "swift/Basic/LLVM.h"
+ #include "swift/Basic/ReferenceDependencyKeys.h"
++#include "clang/Basic/CodeGenOptions.h"
+ #include "clang/Basic/Module.h"
+ #include "llvm/ADT/DenseSet.h"
+ #include "llvm/ADT/STLExtras.h"
+@@ -493,9 +495,14 @@ fine_grained_dependencies::getEmittedAutolinkFingerprint(
+ 
+ static bool emitsClangPragmaOptions(const ModuleDecl *module,
+                                    const IRGenOptions &opts) {
+-  const auto &triple = module->getASTContext().LangOpts.Target;
+-  return triple.isWindowsMSVCEnvironment() || triple.isWindowsItaniumEnvironment() ||
+-         opts.LLVMLTOKind != IRGenLLVMLTOKind::None;
++  auto &context = module->getASTContext();
++  const auto &triple = context.LangOpts.Target;
++  if (triple.isWindowsMSVCEnvironment() || triple.isWindowsItaniumEnvironment()) {
++    auto loader = context.getClangModuleLoader();
++    return loader && loader->getCodeGenOpts().Autolink;
++  }
++  // On ELF, Clang's dependent-library metadata survives -fno-autolink.
++  return opts.LLVMLTOKind != IRGenLLVMLTOKind::None;
+ }
+ 
+ static std::optional<Fingerprint>
+@@ -507,7 +514,13 @@ getSharedObjectAutolinkFingerprint(const ModuleDecl *module,
+   if (emitsClangPragmaOptions(module, opts)) {
+     auto hash = StableHasher::defaultHasher();
+     bool hasPragma = false;
++    llvm::SmallDenseSet<StringRef, 8> libraries, options;
++    bool coff = module->getASTContext().LangOpts.Target.isOSBinFormatCOFF();
+     collectClangPragmaLinkerOptions(module, [&](bool library, StringRef option) {
++      // IRGen writes the first occurrence of each COFF linker option. Keep
++      // ordering significant and keep library and raw option spellings apart.
++      if (coff && !(library ? libraries : options).insert(option).second)
++        return;
+       hasPragma = true;
+       hash.combine(StringRef("clang pragma comment"), library, option);
+     });
+diff --git a/test/InterfaceHash/object-autolink-pragma-emission.swift b/test/InterfaceHash/object-autolink-pragma-emission.swift
+new file mode 100644
+index 00000000000..51d0a9b28d9
+--- /dev/null
++++ b/test/InterfaceHash/object-autolink-pragma-emission.swift
+@@ -0,0 +1,37 @@
++// REQUIRES: CODEGENERATOR=X86
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{compile} = %target-swift-frontend -target x86_64-unknown-windows-msvc -parse-stdlib -parse-as-library -I . -module-name Client -emit-object -primary-file Use.swift Sibling.swift -emit-reference-dependencies-path Client.swiftdeps -o Client.obj
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Client.swiftdeps "potentialMember/interface/object autolink Client/"
++// DEFINE: %{directives} = llvm-readobj --coff-directives Client.obj
++// RUN: %{compile} && %{directives} > single.obj.txt && %{graph} --fingerprint > single.fp
++// RUN: %{compile} -Xcc -DREPEAT && %{directives} > repeated.obj.txt && %{graph} --fingerprint > repeated.fp
++// RUN: %{compile} -Xcc -DANOTHER && %{directives} > changed.obj.txt && %{graph} --fingerprint > changed.fp
++// RUN: %{compile} -Xcc -fno-autolink && %{directives} > disabled.obj.txt
++// RUN: %FileCheck %s --check-prefix=SINGLE < single.obj.txt
++// RUN: cmp single.obj.txt repeated.obj.txt
++// RUN: %FileCheck %s --check-prefix=CHANGED < changed.obj.txt
++// RUN: not grep -i sample.lib disabled.obj.txt
++// RUN: cmp single.fp repeated.fp && not cmp single.fp changed.fp
++// RUN: %{graph} --not-provided
++// SINGLE: /DEFAULTLIB:sample.lib
++// CHANGED-DAG: /DEFAULTLIB:sample.lib
++// CHANGED-DAG: /DEFAULTLIB:another.lib
++
++//--- module.modulemap
++module Vendor { header "Vendor.h" }
++//--- Vendor.h
++#pragma comment(lib, "sample.lib")
++#ifdef REPEAT
++#pragma comment(lib, "sample.lib")
++#endif
++#ifdef ANOTHER
++#pragma comment(lib, "another.lib")
++#endif
++//--- Use.swift
++import Vendor
++public func use() {}
++//--- Sibling.swift
++import Vendor
++public func sibling() {}

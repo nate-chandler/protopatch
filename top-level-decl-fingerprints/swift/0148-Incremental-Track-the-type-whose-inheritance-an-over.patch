@@ -1,0 +1,648 @@
+From 190cb1282840968c979b2fadb0cc94e8facfe2a3 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:17 -0800
+Subject: [PATCH 148/173] [Incremental] Track the type whose inheritance an
+ overload queries
+
+A second primary can rank overloads against a refinement chain without
+evaluating another request. Replay the references of the completed walk
+on the fast path, including refinements through intermediate protocols.
+
+A query for the directly inherited protocols returns an ordered list of
+declarations. Adding a requirement need not invalidate that answer.
+Fingerprint the cached list where the protocol is defined. Ordinary uses
+of the protocol, including calls through a witness table, retain their
+existing dependencies.
+
+An associated type obtained from a cached conformance can expose a
+protocol without a fresh name lookup. Its class constraint determines
+the existential representation even when the ordered list of protocols
+stays the same.
+---
+ include/swift/AST/DependencyCollector.h       |   8 ++
+ lib/AST/Decl.cpp                              |  10 +-
+ lib/AST/Evaluator.cpp                         |   6 +
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  46 ++++++++
+ lib/AST/NameLookupRequests.cpp                |   1 +
+ lib/AST/TypeCheckRequests.cpp                 |   4 +-
+ lib/Frontend/DependencyVerifier.cpp           |   1 +
+ lib/FrontendTool/FrontendTool.cpp             |   2 +
+ .../Inputs/check-protocol-inheritance.py      | 103 ++++++++++++++++++
+ .../cross-module-batch-protocol-ranking.swift |  35 ++++++
+ ...oss-module-batch-protocol-refinement.swift |  36 ++++++
+ ...-module-inferred-superclass-overload.swift |  25 +++++
+ ...-module-overload-protocol-refinement.swift |   3 +-
+ ...oss-module-overload-superclass-query.swift |   3 +-
+ .../local-protocol-inheritance.swift          |  35 ++++++
+ .../protocol-inheritance-class-bound.swift    |  36 ++++++
+ ...rotocol-inheritance-superclass-bound.swift |  37 +++++++
+ 17 files changed, 385 insertions(+), 6 deletions(-)
+ create mode 100644 test/InterfaceHash/Inputs/check-protocol-inheritance.py
+ create mode 100644 test/InterfaceHash/cross-module-batch-protocol-ranking.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-protocol-refinement.swift
+ create mode 100644 test/InterfaceHash/cross-module-inferred-superclass-overload.swift
+ create mode 100644 test/InterfaceHash/local-protocol-inheritance.swift
+ create mode 100644 test/InterfaceHash/protocol-inheritance-class-bound.swift
+ create mode 100644 test/InterfaceHash/protocol-inheritance-superclass-bound.swift
+
+diff --git a/include/swift/AST/DependencyCollector.h b/include/swift/AST/DependencyCollector.h
+index 290986207c9..b2d31f9cce5 100644
+--- a/include/swift/AST/DependencyCollector.h
++++ b/include/swift/AST/DependencyCollector.h
+@@ -48,6 +48,7 @@ struct DependencyCollector {
+       PotentialMember,
+       UsedConformance,
+       MissingConformance,
++      Inheritance,
+       TopLevel,
+       Dynamic,
+       NestedTypeName,
+@@ -80,6 +81,10 @@ struct DependencyCollector {
+       return {Kind::MissingConformance, subject, DeclBaseName()};
+     }
+ 
++    static Reference inheritance(DeclContext *subject) {
++      return {Kind::Inheritance, subject, DeclBaseName()};
++    }
++
+     static Reference topLevel(DeclBaseName name) {
+       return {Kind::TopLevel, nullptr, name};
+     }
+@@ -140,6 +145,9 @@ public:
+   void addUsedConformance(DeclContext *subject);
+   /// A lookup can start succeeding when the type or an ancestor gains a conformance.
+   void addMissingConformance(DeclContext *subject);
++  /// The direct superclass or inherited protocols of this type were queried.
++  void addInheritance(DeclContext *subject);
++
+   /// Registers a reference from the current dependency scope to a given
+   /// top-level \p name.
+   ///
+diff --git a/lib/AST/Decl.cpp b/lib/AST/Decl.cpp
+index 4ef69ae7e24..0d00d9cd9a2 100644
+--- a/lib/AST/Decl.cpp
++++ b/lib/AST/Decl.cpp
+@@ -8232,10 +8232,16 @@ ArrayRef<ProtocolDecl *> ProtocolDecl::getInheritedProtocols() const {
+ ArrayRef<ProtocolDecl *> ProtocolDecl::getAllInheritedProtocols() const {
+   // Avoid evaluator overhead because we call this from Symbol::compare()
+   // in the Requirement Machine.
+-  if (Bits.ProtocolDecl.AllInheritedProtocolsValid)
++  auto *mutThis = const_cast<ProtocolDecl *>(this);
++  if (Bits.ProtocolDecl.AllInheritedProtocolsValid) {
++    // Overload ranking can read the result of a walk in another primary.
++    // Preserve the fast path without dropping the walk's dependencies.
++    auto &evaluator = getASTContext().evaluator;
++    if (evaluator.isRecordingDependencies())
++      evaluator.replayDependenciesOf(AllInheritedProtocolsRequest{mutThis});
+     return AllInheritedProtocols;
++  }
+ 
+-  auto *mutThis = const_cast<ProtocolDecl *>(this);
+   return evaluateOrDefault(getASTContext().evaluator,
+                            AllInheritedProtocolsRequest{mutThis},
+                            {});
+diff --git a/lib/AST/Evaluator.cpp b/lib/AST/Evaluator.cpp
+index 09e174dc3fa..ce4c9090cf9 100644
+--- a/lib/AST/Evaluator.cpp
++++ b/lib/AST/Evaluator.cpp
+@@ -234,6 +234,11 @@ void evaluator::DependencyCollector::addMissingConformance(DeclContext *subject)
+   return parent.recordDependency(Reference::missingConformance(subject));
+ }
+ 
++void evaluator::DependencyCollector::addInheritance(DeclContext *subject) {
++  assert(subject->isTypeContext());
++  return parent.recordDependency(Reference::inheritance(subject));
++}
++
+ void evaluator::DependencyCollector::addTopLevelName(DeclBaseName name) {
+   return parent.recordDependency(Reference::topLevel(name));
+ }
+@@ -259,6 +264,7 @@ void evaluator::DependencyRecorder::enumerateReferencesInFile(
+     case DependencyCollector::Reference::Kind::PotentialMember:
+     case DependencyCollector::Reference::Kind::UsedConformance:
+     case DependencyCollector::Reference::Kind::MissingConformance:
++    case DependencyCollector::Reference::Kind::Inheritance:
+     case DependencyCollector::Reference::Kind::TopLevel:
+     case DependencyCollector::Reference::Kind::Dynamic:
+       f(ref);
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index efb5d3d928e..374fe417638 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -35,10 +35,12 @@
+ #include "swift/AST/Module.h"
+ #include "swift/AST/ModuleLoader.h"
+ #include "swift/AST/NameLookup.h"
++#include "swift/AST/NameLookupRequests.h"
+ #include "swift/AST/Pattern.h"
+ #include "swift/AST/SourceFile.h"
+ #include "swift/AST/SourceFileExtras.h"
+ #include "swift/AST/SubstitutionMap.h"
++#include "swift/AST/TypeCheckRequests.h"
+ #include "swift/AST/TypeWalker.h"
+ #include "swift/AST/Types.h"
+ #include "swift/Basic/FileSystem.h"
+@@ -163,6 +165,7 @@ DependencyKey::Builder DependencyKey::Builder::fromReference(
+   case Kind::Tombstone:
+     llvm_unreachable("Cannot enumerate dead reference!");
+   case Kind::UsedConformance:
++  case Kind::Inheritance:
+   case Kind::MissingConformance:
+   case Kind::PotentialMember:
+     return Builder{kind, aspect}.withContext(ref.subject->getAsDecl());
+@@ -811,6 +814,32 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
+     };
+     // An extension cannot define the representation of a foreign type.
+     provide(nominalKey(nominal), nominal->getModuleContext() != module);
++    // A requirement can move a witness slot without changing the result of
++    // InheritedProtocolsRequest. Publish that result in the defining file,
++    // independently of the body. Never evaluate a request to fingerprint it.
++    if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
++      if (proto->getParentSourceFile() == SF) {
++        auto key = memberKey(proto, "inherited protocols");
++        // A cached type witness can expose an existential without another
++        // name lookup. Its representation also depends on the class bound,
++        // which is not part of the list of inherited protocols.
++        auto *decl = const_cast<ProtocolDecl *>(proto);
++        auto parents = InheritedProtocolsRequest{decl}.getCachedResult();
++        auto classBound = ProtocolRequiresClassRequest{decl}.getCachedResult();
++        auto superclass = SuperclassDeclRequest{decl}.getCachedResult();
++        if (parents && classBound && superclass) {
++          auto hash = StableHasher::defaultHasher();
++          hash.combine(unsigned(*classBound));
++          hash.combine(StringRef(identifierForContext(*superclass)));
++          for (auto *parent : *parents)
++            hash.combine(StringRef(identifierForContext(parent)));
++          g.findExistingNodeOrCreateIfNew(key, Fingerprint(std::move(hash)),
++                                          /*isProvides=*/true);
++        } else {
++          addADefinedDecl(key, std::nullopt);
++        }
++      }
++    }
+     auto members = DependencyKey::Builder(NodeKind::potentialMember,
+                                           DeclAspect::interface)
+                        .withContext(nominal)
+@@ -1149,6 +1178,21 @@ private:
+                           UseEnumerator enumerator) {
+     auto *subject = ref.subject;
+     auto *nominal = subject ? subject->getSelfNominalTypeDecl() : nullptr;
++    if (ref.kind == ReferenceKind::Inheritance) {
++      // SuperclassTypeRequest takes a class. For a protocol the only
++      // inheritance query here is InheritedProtocolsRequest.
++      if (nominal->getModuleContext() == SF->getParentModule()) {
++        auto *file = nominal->getParentSourceFile();
++        if (isa<ProtocolDecl>(nominal) && file &&
++            file->Kind != SourceFileKind::MacroExpansion)
++          enumerateUse(memberKey(nominal, "inherited protocols"), enumerator);
++        else
++          enumerateUse(nominalKey(nominal), enumerator);
++      } else if (nominal->getModuleContext()->hasIncrementalInfo())
++        enumerateUse(nominalKey(nominal).correspondingImplementation(),
++                     enumerator);
++      return;
++    }
+     if (ref.kind == ReferenceKind::MissingConformance) {
+       // An extension on an ancestor can make a subclass satisfy a requirement.
+       while (nominal && refusedConformances.insert(nominal)) {
+@@ -1227,6 +1271,8 @@ private:
+     case ReferenceKind::MissingConformance:
+     case ReferenceKind::PotentialMember:
+       return NodeKind::potentialMember;
++    case ReferenceKind::Inheritance:
++      return NodeKind::nominal;
+     case ReferenceKind::TopLevel:
+       return NodeKind::topLevel;
+     case ReferenceKind::Dynamic:
+diff --git a/lib/AST/NameLookupRequests.cpp b/lib/AST/NameLookupRequests.cpp
+index 27be3747ff1..0bce35cf581 100644
+--- a/lib/AST/NameLookupRequests.cpp
++++ b/lib/AST/NameLookupRequests.cpp
+@@ -105,6 +105,7 @@ void InheritedProtocolsRequest::cacheResult(ArrayRef<ProtocolDecl *> PDs) const
+ void InheritedProtocolsRequest::writeDependencySink(
+     evaluator::DependencyCollector &tracker,
+     ArrayRef<ProtocolDecl *> PDs) const {
++  tracker.addInheritance(std::get<0>(getStorage()));
+   for (auto *parentProto : PDs) {
+     tracker.addPotentialMember(parentProto);
+   }
+diff --git a/lib/AST/TypeCheckRequests.cpp b/lib/AST/TypeCheckRequests.cpp
+index fb5c22fda81..48fb4100428 100644
+--- a/lib/AST/TypeCheckRequests.cpp
++++ b/lib/AST/TypeCheckRequests.cpp
+@@ -205,11 +205,11 @@ void SuperclassTypeRequest::cacheResult(Type value) const {
+ 
+ void SuperclassTypeRequest::writeDependencySink(
+     evaluator::DependencyCollector &tracker, Type value) const {
++  tracker.addInheritance(std::get<0>(getStorage()));
+   if (!value)
+     return;
+ 
+-  // FIXME: This is compatible with the existing name tracking scheme, but
+-  // ignoring this name when we fail to look up a class is bogus.
++  // Preserve dependencies on the superclass previously returned by the query.
+   ClassDecl *Super = value->getClassDecl();
+   if (!Super)
+     return;
+diff --git a/lib/Frontend/DependencyVerifier.cpp b/lib/Frontend/DependencyVerifier.cpp
+index 7eb93e72f87..65b02e6bd8e 100644
+--- a/lib/Frontend/DependencyVerifier.cpp
++++ b/lib/Frontend/DependencyVerifier.cpp
+@@ -380,6 +380,7 @@ bool DependencyVerifier::constructObligations(const SourceFile *SF,
+     case NodeKind::Tombstone:
+       llvm_unreachable("Cannot enumerate dead dependency!");
+ 
++    case NodeKind::Inheritance:
+     case NodeKind::UsedConformance:
+     case NodeKind::MissingConformance:
+     case NodeKind::PotentialMember: {
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index 8e2d1c050cb..07ab4e48beb 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -384,6 +384,8 @@ static void countASTStats(UnifiedStatsReporter &Stats,
+         return;
+       case NodeKind::PotentialMember:
+       case NodeKind::UsedConformance:
++      case NodeKind::MissingConformance:
++      case NodeKind::Inheritance:
+       case NodeKind::NestedTypeName:
+       case NodeKind::UsedMember:
+         C.NumReferencedMemberNames += 1;
+diff --git a/test/InterfaceHash/Inputs/check-protocol-inheritance.py b/test/InterfaceHash/Inputs/check-protocol-inheritance.py
+new file mode 100644
+index 00000000000..e60d9c7e843
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/check-protocol-inheritance.py
+@@ -0,0 +1,103 @@
++"""Separate the job that asks about refinement from the job compiling the protocol."""
++import hashlib
++import json
++from pathlib import Path
++import shlex
++import shutil
++import subprocess
++import sys
++
++
++def exercise(directory, order, driver, objdump, *, bound=False):
++    directory.mkdir()
++    outputs = {"": {"swift-dependencies": "W.priors"}}
++    for name in order:
++        shutil.copyfile(name, directory / name)
++        outputs[name] = {"object": name + ".o", "swift-dependencies": name + "deps"}
++    (directory / "map.json").write_text(json.dumps(outputs))
++    commands = []
++
++    def run(label, argv):
++        result = subprocess.run(argv, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (directory / (label + ".log")).write_bytes(result.stdout)
++        commands.append({"command": argv, "exit": result.returncode, "log": label + ".log"})
++        result.check_returncode()
++        return result.stdout
++
++    batching = ["-enable-batch-mode", "-driver-batch-count", "1"] if bound else ["-disable-batch-mode"]
++    readers = ["Use.swift", "Direct.swift"] if bound else ["Client.swift", "Caller.swift"]
++
++    def build(label):
++        log = run(label, driver + ["-Onone", "-c", "-incremental", *batching,
++                                   "-parse-as-library", "-module-name", "W", "-output-file-map", "map.json",
++                                   "-driver-show-incremental", "-v"] + order)
++        compiled = []
++        for line in log.decode(errors="replace").splitlines():
++            if "-frontend " in line and "-primary-file " in line:
++                words = shlex.split(line)
++                group = [Path(words[i + 1]).name for i, w in enumerate(words) if w == "-primary-file"]
++                if bound and label in ("parent", "clean"):
++                    assert group == order, group
++                if not bound:
++                    assert len(group) == 1, line
++                compiled.extend(group)
++        return sorted(compiled)
++
++    def products(label):
++        return {name: hashlib.sha256(run(label + "-" + name, [objdump, "-d", "-r", "-t", "-s",
++                                                                name + ".o"])).hexdigest()
++                for name in readers}
++
++    assert build("parent") == sorted(order)
++    for name in readers:
++        graph = Path(name).with_suffix(".swiftdeps").name
++        shutil.copyfile(directory / graph, directory / ("parent-" + graph))
++    original = products("parent")
++    protocol = directory / "Protocols.swift"
++    declaration = protocol.read_text()
++    if bound:
++        declaration = declaration.replace("Delegate: AnyObject", "Delegate").replace("Delegate: Base", "Delegate")
++    else:
++        declaration = declaration.replace("func previous", "func extra()\n    func previous")
++    protocol.write_text(declaration)
++    edit = "bound" if bound else "member"
++    added = build(edit)
++    incremental = products(edit)
++    for mapping in outputs.values():
++        for file in mapping.values():
++            (directory / file).unlink(missing_ok=True)
++    assert build("clean") == sorted(order)
++    clean = products("clean")
++    if bound:
++        return {"order": order, "parent": original, "incremental": incremental, "clean": clean,
++                "compiled_after_edit": added, "commands": commands}
++    protocol.write_text(declaration.replace("Delegate: AnyObject", "Delegate: AnyObject, Parent"))
++    refined = build("refinement")
++    return {"order": order, "parent": original, "incremental": incremental, "clean": clean,
++            "member": added, "refinement": refined, "commands": commands}
++
++
++if sys.argv[1] == "--class-bound":
++    names = ["Types.swift", "Use.swift", "Protocols.swift", "Direct.swift"]
++    results = [exercise(Path(label), order, sys.argv[3:], sys.argv[2], bound=True)
++               for label, order in [("forward", names), ("reverse", names[::-1])]]
++    Path("observations.json").write_text(json.dumps(results, indent=2) + "\n")
++    for result in results:
++        for reader in result["clean"]:
++            assert result["parent"][reader] != result["clean"][reader], reader
++            assert result["incremental"][reader] == result["clean"][reader], reader
++            assert reader in result["compiled_after_edit"], reader
++    sys.exit(0)
++
++
++names = ["Controller.swift", "Protocols.swift", "Client.swift", "Caller.swift"]
++results = [exercise(Path(label), order, sys.argv[2:], sys.argv[1])
++           for label, order in [("forward", names), ("reverse", names[::-1])]]
++Path("observations.json").write_text(json.dumps(results, indent=2) + "\n")
++for result in results:
++    assert result["parent"]["Caller.swift"] != result["clean"]["Caller.swift"], "witness position did not change"
++    assert result["parent"]["Client.swift"] == result["clean"]["Client.swift"], "reader changed"
++    assert result["incremental"] == result["clean"], "incremental object differs from clean"
++    assert "Caller.swift" in result["member"], result["member"]
++    assert "Client.swift" in result["refinement"], result["refinement"]
++    assert "Client.swift" not in result["member"], result["member"]
+diff --git a/test/InterfaceHash/cross-module-batch-protocol-ranking.swift b/test/InterfaceHash/cross-module-batch-protocol-ranking.swift
+new file mode 100644
+index 00000000000..98908d62c7a
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-protocol-ranking.swift
+@@ -0,0 +1,35 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --primaries First.swift Second.swift --observe First.swift Second.swift --must-change First.swift Second.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-use sourceFileProvide/implementation//First.swift nominal/implementation/1A1PP/ */parent-First.swiftdeps */typecheck-First.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//First.swift nominal/implementation/1A1QP/ */parent-First.swiftdeps */typecheck-First.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Second.swift nominal/implementation/1A1PP/ */parent-Second.swiftdeps */typecheck-Second.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Second.swift nominal/implementation/1A1QP/ */parent-Second.swiftdeps */typecheck-Second.swiftdeps
++
++// Both primaries rank the overloads, including the one that sees a
++// previously computed list of inherited protocols.
++
++//--- A.swift
++#if CHANGED
++public protocol P {}
++public protocol Q: P {}
++#else
++public protocol Q {}
++public protocol P: Q {}
++#endif
++public func pick<T: Q>(_ x: T) -> Int { 1 }
++public func pick<T: P>(_ x: T) -> Int { 2 }
++public struct S: P, Q {}
++public func make() -> S { S() }
++
++//--- First.swift
++import A
++public func a(_ v: S) -> Int { pick(v) }
++
++//--- Second.swift
++import A
++public func b(_ v: S) -> Int { pick(v) }
+diff --git a/test/InterfaceHash/cross-module-batch-protocol-refinement.swift b/test/InterfaceHash/cross-module-batch-protocol-refinement.swift
+new file mode 100644
+index 00000000000..e735e81aef7
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-protocol-refinement.swift
+@@ -0,0 +1,36 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --primaries First.swift Second.swift --observe First.swift Second.swift --must-change First.swift Second.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-use sourceFileProvide/implementation//First.swift nominal/implementation/1A1PP/ */parent-First.swiftdeps */typecheck-First.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//First.swift nominal/implementation/1A1QP/ */parent-First.swiftdeps */typecheck-First.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Second.swift nominal/implementation/1A1PP/ */parent-Second.swiftdeps */typecheck-Second.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Second.swift nominal/implementation/1A1QP/ */parent-Second.swiftdeps */typecheck-Second.swiftdeps
++
++// Both primaries rank the operators, including the one that sees a
++// previously computed list of inherited protocols.
++
++//--- A.swift
++infix operator <~>
++#if CHANGED
++public protocol P {}
++public protocol Q: P {}
++#else
++public protocol Q {}
++public protocol P: Q {}
++#endif
++extension Q { public static func <~>(_ l: Self, _ r: Self) -> Int { 1 } }
++extension P { public static func <~>(_ l: Self, _ r: Self) -> Int { 2 } }
++public struct S: P, Q {}
++public func make() -> S { S() }
++
++//--- First.swift
++import A
++public func a() -> Int { make() <~> make() }
++
++//--- Second.swift
++import A
++public func b() -> Int { make() <~> make() }
+diff --git a/test/InterfaceHash/cross-module-inferred-superclass-overload.swift b/test/InterfaceHash/cross-module-inferred-superclass-overload.swift
+new file mode 100644
+index 00000000000..489ddfe76f4
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-inferred-superclass-overload.swift
+@@ -0,0 +1,25 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --primaries Reader.swift --observe Reader.swift --must-change Reader.swift --must-compile Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift nominal/implementation/1A5ChildC/ */parent-Reader.swiftdeps */typecheck-Reader.swiftdeps
++
++//--- A.swift
++infix operator <~>
++open class Root { public init() {} }
++open class Middle: Root {}
++#if CHANGED
++public final class Child: Middle {}
++#else
++public final class Child: Root {}
++#endif
++public func with(_ body: (Child) -> Int) -> Int { body(Child()) }
++public func <~>(_ l: Root, _ r: Root) -> Int { 1 }
++public func <~>(_ l: Middle, _ r: Middle) -> Int { 2 }
++
++//--- Reader.swift
++import A
++public func choose() -> Int { with { $0 <~> $0 } }
+diff --git a/test/InterfaceHash/cross-module-overload-protocol-refinement.swift b/test/InterfaceHash/cross-module-overload-protocol-refinement.swift
+index 5b44292cd53..c73b4e767a9 100644
+--- a/test/InterfaceHash/cross-module-overload-protocol-refinement.swift
++++ b/test/InterfaceHash/cross-module-overload-protocol-refinement.swift
+@@ -3,7 +3,8 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --clean-error ambiguous --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --primaries Client.swift --observe Client.swift --clean-error ambiguous --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift nominal/implementation/1A1PP/ */parent-Client.swiftdeps */typecheck-Client.swiftdeps
+ 
+ // Both conformances are still declared, but dropping protocol refinement can make the call ambiguous.
+ 
+diff --git a/test/InterfaceHash/cross-module-overload-superclass-query.swift b/test/InterfaceHash/cross-module-overload-superclass-query.swift
+index b7295f870e1..13c58c3506d 100644
+--- a/test/InterfaceHash/cross-module-overload-superclass-query.swift
++++ b/test/InterfaceHash/cross-module-overload-superclass-query.swift
+@@ -3,7 +3,8 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --must-change Client.swift --must-compile Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --primaries Client.swift --observe Client.swift --must-change Client.swift --must-compile Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift nominal/implementation/1A5ChildC/ */parent-Client.swiftdeps */typecheck-Client.swiftdeps
+ 
+ // Changing the superclass alters the overload selected for two inferred Child values.
+ 
+diff --git a/test/InterfaceHash/local-protocol-inheritance.swift b/test/InterfaceHash/local-protocol-inheritance.swift
+new file mode 100644
+index 00000000000..af1f3e72ec7
+--- /dev/null
++++ b/test/InterfaceHash/local-protocol-inheritance.swift
+@@ -0,0 +1,35 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/check-protocol-inheritance.py llvm-objdump %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift 'member/interface/1W10ControllerC8DelegateP/inherited protocols' */parent-Client.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --forbid-use sourceFileProvide/implementation//Client.swift nominal/interface/1W10ControllerC8DelegateP/ */parent-Client.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Caller.swift nominal/interface/1W10ControllerC8DelegateP/ */parent-Caller.swiftdeps
++
++// Client asks about the fields of Controller without using the requirements
++// of its delegate. Caller can observe the position of a witness table entry.
++
++//--- Controller.swift
++public final class Controller {
++  public weak var delegate: Delegate?
++  public var stored: Int = 1
++  public init() {}
++}
++
++//--- Protocols.swift
++public protocol Parent {}
++extension Controller {
++  public protocol Delegate: AnyObject {
++    func previous() -> Int
++  }
++}
++
++//--- Client.swift
++extension Controller {
++  public func read() -> Int { stored + 1 }
++}
++
++//--- Caller.swift
++public func call(_ value: Controller.Delegate) -> Int { value.previous() }
+diff --git a/test/InterfaceHash/protocol-inheritance-class-bound.swift b/test/InterfaceHash/protocol-inheritance-class-bound.swift
+new file mode 100644
+index 00000000000..4319b99978d
+--- /dev/null
++++ b/test/InterfaceHash/protocol-inheritance-class-bound.swift
+@@ -0,0 +1,36 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/check-protocol-inheritance.py --class-bound llvm-objdump %target-swiftc_driver
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Use.swift 'member/interface/1W8DelegateP/inherited protocols' */parent-Use.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Direct.swift topLevel/interface//Delegate */parent-Direct.swiftdeps
++
++// Reading the associated type of a previously checked conformance may
++// bypass the lookup of Delegate. Check a direct field as a control.
++
++//--- Protocols.swift
++public protocol Delegate: AnyObject { func previous() -> Int }
++//--- Types.swift
++public protocol Source { associatedtype Output; func make() -> Output }
++public struct Maker: Source {
++  public init() {}
++  public func make() -> (any Delegate)? { nil }
++}
++public struct Slot<S: Source> {
++  public var value: S.Output
++  public var count: Int = 7
++  public init(_ source: S) { value = source.make() }
++}
++//--- Use.swift
++public func read(_ slot: Slot<Maker>) -> Int { slot.count }
++
++//--- Direct.swift
++public struct State {
++  public var delegate: (any Delegate)?
++  public var count = 7
++  public init() {}
++}
++public func read(_ s: State) -> Int { s.count }
+diff --git a/test/InterfaceHash/protocol-inheritance-superclass-bound.swift b/test/InterfaceHash/protocol-inheritance-superclass-bound.swift
+new file mode 100644
+index 00000000000..f12f1e251f2
+--- /dev/null
++++ b/test/InterfaceHash/protocol-inheritance-superclass-bound.swift
+@@ -0,0 +1,37 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/check-protocol-inheritance.py --class-bound llvm-objdump %target-swiftc_driver
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Use.swift 'member/interface/1W8DelegateP/inherited protocols' */parent-Use.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Direct.swift topLevel/interface//Delegate */parent-Direct.swiftdeps
++
++// Reading the associated type of a previously checked conformance may
++// bypass the lookup of Delegate. Check a direct field as a control.
++
++//--- Protocols.swift
++public class Base {}
++public protocol Delegate: Base { func previous() -> Int }
++//--- Types.swift
++public protocol Source { associatedtype Output; func make() -> Output }
++public struct Maker: Source {
++  public init() {}
++  public func make() -> (any Delegate)? { nil }
++}
++public struct Slot<S: Source> {
++  public var value: S.Output
++  public var count: Int = 7
++  public init(_ source: S) { value = source.make() }
++}
++//--- Use.swift
++public func read(_ slot: Slot<Maker>) -> Int { slot.count }
++
++//--- Direct.swift
++public struct State {
++  public var delegate: (any Delegate)?
++  public var count = 7
++  public init() {}
++}
++public func read(_ s: State) -> Int { s.count }

@@ -1,0 +1,115 @@
+From febc10c431b3a4ee29721031af73efa2ebe8e1a2 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:42 -0800
+Subject: [PATCH 167/173] [Incremental] Include C-compatible enum
+ discriminators in the layout
+
+A client can fold a serialized comparison without looking up the case.
+The integer stored by IRGen changes with its raw value even if the case
+names and the raw type are unchanged.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 37 +++++++++++--------
+ .../cross-module-stored-objc-raw-value.swift  | 25 +++++++++++++
+ 2 files changed, 47 insertions(+), 15 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-stored-objc-raw-value.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 116cc3e89a9..f686950888c 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -573,6 +573,21 @@ class ModuleFingerprint {
+     combineSet(hash, values);
+   }
+ 
++  void hashRawValue(FormHasher &hash, EnumElementDecl *elt) {
++    if (auto *raw = elt->getRawValueExpr()) {
++      hash.combine(raw->getKind());
++      if (auto *integer = dyn_cast<IntegerLiteralExpr>(raw))
++        hash.combine(
++            integer->isNegative(),
++            hashText(llvm::toString(integer->getRawValue(), 10, false)));
++      else if (auto *number = dyn_cast<NumberLiteralExpr>(raw))
++        hash.combine(number->isNegative(),
++                     hashText(number->getDigitsText()));
++      else if (auto *str = dyn_cast<StringLiteralExpr>(raw))
++        hash.combine(hashText(str->getValue()));
++    }
++  }
++
+   void layoutAttributes(FormHasher &hash, NominalTypeDecl *nominal,
+                         Type instance) {
+     for (auto *attr : nominal->getAttrs()) {
+@@ -1011,7 +1026,9 @@ class ModuleFingerprint {
+       } else {
+         auto *enumeration = cast<EnumDecl>(nominal);
+         // IRGen represents C-compatible enums with their raw integer storage.
+-        if (enumeration->hasClangNode() || enumeration->isCCompatibleEnum())
++        bool usesRawValues =
++            enumeration->hasClangNode() || enumeration->isCCompatibleEnum();
++        if (usesRawValues)
+           hash.combine(hashText("C enum storage"),
+                        layout(enumeration->getRawType()));
+         llvm::SmallDenseMap<EnumElementDecl *, Digest, 4> tags;
+@@ -1034,6 +1051,8 @@ class ModuleFingerprint {
+           auto payload = elt->getPayloadInterfaceType();
+           bool indirect = enumeration->isIndirect() || elt->isIndirect();
+           hash.combine(name(elt), indirect);
++          if (usesRawValues)
++            hashRawValue(hash, elt);
+           if (nonempty >= 2) {
+             auto tag = tags.find(elt);
+             if (tag != tags.end()) {
+@@ -1702,20 +1721,8 @@ class ModuleFingerprint {
+     }
+     if (auto *assoc = dyn_cast<AssociatedTypeDecl>(value))
+       hash.combine(type(assoc->getDefaultDefinitionType()));
+-    if (auto *elt = dyn_cast<EnumElementDecl>(value)) {
+-      if (auto *raw = elt->getRawValueExpr()) {
+-        hash.combine(raw->getKind());
+-        if (auto *integer = dyn_cast<IntegerLiteralExpr>(raw))
+-          hash.combine(
+-              integer->isNegative(),
+-              hashText(llvm::toString(integer->getRawValue(), 10, false)));
+-        else if (auto *number = dyn_cast<NumberLiteralExpr>(raw))
+-          hash.combine(number->isNegative(),
+-                       hashText(number->getDigitsText()));
+-        else if (auto *str = dyn_cast<StringLiteralExpr>(raw))
+-          hash.combine(hashText(str->getValue()));
+-      }
+-    }
++    if (auto *elt = dyn_cast<EnumElementDecl>(value))
++      hashRawValue(hash, elt);
+     if (auto *nominal = dyn_cast<NominalTypeDecl>(value)) {
+       auto directStart = contributions.size();
+       auto declared = nominal->getDeclaredInterfaceType();
+diff --git a/test/InterfaceHash/cross-module-stored-objc-raw-value.swift b/test/InterfaceHash/cross-module-stored-objc-raw-value.swift
+new file mode 100644
+index 00000000000..b9fa3ad1aa3
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-stored-objc-raw-value.swift
+@@ -0,0 +1,25 @@
++// REQUIRES: PTRSIZE=64, objc_interop
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN:   --primaries Reader.swift --observe Reader.swift --must-change-optimized Reader.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// An inlined comparison uses the C-compatible raw value of the case.
++
++//--- U.swift
++@objc public enum Mode: Int {
++  case a = 1
++#if CHANGED
++  case b = 6
++#else
++  case b = 5
++#endif
++}
++@inlinable public func isB(_ m: Mode) -> Bool { m == .b }
++
++//--- Reader.swift
++import U
++public func check(_ m: Mode) -> Bool { isB(m) }

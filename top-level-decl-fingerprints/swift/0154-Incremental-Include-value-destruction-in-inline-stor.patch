@@ -1,0 +1,60 @@
+From f01c66ce036ed4c40640179c9c1a09306a0b9880 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:24 -0800
+Subject: [PATCH 154/173] [Incremental] Include value destruction in inline
+ storage fingerprints
+
+Adding deinit to a hidden noncopyable field changes the destruction of its public container even if all field sizes and offsets are identical. Record the presence of a value destructor alongside the stored representation.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  5 ++++
+ ...cross-module-hidden-value-destructor.swift | 25 +++++++++++++++++++
+ 2 files changed, 30 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-hidden-value-destructor.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 0170e43fa5c..fbc2c47b3b6 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -909,6 +909,11 @@ class ModuleFingerprint {
+       if (nominal->isResilient(module, ResilienceExpansion::Minimal))
+         return fingerprint;
+       layoutAttributes(hash, nominal, t);
++      // Destroying a value runs the destructors of its inline fields.
++      // A hidden field's destructor can change that operation without
++      // moving the field or changing its declared type.
++      if (!nominal->hasClangNode() && nominal->hasValueTypeDestructor())
++        hash.combine(DeclKind::Destructor);
+       if (isa<StructDecl>(nominal)) {
+         // The imported properties need not include bit fields or unnamed
+         // fields. Packing can also move fields without changing their types.
+diff --git a/test/InterfaceHash/cross-module-hidden-value-destructor.swift b/test/InterfaceHash/cross-module-hidden-value-destructor.swift
+new file mode 100644
+index 00000000000..743ae370318
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-value-destructor.swift
+@@ -0,0 +1,25 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --must-change Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{emit} = %target-swift-frontend -parse-as-library -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{shape} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule nominal/implementation/1A8EnvelopeV/ --fingerprint
++// RUN: %{emit} && %{shape} > parent
++// RUN: %{emit} -D CHANGED && %{shape} > changed
++// RUN: not cmp parent changed
++
++//--- A.swift
++struct Hidden: ~Copyable {
++  var stored: UInt8
++  #if CHANGED
++  deinit { print(stored) }
++  #endif
++}
++public struct Envelope: ~Copyable {
++  var hidden: Hidden
++  public init() { hidden = Hidden(stored: 1) }
++}
++//--- Client.swift
++import A
++public func discard(_ value: consuming Envelope) {}

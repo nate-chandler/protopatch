@@ -1,0 +1,40 @@
+From 359b5d9a8c3eaf22ca74ebb6c1aff4f122074dee Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:21:58 -0800
+Subject: [PATCH 137/173] [Tests] Check inference diagnostics for nonlocal
+ opaque storage
+
+---
+ ...cross-module-inferred-opaque-storage.swift | 23 +++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-inferred-opaque-storage.swift
+
+diff --git a/test/InterfaceHash/cross-module-inferred-opaque-storage.swift b/test/InterfaceHash/cross-module-inferred-opaque-storage.swift
+new file mode 100644
+index 00000000000..5b17561b1a3
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-inferred-opaque-storage.swift
+@@ -0,0 +1,23 @@
++// RUN: %target-swift-frontend -typecheck -parse-as-library -verify %s
++// RUN: %target-swift-frontend -typecheck -parse-as-library -verify -D CHANGED %s
++
++// A nonlocal binding cannot infer the opaque result of another declaration.
++// This applies to static properties and substituted function results as well.
++
++public protocol P {}
++public struct Small: P { var a: Int64 = 1 }
++public struct Large: P { var a: Int64 = 1; var b: Int64 = 2 }
++public struct Box<T>: P { var value: T }
++public func make<T>(_ value: T) -> some P { Box(value: value) }
++#if CHANGED
++public let inner: some P = Large()
++let seed = "wide"
++#else
++public let inner: some P = Small()
++let seed = 1
++#endif
++public let inferred = make(seed) // expected-error {{involving the 'some' return type of another declaration}}
++public let outer = inner // expected-error {{involving the 'some' return type of another declaration}}
++public enum Config {
++  public static let shared = inner // expected-error {{involving the 'some' return type of another declaration}}
++}

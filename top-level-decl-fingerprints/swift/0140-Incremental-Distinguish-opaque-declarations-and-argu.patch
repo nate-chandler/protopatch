@@ -1,0 +1,109 @@
+From 32d3fef02e7b808b0c2d34524e8a7305fc8e38db Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:21:59 -0800
+Subject: [PATCH 140/173] [Incremental] Distinguish opaque declarations and
+ arguments in type fingerprints
+
+An opaque result in an inlinable body can be specialized with an opened
+existential or a pack element. Mangle only the declaration and
+fingerprint the interface path and substitutions as types.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 27 ++++++++++++++++---
+ ...odule-opaque-type-reference-identity.swift | 25 +++++++++++++++++
+ .../opaque-opened-existential.swift           | 10 +++++++
+ 3 files changed, 59 insertions(+), 3 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-opaque-type-reference-identity.swift
+ create mode 100644 test/InterfaceHash/opaque-opened-existential.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 6d428919506..1786c6eaac5 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -448,6 +448,22 @@ class ModuleFingerprint {
+                                         canonical->hasPrimaryArchetype());
+       canonical->print(out, options);
+     });
++    if (canonical->hasOpaqueArchetype()) {
++      // Printed 'some P' omits the declaration, its substitutions and the
++      // associated-type path. Those identify distinct runtime types even
++      // when they appear inside a generic argument with no stored fields.
++      FormHasher identified;
++      identified.combine(fingerprint);
++      canonical.visit([&](CanType part) {
++        // A SIL substitution can be an opened existential or pack element.
++        // Only the declaration has a mangling in that case.
++        if (auto *opaque = part->getAs<OpaqueTypeArchetypeType>())
++          identified.combine(opaqueReference(opaque->getDecl(),
++                                             opaque->getSubstitutions()),
++                             type(opaque->getInterfaceType()));
++      });
++      fingerprint = identified.finish();
++    }
+     types.try_emplace(canonical, fingerprint);
+     return fingerprint;
+   }
+@@ -1306,9 +1322,14 @@ class ModuleFingerprint {
+       if (auto sig = alias->getGenericSignature())
+         hash.combine(signature(sig));
+     }
+-    if (interfaceType && interfaceType->hasOpaqueArchetype())
+-      if (auto *opaque = value->getOpaqueResultTypeDecl())
+-        opaqueLayout(hash, opaque);
++    if (interfaceType && interfaceType->hasOpaqueArchetype()) {
++      llvm::SmallDenseSet<CanType, 4> seen;
++      interfaceType->getCanonicalType().visit([&](CanType part) {
++        if (auto *opaque = part->getAs<OpaqueTypeArchetypeType>())
++          if (seen.insert(part).second)
++            opaqueLayout(hash, opaque->getDecl(), opaque->getSubstitutions());
++      });
++    }
+     if (auto *macro = dyn_cast<MacroDecl>(value)) {
+       auto def = macro->getDefinition();
+       hash.combine(def.kind, signature(macro->getGenericSignature()));
+diff --git a/test/InterfaceHash/cross-module-opaque-type-reference-identity.swift b/test/InterfaceHash/cross-module-opaque-type-reference-identity.swift
+new file mode 100644
+index 00000000000..ccbb6931f9c
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-opaque-type-reference-identity.swift
+@@ -0,0 +1,25 @@
++// RUN: %empty-directory(%t)
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -module-name U %s -o U.swiftmodule
++// DEFINE: %{key} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool U.swiftmodule topLevel/interface//token --fingerprint
++// RUN: %{emit} && %{key} > parent
++// RUN: %{emit} -D OTHER_DECL && %{key} > other-decl
++// RUN: not cmp parent other-decl
++// RUN: %{emit} -D OTHER_ARGUMENT && %{key} > other-argument
++// RUN: not cmp parent other-argument
++
++// The representation of the empty box is constant. Its generic argument
++// still identifies a particular opaque declaration and its substitutions.
++public protocol P {}
++public struct Item: P { public init() {} }
++@inlinable public func first<T>(_ value: T) -> some P { Item() }
++@inlinable public func second<T>(_ value: T) -> some P { Item() }
++struct Box<T>: P {}
++func box<T>(_ value: T) -> Box<T> { Box() }
++#if OTHER_DECL
++public let token: some P = box(second(1))
++#elseif OTHER_ARGUMENT
++public let token: some P = box(first("one"))
++#else
++public let token: some P = box(first(1))
++#endif
+diff --git a/test/InterfaceHash/opaque-opened-existential.swift b/test/InterfaceHash/opaque-opened-existential.swift
+new file mode 100644
+index 00000000000..a85ada38053
+--- /dev/null
++++ b/test/InterfaceHash/opaque-opened-existential.swift
+@@ -0,0 +1,10 @@
++// RUN: %empty-directory(%t)
++// RUN: %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -module-name U -Onone %s -o %t/debug.swiftmodule
++// RUN: %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -module-name U -O %s -o %t/optimized.swiftmodule
++
++// The opaque result mentions an opened existential through its substitution.
++// The serialized body must be fingerprinted without trying to mangle that type.
++public protocol P {}
++private struct Wrapped<T: P>: P { var x: T }
++extension P { public func wrapped() -> some P { Wrapped(x: self) } }
++@inlinable public func erase(_ p: any P) -> any P { p.wrapped() }

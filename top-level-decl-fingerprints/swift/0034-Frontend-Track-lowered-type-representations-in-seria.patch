@@ -1,7 +1,7 @@
 From 3bcb2474df58c2678675970070cd2074c3946eb0 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 10:48:08 -0800
-Subject: [PATCH 034/108] [Frontend] Track lowered type representations in
+Subject: [PATCH 034/173] [Frontend] Track lowered type representations in
  serialized bodies
 
 Give nominal representations their own fingerprint in the module graph. Passing a resolved value through a serialized witness needs its representation, while selecting a method, constructing a conformance or checking a cast still depends on the declaration. Keep both dependencies for operations that need them.

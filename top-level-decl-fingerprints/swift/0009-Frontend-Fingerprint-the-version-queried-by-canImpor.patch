@@ -1,7 +1,7 @@
 From 5a79ce95c57f4dff15aa4691ce4cfd8aa98fade8 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 17:07:23 -0800
-Subject: [PATCH 009/108] [Frontend] Fingerprint the version queried by
+Subject: [PATCH 009/173] [Frontend] Fingerprint the version queried by
  canImport
 
 Use the five numeric components serialized in a binary module. This rebuilds clients that conditionally compile against the new version while giving equivalent versions the same root.

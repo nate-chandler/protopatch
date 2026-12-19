@@ -1,7 +1,7 @@
 From 35b5dc8eb1fb713c29b93337770338b1c5f08b46 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 13:12:26 -0800
-Subject: [PATCH 101/108] [Incremental] Compare emitted Darwin linker options
+Subject: [PATCH 101/173] [Incremental] Compare emitted Darwin linker options
  between source files
 
 Use the same ordered, deduplicated linker directives and force-load symbols for the sibling-object provider and the separate-module comparison. A duplicate archive request cannot change the Mach-O linker options of the other primaries.

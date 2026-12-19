@@ -1,7 +1,7 @@
 From 408d7a92327f76e31afa4858a97ea863203c5338 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 05:39:28 -0800
-Subject: [PATCH 095/108] [Incremental] Track nested type qualifiers by name
+Subject: [PATCH 095/173] [Incremental] Track nested type qualifiers by name
 
 Distinguish a direct lookup of a nested type from a use of its enclosing value. Preserve the member lookup and the visible set of top-level declarations, including competing typealiases in other imports. A primary that actually materializes the enclosing value still depends on its layout.
 

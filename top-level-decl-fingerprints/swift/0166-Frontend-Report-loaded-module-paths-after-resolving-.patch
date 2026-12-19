@@ -1,0 +1,275 @@
+From d9eed6935f6b75c6f291c9b626f42c63d7388906 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:40 -0800
+Subject: [PATCH 166/173] [Frontend] Report loaded module paths after resolving
+ imports
+
+Give implicit builds the identities of transitive Swift modules and
+Clang module maps without constructing an explicit build plan. Keep
+the defining interface for a local cache product and the loaded file
+for a prebuilt module installed separately from its interface.
+Use the implicit imports of object emission without requesting a
+separate file dependency list.
+
+Check that the resolver covers every Swift dependency of both primaries
+and that compiling the client can use the same PCM without replacing it.
+---
+ include/swift/Frontend/FrontendOptions.h      |  3 +
+ include/swift/Option/FrontendOptions.td       |  4 ++
+ .../ArgsToFrontendOptionsConverter.cpp        |  3 +
+ lib/Frontend/Frontend.cpp                     |  7 +++
+ lib/FrontendTool/FrontendTool.cpp             | 60 ++++++++++++++++++-
+ .../Inputs/resolved-import-products.py        | 40 +++++++++++++
+ .../InterfaceHash/resolved-import-paths.swift | 49 +++++++++++++++
+ 7 files changed, 165 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/Inputs/resolved-import-products.py
+ create mode 100644 test/InterfaceHash/resolved-import-paths.swift
+
+diff --git a/include/swift/Frontend/FrontendOptions.h b/include/swift/Frontend/FrontendOptions.h
+index 918b3c330df..fb6b013ef51 100644
+--- a/include/swift/Frontend/FrontendOptions.h
++++ b/include/swift/Frontend/FrontendOptions.h
+@@ -44,6 +44,9 @@ struct CompilerDebuggingOptions {
+   /// compilation should be dumped upon termination.
+   bool DumpAvailabilityScopes = false;
+ 
++  /// Print the module files used by import resolution.
++  bool DumpImportedModulePaths = false;
++
+   /// Indicates whether or not the Clang importer should dump lookup tables
+   /// upon termination.
+   bool DumpClangLookupTables = false;
+diff --git a/include/swift/Option/FrontendOptions.td b/include/swift/Option/FrontendOptions.td
+index 84fe7df9d36..6207c28a0b6 100644
+--- a/include/swift/Option/FrontendOptions.td
++++ b/include/swift/Option/FrontendOptions.td
+@@ -786,6 +786,10 @@ def stack_promotion_limit : Separate<["-"], "stack-promotion-limit">,
+ def dump_clang_diagnostics : Flag<["-"], "dump-clang-diagnostics">,
+   HelpText<"Dump Clang diagnostics to stderr">;
+ 
++def dump_imported_module_paths : Flag<["-"], "dump-imported-module-paths-for-codegen">,
++  HelpText<"With -resolve-imports, print the Swift modules and Clang module "
++           "maps for code generation as JSON">;
++
+ def dump_clang_lookup_tables : Flag<["-"], "dump-clang-lookup-tables">,
+   HelpText<"Dump the importer's Swift-name-to-Clang-name lookup tables to "
+            "stderr">;
+diff --git a/lib/Frontend/ArgsToFrontendOptionsConverter.cpp b/lib/Frontend/ArgsToFrontendOptionsConverter.cpp
+index 4e1d683b81b..f182f82a2d2 100644
+--- a/lib/Frontend/ArgsToFrontendOptionsConverter.cpp
++++ b/lib/Frontend/ArgsToFrontendOptionsConverter.cpp
+@@ -201,6 +201,9 @@ bool ArgsToFrontendOptionsConverter::convert(
+   Opts.CompilerDebuggingOpts.DumpAvailabilityScopes |=
+       Args.hasArg(OPT_dump_availability_scopes);
+ 
++  Opts.CompilerDebuggingOpts.DumpImportedModulePaths |=
++      Args.hasArg(OPT_dump_imported_module_paths);
++
+   Opts.CompilerDebuggingOpts.DumpClangLookupTables |=
+       Args.hasArg(OPT_dump_clang_lookup_tables);
+ 
+diff --git a/lib/Frontend/Frontend.cpp b/lib/Frontend/Frontend.cpp
+index 23f7e2e7570..20610ab3df5 100644
+--- a/lib/Frontend/Frontend.cpp
++++ b/lib/Frontend/Frontend.cpp
+@@ -1365,6 +1365,13 @@ bool CompilerInvocation::shouldImportSwiftONoneSupport() const {
+   // This optimization is disabled by -track-system-dependencies to preserve
+   // the explicit dependency.
+   const auto &options = getFrontendOptions();
++  // When resolving imports for the incremental driver, include the same
++  // implicit modules as object emission. Collecting system file dependencies
++  // is independent of which modules are loaded.
++  if (options.RequestedAction == FrontendOptions::ActionType::ResolveImports &&
++      options.CompilerDebuggingOpts.DumpImportedModulePaths)
++    return true;
++
+   return options.shouldTrackSystemDependencies() ||
+          FrontendOptions::doesActionGenerateSIL(options.RequestedAction);
+ }
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index 07ab4e48beb..214a61375c7 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -83,7 +83,9 @@
+ #include "swift/SymbolGraphGen/SymbolGraphGen.h"
+ #include "swift/SymbolGraphGen/SymbolGraphOptions.h"
+ 
++#include "clang/Frontend/CompilerInstance.h"
+ #include "clang/Lex/Preprocessor.h"
++#include "clang/Serialization/ASTReader.h"
+ 
+ #include "llvm/ADT/IntrusiveRefCntPtr.h"
+ #include "llvm/ADT/STLExtras.h"
+@@ -1548,6 +1550,58 @@ static bool performParseOnly(ModuleDecl &MainModule) {
+   return MainModule.getASTContext().hadError();
+ }
+ 
++/// An implicit build needs the identities of the modules that entered lookup,
++/// including transitive imports. A prebuilt Swift module can live far from its
++/// interface. A Clang module is identified by its name and module map.
++static void dumpImportedModulePaths(CompilerInstance &instance) {
++  auto &ctx = instance.getASTContext();
++  using Entry = std::tuple<StringRef, StringRef, StringRef>;
++  SmallVector<Entry, 32> modules;
++  auto *importer = static_cast<ClangImporter *>(ctx.getClangModuleLoader());
++  auto cache = instance.getInvocation().getClangModuleCachePath().str();
++  if (cache.empty() && importer)
++    cache = getModuleCachePathFromClang(importer->getClangInstance());
++  for (auto &entry : ctx.getLoadedModules()) {
++    auto *module = entry.second;
++    if (!module || module == instance.getMainModule() ||
++        module->isBuiltinModule() || module->isNonSwiftModule())
++      continue;
++    // A binary built in the implicit cache is just a mutable copy of an
++    // interface. Watch the interface in this case. An installed binary,
++    // including one in a separate prebuilt cache, has its own identity.
++    auto loaded = module->getModuleLoadedFilename();
++    auto defining = module->getModuleFilename();
++    auto parent = llvm::sys::path::parent_path(loaded);
++    if (defining.ends_with(".swiftinterface") && !cache.empty() &&
++        (parent == cache || llvm::sys::fs::equivalent(parent, cache)))
++      modules.emplace_back("textual", module->getName().str(), defining);
++    else
++      modules.emplace_back("swift", module->getName().str(), loaded);
++  }
++  if (importer) {
++    if (auto reader = importer->getClangInstance().getASTReader()) {
++      for (const auto &file : reader->getModuleManager()) {
++        if (file.isModule())
++          modules.emplace_back("clang", file.ModuleName, file.ModuleMapPath);
++      }
++    }
++  }
++
++  llvm::sort(modules);
++  llvm::json::OStream output(llvm::outs());
++  output.array([&] {
++    for (auto &entry : modules) {
++      output.object([&] {
++        auto [kind, name, path] = entry;
++        output.attribute("kind", kind);
++        output.attribute("name", name);
++        output.attribute("path", path);
++      });
++    }
++  });
++  llvm::outs() << '\n';
++}
++
+ static bool performAction(CompilerInstance &Instance, int &ReturnValue,
+                           FrontendObserver *observer,
+                           ArrayRef<const char *> CommandLineArgs) {
+@@ -1626,7 +1680,11 @@ static bool performAction(CompilerInstance &Instance, int &ReturnValue,
+   case FrontendOptions::ActionType::Parse:
+     return performParseOnly(*Instance.getMainModule());
+   case FrontendOptions::ActionType::ResolveImports:
+-    return Instance.performParseAndResolveImportsOnly();
++    if (Instance.performParseAndResolveImportsOnly())
++      return true;
++    if (opts.CompilerDebuggingOpts.DumpImportedModulePaths)
++      dumpImportedModulePaths(Instance);
++    return false;
+   case FrontendOptions::ActionType::Typecheck:
+     return withSemanticAnalysis(Instance, observer,
+                                 [](CompilerInstance &Instance) {
+diff --git a/test/InterfaceHash/Inputs/resolved-import-products.py b/test/InterfaceHash/Inputs/resolved-import-products.py
+new file mode 100644
+index 00000000000..28bc705002c
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/resolved-import-products.py
+@@ -0,0 +1,40 @@
++"""Check the resolver against each primary compiled from the same inputs."""
++import json
++from pathlib import Path
++import re
++import subprocess
++import sys
++
++
++tool, *frontend = sys.argv[1:]
++cache = Path("shared-cache")
++flags = ["-parse-as-library", "-module-name", "Client", "-I", ".", "-module-cache-path", str(cache)]
++names = ["Client", "Spare"]
++resolved = json.loads(subprocess.check_output(
++    [*frontend, "-resolve-imports", "-dump-imported-module-paths-for-codegen",
++     *flags, *(n + ".swift" for n in names)]))
++loaded = {Path(m["path"]).resolve() for m in resolved if m["kind"] == "swift"}
++local = {Path(n + ".swiftmodule").resolve() for n in ("Leaf", "Facade")}
++assert local <= loaded, (local, loaded)
++
++
++def clang_products():
++    return {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in cache.rglob("CLeaf-*.pcm")}
++
++
++before = clang_products()
++assert before, "resolver did not cache CLeaf"
++for primary in names:
++    deps = primary + ".swiftdeps"
++    sources = []
++    for name in names:
++        if name == primary:
++            sources.append("-primary-file")
++        sources.append(name + ".swift")
++    subprocess.check_call([*frontend, "-c", *flags, *sources, "-o", primary + ".o",
++                           "-emit-reference-dependencies-path", deps])
++    graph = subprocess.check_output(
++        [tool, "--to-yaml", "--input-filename=" + deps, "--output-filename=-"], text=True)
++    paths = {Path(p).resolve() for p in re.findall(r"^\s*name:\s*'?([^'\n]*\.swiftmodule)'?$", graph, re.M)}
++    assert local <= paths <= loaded, (primary, paths - loaded, local - paths)
++    assert clang_products() == before, (primary, before, clang_products())
+diff --git a/test/InterfaceHash/resolved-import-paths.swift b/test/InterfaceHash/resolved-import-paths.swift
+new file mode 100644
+index 00000000000..4af1809830b
+--- /dev/null
++++ b/test/InterfaceHash/resolved-import-paths.swift
+@@ -0,0 +1,49 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %target-swift-frontend -emit-module -module-name Leaf Leaf.swift -o Leaf.swiftmodule
++// RUN: %target-swift-frontend -emit-module -module-name Facade -I . Facade.swift -o Facade.swiftmodule
++// RUN: %target-swift-frontend -resolve-imports -dump-imported-module-paths-for-codegen -module-name Client -I . Client.swift | %FileCheck %s
++// RUN: %{python} %S/Inputs/resolved-import-products.py %swift-dependency-tool %target-swift-frontend
++// RUN: %target-swift-frontend -resolve-imports -module-name Client -I . Client.swift > empty
++// RUN: %FileCheck %s --check-prefix=EMPTY --allow-empty < empty
++
++// RUN: %target-swift-frontend -emit-module -module-name Leaf -swift-version 5 -enable-library-evolution -emit-module-interface-path Leaf.swiftinterface Leaf.swift -o Leaf.swiftmodule
++// RUN: mv Leaf.swiftmodule Saved.swiftmodule
++// RUN: %target-swift-frontend -resolve-imports -dump-imported-module-paths-for-codegen -module-cache-path cache -module-name Client -I . Client.swift | %FileCheck %s --check-prefix=TEXTUAL
++
++// The driver needs the modules imported by code generation without
++// requesting system file dependencies. Isolate the implicit support import.
++// DEFINE: %{resolve} = %target-swift-frontend -resolve-imports -dump-imported-module-paths-for-codegen -disable-implicit-concurrency-module-import -disable-implicit-string-processing-module-import -module-name Empty Empty.swift
++// RUN: %{resolve} -Onone | %FileCheck %s --check-prefix=UNOPTIMIZED
++// RUN: %{resolve} -O | %FileCheck %s --check-prefix=OPTIMIZED
++// UNOPTIMIZED: "name":"SwiftOnoneSupport"
++// OPTIMIZED-NOT: "name":"SwiftOnoneSupport"
++
++// A private cache entry can be replaced without changing the interface.
++// TEXTUAL: {"kind":"textual","name":"Leaf","path":"{{[^"]*}}Leaf{{(.private)?}}.swiftinterface"}
++
++// A module can acquire declarations from a transitive Swift import or a
++// Clang module without a direct source import. Keep both identities.
++// CHECK-DAG: {"kind":"swift","name":"Facade","path":"{{[^"]*}}Facade.swiftmodule"}
++// CHECK-DAG: {"kind":"swift","name":"Leaf","path":"{{[^"]*}}Leaf.swiftmodule"}
++// CHECK-DAG: {"kind":"clang","name":"CLeaf","path":"{{[^"]*}}module.modulemap"}
++// EMPTY-NOT: {{.}}
++
++//--- module.modulemap
++module CLeaf { header "Leaf.h" export * }
++//--- Leaf.h
++typedef int Count;
++//--- Leaf.swift
++public struct Token {}
++//--- Facade.swift
++import CLeaf
++import Leaf
++public func consume(_ value: Token, _ count: Count) {}
++//--- Client.swift
++import Facade
++//--- Spare.swift
++import CLeaf
++public func read(_ value: Count) -> Count { value }
++//--- Empty.swift
++public func read() {}

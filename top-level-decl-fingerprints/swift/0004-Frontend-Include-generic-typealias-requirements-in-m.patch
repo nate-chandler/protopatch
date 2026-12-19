@@ -1,7 +1,7 @@
 From b21a29a787a0357afe65366f84faa407e559b50f Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 16:24:34 -0800
-Subject: [PATCH 004/108] [Frontend] Include generic typealias requirements in
+Subject: [PATCH 004/173] [Frontend] Include generic typealias requirements in
  module fingerprints
 
 An alias can change which arguments it accepts while its canonical underlying type stays the same. Include the canonical generic signature so importing files are checked when the alias gains a requirement or an imported constraint changes meaning.

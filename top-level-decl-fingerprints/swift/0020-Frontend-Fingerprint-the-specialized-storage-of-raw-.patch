@@ -1,7 +1,7 @@
 From c3c9d420d3e238d0cae12cf3074e5577a5ed9919 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 21:25:11 -0800
-Subject: [PATCH 020/108] [Frontend] Fingerprint the specialized storage of raw
+Subject: [PATCH 020/173] [Frontend] Fingerprint the specialized storage of raw
  layouts
 
 A raw-layout struct can take its representation from a generic argument whose name stays the same when its private fields change. Follow the resolved storage type and count so the module fingerprint changes with the layout an optimizing client sees.

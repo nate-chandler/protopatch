@@ -1,7 +1,7 @@
 From 6135846377fbf38ed11c278d2ca4b0bbf0cc2d97 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 06:15:32 -0800
-Subject: [PATCH 097/108] [Incremental] Keep member-only extensions out of
+Subject: [PATCH 097/173] [Incremental] Keep member-only extensions out of
  resolved conformances
 
 An extension of an imported value type can introduce overloads without changing a witness already bound in a different module. Publish its member lookup set and check sibling extensions for a local conformance before publishing a resolved provider.

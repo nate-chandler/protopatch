@@ -1,0 +1,97 @@
+From f017a396d0b7f5558a2310509332caf838500f20 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:28 -0800
+Subject: [PATCH 157/173] [Incremental] Check overloads chosen for inferred
+ conversion operands
+
+---
+ ...cross-module-cgfloat-conformance-selection.swift | 13 ++++++++++++-
+ ...ross-module-optional-conformance-selection.swift | 13 ++++++++++++-
+ .../cross-module-sendable-crossing.swift            |  4 +++-
+ 3 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift b/test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift
+index 9930addfe49..fbe078d38d6 100644
+--- a/test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift
++++ b/test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift
+@@ -3,7 +3,10 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --support A --producer B --primaries Client.swift --observe Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --support A --producer B --primaries Client.swift Inferred.swift --observe Client.swift Inferred.swift --must-change Inferred.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift 'potentialMember/implementation/Sd/' */parent-Client.swiftdeps */typecheck-Client.swiftdeps
++// RUN: %if OS=macosx %{ %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift potentialMember/implementation/14CoreFoundation7CGFloatV/ *forward/parent-Client.swiftdeps %}
++// RUN: %if OS=macosx %{ %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Inferred.swift potentialMember/implementation/14CoreFoundation7CGFloatV/ */parent-Inferred.swiftdeps */typecheck-Inferred.swiftdeps %}
+ 
+ // An implicit Double to CGFloat conversion can interact with a retroactive conformance.
+ 
+@@ -12,6 +15,9 @@ import Foundation
+ public protocol Fits {}
+ public func convert<T: Fits>(_ x: T) -> T { x }
+ public func convert(_ x: Double) -> CGFloat { CGFloat(x + 1) }
++public func withFloat(_ body: (CGFloat) -> Int) -> Int { body(1) }
++public func choose<T: Fits>(_ x: T) -> Int { 2 }
++public func choose(_ x: Double) -> Int { 1 }
+ 
+ //--- B.swift
+ import Foundation
+@@ -25,3 +31,8 @@ import Foundation
+ import A
+ import B
+ public func convertValue() -> CGFloat { let x: Double = 2.5; let out: CGFloat = convert(x); return out }
++
++//--- Inferred.swift
++import A
++import B
++public func inferred() -> Int { withFloat { choose($0) } }
+diff --git a/test/InterfaceHash/cross-module-optional-conformance-selection.swift b/test/InterfaceHash/cross-module-optional-conformance-selection.swift
+index ac932dab0fa..b483a388b13 100644
+--- a/test/InterfaceHash/cross-module-optional-conformance-selection.swift
++++ b/test/InterfaceHash/cross-module-optional-conformance-selection.swift
+@@ -3,7 +3,10 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --support A --producer B --primaries Client.swift --observe Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --support A --producer B --primaries Client.swift Inferred.swift --observe Client.swift Inferred.swift --must-change Inferred.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift 'member/interface/operator lookup unqualified/<~>' */parent-Client.swiftdeps */typecheck-Client.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift potentialMember/implementation/SqsRi_zRi0_zrlE/ *forward/parent-Client.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Inferred.swift potentialMember/implementation/SqsRi_zRi0_zrlE/ */parent-Inferred.swiftdeps */typecheck-Inferred.swiftdeps
+ 
+ // Compare the selected overload before and after Optional gains the constrained conformance.
+ 
+@@ -13,6 +16,9 @@ public protocol Fits {}
+ public struct Value { public init() {} }
+ public func <~><T: Fits>(_ l: T, _ r: T) -> T { l }
+ public func <~>(_ l: Any?, _ r: Any?) -> Value? { nil }
++public func withOptional(_ body: (Value?) -> Int) -> Int { body(Value()) }
++public func choose<T: Fits>(_ x: T) -> Int { 2 }
++public func choose(_ x: Any?) -> Int { 1 }
+ 
+ //--- B.swift
+ import A
+@@ -24,3 +30,8 @@ extension Optional: @retroactive Fits where Wrapped == Value {}
+ import A
+ import B
+ public func choose() -> Value? { let v = Value(); let out: Value? = v <~> v; return out }
++
++//--- Inferred.swift
++import A
++import B
++public func inferred() -> Int { withOptional { A.choose($0) } }
+diff --git a/test/InterfaceHash/cross-module-sendable-crossing.swift b/test/InterfaceHash/cross-module-sendable-crossing.swift
+index 2942cf5115f..1743d424343 100644
+--- a/test/InterfaceHash/cross-module-sendable-crossing.swift
++++ b/test/InterfaceHash/cross-module-sendable-crossing.swift
+@@ -3,7 +3,9 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --allow-error sending --objdump llvm-objdump --frontend %target-swift-frontend -swift-version 6 --driver %target-swiftc_driver -swift-version 6
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --primaries Client.swift --observe Client.swift --clean-error sending --objdump llvm-objdump --frontend %target-swift-frontend -swift-version 6 --driver %target-swiftc_driver -swift-version 6
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift member/interface/1A4SinkC/accept */parent-Client.swiftdeps */typecheck-Client.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift potentialMember/implementation/1A7PayloadC/ */parent-Client.swiftdeps
+ 
+ // Dropping Sendable can introduce a diagnostic when the caller reuses a value after an actor crossing.
+ 

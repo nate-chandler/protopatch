@@ -1,0 +1,160 @@
+From 6d836923911567eba6da9bbc268133ecaec9a8cb Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:21:58 -0800
+Subject: [PATCH 138/173] [Incremental] Follow associated conformances of
+ opaque result types
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 86 +++++++++++++++----
+ ...-opaque-associated-conformance-chain.swift | 31 +++++++
+ 2 files changed, 98 insertions(+), 19 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-opaque-associated-conformance-chain.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 663aa62cb01..6b9ae374a97 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -288,6 +288,7 @@ class ModuleFingerprint {
+   llvm::DenseMap<CanType, Digest> types;
+   llvm::DenseMap<CanType, SmallString<32>> silTypeNames;
+   llvm::DenseMap<CanType, Digest> layouts;
++  llvm::DenseMap<ProtocolDecl *, bool> protocolsWithTypeWitnesses;
+   llvm::DenseMap<ClassDecl *, Digest> classLayouts;
+ 
+   // A repeated declaration need not be a cycle: f(f(x)) reaches two
+@@ -603,6 +604,68 @@ class ModuleFingerprint {
+     return reference.finish();
+   }
+ 
++  bool hasTypeWitnesses(ProtocolDecl *protocol) {
++    if (auto found = protocolsWithTypeWitnesses.find(protocol);
++        found != protocolsWithTypeWitnesses.end())
++      return found->second;
++    bool hasWitnesses = false;
++    protocol->walkInheritedProtocols([&](ProtocolDecl *next) {
++      hasWitnesses = !next->getAssociatedTypeMembers().empty();
++      return hasWitnesses ? TypeWalker::Action::Stop
++                          : TypeWalker::Action::Continue;
++    });
++    protocolsWithTypeWitnesses.try_emplace(protocol, hasWitnesses);
++    return hasWitnesses;
++  }
++
++  Digest witnessLayout(ProtocolConformanceRef conformance) {
++    if (conformance.isInvalid())
++      return {};
++    auto *protocol = conformance.getProtocol();
++    Type subject = conformance.getType();
++    if (conformance.isAbstract() && subject->hasOpaqueArchetype()) {
++      // A forwarded result such as 'outer.item()' can name an associated
++      // type of another opaque value. Look through its producer's substitution
++      // before asking for the concrete conformance that supplies its witnesses.
++      auto underlying = substOpaqueTypesWithUnderlyingTypes(
++          subject, TypeExpansionContext::maximal(module, /*isContextWholeModule=*/true));
++      if (!underlying->isEqual(subject))
++        conformance = lookupConformance(underlying, protocol);
++    }
++    FormHasher hash;
++    hash.combine(type(subject), type(protocol->getDeclaredInterfaceType()));
++    if (!conformance.isConcrete())
++      return hash.finish();
++    auto *concrete = conformance.getConcrete();
++    auto *root = concrete->getRootConformance();
++    hash.combine(type(concrete->getType()));
++    LayoutExpansion frame{expanding, root,
++                          concrete->getType()->getCanonicalType(), {}};
++    if (frame.recurs())
++      return hash.finish();
++    llvm::SaveAndRestore<LayoutExpansion *> scope(expanding, &frame);
++    SmallVector<Digest, 4> witnesses;
++    concrete->forEachTypeWitness(
++        [&](AssociatedTypeDecl *assoc, Type witness, TypeDecl *) {
++          FormHasher item;
++          item.combine(name(assoc), layout(witness));
++          witnesses.push_back(item.finish());
++          return false;
++        }, /*useResolver=*/true);
++    concrete->forEachAssociatedConformance(
++        [&](Type path, ProtocolDecl *requirement, unsigned) {
++          if (hasTypeWitnesses(requirement)) {
++            FormHasher item;
++            item.combine(type(path), witnessLayout(
++                conformance.getAssociatedConformance(path, requirement)));
++            witnesses.push_back(item.finish());
++          }
++          return false;
++        });
++    combineSet(hash, witnesses);
++    return hash.finish();
++  }
++
+   /// An importer can specialize a serialized opaque substitution, including
+   /// the associated values it obtains through that substitution's conformances.
+   void opaqueLayout(FormHasher &hash, OpaqueTypeDecl *opaque,
+@@ -642,25 +705,10 @@ class ModuleFingerprint {
+         for (auto requirement : signature.getRequirements()) {
+           if (requirement.getKind() != RequirementKind::Conformance)
+             continue;
+-          auto replacement = requirement.getFirstType().subst(subs);
+-          requirement.getProtocolDecl()->walkInheritedProtocols(
+-              [&](ProtocolDecl *protocol) {
+-                // Only a protocol that declares an associated type has a
+-                // witness to record here. Look it up on the substituted type.
+-                if (!protocol->getAssociatedTypeMembers().empty()) {
+-                  auto conformance = lookupConformance(replacement, protocol);
+-                  if (conformance.isConcrete())
+-                    conformance.getConcrete()->forEachTypeWitness(
+-                        [&](AssociatedTypeDecl *assoc, Type witness, TypeDecl *) {
+-                          FormHasher item;
+-                          item.combine(type(protocol->getDeclaredInterfaceType()),
+-                                       name(assoc), layout(witness));
+-                          witnesses.push_back(item.finish());
+-                          return false;
+-                        }, /*useResolver=*/true);
+-                }
+-                return TypeWalker::Action::Continue;
+-              });
++          auto *protocol = requirement.getProtocolDecl();
++          if (hasTypeWitnesses(protocol))
++            witnesses.push_back(witnessLayout(subs.lookupConformance(
++                requirement.getFirstType()->getCanonicalType(), protocol)));
+         }
+       }
+       combineSet(hash, witnesses);
+diff --git a/test/InterfaceHash/cross-module-opaque-associated-conformance-chain.swift b/test/InterfaceHash/cross-module-opaque-associated-conformance-chain.swift
+new file mode 100644
+index 00000000000..bc24b9e3152
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-opaque-associated-conformance-chain.swift
+@@ -0,0 +1,31 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --primaries Nested.swift Forward.swift --observe Nested.swift Forward.swift --must-change Nested.swift Forward.swift --must-compile Nested.swift Forward.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// The first witness has no stored fields. The representation is exposed by
++// its own associated conformance, both directly and via a forwarded value.
++
++//--- U.swift
++public protocol HasSub { associatedtype Sub; func sub() -> Sub }
++public protocol HasItem { associatedtype Item: HasSub; func item() -> Item }
++struct SubValue {
++  var a: Int64 = 1
++  #if CHANGED
++  var b: Int64 = 2
++  #endif
++}
++struct ItemValue: HasSub { func sub() -> SubValue { SubValue() } }
++struct Impl: HasItem { func item() -> ItemValue { ItemValue() } }
++public let sample: some HasItem = Impl()
++public let item: some HasSub = sample.item()
++
++//--- Nested.swift
++import U
++public func nestedSize() -> Int { MemoryLayout.size(ofValue: sample.item().sub()) }
++
++//--- Forward.swift
++import U
++public func forwardedSize() -> Int { MemoryLayout.size(ofValue: item.sub()) }

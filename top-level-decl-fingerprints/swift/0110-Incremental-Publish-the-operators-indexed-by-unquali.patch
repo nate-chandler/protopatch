@@ -1,0 +1,228 @@
+From 69c727424f937f57b953253b32b92886034b5976 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 12:22:02 -0800
+Subject: [PATCH 110/173] [Incremental] Publish the operators indexed by
+ unqualified lookup
+
+Keep the complete lookup provider for existing consumers. Also fingerprint the operators that can be found by their own spelling in a binary module and record uses of that index. Requirement aliases used to satisfy conformances remain available through their type and the complete provider.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  5 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 35 +++++++++++-
+ lib/FrontendTool/ModuleFingerprint.cpp        | 19 ++++++-
+ .../cross-module-unqualified-operators.swift  | 57 +++++++++++++++++++
+ 4 files changed, 112 insertions(+), 4 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-unqualified-operators.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index ad01d53057f..0b4e52925aa 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -322,6 +322,10 @@ bool withReferenceDependencies(const SourceFile *SF,
+                                StringRef outputPath, bool alsoEmitDotFile,
+                                llvm::function_ref<bool(SourceFileDepGraph &&)>);
+ 
++/// Context for operators indexed by their own spelling in a binary module.
++inline constexpr llvm::StringLiteral UnqualifiedOperatorContext =
++    "operator lookup unqualified";
++
+ /// The complete module root, and the parts compared by incremental importers.
+ struct ModuleDependencyInfo {
+   Fingerprint fingerprint;
+@@ -337,6 +341,7 @@ struct ModuleDependencyInfo {
+   Fingerprint autolinkFingerprint;
+   using NamedFingerprints = SmallVector<std::pair<StringRef, Fingerprint>, 16>;
+   NamedFingerprints topLevelFingerprints;
++  NamedFingerprints unqualifiedOperatorFingerprints;
+   NamedFingerprints dynamicLookupFingerprints;
+   struct TypeFingerprints {
+     NominalTypeDecl *nominal;
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 1c88d34b504..cec864d01f5 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -87,6 +87,13 @@ static DependencyKey moduleScopeKey(const ModuleDecl *module) {
+           ("module scope " + module->getRealName().str()).str(), ""};
+ }
+ 
++// An empty spelling denotes the availability and unenumerated part of the
++// operator index. It exists even in a module with no operator declarations.
++static DependencyKey unqualifiedOperatorKey(StringRef spelling = {}) {
++  return {spelling.empty() ? NodeKind::potentialMember : NodeKind::member,
++          DeclAspect::interface, UnqualifiedOperatorContext.str(), spelling.str()};
++}
++
+ static DependencyKey autolinkKey(const ModuleDecl *module, bool local = false) {
+   StringRef prefix = local ? "object autolink " : "module autolink ";
+   return {NodeKind::potentialMember, DeclAspect::interface,
+@@ -993,6 +1000,11 @@ private:
+ 
+     // A named lookup still sees new overloads from any visible extension.
+     // A concrete conformance already has its witnesses in the binary.
++    if (ref.kind == ReferenceKind::TopLevel && ref.name.isOperator()) {
++      // Keep the full lookup alongside the precise key for older drivers.
++      enumerateUse(unqualifiedOperatorKey(ref.name.userFacingName()), enumerator);
++      enumerateUse(unqualifiedOperatorKey(), enumerator);
++    }
+     if (!resolvedImport || ref.kind != ReferenceKind::UsedConformance) {
+       auto key =
+           DependencyKey::Builder(translateKind(ref.kind), DeclAspect::interface)
+@@ -1155,6 +1167,12 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+   };
+   if (info.privilegedFingerprint)
+     provide(privilegedImportKey(Mod), *info.privilegedFingerprint);
++  // Only the availability of this index and unenumerated re-exports can
++  // change this marker. Other module-scope facts reach the named providers.
++  g.findExistingNodePairOrCreateAndAddIfNew(unqualifiedOperatorKey(),
++                                            info.unenumeratedLookupFingerprint);
++  for (auto &[name, fp] : info.unqualifiedOperatorFingerprints)
++    provide(unqualifiedOperatorKey(name), fp);
+ 
+   auto namedKey = [](NodeKind kind, StringRef name) {
+     return DependencyKey::Builder(kind, DeclAspect::interface)
+@@ -1291,6 +1309,9 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+       DependencyKey::Builder::forEachLookupName(
+           entry, [&](NodeKind kind, StringRef name) {
+             connect(namedKey(kind, name));
++            if (kind == NodeKind::topLevel && entry->isOperator() &&
++                name == entry->getBaseName().userFacingName())
++              connect(unqualifiedOperatorKey(name));
+             if (kind == NodeKind::topLevel && localCallees.contains(name))
+               connect(localCalleeKey(name));
+           });
+@@ -1318,11 +1339,19 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     return namedKey(NodeKind::topLevel, name);
+   };
+   for (auto [used, entry] : info.serializedUses) {
+-    addSerializedUse(keyForSelectedDecl(used), entry);
++    auto key = keyForSelectedDecl(used);
++    addSerializedUse(key, entry);
++    const bool boundOperator = used->isOperator() &&
++        used->getDeclContext()->isModuleScopeContext() &&
++        used->getModuleContext() != Mod;
++    if (key.getKind() == NodeKind::topLevel && used->isOperator() &&
++        !boundOperator) {
++      addSerializedUse(unqualifiedOperatorKey(key.getName()), entry);
++      addSerializedUse(unqualifiedOperatorKey(), entry);
++    }
+     // Older drivers follow the unqualified lookup. Drivers that understand
+     // the selected operator can restrict this SIL call to its defining module.
+-    if (used->isOperator() && used->getDeclContext()->isModuleScopeContext() &&
+-        used->getModuleContext() != Mod)
++    if (boundOperator)
+       addSerializedUse({NodeKind::member, DeclAspect::interface,
+                         ("operator module " +
+                          used->getModuleContext()->getRealName().str()).str(),
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 8518ff88cb3..74abb787106 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -279,7 +279,7 @@ class ModuleFingerprint {
+   SmallVector<Digest, 32> moduleScope;
+   SmallVector<Digest, 4> unenumeratedImports;
+   using NameMap = llvm::MapVector<StringRef, SmallVector<Digest, 2>>;
+-  NameMap topLevelNames, dynamicNames;
++  NameMap topLevelNames, unqualifiedOperators, dynamicNames;
+   llvm::DenseSet<Digest> reexportLookups;
+   struct TypeContributions {
+     SmallVector<Digest, 4> declaration;
+@@ -715,6 +715,17 @@ class ModuleFingerprint {
+   }
+ 
+   bool addLookupFacts(Decl *decl, ArrayRef<Digest> facts) {
++    // Mirror the declarations indexed by unqualified lookup. Serialization
++    // indexes an @_implements alias in the declaring type's member table,
++    // not in the module's operator method table.
++    StringRef spelling;
++    if (auto *op = dyn_cast<OperatorDecl>(decl))
++      spelling = op->getName().str();
++    else if (auto *value = dyn_cast<ValueDecl>(decl); value && value->isOperator())
++      spelling = value->getBaseName().userFacingName();
++    if (!spelling.empty())
++      llvm::append_range(unqualifiedOperators[spelling], facts);
++
+     bool named = false;
+     DependencyKey::Builder::forEachLookupName(decl, [&](NodeKind kind,
+                                                         StringRef name) {
+@@ -1817,6 +1828,11 @@ public:
+       return names;
+     };
+     auto topLevel = finishNames(NodeKind::topLevel, topLevelNames);
++    ModuleDependencyInfo::NamedFingerprints operatorNames;
++    for (auto &[name, facts] : unqualifiedOperators)
++      operatorNames.emplace_back(
++          name, finishNode(NodeKind::member, UnqualifiedOperatorContext,
++                           facts, name));
+     auto dynamic = finishNames(NodeKind::dynamicLookup, dynamicNames);
+     decltype(ModuleDependencyInfo::typeFingerprints) typeFingerprints;
+     for (auto &[nominal, facts] : typeContributions) {
+@@ -1898,6 +1914,7 @@ public:
+                               Fingerprint(lookup.finish()),
+                               Fingerprint(links),
+                               std::move(topLevel),
++                              std::move(operatorNames),
+                               std::move(dynamic),
+                               std::move(typeFingerprints),
+                               {},
+diff --git a/test/InterfaceHash/cross-module-unqualified-operators.swift b/test/InterfaceHash/cross-module-unqualified-operators.swift
+new file mode 100644
+index 00000000000..a9d1be419fd
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-unqualified-operators.swift
+@@ -0,0 +1,57 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{fp} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule
++// RUN: %{emit}
++// RUN: %{fp} 'topLevel/interface//==' --fingerprint > full
++// RUN: %{fp} 'member/interface/operator lookup unqualified/==' --fingerprint > actual
++// RUN: %{fp} 'member/interface/operator lookup unqualified/<~>' --fingerprint > custom
++// RUN: %{emit} -D WITNESS
++// RUN: %{fp} 'topLevel/interface//==' --fingerprint > full-new
++// RUN: not cmp full full-new
++// RUN: %{fp} 'member/interface/operator lookup unqualified/==' --fingerprint > actual-new
++// RUN: cmp actual actual-new
++// RUN: %{emit} -D MEMBER
++// RUN: %{fp} 'member/interface/operator lookup unqualified/<~>' --fingerprint > custom-member
++// RUN: not cmp custom custom-member
++// RUN: %{emit} -D GENERIC
++// RUN: %{fp} 'member/interface/operator lookup unqualified/<~>' --fingerprint > custom-generic
++// RUN: not cmp custom custom-generic
++// RUN: %{emit}
++// RUN: %target-swift-frontend -typecheck -parse-as-library -I . -primary-file C.swift -module-name C -emit-reference-dependencies-path C.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool C.swiftdeps sourceFileProvide/implementation//C.swift | %FileCheck %s --check-prefix=USES
++
++// The serialized module table is addressed by the declaration's own spelling.
++// Requirement aliases stay visible on the full provider. A true member or
++// free generic operator changes the unqualified provider, even with no clients.
++
++// USES-DAG: member/interface/operator lookup unqualified/<~>
++// USES-DAG: potentialMember/interface/operator lookup unqualified/
++// USES-DAG: topLevel/interface//<~>
++
++//--- A.swift
++infix operator <~>: ComparisonPrecedence
++public protocol Fits {}
++public struct First: Fits {
++  public static func == (_ lhs: Self, _ rhs: Self) -> Bool { true }
++}
++public struct Alternate {}
++public func make() -> First { First() }
++public func make() -> Alternate { Alternate() }
++public func <~> <T: Fits>(_ lhs: T, _ rhs: T) -> Bool { true }
++#if WITNESS
++public struct Derived: Equatable {}
++#endif
++#if MEMBER
++extension First {
++  public static func <~> (_ lhs: First, _ rhs: First) -> Bool { false }
++}
++#endif
++#if GENERIC
++public func <~> <T: Sequence>(_ lhs: T, _ rhs: T) -> Bool { false }
++#endif
++
++//--- C.swift
++import A
++public func choose() -> Bool { make() <~> make() }

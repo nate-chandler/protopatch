@@ -1,0 +1,100 @@
+From 0c956cd4320f569c89e9bc553c9b06c30eb94e35 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 07:28:53 -0800
+Subject: [PATCH 132/173] [Incremental] Identify complete operator indices in
+ binary modules
+
+Record whether the serialized operator spellings cover all re-exports. Keep the lookup fingerprint for incomplete indices so a consumer can distinguish providers that require a general lookup invalidation.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  2 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  8 +++--
+ lib/FrontendTool/ModuleFingerprint.cpp        |  1 +
+ ...s-module-operator-index-completeness.swift | 35 +++++++++++++++++++
+ 4 files changed, 44 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-operator-index-completeness.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index b24d927f230..18063f9e4d5 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -339,6 +339,8 @@ struct ModuleDependencyInfo {
+   Fingerprint moduleScopeFingerprint;
+   /// Lookup can gain names through re-exports without enumerable providers.
+   Fingerprint unenumeratedLookupFingerprint;
++  /// Every operator this module introduces is represented by its spelling.
++  bool hasCompleteOperatorIndex;
+   /// Ordered link-library records that an importer emits in each object.
+   Fingerprint autolinkFingerprint;
+   /// Imports that can affect which Clang framework names a client loads.
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 2306b8552ae..bd7728bea3c 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -1291,8 +1291,12 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     provide(privilegedImportKey(Mod), *info.privilegedFingerprint);
+   // Only the availability of this index and unenumerated re-exports can
+   // change this marker. Other module-scope facts reach the named providers.
+-  g.findExistingNodePairOrCreateAndAddIfNew(unqualifiedOperatorKey(),
+-                                            info.unenumeratedLookupFingerprint);
++  auto index = g.findExistingNodePairOrCreateAndAddIfNew(
++      unqualifiedOperatorKey(), info.unenumeratedLookupFingerprint);
++  // On arrival or departure a complete index affects only its spellings.
++  // Older and incomplete indices keep the lookup fingerprint on both nodes.
++  if (info.hasCompleteOperatorIndex)
++    index.getImplementation()->setFingerprint(Fingerprint::ZERO());
+   for (auto &[name, fp] : info.unqualifiedOperatorFingerprints)
+     provide(unqualifiedOperatorKey(name), fp);
+ 
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index be12452ab65..0d355e50b1c 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -2021,6 +2021,7 @@ public:
+                               Fingerprint(moduleOptions),
+                               Fingerprint(scope),
+                               Fingerprint(lookup.finish()),
++                              unenumeratedImports.empty(),
+                               Fingerprint(links),
+                               Fingerprint(loaderInputs),
+                               std::move(topLevel),
+diff --git a/test/InterfaceHash/cross-module-operator-index-completeness.swift b/test/InterfaceHash/cross-module-operator-index-completeness.swift
+new file mode 100644
+index 00000000000..73fd4996460
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-operator-index-completeness.swift
+@@ -0,0 +1,35 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -I .
++// DEFINE: %{index} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule
++// DEFINE: %{coverage} = %{index} 'potentialMember/implementation/operator lookup unqualified/' --fingerprint
++// RUN: %{emit} -module-name P P.swift -o P.swiftmodule
++// RUN: %{emit} -module-name A A.swift -o A.swiftmodule
++// RUN: %{coverage} | %FileCheck %s --check-prefix=COMPLETE
++// RUN: %{emit} -module-name A -D EXPORTED A.swift -o A.swiftmodule
++// RUN: %{coverage} | %FileCheck %s --check-prefix=COMPLETE
++// RUN: %{index} 'member/interface/operator lookup unqualified/<~>' --fingerprint
++// RUN: %{emit} -module-name A -D SCOPED A.swift -o A.swiftmodule
++// RUN: %{coverage} > partial
++// RUN: %{index} 'potentialMember/interface/operator lookup unqualified/' --fingerprint > marker
++// RUN: cmp partial marker
++// RUN: %FileCheck %s --check-prefix=PARTIAL < partial
++
++// A complete index can contribute to lookup only through its named providers.
++// A scoped re-export retains the fingerprint for unenumerated contributions.
++// COMPLETE: {{^0{32}$}}
++// PARTIAL: {{^[0-9a-f]*[1-9a-f][0-9a-f]*$}}
++
++//--- P.swift
++public struct S {}
++infix operator <~>
++public func <~> (_ l: S, _ r: S) -> Int { 1 }
++
++//--- A.swift
++#if EXPORTED
++@_exported import P
++#elseif SCOPED
++@_exported import struct P.S
++#endif
++public func stable() {}

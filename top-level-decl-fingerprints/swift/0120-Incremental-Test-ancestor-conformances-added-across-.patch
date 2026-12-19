@@ -1,0 +1,160 @@
+From cf9ac261d4cb230e75257f6b741a55114872598e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:44:33 -0800
+Subject: [PATCH 120/173] [Incremental] Test ancestor conformances added across
+ files and modules
+
+---
+ ...bling-inherited-conformance-overload.swift | 27 +++++++++++++++
+ ...ibling-inherited-conformance-readers.swift | 31 +++++++++++++++++
+ ...batch-inherited-conformance-overload.swift | 33 +++++++++++++++++++
+ ...odule-inherited-conformance-overload.swift | 28 ++++++++++++++++
+ 4 files changed, 119 insertions(+)
+ create mode 100644 test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift
+ create mode 100644 test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-inherited-conformance-overload.swift
+ create mode 100644 test/InterfaceHash/cross-module-inherited-conformance-overload.swift
+
+diff --git a/test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift b/test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift
+new file mode 100644
+index 00000000000..03634b8c87e
+--- /dev/null
++++ b/test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift
+@@ -0,0 +1,27 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --append Conformance.swift Addition.txt --primaries Conformance.swift Client.swift --observe Client.swift --must-change Client.swift --must-compile Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// A source sibling can introduce the ancestor conformance that makes an overload applicable.
++
++//--- A.swift
++infix operator <~>
++public protocol Fits {}
++open class Base { public init() {} }
++public final class Derived: Base {}
++public func make() -> Derived { Derived() }
++public func <~><T>(_ l: T, _ r: T) -> Int { 1 }
++public func <~><T: Fits>(_ l: T, _ r: T) -> Int { 2 }
++
++//--- Conformance.swift
++import A
++
++//--- Addition.txt
++extension Base: @retroactive Fits {}
++
++//--- Client.swift
++import A
++public func choose() -> Int { make() <~> make() }
+diff --git a/test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift b/test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift
+new file mode 100644
+index 00000000000..8b684be9690
+--- /dev/null
++++ b/test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift
+@@ -0,0 +1,31 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --append Conformance.swift Addition.txt --primaries Conformance.swift Client.swift SpareCaller.swift --observe Client.swift SpareCaller.swift --must-change Client.swift SpareCaller.swift --must-compile Client.swift SpareCaller.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// A source sibling can introduce the ancestor conformance that makes an overload applicable.
++
++//--- A.swift
++infix operator <~>
++public protocol Fits {}
++open class Base { public init() {} }
++public final class Derived: Base {}
++public func make() -> Derived { Derived() }
++public func <~><T>(_ l: T, _ r: T) -> Int { 1 }
++public func <~><T: Fits>(_ l: T, _ r: T) -> Int { 2 }
++
++//--- Conformance.swift
++import A
++
++//--- Addition.txt
++extension Base: @retroactive Fits {}
++
++//--- Client.swift
++import A
++public func choose() -> Int { make() <~> make() }
++
++//--- SpareCaller.swift
++import A
++public func chooseAgain() -> Int { make() <~> make() }
+diff --git a/test/InterfaceHash/cross-module-batch-inherited-conformance-overload.swift b/test/InterfaceHash/cross-module-batch-inherited-conformance-overload.swift
+new file mode 100644
+index 00000000000..b5a1e5d271c
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-inherited-conformance-overload.swift
+@@ -0,0 +1,33 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --support A --producer B --primaries Client.swift SpareCaller.swift --observe Client.swift SpareCaller.swift --must-change Client.swift SpareCaller.swift --must-compile Client.swift SpareCaller.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// A later conformance on an ancestor can change overload resolution for a subclass.
++
++//--- A.swift
++infix operator <~>
++public protocol Fits {}
++open class Base { public init() {} }
++public final class Derived: Base {}
++public func make() -> Derived { Derived() }
++public func <~><T>(_ l: T, _ r: T) -> Int { 1 }
++public func <~><T: Fits>(_ l: T, _ r: T) -> Int { 2 }
++
++//--- B.swift
++import A
++#if CHANGED
++extension Base: @retroactive Fits {}
++#endif
++
++//--- Client.swift
++import B
++import A
++public func choose() -> Int { make() <~> make() }
++
++//--- SpareCaller.swift
++import B
++import A
++public func chooseAgain() -> Int { make() <~> make() }
+diff --git a/test/InterfaceHash/cross-module-inherited-conformance-overload.swift b/test/InterfaceHash/cross-module-inherited-conformance-overload.swift
+new file mode 100644
+index 00000000000..e031bbb91c7
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-inherited-conformance-overload.swift
+@@ -0,0 +1,28 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --support A --producer B --primaries Client.swift --observe Client.swift --must-change Client.swift --must-compile Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// A later conformance on an ancestor can change overload resolution for a subclass.
++
++//--- A.swift
++infix operator <~>
++public protocol Fits {}
++open class Base { public init() {} }
++public final class Derived: Base {}
++public func make() -> Derived { Derived() }
++public func <~><T>(_ l: T, _ r: T) -> Int { 1 }
++public func <~><T: Fits>(_ l: T, _ r: T) -> Int { 2 }
++
++//--- B.swift
++import A
++#if CHANGED
++extension Base: @retroactive Fits {}
++#endif
++
++//--- Client.swift
++import B
++import A
++public func choose() -> Int { make() <~> make() }

@@ -1,0 +1,198 @@
+From 0787fd3a1ca1f710cb890062a1bb8042bc3d0d2b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:47:31 -0800
+Subject: [PATCH 124/173] [Incremental] Record globally visible operators in
+ hidden types
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 48 ++++++++++++++++++-
+ lib/SIL/Utils/DeclVisibility.cpp              |  5 ++
+ ...cross-module-hidden-literal-operator.swift | 22 +++++++++
+ ...oss-module-internal-literal-operator.swift | 24 ++++++++++
+ ...odule-nested-hidden-literal-operator.swift | 26 ++++++++++
+ 5 files changed, 123 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-hidden-literal-operator.swift
+ create mode 100644 test/InterfaceHash/cross-module-internal-literal-operator.swift
+ create mode 100644 test/InterfaceHash/cross-module-nested-hidden-literal-operator.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index a15c379de15..7b79f2e1ac6 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -796,6 +796,26 @@ class ModuleFingerprint {
+     return named;
+   }
+ 
++  /// The serialized operator table includes methods in nested types and
++  /// extensions, even when ordinary lookup cannot find the containing type.
++  static void forEachVisibleNestedOperator(
++      Decl *decl, DeclVisibility &view,
++      llvm::function_ref<void(FuncDecl *)> visitOperator) {
++    auto *members = dyn_cast<IterableDeclContext>(decl);
++    if (!members)
++      return;
++    SmallVector<Decl *, 16> pending;
++    llvm::append_range(pending, members->getAllMembers());
++    while (!pending.empty()) {
++      auto *member = pending.pop_back_val();
++      if (auto *nested = dyn_cast<NominalTypeDecl>(member))
++        llvm::append_range(pending, nested->getAllMembers());
++      else if (auto *function = dyn_cast<FuncDecl>(member))
++        if (function->isOperator() && view.isVisible(function))
++          visitOperator(function);
++    }
++  }
++
+   void addReexportedModuleNames(ModuleDecl *exported, Digest fact) {
+     if (!reexportLookups.insert(fact).second)
+       return;
+@@ -805,8 +825,12 @@ class ModuleFingerprint {
+     exported->getTopLevelDeclsWithAuxiliaryDecls(pending);
+     while (!pending.empty()) {
+       auto *decl = pending.pop_back_val();
+-      if (!exposed.isVisible(decl))
++      if (!exposed.isVisible(decl)) {
++        forEachVisibleNestedOperator(decl, exposed, [&](FuncDecl *op) {
++          addLookupFacts(op, fact);
++        });
+         continue;
++      }
+       addLookupFacts(decl, fact);
+       if (auto *type = dyn_cast<NominalTypeDecl>(decl)) {
+         // Operators and dynamic members are also visible outside the type.
+@@ -871,8 +895,28 @@ class ModuleFingerprint {
+   }
+ 
+   void visit(Decl *decl, Digest parent) {
+-    if (!visibility.isVisible(decl))
++    if (!visibility.isVisible(decl)) {
++      forEachVisibleNestedOperator(decl, visibility, [&](FuncDecl *op) {
++        auto *dc = op->getDeclContext();
++        auto *owner = dc->getSelfNominalTypeDecl();
++        FormHasher context;
++        context.combine(parent, type(dc->getSelfInterfaceType()),
++                        signature(dc->getGenericSignatureOfContext()));
++        // Literal conversions, promotion and generic constraints can select an
++        // operand the client never names. Include its conformance requirements.
++        SmallVector<Digest, 4> conformances;
++        for (auto *conf : owner->getAllConformances()) {
++          FormHasher conformance;
++          conformance.combine(type(conf->getProtocol()->getDeclaredInterfaceType()));
++          for (auto req : conf->getConditionalRequirements())
++            conformance.combine(requirement(req));
++          conformances.push_back(conformance.finish());
++        }
++        combineSet(context, conformances);
++        visit(op, context.finish());
++      });
+       return;
++    }
+     llvm::SaveAndRestore<Type> reference(
+         storedReferences, privateStorageReferences(dyn_cast<VarDecl>(decl)));
+     auto start = contributions.size();
+diff --git a/lib/SIL/Utils/DeclVisibility.cpp b/lib/SIL/Utils/DeclVisibility.cpp
+index c961eef14e4..13cb32474eb 100644
+--- a/lib/SIL/Utils/DeclVisibility.cpp
++++ b/lib/SIL/Utils/DeclVisibility.cpp
+@@ -197,6 +197,11 @@ class DeclVisibility::Visitor {
+   bool classify(ParamDecl *d) { return parameter(d); }
+ 
+   bool classify(FuncDecl *d) {
++    // Unqualified lookup checks an operator's own access, except in a
++    // protocol context. Its enclosing nominal can be hidden from the client.
++    if (d->isOperator() && !d->getDeclContext()->getSelfProtocolDecl() &&
++        d->getFormalAccess() >= AccessLevel::Package)
++      return true;
+     return view.hasVisibleAccess(d) || view.occupiesVisibleSlot(d);
+   }
+   bool classify(ConstructorDecl *d) {
+diff --git a/test/InterfaceHash/cross-module-hidden-literal-operator.swift b/test/InterfaceHash/cross-module-hidden-literal-operator.swift
+new file mode 100644
+index 00000000000..e4105cc40b7
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-literal-operator.swift
+@@ -0,0 +1,22 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --allow-error ambiguous --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// An otherwise hidden literal type can declare an operator with formal public access.
++
++//--- A.swift
++infix operator <~>
++public func <~>(_ a: Substring, _ b: Substring) -> Int { 1 }
++#if CHANGED
++internal struct Token: ExpressibleByStringLiteral {
++  init(stringLiteral value: String) {}
++  public static func <~>(_ a: Token, _ b: Token) -> Int { 2 }
++}
++#endif
++
++//--- Client.swift
++import A
++public func pick() -> Int { "a" <~> "b" }
+diff --git a/test/InterfaceHash/cross-module-internal-literal-operator.swift b/test/InterfaceHash/cross-module-internal-literal-operator.swift
+new file mode 100644
+index 00000000000..f1ea4bdb674
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-internal-literal-operator.swift
+@@ -0,0 +1,24 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --allow-error ambiguous --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// An internal operator on an internal type is unavailable to an ordinary importer.
++// RUN: %FileCheck %s < forward/incremental.log
++// CHECK: Skipping input: {{.*}}Client.swift
++
++//--- A.swift
++infix operator <~>
++public func <~>(_ a: Substring, _ b: Substring) -> Int { 1 }
++#if CHANGED
++internal struct Token: ExpressibleByStringLiteral {
++  init(stringLiteral value: String) {}
++  internal static func <~>(_ a: Token, _ b: Token) -> Int { 2 }
++}
++#endif
++
++//--- Client.swift
++import A
++public func pick() -> Int { "a" <~> "b" }
+diff --git a/test/InterfaceHash/cross-module-nested-hidden-literal-operator.swift b/test/InterfaceHash/cross-module-nested-hidden-literal-operator.swift
+new file mode 100644
+index 00000000000..be441dbf6e7
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-nested-hidden-literal-operator.swift
+@@ -0,0 +1,26 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --clean-error ambiguous --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// An otherwise hidden literal type can declare an operator with formal public access.
++
++//--- A.swift
++infix operator <~>
++public func <~>(_ a: Substring, _ b: Substring) -> Int { 1 }
++#if CHANGED
++internal enum Namespace {
++  struct Token: ExpressibleByStringLiteral {
++  init(stringLiteral value: String) {}
++}
++}
++extension Namespace.Token {
++  public static func <~>(_ a: Self, _ b: Self) -> Int { 2 }
++}
++#endif
++
++//--- Client.swift
++import A
++public func pick() -> Int { "a" <~> "b" }

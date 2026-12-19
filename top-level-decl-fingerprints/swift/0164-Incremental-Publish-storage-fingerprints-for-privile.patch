@@ -1,0 +1,961 @@
+From 8ca912055eaf3adbbb1b947696d265c89d6be0f4 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:38 -0800
+Subject: [PATCH 164/173] [Incremental] Publish storage fingerprints for
+ privileged layout uses
+
+A sibling can expose a hidden type without exposing its import. A
+primary that uses such a type in a signature or expression can observe
+requirements and witnesses independently of storage. Keep the complete
+privileged import for those uses.
+
+For storage, record the exact layout of each hidden type, even if the
+type is private to an enclosing declaration. A fixed native layout
+also covers a negative destructor lookup. Lowering a field can query
+a conformance on a type argument without storing it inline. Include
+conformance eligibility, candidates and witnesses in the record of the
+subject of that query. Keep ordinary lookup edges and retain the full
+view when any sibling can select a hidden witness from source.
+
+An ordinary lookup may probe an inaccessible protocol through a
+visible qualifier. Its refinements can supply a better overload.
+Record its declaration and extensions alongside the lookup.
+
+Require all the corresponding providers in the binary. Give the
+stronger value records a separate name so that older binaries keep
+the complete fallback. Check both batch orders and optimization modes,
+including a moved field, a changed witness at constant layout and
+a protocol that becomes public or refines a public protocol.
+---
+ include/swift/AST/FineGrainedDependencies.h   |   2 +
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 131 ++++++++++++++++--
+ lib/FrontendTool/ModuleFingerprint.cpp        | 128 ++++++++++++++---
+ ...oss-module-batch-hidden-base-control.swift |   2 +-
+ ...s-module-batch-hidden-layout-neutral.swift |  20 +++
+ ...module-batch-hidden-layout-precision.swift |  92 ++++++++++++
+ ...-module-batch-hidden-protocol-lookup.swift |  75 ++++++++++
+ ...-module-batch-hidden-storage-queries.swift |  94 +++++++++++++
+ .../cross-module-batch-hidden-witness.swift   |  36 +++++
+ ...cross-module-hidden-delegate-storage.swift |   3 +
+ .../cross-module-hidden-metatype.swift        |  39 ++++++
+ ...le-layout-of-forwarded-hidden-values.swift |  11 +-
+ ...s-module-privileged-layout-providers.swift |  21 +++
+ 13 files changed, 620 insertions(+), 34 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-batch-hidden-layout-neutral.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-hidden-layout-precision.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-hidden-protocol-lookup.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-hidden-storage-queries.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-hidden-witness.swift
+ create mode 100644 test/InterfaceHash/cross-module-hidden-metatype.swift
+ create mode 100644 test/InterfaceHash/cross-module-privileged-layout-providers.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index acbf7dc4eb6..b1aa25d42dc 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -376,6 +376,8 @@ struct ModuleDependencyInfo {
+   /// Concrete value layouts used by clients of a named extension member.
+   SmallVector<std::pair<NominalTypeDecl *, ValueDecl *>, 8> memberSignatureUses;
+   std::optional<Fingerprint> emittedAutolinkFingerprint = std::nullopt;
++  /// Stored representations available through testing or private imports.
++  SmallVector<std::pair<NominalTypeDecl *, Fingerprint>, 8> privilegedLayouts = {};
+ };
+ 
+ bool withReferenceDependencies(const ModuleDecl *module,
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 8c372089172..7be18c8a010 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -137,6 +137,24 @@ static DependencyKey resolvedKey(const NominalTypeDecl *nominal) {
+       .build();
+ }
+ 
++static bool needsPrivilegedImport(const NominalTypeDecl *nominal) {
++  auto *module = nominal->getModuleContext();
++  return (module->isTestingEnabled() || module->arePrivateImportsEnabled()) &&
++         !DeclExportabilityVisitor::getExportScope(nominal).isPublicOrPackage();
++}
++
++static DependencyKey privilegedLayoutKey(const NominalTypeDecl *nominal) {
++  return {NodeKind::member, DeclAspect::implementation,
++          privilegedImportKey(nominal->getModuleContext()).getContext().str(),
++          (isa<StructDecl, EnumDecl>(nominal) ? "lowered value " : "") +
++              nominalKey(nominal).getContext().str()};
++}
++
++static DependencyKey layoutOnlyImportKey(const ModuleDecl *module) {
++  return {NodeKind::member, DeclAspect::interface,
++          privilegedImportKey(module).getContext().str(), "layout uses only"};
++}
++
+ static DependencyKey memberKey(const NominalTypeDecl *nominal, StringRef name) {
+   return DependencyKey::Builder(NodeKind::member, DeclAspect::interface)
+       .withContext(nominal)
+@@ -1022,6 +1040,13 @@ class PrimaryTypeUses : public ASTWalker, private TypeWalker {
+     if (!nominal)
+       return TypeWalker::Action::Continue;
+ 
++    // A hidden type in a selected signature or expression can supply
++    // conformances and witnesses even when IRGen needs no storage for it.
++    auto *provider = nominal->getModuleContext();
++    if (provider != file->getParentModule() && provider->hasIncrementalInfo() &&
++        needsPrivilegedImport(nominal))
++      privilegedUses.insert(provider);
++
+     if (nominal->getDeclContext()->isModuleScopeContext())
+       valueTypeNames.insert(nominal->getBaseName());
+     if (isa<StructDecl, EnumDecl>(nominal)) {
+@@ -1046,6 +1071,7 @@ class PrimaryTypeUses : public ASTWalker, private TypeWalker {
+ 
+ public:
+   llvm::SmallDenseSet<DeclBaseName, 8> valueTypeNames;
++  llvm::SmallSetVector<ModuleDecl *, 4> privilegedUses;
+   llvm::SmallSetVector<NominalTypeDecl *, 8> importedLayouts;
+   llvm::SmallSetVector<EnumDecl *, 8> localEnums;
+   llvm::SmallSetVector<NominalTypeDecl *, 8> nestedValueTypes;
+@@ -1118,8 +1144,11 @@ public:
+ public:
+   using UseEnumerator =
+       llvm::function_ref<void(const DependencyKey &, const DependencyKey &)>;
+-  void enumerateAllUses(UseEnumerator enumerator) {
++  void enumerateAllUses(UseEnumerator enumerator,
++                        llvm::function_ref<void(DependencyKey)> markLayoutOnly) {
+     auto &Ctx = SF->getASTContext();
++    llvm::SmallSetVector<ModuleDecl *, 4> layoutOnlyImports;
++    llvm::SmallPtrSet<const NominalTypeDecl *, 4> privilegedLayouts;
+     if (SF->ASTStage == SourceFile::TypeChecked) {
+       PrimaryTypeUses uses(SF);
+       for (auto *decl : SF->getTopLevelDecls())
+@@ -1150,13 +1179,14 @@ public:
+       auto useImportedLayout = [&](NominalTypeDecl *nominal) {
+         enumerateUse(nominalKey(nominal).correspondingImplementation(),
+                      enumerator);
+-        // A sibling can expose a stored type reached through a testable or
+-        // private import. Its defining module may publish only the widened
+-        // fingerprint for that declaration.
++        // Retain the widened use for binaries without a layout provider.
+         auto *provider = nominal->getModuleContext();
+-        if ((provider->isTestingEnabled() || provider->arePrivateImportsEnabled()) &&
+-            !DeclExportabilityVisitor::getExportScope(nominal).isPublicOrPackage())
++        if (needsPrivilegedImport(nominal)) {
+           enumerateUse(privilegedImportKey(provider), enumerator);
++          enumerateUse(privilegedLayoutKey(nominal), enumerator);
++          layoutOnlyImports.insert(provider);
++          privilegedLayouts.insert(nominal);
++        }
+       };
+       // A published enum representation already fingerprints its concrete
+       // payloads, including the tag width (not the individual case values)
+@@ -1192,10 +1222,85 @@ public:
+         resolvedUses.insert(nested);
+         enumerateUse(resolvedKey(nested), enumerator);
+       }
++      for (auto *module : uses.privilegedUses) {
++        layoutOnlyImports.remove(module);
++        enumerateUse(privilegedImportKey(module), enumerator);
++      }
+     }
+-    Ctx.evaluator.enumerateReferencesInFile(SF, [&](const auto &ref) {
++    llvm::SmallPtrSet<ModuleDecl *, 4> independentQueries;
++    llvm::SmallSetVector<ModuleDecl *, 4> queriedImports;
++    Ctx.evaluator.enumerateReferencesInFile(SF, [&](const Reference &ref) {
+       enumerateReference(ref, enumerator);
++      auto *decl = ref.subject ? ref.subject->getSelfNominalTypeDecl() : nullptr;
++      if (!decl || decl->getModuleContext() == SF->getParentModule() ||
++          !decl->getModuleContext()->hasIncrementalInfo() ||
++          !needsPrivilegedImport(decl))
++        return;
++
++      auto *provider = decl->getModuleContext();
++      if (isa<StructDecl, EnumDecl>(decl)) {
++        // Lowering can cache a negative answer in the first primary to
++        // inspect a field. Its exact record includes the candidates and,
++        // for a fixed native value, the presence of a destructor.
++        bool field = privilegedLayouts.contains(decl);
++        bool missing = ref.kind == ReferenceKind::MissingConformance;
++        if (field && missing) {
++          enumerateUse(memberKey(decl, "conformance candidates"), enumerator);
++          return;
++        }
++        if (field && ref.kind == ReferenceKind::UsedMember &&
++            ref.name == DeclBaseName::createDestructor() &&
++            !decl->hasClangNode() &&
++            !decl->isResilient(SF->getParentModule(),
++                               ResilienceExpansion::Minimal) &&
++            !decl->hasValueTypeDestructor())
++          return;
++        // A field can also require a concrete conformance on a generic
++        // argument that is not stored inline. Require the record for
++        // that subject. A sibling with privileged access could select
++        // a witness in source, so also check the imports below.
++        if (layoutOnlyImports.contains(provider) &&
++            (missing || ref.kind == ReferenceKind::UsedConformance)) {
++          enumerateUse(privilegedLayoutKey(decl), enumerator);
++          if (missing)
++            enumerateUse(memberKey(decl, "conformance candidates"), enumerator);
++          queriedImports.insert(provider);
++          return;
++        }
++      }
++      // Looking through a qualifier can visit an inaccessible protocol.
++      // Its refinements can introduce visible members. Require the
++      // complete protocol record and keep every ordinary lookup edge.
++      if (layoutOnlyImports.contains(provider) && isa<ProtocolDecl>(decl)) {
++        enumerateUse(privilegedLayoutKey(decl), enumerator);
++        queriedImports.insert(provider);
++        return;
++      }
++      independentQueries.insert(provider);
++      queriedImports.insert(provider);
+     });
++    // A lookup can visit inaccessible declarations through a public
++    // qualifier. Its normal edges above still apply. The widened view
++    // is available when any sibling imports it. Keep it conservatively
++    // if the set of imports is unknown.
++    for (auto *module : queriedImports) {
++      if ((independentQueries.contains(module) &&
++           layoutOnlyImports.contains(module)) ||
++          !Ctx.LangOpts.EnableAccessControl ||
++          llvm::any_of(SF->getParentModule()->getFiles(), [&](FileUnit *unit) {
++            auto *file = dyn_cast<SourceFile>(unit);
++            if (!file || !file->hasImports())
++              return true;
++            return llvm::any_of(file->getImports(), [&](const auto &import) {
++              return import.module.importedModule == module &&
++                     (import.options.contains(ImportFlags::Testable) ||
++                      import.options.contains(ImportFlags::PrivateImport));
++            });
++          })) {
++        layoutOnlyImports.remove(module);
++        enumerateUse(privilegedImportKey(module), enumerator);
++      }
++    }
+     for (auto *nominal : refusedConformances) {
+       if (nominal->getModuleContext() == SF->getParentModule() ||
+           resolvedUses.contains(nominal))
+@@ -1208,11 +1313,15 @@ public:
+     if (SF->hasImports()) {
+       for (const auto &import : SF->getImports()) {
+         if (import.options.contains(ImportFlags::Testable) ||
+-            import.options.contains(ImportFlags::PrivateImport))
++            import.options.contains(ImportFlags::PrivateImport)) {
++          layoutOnlyImports.remove(import.module.importedModule);
+           enumerateUse(privilegedImportKey(import.module.importedModule),
+                        enumerator);
++        }
+       }
+     }
++    for (auto *module : layoutOnlyImports)
++      markLayoutOnly(layoutOnlyImportKey(module));
+   }
+ 
+ private:
+@@ -1393,6 +1502,10 @@ void FrontendSourceFileDepGraphFactory::addAllUsedDecls() {
+       .enumerateAllUses(
+           [&](const DependencyKey &def, const DependencyKey &use) {
+             addAUsedDecl(def, use);
++          },
++          [&](DependencyKey marker) {
++            g.findExistingNodeOrCreateIfNew(marker, Fingerprint::ZERO(),
++                                            /*isProvides=*/true);
+           });
+   ExternalDependencyEnumerator(depTracker, swiftDeps)
+       .enumerateExternalUses([&](const DependencyKey &def,
+@@ -1487,6 +1600,8 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     g.addArc(scope, node);
+     return node;
+   };
++  for (auto &[nominal, fp] : info.privilegedLayouts)
++    provideTypeKey(privilegedLayoutKey(nominal), fp);
+   for (auto &[nominal, bodyFingerprint, representation, extensions, resolved, candidates,
+               memberNames] : info.typeFingerprints) {
+     // Clients of an extension already record the extended nominal's key.
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 88f2a1b9327..116cc3e89a9 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -18,6 +18,7 @@
+ #include "swift/AST/ActorIsolation.h"
+ #include "swift/AST/ConformanceLookup.h"
+ #include "swift/AST/Decl.h"
++#include "swift/AST/DeclExportabilityVisitor.h"
+ #include "swift/AST/ExistentialLayout.h"
+ #include "swift/AST/Expr.h"
+ #include "swift/AST/FileUnit.h"
+@@ -295,6 +296,7 @@ class ModuleFingerprint {
+   llvm::DenseMap<CanType, Digest> layouts;
+   llvm::DenseMap<ProtocolDecl *, bool> protocolsWithTypeWitnesses;
+   llvm::DenseMap<CanType, Digest> classLayouts;
++  llvm::SmallSetVector<NominalTypeDecl *, 8> privilegedLayoutTypes;
+ 
+   // A repeated declaration need not be a cycle: f(f(x)) reaches two
+   // different specializations of f. A recursive associated type, however,
+@@ -861,6 +863,38 @@ class ModuleFingerprint {
+     }
+   }
+ 
++  bool needsConformanceCandidates(NominalTypeDecl *nominal) const {
++    return collectProviders ||
++           (nominal->getModuleContext() == module &&
++            isa<StructDecl, EnumDecl>(nominal) &&
++            !DeclExportabilityVisitor::getExportScope(nominal)
++                 .isPublicOrPackage());
++  }
++
++  Digest conformanceEligibility(NominalTypeDecl *nominal) {
++    FormHasher eligibility;
++    eligibility.combine(signature(nominal->getGenericSignature()),
++                        nominal->suppressesConformance(KnownProtocolKind::Copyable),
++                        nominal->suppressesConformance(KnownProtocolKind::Escapable));
++    if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
++      if (auto superclass = cls->getSuperclass())
++        eligibility.combine(type(superclass));
++    } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
++      SmallVector<Digest, 4> bases;
++      for (auto *base : proto->getInheritedProtocols())
++        bases.push_back(type(base->getDeclaredInterfaceType()));
++      combineSet(eligibility, bases);
++    }
++    return eligibility.finish();
++  }
++
++  void recordPrivilegedLayout(NominalTypeDecl *nominal) {
++    if (!collectProviders && nominal->getModuleContext() == module &&
++        !nominal->hasClangNode() && !nominal->getDeclContext()->isLocalContext() &&
++        !DeclExportabilityVisitor::getExportScope(nominal).isPublicOrPackage())
++      privilegedLayoutTypes.insert(nominal);
++  }
++
+   Digest computeLayout(CanType t, Digest fingerprint) {
+     FormHasher hash;
+     hash.combine(fingerprint);
+@@ -942,6 +976,7 @@ class ModuleFingerprint {
+     case TypeKind::Struct:
+     case TypeKind::Enum: {
+       auto *nominal = t->getAnyNominal();
++      recordPrivilegedLayout(nominal);
+       // An external resilient value is laid out through its metadata.
+       if (nominal->isResilient(module, ResilienceExpansion::Minimal))
+         return fingerprint;
+@@ -1098,6 +1133,7 @@ class ModuleFingerprint {
+   Digest classLayout(Type instance) {
+     auto canonical = instance->getCanonicalType();
+     auto *cls = canonical->getClassDecl();
++    recordPrivilegedLayout(cls);
+     LayoutExpansion frame{expanding, cls, canonical, {}};
+     if (frame.recurs())
+       return type(canonical);
+@@ -1170,9 +1206,9 @@ class ModuleFingerprint {
+           return false;
+         },
+         /*useResolver=*/true);
+-    if (collectProviders)
+-      if (auto *nominal = conformance->getType()->getAnyNominal())
+-        typeContributions[nominal].conformanceCandidates.push_back(hash.finish());
++    auto *adoptee = conformance->getType()->getAnyNominal();
++    if (collectProviders && adoptee)
++      typeContributions[adoptee].conformanceCandidates.push_back(hash.finish());
+     conformance->getRootConformance()->forEachValueWitness(
+         [&](ValueDecl *req, Witness w) {
+           if (auto *impl = w.getDecl()) {
+@@ -1196,7 +1232,12 @@ class ModuleFingerprint {
+           }
+         },
+         /*useResolver=*/true);
+-    contributions.push_back(hash.finish());
++    auto digest = hash.finish();
++    // Lowering can use a concrete conformance without naming its type.
++    // Its record includes the selected witnesses as well as the bounds.
++    if (!collectProviders && adoptee && needsConformanceCandidates(adoptee))
++      typeContributions[adoptee].conformanceCandidates.push_back(digest);
++    contributions.push_back(digest);
+   }
+ 
+   bool addLookupFacts(Decl *decl, ArrayRef<Digest> facts) {
+@@ -1394,10 +1435,24 @@ class ModuleFingerprint {
+         storedReferences, privateStorageReferences(dyn_cast<VarDecl>(decl)));
+     auto start = contributions.size();
+     visitVisible(decl, parent);
+-    if (!collectProviders)
++    auto facts = ArrayRef(contributions).drop_front(start);
++    if (!collectProviders) {
++      // Ordinary qualified lookup can probe a protocol through an
++      // inaccessible conformance. Keep its declaration and extensions
++      // together, including refinements and conditional requirements.
++      auto *ext = dyn_cast<ExtensionDecl>(decl);
++      auto *owner = ext ? ext->getExtendedNominal()
++                        : dyn_cast<NominalTypeDecl>(decl);
++      if (isa_and_nonnull<ProtocolDecl>(owner) &&
++          owner->getModuleContext() == module &&
++          !DeclExportabilityVisitor::getExportScope(owner).isPublicOrPackage()) {
++        if (!ext)
++          recordPrivilegedLayout(owner);
++        llvm::append_range(typeContributions[owner].declaration, facts);
++      }
+       return;
++    }
+ 
+-    auto facts = ArrayRef(contributions).drop_front(start);
+     if (auto *imp = dyn_cast<ImportDecl>(decl)) {
+       if (addReexportLookups(imp))
+         return;
+@@ -1695,21 +1750,10 @@ class ModuleFingerprint {
+       for (auto *conf : nominal->getLocalConformances())
+         addConformance(conf, context, &conformances);
+       combineSet(hash, conformances);
++      if (needsConformanceCandidates(nominal))
++        typeContributions[nominal].conformanceCandidates.push_back(
++            conformanceEligibility(nominal));
+       if (collectProviders) {
+-        FormHasher eligibility;
+-        eligibility.combine(signature(nominal->getGenericSignature()),
+-                            nominal->suppressesConformance(KnownProtocolKind::Copyable),
+-                            nominal->suppressesConformance(KnownProtocolKind::Escapable));
+-        if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
+-          if (auto superclass = cls->getSuperclass())
+-            eligibility.combine(type(superclass));
+-        } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
+-          SmallVector<Digest, 4> bases;
+-          for (auto *base : proto->getInheritedProtocols())
+-            bases.push_back(type(base->getDeclaredInterfaceType()));
+-          combineSet(eligibility, bases);
+-        }
+-        typeContributions[nominal].conformanceCandidates.push_back(eligibility.finish());
+         auto header = hash.finish();
+         addLookupFacts(nominal, header);
+         if (isa<StructDecl, EnumDecl>(nominal) &&
+@@ -2288,6 +2332,7 @@ public:
+     collectSerializedBodies(sil, functionDecls);
+     // Both views share module options and the bodies reachable from them.
+     std::optional<Digest> privilegedDecls;
++    decltype(ModuleDependencyInfo::privilegedLayouts) privilegedLayouts;
+     if (module->isTestingEnabled() || module->arePrivateImportsEnabled()) {
+       ModuleFingerprint widened(module, DeclVisibility::Importer::AllEnabled,
+                                 opaqueLayouts);
+@@ -2295,6 +2340,48 @@ public:
+         widened.visit(decl, {});
+       FormHasher declarations;
+       combineSet(declarations, widened.contributions);
++      // A sibling can use a hidden type as a generic argument as well as
++      // through a field of an exported type. Publish the declaration's own
++      // representation. The consumer records substituted inline types too.
++      SmallVector<Digest, 8> representations;
++      for (size_t i = 0; i < widened.privilegedLayoutTypes.size(); ++i) {
++        auto *nominal = widened.privilegedLayoutTypes[i];
++        if (isa<ProtocolDecl>(nominal)) {
++          // These declarations already contribute to the widened view.
++          FormHasher lookup;
++          combineSet(lookup, widened.typeContributions[nominal].declaration);
++          privilegedLayouts.emplace_back(nominal, Fingerprint(lookup.finish()));
++          continue;
++        }
++        auto declared = nominal->getDeclaredInterfaceType();
++        FormHasher representation;
++        representation.combine(widened.type(declared),
++                               isa<ClassDecl>(nominal) ? widened.classLayout(declared)
++                                                       : widened.layout(declared));
++        if (isa<StructDecl, EnumDecl>(nominal)) {
++          // A private stored value can be laid out even when no import
++          // can name its declaration. In that case the widened traversal
++          // did not visit its declaration or extensions.
++          if (!widened.visibility.isVisible(nominal)) {
++            widened.typeContributions[nominal].conformanceCandidates.push_back(
++                widened.conformanceEligibility(nominal));
++            for (auto *conf : nominal->getAllConformances())
++              if (conf->getDeclContext()->getParentModule() == module)
++                widened.addConformance(conf, widened.type(declared));
++          }
++          auto it = widened.typeContributions.find(nominal);
++          if (it == widened.typeContributions.end() ||
++              it->second.conformanceCandidates.empty()) {
++            representations.push_back(representation.finish());
++            continue;
++          }
++          combineSet(representation, it->second.conformanceCandidates);
++        }
++        auto digest = representation.finish();
++        privilegedLayouts.emplace_back(nominal, Fingerprint(digest));
++        representations.push_back(digest);
++      }
++      combineSet(declarations, representations);
+       privilegedDecls = declarations.finish();
+     }
+ 
+@@ -2570,6 +2657,7 @@ public:
+     llvm::append_range(info.serializedTypeUses, serializedTypeUses);
+     llvm::append_range(info.forwardedClassUses, forwardedClassUses);
+     llvm::append_range(info.memberSignatureUses, memberSignatureUses);
++    info.privilegedLayouts = std::move(privilegedLayouts);
+     return info;
+   }
+ };
+diff --git a/test/InterfaceHash/cross-module-batch-hidden-base-control.swift b/test/InterfaceHash/cross-module-batch-hidden-base-control.swift
+index 32221581050..f46d15f56c7 100644
+--- a/test/InterfaceHash/cross-module-batch-hidden-base-control.swift
++++ b/test/InterfaceHash/cross-module-batch-hidden-base-control.swift
+@@ -6,7 +6,7 @@
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --save-prior-dependencies \
+ // RUN:   --primaries Types.swift Use.swift Spare.swift --observe Types.swift Use.swift Spare.swift --must-change Use.swift --must-skip Spare.swift \
+ // RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+-// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Use.swift 'potentialMember/interface/module U/' */parent-Use.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Use.swift 'member/implementation/module U/1U10HiddenBaseC' */parent-Use.swiftdeps
+ 
+ // A projection from a local subclass relies on its imported base fields.
+ 
+diff --git a/test/InterfaceHash/cross-module-batch-hidden-layout-neutral.swift b/test/InterfaceHash/cross-module-batch-hidden-layout-neutral.swift
+new file mode 100644
+index 00000000000..184eea3a10f
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-hidden-layout-neutral.swift
+@@ -0,0 +1,20 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %S/cross-module-batch-hidden-layout-precision.swift %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies --emit-flag=-enable-testing \
++// RUN:   --emit-flag=-D --emit-flag=LAYOUT_NEUTRAL \
++// RUN:   --primaries State.swift Struct.swift Enum.swift Class.swift Nested.swift Direct.swift Generic.swift IndirectControls.swift DirectControl.swift \
++// RUN:   --observe State.swift Struct.swift Enum.swift Class.swift Nested.swift Direct.swift Generic.swift IndirectControls.swift DirectControl.swift \
++// RUN:   --must-compile State.swift \
++// RUN:   --must-skip Struct.swift Enum.swift Class.swift Nested.swift Direct.swift Generic.swift IndirectControls.swift DirectControl.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Looking up a value destructor while lowering a field can happen in
++// either primary. Its absence is part of the recorded layout.
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} forward/parent-DirectControl.swiftdeps 'member/interface/module U/layout uses only' --fingerprint
++// RUN: %{graph} reverse/parent-DirectControl.swiftdeps 'member/interface/module U/layout uses only' --fingerprint
++// RUN: %{graph} debug-forward/parent-DirectControl.swiftdeps 'member/interface/module U/layout uses only' --fingerprint
++// RUN: %{graph} debug-reverse/parent-DirectControl.swiftdeps 'member/interface/module U/layout uses only' --fingerprint
+diff --git a/test/InterfaceHash/cross-module-batch-hidden-layout-precision.swift b/test/InterfaceHash/cross-module-batch-hidden-layout-precision.swift
+new file mode 100644
+index 00000000000..8a9a5483ecd
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-hidden-layout-precision.swift
+@@ -0,0 +1,92 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing \
++// RUN:   --primaries State.swift Struct.swift Enum.swift Class.swift Nested.swift Direct.swift Generic.swift IndirectControls.swift DirectControl.swift \
++// RUN:   --observe State.swift Struct.swift Enum.swift Class.swift Nested.swift Direct.swift Generic.swift IndirectControls.swift DirectControl.swift \
++// RUN:   --must-compile State.swift Struct.swift Enum.swift Class.swift Nested.swift Direct.swift Generic.swift \
++// RUN:   --must-change Struct.swift Enum.swift Nested.swift Direct.swift Generic.swift \
++// RUN:   --must-skip IndirectControls.swift DirectControl.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Only the layout of ChangedStorage changes. Every reader accesses its own
++// sibling declaration. State also names internal producer types through testing.
++
++//--- U.swift
++struct ChangedStorage {
++  var head: UInt64 = 1
++  #if CHANGED && !LAYOUT_NEUTRAL
++  var tail: UInt64 = 2
++  #endif
++  #if CHANGED
++  func newMethod() {}
++  #endif
++}
++struct StableStorage {
++  var head: UInt64 = 1
++  #if CHANGED
++  func unrelated() {}
++  #endif
++}
++public struct Payload { var storage: ChangedStorage }
++public enum Variant { case empty; case payload(Payload) }
++open class Instance { var storage = ChangedStorage(); public init() {} }
++struct Inner { var storage: ChangedStorage }
++public struct Outer { var inner: Inner }
++
++public struct StablePayload { var storage: StableStorage }
++public enum StableVariant { case empty; case payload(StablePayload) }
++open class StableInstance { var storage = StableStorage(); public init() {} }
++struct StableInner { var storage: StableStorage }
++public struct StableOuter { var inner: StableInner }
++public struct Box<T> { var value: T }
++
++//--- State.swift
++@testable import U
++struct StructState { var payload: Payload; var tail: UInt64 }
++struct EnumState { var payload: Variant; var tail: UInt64 }
++typealias ClassState = Instance
++struct NestedState { var payload: Outer; var tail: UInt64 }
++struct DirectState { var payload: ChangedStorage; var tail: UInt64 }
++struct GenericState { var payload: Box<ChangedStorage>; var tail: UInt64 }
++struct StableState {
++  var payload: StablePayload
++  var variant: StableVariant
++  var outer: StableOuter
++  var tail: UInt64
++}
++typealias StableBase = StableInstance
++struct StableDirectState { var storage: StableStorage; var tail: UInt64 }
++
++//--- Struct.swift
++func readStruct(_ state: StructState) -> UInt64 { state.tail }
++
++//--- Enum.swift
++func readEnum(_ state: EnumState) -> UInt64 { state.tail }
++
++//--- Class.swift
++final class Derived: ClassState {
++  var tail: UInt64 = 7
++}
++func makeClass() -> Derived { Derived() }
++
++//--- Nested.swift
++func readNested(_ state: NestedState) -> UInt64 { state.tail }
++
++//--- Direct.swift
++func readDirect(_ state: DirectState) -> UInt64 { state.tail }
++
++//--- Generic.swift
++func readGeneric(_ state: GenericState) -> UInt64 { state.tail }
++
++//--- IndirectControls.swift
++func readStable(_ state: StableState) -> UInt64 { state.tail }
++final class StableDerived: StableBase {
++  var tail: UInt64 = 7
++}
++func makeStable() -> StableDerived { StableDerived() }
++
++//--- DirectControl.swift
++func readStableDirect(_ state: StableDirectState) -> UInt64 { state.tail }
+diff --git a/test/InterfaceHash/cross-module-batch-hidden-protocol-lookup.swift b/test/InterfaceHash/cross-module-batch-hidden-protocol-lookup.swift
+new file mode 100644
+index 00000000000..24291d8291e
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-hidden-protocol-lookup.swift
+@@ -0,0 +1,75 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{batch} = %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --save-prior-dependencies --primaries Reader.swift Control.swift --observe Reader.swift Control.swift
++// DEFINE: %{tools} = --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{batch} --must-skip Reader.swift --must-change Control.swift %{tools}
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use \
++// RUN:   sourceFileProvide/implementation//Reader.swift member/interface/1U9CandidateP/choose */parent-Reader.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use \
++// RUN:   sourceFileProvide/implementation//Reader.swift 'member/implementation/module U/1U9CandidateP' */parent-Reader.swiftdeps
++// RUN: mkdir visible && cp *.swift visible && cd visible
++// RUN: %{batch} --emit-flag=-DEXPOSE --must-change Reader.swift Control.swift %{tools}
++
++// RUN: cd .. && mkdir refined && cp *.swift refined && cd refined
++// RUN: %{batch} --emit-flag=-DREFINE --must-change Reader.swift Control.swift %{tools}
++
++// RUN: %FileCheck %s < forward/incremental.log
++// CHECK: Fingerprint changed for existing implementation of member '1U9CandidateP' of 'module U'
++
++// A lookup on a public qualifier can probe a protocol the client cannot
++// name. Using storage in the same module must not make those members
++// visible. Exposing the protocol or refining a public protocol can make a
++// better overload reachable.
++
++//--- U.swift
++struct Storage { var value: UInt64 }
++struct Other {
++  var value: UInt64
++#if CHANGED
++  var more: UInt64
++#endif
++}
++
++public final class Receiver {
++  var state: Storage
++  public var tail: UInt64 = 0
++  init(_ state: Storage) { self.state = state }
++
++  public func choose<T>(_ x: T) -> UInt64 { 1 }
++}
++
++#if EXPOSE && CHANGED
++public protocol Candidate {}
++#elseif REFINE && CHANGED
++protocol Candidate: NewRoot {}
++#else
++protocol Candidate {}
++#endif
++public protocol NewRoot {}
++extension NewRoot {
++  public func choose(_ x: UInt64) -> UInt64 { 3 }
++}
++
++extension Receiver: Candidate {}
++extension Candidate {
++  public func choose(_ x: UInt64) -> UInt64 { 2 }
++}
++
++public final class Control {
++  var state: Other
++  public var tail: UInt64 = 0
++  init(_ state: Other) { self.state = state }
++}
++
++//--- Reader.swift
++import U
++public func read(_ x: Receiver) -> UInt64 {
++  x.choose(x.tail)
++}
++
++//--- Control.swift
++import U
++public func other(_ x: Control) -> UInt64 { x.tail }
+diff --git a/test/InterfaceHash/cross-module-batch-hidden-storage-queries.swift b/test/InterfaceHash/cross-module-batch-hidden-storage-queries.swift
+new file mode 100644
+index 00000000000..90c8ec1ff74
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-hidden-storage-queries.swift
+@@ -0,0 +1,94 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{batch} = %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --save-prior-dependencies --primaries Private.swift Indirect.swift Both.swift Control.swift --observe Private.swift Indirect.swift Both.swift Control.swift
++// DEFINE: %{tools} = --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{batch} --must-change Control.swift --must-skip Private.swift Indirect.swift Both.swift %{tools}
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use \
++// RUN:   sourceFileProvide/implementation//Both.swift 'member/implementation/module U/lowered value 1U5ThirdC3KeyO' \
++// RUN:   forward/parent-Both.swiftdeps reverse/parent-Both.swiftdeps debug-forward/parent-Both.swiftdeps debug-reverse/parent-Both.swiftdeps
++
++// Select new witnesses without changing storage. Check both the private
++// field itself and the separate conformance query on the indirect key.
++// RUN: mkdir witnesses && cp *.swift witnesses && cd witnesses
++// RUN: %{batch} --emit-flag=-DWITNESSES --must-compile Private.swift Both.swift %{tools}
++// A changed witness thunk can also affect module scope. A recompile by
++// itself would not establish that both exact providers changed.
++// RUN: %FileCheck %s < forward/incremental.log
++// CHECK-DAG: Fingerprint changed for existing implementation of member 'lowered value 1U5FirstC5State{{[^']+}}' of 'module U'
++// CHECK-DAG: Fingerprint changed for existing implementation of member 'lowered value 1U5ThirdC3KeyO' of 'module U'
++
++// A field projection can consult conformances of a generic argument
++// that is not stored inline. It can also use the layout of a nested
++// private type that is inaccessible even to a testing import.
++
++//--- U.swift
++public protocol Marker {
++  func pick() -> Int
++}
++
++extension Marker {
++  public func pick() -> Int { 0 }
++}
++
++public final class First {
++  private struct State: Marker {
++#if WITNESSES && CHANGED
++    func pick() -> Int { value }
++#endif
++    var value: Int
++  }
++  private var state: State?
++  public var tail: UInt64 = 0
++}
++
++public final class Second {
++  enum Key { case left, right }
++  var table: [Key: Int] = [:]
++  public var tail: UInt64 = 0
++}
++
++public final class Third {
++  enum Key { case left, right }
++  var table: [Key: Int] = [:]
++  private struct State {
++    var value: Int
++  }
++  private var state: State?
++  public var tail: UInt64 = 0
++}
++
++extension Third.Key: Marker {
++#if WITNESSES && CHANGED
++  func pick() -> Int { 1 }
++#endif
++}
++
++public final class Fourth {
++  private struct State {
++    var value: Int
++#if CHANGED && !WITNESSES
++    var extra: UInt64
++#endif
++  }
++  private var state: State?
++  public var tail: UInt64 = 0
++}
++
++//--- Private.swift
++import U
++func first(_ object: First) -> UInt64 { object.tail }
++
++//--- Indirect.swift
++import U
++func second(_ object: Second) -> UInt64 { object.tail }
++
++//--- Both.swift
++import U
++func third(_ object: Third) -> UInt64 { object.tail }
++
++//--- Control.swift
++import U
++func fourth(_ object: Fourth) -> UInt64 { object.tail }
+diff --git a/test/InterfaceHash/cross-module-batch-hidden-witness.swift b/test/InterfaceHash/cross-module-batch-hidden-witness.swift
+new file mode 100644
+index 00000000000..425915d5c8c
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-hidden-witness.swift
+@@ -0,0 +1,36 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --save-prior-dependencies \
++// RUN:   --primaries Types.swift Use.swift --observe Types.swift Use.swift --must-change Use.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Use.swift 'potentialMember/interface/module U/' */parent-Use.swiftdeps
++// RUN: %{graph} forward/parent-Use.swiftdeps 'member/interface/module U/layout uses only' --not-provided
++// RUN: %{graph} reverse/parent-Use.swiftdeps 'member/interface/module U/layout uses only' --not-provided
++// RUN: %{graph} debug-forward/parent-Use.swiftdeps 'member/interface/module U/layout uses only' --not-provided
++// RUN: %{graph} debug-reverse/parent-Use.swiftdeps 'member/interface/module U/layout uses only' --not-provided
++
++// The ordinary client consumes a hidden conformance through its sibling.
++
++//--- U.swift
++public protocol Container { associatedtype Element; func first() -> Element }
++struct Box: Container {
++  var raw: UInt64 = 0x1234
++#if CHANGED
++  func first() -> UInt64 { raw }
++#else
++  func first() -> UInt8 { UInt8(truncatingIfNeeded: raw) }
++#endif
++}
++public func head<C: Container>(_ c: C) -> C.Element { c.first() }
++
++//--- Types.swift
++@testable import U
++func makeBox() -> Box { Box() }
++
++//--- Use.swift
++import U
++public func run() -> Int { Int(head(makeBox())) }
+diff --git a/test/InterfaceHash/cross-module-hidden-delegate-storage.swift b/test/InterfaceHash/cross-module-hidden-delegate-storage.swift
+index 562ea50042d..3f36eede107 100644
+--- a/test/InterfaceHash/cross-module-hidden-delegate-storage.swift
++++ b/test/InterfaceHash/cross-module-hidden-delegate-storage.swift
+@@ -12,6 +12,9 @@
+ // DEFINE: %{deps} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Wrapper.swiftmodule
+ // RUN: %{emit} -module-name Kit Kit.swift -o Kit.swiftmodule && %{wrapper}
+ // RUN: %{B} && %{C}
++// Lookup also probes hidden protocols of the qualifier. No client file
++// imports Wrapper with testing or private access.
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --forbid-use sourceFileProvide/implementation//B.swift 'potentialMember/interface/module Wrapper/' B.swiftdeps
+ // RUN: %{ir} -module-name B B.swift > before.ll
+ // RUN: %{ir} -module-name C C.swift | %FileCheck %s --check-prefix=SMALL
+ // RUN: %{emit} -D WIDE -module-name Kit Kit.swift -o Kit.swiftmodule && %{wrapper}
+diff --git a/test/InterfaceHash/cross-module-hidden-metatype.swift b/test/InterfaceHash/cross-module-hidden-metatype.swift
+new file mode 100644
+index 00000000000..a27d5288adf
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-metatype.swift
+@@ -0,0 +1,39 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer Elements --emit-flag=-enable-testing --save-prior-dependencies \
++// RUN:   --primaries State.swift Array.swift Function.swift Metadata.swift Reference.swift Value.swift \
++// RUN:   --observe Array.swift Function.swift Metadata.swift Reference.swift Value.swift \
++// RUN:   --must-change Metadata.swift Value.swift --must-compile Metadata.swift Value.swift \
++// RUN:   --must-skip Array.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// An inferred metatype can change from thin to thick. A primary
++// that reads only the count after an array does not use the element.
++
++//--- Elements.swift
++#if CHANGED
++final class Element {}
++#else
++struct Element {}
++#endif
++//--- State.swift
++@testable import Elements
++struct ArrayState { var tabs: [Element]; var count: UInt64 }
++typealias Handler = ([Element]) -> Void
++typealias Metadata = Element.Type
++final class Reference<T> {}
++typealias ElementReference = Reference<Element>
++struct ValueState { var entry: Element; var more: Element; var count: UInt64 }
++//--- Array.swift
++func count(_ state: borrowing ArrayState) -> UInt64 { state.count }
++//--- Function.swift
++func forward(_ fn: @escaping Handler) -> Handler { fn }
++//--- Metadata.swift
++func forward(_ meta: Metadata) -> Metadata { meta }
++//--- Reference.swift
++func forward(_ ref: ElementReference) -> ElementReference { ref }
++//--- Value.swift
++func count(_ state: borrowing ValueState) -> UInt64 { state.count }
+diff --git a/test/InterfaceHash/cross-module-layout-of-forwarded-hidden-values.swift b/test/InterfaceHash/cross-module-layout-of-forwarded-hidden-values.swift
+index 91cea0979d4..7ba7fdfb8c6 100644
+--- a/test/InterfaceHash/cross-module-layout-of-forwarded-hidden-values.swift
++++ b/test/InterfaceHash/cross-module-layout-of-forwarded-hidden-values.swift
+@@ -6,13 +6,14 @@
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --producer Elements --emit-flag=-enable-testing --save-prior-dependencies \
+ // RUN:   --primaries State.swift Array.swift Function.swift Metadata.swift Reference.swift Value.swift \
+ // RUN:   --observe Array.swift Function.swift Metadata.swift Reference.swift Value.swift \
+-// RUN:   --must-change Value.swift --must-compile Value.swift \
+-// RUN:   --must-skip Array.swift Function.swift Metadata.swift Reference.swift \
++// RUN:   --must-change Value.swift --must-compile Function.swift Metadata.swift Reference.swift Value.swift \
++// RUN:   --must-skip Array.swift \
+ // RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+-// The sibling alone can look up the element by name. Forwarding an array,
+-// closure, metatype or class handle does not use its inline storage. Reading
+-// a field past an inline value does use it. The driver must distinguish them.
++// Only Array sees the element exclusively through sibling storage. The
++// other forwarding signatures contain the hidden type itself, so they
++// retain the privileged import even for edits that only change storage.
++// Value reads a field whose offset depends on the hidden type's layout.
+ 
+ //--- Elements.swift
+ struct Element {
+diff --git a/test/InterfaceHash/cross-module-privileged-layout-providers.swift b/test/InterfaceHash/cross-module-privileged-layout-providers.swift
+new file mode 100644
+index 00000000000..37a79f5c756
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-privileged-layout-providers.swift
+@@ -0,0 +1,21 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %S/cross-module-batch-hidden-layout-precision.swift %t
++// RUN: cd %t
++// DEFINE: %{module} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -module-name U -enable-testing U.swift -o U.swiftmodule
++// DEFINE: %{fp} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool U.swiftmodule
++// DEFINE: %{changed} = %{fp} 'member/implementation/module U/lowered value 1U14ChangedStorageV' --fingerprint
++// DEFINE: %{stable} = %{fp} 'member/implementation/module U/lowered value 1U13StableStorageV' --fingerprint
++// DEFINE: %{wide} = %{fp} 'potentialMember/interface/module U/' --fingerprint
++// RUN: %{module} && %{changed} > parent && %{stable} > stable && %{wide} > wide
++// RUN: %{module} -D CHANGED -D LAYOUT_NEUTRAL && %{changed} > methods && %{wide} > methods-wide
++// RUN: cmp parent methods && not cmp wide methods-wide
++// RUN: %{module} -D CHANGED && %{changed} > grown && %{stable} > still-stable
++// RUN: not cmp parent grown && cmp stable still-stable
++
++// A failed conformance query on a field can be cached by the first
++// reader in a batch. Its provider must change even at constant size.
++// RUN: echo 'public protocol Marker {}' >> U.swift
++// RUN: %{module} && %{changed} > no-conf && %{stable} > other
++// RUN: echo 'extension ChangedStorage: Marker {}' >> U.swift
++// RUN: %{module} && %{changed} > conf && %{stable} > still-other
++// RUN: not cmp no-conf conf && cmp other still-other

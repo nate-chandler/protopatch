@@ -1,7 +1,7 @@
 From 236b2b3bbf90453e0d57523e91045a5f40fae80b Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 17:08:04 -0800
-Subject: [PATCH 011/108] [Frontend] Fingerprint producer modes that constrain
+Subject: [PATCH 011/173] [Frontend] Fingerprint producer modes that constrain
  a binary import
 
 The loader checks the embedded, hermetic and C++ compatibility modes of a serialized module. Carry them into its dependency root so an unchanged client is rechecked when the producer switches modes.

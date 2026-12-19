@@ -1,7 +1,7 @@
 From 425cc342f87633d2f502a89d7994e8227368edc9 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 10 Dec 2026 01:26:43 -0800
-Subject: [PATCH 077/108] [Incremental] Keep nested declarations on their own
+Subject: [PATCH 077/173] [Incremental] Keep nested declarations on their own
  member lookups
 
 ---

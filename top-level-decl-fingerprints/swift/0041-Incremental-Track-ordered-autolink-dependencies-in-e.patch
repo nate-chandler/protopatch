@@ -1,7 +1,7 @@
 From d2b48c1ea1f91c7f192fc1ff09d1d2880997ed50 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 5 Dec 2026 16:12:07 -0800
-Subject: [PATCH 041/108] [Incremental] Track ordered autolink dependencies in
+Subject: [PATCH 041/173] [Incremental] Track ordered autolink dependencies in
  every primary
 
 A change to an ordinary import can change the order of the libraries a client links, even through a module whose declarations are unchanged. Publish the ordered transitive library records in their own dependency node. Use the same first-visit order as IRGen.

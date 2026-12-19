@@ -1,7 +1,7 @@
 From e466014126e19eb4064bc18f7c8a918579d3cfaa Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 01:19:14 -0800
-Subject: [PATCH 027/108] [Frontend] Fingerprint serialized members in merged
+Subject: [PATCH 027/173] [Frontend] Fingerprint serialized members in merged
  modules
 
 Partial modules carry SIL symbols without the declaration references assigned by SILGen. Recover the owning declaration with the SIL symbol visitor so a serialized default changes the fingerprint of its class. Check the class and module roots on both sides of a private helper addition and a default value change.

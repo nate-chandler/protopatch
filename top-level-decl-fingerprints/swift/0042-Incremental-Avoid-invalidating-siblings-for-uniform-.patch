@@ -1,7 +1,7 @@
 From c0d7bee9793c970bf53c390e44c4618284091fd6 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 5 Dec 2026 17:01:05 -0800
-Subject: [PATCH 042/108] [Incremental] Avoid invalidating siblings for uniform
+Subject: [PATCH 042/173] [Incremental] Avoid invalidating siblings for uniform
  autolink imports
 
 An added source with the same imports as every other primary leaves the ordered link libraries unchanged. Publish the local autolink provider only when the import sequences can differ, and continue to record the dependency in every primary so that the first library change updates existing objects.

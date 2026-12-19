@@ -1,7 +1,7 @@
 From 2ec09d66f827735b5d95bf3de9b278cd41eb5684 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 15:58:23 -0800
-Subject: [PATCH 038/108] [DriverTool] Replace changed module fingerprints
+Subject: [PATCH 038/173] [DriverTool] Replace changed module fingerprints
  atomically
 
 Compare the completed record before opening any output. Give the replacement a short sibling name and require rename to succeed so that readers never observe a truncated stamp, even at the filesystem name limit.

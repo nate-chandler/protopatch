@@ -1,7 +1,7 @@
 From 52be98665821e2a962918276791ff5ef7d82346b Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 16:34:24 -0800
-Subject: [PATCH 005/108] [Frontend] Fingerprint protocol requirement
+Subject: [PATCH 005/173] [Frontend] Fingerprint protocol requirement
  signatures for importers
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

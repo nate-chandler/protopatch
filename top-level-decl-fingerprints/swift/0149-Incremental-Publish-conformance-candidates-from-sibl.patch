@@ -1,0 +1,228 @@
+From 2602eeb64701d2240754016902373bab60210cc7 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:19 -0800
+Subject: [PATCH 149/173] [Incremental] Publish conformance candidates from
+ sibling extensions
+
+A failed conformance query on a subclass can start succeeding through an
+extension of any base class. For a local ancestor consume the same
+candidate key that an adopting extension in another source file
+publishes.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 15 +++++++
+ ...ibling-inferred-ancestor-conformance.swift | 24 +++++++++++
+ ...bling-inherited-conformance-overload.swift |  3 +-
+ ...ibling-inherited-conformance-readers.swift |  4 +-
+ ...h-sibling-local-ancestor-conformance.swift | 30 ++++++++++++++
+ ...batch-inherited-conformance-overload.swift |  4 +-
+ ...module-inferred-ancestor-conformance.swift | 41 +++++++++++++++++++
+ ...odule-inherited-conformance-overload.swift |  3 +-
+ 8 files changed, 120 insertions(+), 4 deletions(-)
+ create mode 100644 test/InterfaceHash/batch-sibling-inferred-ancestor-conformance.swift
+ create mode 100644 test/InterfaceHash/batch-sibling-local-ancestor-conformance.swift
+ create mode 100644 test/InterfaceHash/cross-module-inferred-ancestor-conformance.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 374fe417638..90ec16a4459 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -846,6 +846,17 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
+                        .build();
+     provide(members, declFinder.memberOnlyExtensions.contains(nominal));
+   }
++  // A refused lookup on a subclass also observes conformances introduced
++  // on its ancestors by another primary in this compilation.
++  for (auto *extension : declFinder.extensions) {
++    auto *nominal = extension->getExtendedNominal();
++    if (!nominal || extension->getInherited().empty())
++      continue;
++    auto *candidates = g.findExistingNodeOrCreateIfNew(
++        memberKey(nominal, "conformance candidates"), std::nullopt,
++        /*isProvides=*/true);
++    g.addArc(g.getSourceFileNodePair().getInterface(), candidates);
++  }
+   addAllDefinedDeclsOfAGivenType<NodeKind::nominal>(declFinder.extensions);
+   addAllDefinedDeclsOfAGivenType<NodeKind::member>(
+       declFinder.valuesInExtensions);
+@@ -1198,6 +1209,10 @@ private:
+       while (nominal && refusedConformances.insert(nominal)) {
+         auto *cls = dyn_cast<ClassDecl>(nominal);
+         nominal = cls ? cls->getSuperclassDecl() : nullptr;
++        // A sibling can extend a local base without declaring any member
++        // of the subclass. The direct adoptee already has a lookup edge.
++        if (nominal && nominal->getModuleContext() == SF->getParentModule())
++          enumerateUse(memberKey(nominal, "conformance candidates"), enumerator);
+       }
+       return;
+     }
+diff --git a/test/InterfaceHash/batch-sibling-inferred-ancestor-conformance.swift b/test/InterfaceHash/batch-sibling-inferred-ancestor-conformance.swift
+new file mode 100644
+index 00000000000..1f7e7e89b75
+--- /dev/null
++++ b/test/InterfaceHash/batch-sibling-inferred-ancestor-conformance.swift
+@@ -0,0 +1,24 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --append Adoptions.swift Adopt.txt --primaries Reader.swift Adoptions.swift --observe Reader.swift --must-change Reader.swift --must-compile Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift 'member/interface/1A4BaseC/conformance candidates' */parent-Reader.swiftdeps */typecheck-Reader.swiftdeps
++
++//--- A.swift
++infix operator <~>
++public protocol Fits: AnyObject {}
++open class Base { public init() {} }
++public final class Derived: Base {}
++public func with(_ body: (Derived) -> Int) -> Int { body(Derived()) }
++public func <~>(_ l: AnyObject, _ r: AnyObject) -> Int { 1 }
++public func <~>(_ l: any Fits, _ r: any Fits) -> Int { 2 }
++
++//--- Reader.swift
++import A
++public func choose() -> Int { with { $0 <~> $0 } }
++//--- Adoptions.swift
++import A
++//--- Adopt.txt
++extension Base: @retroactive Fits {}
+diff --git a/test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift b/test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift
+index 03634b8c87e..478c16f6197 100644
+--- a/test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift
++++ b/test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift
+@@ -3,7 +3,8 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --append Conformance.swift Addition.txt --primaries Conformance.swift Client.swift --observe Client.swift --must-change Client.swift --must-compile Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --append Conformance.swift Addition.txt --primaries Conformance.swift Client.swift --observe Client.swift --must-change Client.swift --must-compile Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift 'member/interface/1A4BaseC/conformance candidates' */parent-Client.swiftdeps */typecheck-Client.swiftdeps
+ 
+ // A source sibling can introduce the ancestor conformance that makes an overload applicable.
+ 
+diff --git a/test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift b/test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift
+index 8b684be9690..ba053031f5b 100644
+--- a/test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift
++++ b/test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift
+@@ -3,7 +3,9 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --append Conformance.swift Addition.txt --primaries Conformance.swift Client.swift SpareCaller.swift --observe Client.swift SpareCaller.swift --must-change Client.swift SpareCaller.swift --must-compile Client.swift SpareCaller.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --append Conformance.swift Addition.txt --primaries Conformance.swift Client.swift SpareCaller.swift --observe Client.swift SpareCaller.swift --must-change Client.swift SpareCaller.swift --must-compile Client.swift SpareCaller.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift 'member/interface/1A4BaseC/conformance candidates' */parent-Client.swiftdeps */typecheck-Client.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//SpareCaller.swift 'member/interface/1A4BaseC/conformance candidates' */parent-SpareCaller.swiftdeps */typecheck-SpareCaller.swiftdeps
+ 
+ // A source sibling can introduce the ancestor conformance that makes an overload applicable.
+ 
+diff --git a/test/InterfaceHash/batch-sibling-local-ancestor-conformance.swift b/test/InterfaceHash/batch-sibling-local-ancestor-conformance.swift
+new file mode 100644
+index 00000000000..9df7732bf80
+--- /dev/null
++++ b/test/InterfaceHash/batch-sibling-local-ancestor-conformance.swift
+@@ -0,0 +1,30 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --append Adoptions.swift Adopt.txt --primaries Types.swift Reader.swift Adoptions.swift --observe Reader.swift --must-change Reader.swift --must-compile Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift 'member/interface/6Client9LocalBaseC/conformance candidates' */parent-Reader.swiftdeps */typecheck-Reader.swiftdeps
++
++// The superclass and its adopting extension are both local. The caller
++// has no reason to look up the superclass by name.
++
++//--- A.swift
++infix operator <~>
++public protocol Fits: AnyObject {}
++public func <~>(_ l: AnyObject, _ r: AnyObject) -> Int { 1 }
++public func <~>(_ l: any Fits, _ r: any Fits) -> Int { 2 }
++
++//--- Types.swift
++open class LocalBase {}
++final class LocalDerived: LocalBase {}
++func withLocal(_ body: (LocalDerived) -> Int) -> Int { body(LocalDerived()) }
++
++//--- Reader.swift
++import A
++public func choose() -> Int { withLocal { $0 <~> $0 } }
++
++//--- Adoptions.swift
++import A
++//--- Adopt.txt
++extension LocalBase: Fits {}
+diff --git a/test/InterfaceHash/cross-module-batch-inherited-conformance-overload.swift b/test/InterfaceHash/cross-module-batch-inherited-conformance-overload.swift
+index b5a1e5d271c..1bd1f753440 100644
+--- a/test/InterfaceHash/cross-module-batch-inherited-conformance-overload.swift
++++ b/test/InterfaceHash/cross-module-batch-inherited-conformance-overload.swift
+@@ -3,7 +3,9 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --support A --producer B --primaries Client.swift SpareCaller.swift --observe Client.swift SpareCaller.swift --must-change Client.swift SpareCaller.swift --must-compile Client.swift SpareCaller.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --support A --producer B --primaries Client.swift SpareCaller.swift --observe Client.swift SpareCaller.swift --must-change Client.swift SpareCaller.swift --must-compile Client.swift SpareCaller.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift 'member/interface/1A4BaseC/conformance candidates' */parent-Client.swiftdeps */typecheck-Client.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//SpareCaller.swift 'member/interface/1A4BaseC/conformance candidates' */parent-SpareCaller.swiftdeps */typecheck-SpareCaller.swiftdeps
+ 
+ // A later conformance on an ancestor can change overload resolution for a subclass.
+ 
+diff --git a/test/InterfaceHash/cross-module-inferred-ancestor-conformance.swift b/test/InterfaceHash/cross-module-inferred-ancestor-conformance.swift
+new file mode 100644
+index 00000000000..1d7a85b757d
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-inferred-ancestor-conformance.swift
+@@ -0,0 +1,41 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --support A --producer B --primaries Sibling.swift Imported.swift Local.swift --observe Imported.swift Local.swift --must-change Imported.swift Local.swift --must-compile Imported.swift Local.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Imported.swift 'member/interface/1A4BaseC/conformance candidates' */parent-Imported.swiftdeps */typecheck-Imported.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Local.swift 'member/interface/1A4BaseC/conformance candidates' */parent-Local.swiftdeps */typecheck-Local.swiftdeps
++
++// Neither inferred operand in the reader is named, constructed or stored there.
++// One subclass lives in A and the other in a sibling primary of the client.
++
++//--- A.swift
++infix operator <~>
++public protocol Fits: AnyObject {}
++open class Base { public init() {} }
++public final class Derived: Base {}
++public func with(_ body: (Derived) -> Int) -> Int { body(Derived()) }
++public func <~>(_ l: AnyObject, _ r: AnyObject) -> Int { 1 }
++public func <~>(_ l: any Fits, _ r: any Fits) -> Int { 2 }
++
++//--- B.swift
++import A
++#if CHANGED
++extension Base: @retroactive Fits {}
++#endif
++
++//--- Sibling.swift
++import A
++public final class LocalDerived: Base {}
++public func withSibling(_ body: (LocalDerived) -> Int) -> Int { body(LocalDerived()) }
++
++//--- Imported.swift
++import A
++import B
++public func imported() -> Int { with { $0 <~> $0 } }
++//--- Local.swift
++import A
++import B
++public func local() -> Int { withSibling { $0 <~> $0 } }
+diff --git a/test/InterfaceHash/cross-module-inherited-conformance-overload.swift b/test/InterfaceHash/cross-module-inherited-conformance-overload.swift
+index e031bbb91c7..e591c971720 100644
+--- a/test/InterfaceHash/cross-module-inherited-conformance-overload.swift
++++ b/test/InterfaceHash/cross-module-inherited-conformance-overload.swift
+@@ -3,7 +3,8 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --support A --producer B --primaries Client.swift --observe Client.swift --must-change Client.swift --must-compile Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --support A --producer B --primaries Client.swift --observe Client.swift --must-change Client.swift --must-compile Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift 'member/interface/1A4BaseC/conformance candidates' */parent-Client.swiftdeps */typecheck-Client.swiftdeps
+ 
+ // A later conformance on an ancestor can change overload resolution for a subclass.
+ 

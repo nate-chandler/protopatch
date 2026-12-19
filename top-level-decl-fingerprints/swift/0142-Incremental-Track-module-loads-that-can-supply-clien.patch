@@ -1,0 +1,328 @@
+From 0435fd6245ca1e9a2d57dfecd62c1d79b515e14e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:22:00 -0800
+Subject: [PATCH 142/173] [Incremental] Track module loads that can supply
+ client-side linker pragmas
+
+A Clang header can emit different directives under the consumer's preprocessor options. On targets that collect these pragmas, track the load graph in each object even when the producer recorded no directive.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  4 +-
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 24 +++--
+ .../Inputs/compare-clang-link-edits.py        | 95 +++++++++++++++----
+ ...ed-clang-pragma-client-configuration.swift | 24 +++++
+ .../shared-clang-pragma-elf-full.swift        | 23 +++++
+ 5 files changed, 141 insertions(+), 29 deletions(-)
+ create mode 100644 test/InterfaceHash/shared-clang-pragma-client-configuration.swift
+ create mode 100644 test/InterfaceHash/shared-clang-pragma-elf-full.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 18063f9e4d5..676c0c2321f 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -303,8 +303,8 @@ struct AutolinkDependencies {
+   std::optional<Fingerprint> objectFingerprint;
+   std::optional<Fingerprint> emittedFingerprint;
+   SmallVector<const ModuleDecl *, 16> imports;
+-  /// Loaded Swift modules whose imports can select a Clang export_as link name.
+-  SmallVector<const ModuleDecl *, 4> linkNameInputs;
++  /// Loaded Swift modules whose imports can change the client's linker options.
++  SmallVector<const ModuleDecl *, 4> linkOptionInputs;
+   AutolinkDependencies(const ModuleDecl *module, const IRGenOptions &opts);
+ };
+ 
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 7c8bc3a6593..4a3fe5587df 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -487,15 +487,20 @@ fine_grained_dependencies::getEmittedAutolinkFingerprint(
+   return Fingerprint(std::move(hash));
+ }
+ 
++static bool emitsClangPragmaOptions(const ModuleDecl *module,
++                                   const IRGenOptions &opts) {
++  const auto &triple = module->getASTContext().LangOpts.Target;
++  return triple.isWindowsMSVCEnvironment() || triple.isWindowsItaniumEnvironment() ||
++         opts.LLVMLTOKind != IRGenLLVMLTOKind::None;
++}
++
+ static std::optional<Fingerprint>
+ getSharedObjectAutolinkFingerprint(const ModuleDecl *module,
+                                   const IRGenOptions &opts) {
+   // IRGen emits the Clang translation unit's pragma comments into every
+   // primary on these targets. A file last compiled before an import was
+   // added can acquire a directive even when its own libraries stay the same.
+-  const auto &triple = module->getASTContext().LangOpts.Target;
+-  if (triple.isWindowsMSVCEnvironment() || triple.isWindowsItaniumEnvironment() ||
+-      opts.LLVMLTOKind != IRGenLLVMLTOKind::None) {
++  if (emitsClangPragmaOptions(module, opts)) {
+     auto hash = StableHasher::defaultHasher();
+     bool hasPragma = false;
+     collectClangPragmaLinkerOptions(module, [&](bool library, StringRef option) {
+@@ -551,20 +556,25 @@ AutolinkDependencies::AutolinkDependencies(const ModuleDecl *module,
+   // framework is loaded, even through an internal import in another module.
+   // A change anywhere in that load graph can affect every object's directives.
+   auto loaded = module->getASTContext().getLoadedModules();
+-  if (llvm::any_of(loaded, [](const auto &entry) {
++  bool hasExportAs = llvm::any_of(loaded, [](const auto &entry) {
+         auto *clang = entry.second->findUnderlyingClangModule();
+         return clang && !clang->ExportAsModule.empty() &&
+                !clang->LinkLibraries.empty();
+-      })) {
++      });
++  if (hasExportAs) {
+     auto hash = StableHasher::defaultHasher();
+     hash.combine(StringRef("load-dependent link name"),
+                  fingerprintLinkLibraries(module, opts));
+     if (objectFingerprint)
+       hash.combine(*objectFingerprint);
+     objectFingerprint = Fingerprint(std::move(hash));
++  }
++  // A producer and its client can preprocess the same header differently.
++  // An import can introduce a pragma only in the client's translation unit.
++  if (hasExportAs || emitsClangPragmaOptions(module, opts)) {
+     for (const auto &entry : loaded)
+       if (entry.second != module && entry.second->hasIncrementalInfo())
+-        linkNameInputs.push_back(entry.second);
++        linkOptionInputs.push_back(entry.second);
+   }
+ }
+ 
+@@ -1255,7 +1265,7 @@ void FrontendSourceFileDepGraphFactory::addAllUsedDecls() {
+                implementation);
+   for (auto *import : autolink.imports)
+     addAUsedDecl(autolinkKey(import), implementation);
+-  for (auto *input : autolink.linkNameInputs)
++  for (auto *input : autolink.linkOptionInputs)
+     addAUsedDecl(importSetKey(input), implementation);
+   UsedDeclEnumerator(SF, swiftDeps)
+       .enumerateAllUses(
+diff --git a/test/InterfaceHash/Inputs/compare-clang-link-edits.py b/test/InterfaceHash/Inputs/compare-clang-link-edits.py
+index 2c15fc049d9..cff8fc74ae2 100644
+--- a/test/InterfaceHash/Inputs/compare-clang-link-edits.py
++++ b/test/InterfaceHash/Inputs/compare-clang-link-edits.py
+@@ -1,22 +1,23 @@
+ """Check which Clang linker options reach both objects after local and imported edits."""
+ import argparse
+ import json
++import os
+ from pathlib import Path
++import re
+ import shlex
+ import shutil
+ import subprocess
+ import sys
+ 
+ 
+-def scenario(mode, edit, frontend, driver, readobj, dis):
+-    directory = Path(mode + "-" + edit)
++def scenario(mode, edit, names, frontend, driver, readobj, dis):
++    directory = Path(mode + "-" + edit + "-" + names[0])
+     directory.mkdir()
+     for name in ("Main.swift", "Other.swift", "Leaf.swift", "Vendor.h", "module.modulemap"):
+         shutil.copyfile(name, directory / name)
+-    thin = mode == "elf-thin"
+-    triple = "x86_64-unknown-linux-gnu" if thin else "x86_64-unknown-windows-msvc"
+-    suffix, kind = (".bc", "llvm-bc") if thin else (".obj", "object")
+-    names = ("Main", "Other")
++    lto = mode.startswith("elf-")
++    triple = "x86_64-unknown-linux-gnu" if lto else "x86_64-unknown-windows-msvc"
++    suffix, kind = (".bc", "llvm-bc") if lto else (".obj", "object")
+     outputs = {"": {"swift-dependencies": "Client.priors"}}
+     for name in names:
+         outputs[name + ".swift"] = {kind: name + suffix, "swift-dependencies": name + ".swiftdeps"}
+@@ -38,25 +39,60 @@ def scenario(mode, edit, frontend, driver, readobj, dis):
+                     "-experimental-skip-non-inlinable-function-bodies-without-types", "-module-name", "Leaf",
+                     *(["-D", "VENDOR"] if vendor else []), "Leaf.swift", "-o", "Leaf.swiftmodule"])
+ 
++    if edit == "transitive":
++        (directory / "Middle.swift").write_text("internal import Leaf\npublic func middle() {}\n")
++        emit("initial-leaf")
++        run("middle", [*frontend, "-emit-module", "-parse-stdlib", "-parse-as-library", *common,
++                       "-experimental-skip-non-inlinable-function-bodies-without-types", "-module-name",
++                       "Middle", "Middle.swift", "-o", "Middle.swiftmodule"])
++
+     def client(label):
+         return run(label, [*driver, *common, "-Xfrontend", "-parse-stdlib", "-parse-as-library",
+                            "-disable-bridging-pch", "-c", "-incremental", "-v", "-driver-show-incremental",
+-                           *(["-lto=llvm-thin"] if thin else []), "-module-name", "Client",
+-                           "-output-file-map", "map.json", "Main.swift", "Other.swift"])
++                           *(["-lto=llvm-" + mode.split("-")[1]] if lto else []),
++                           *(["-Xcc", "-DUSE_VENDOR"] if edit == "producer-conditional" else []),
++                           "-enable-batch-mode", "-driver-batch-count", "1", "-module-name", "Client",
++                           "-output-file-map", "map.json", *(name + ".swift" for name in names)])
+ 
+     def directives(label):
+         result = {}
+         for name in names:
+             product = name + suffix
+-            argv = [dis, product, "-o", "-"] if thin else [readobj, "--coff-directives", product]
++            argv = [dis, product, "-o", "-"] if lto else [readobj, "--coff-directives", product]
+             output = run(label + "-" + name, argv)
+-            result[name] = any("vendor.lib" in line.lower() for line in output.splitlines())
++            if lto:
++                # Metadata numbers depend on the rest of the object. Follow
++                # the referenced nodes, preserving option order and contents.
++                records = dict(re.findall(r"^!(\d+) = (.+)$", output, re.M))
++                entries = re.findall(r"^!llvm\.(linker\.options|dependent-libraries) = !\{(.*?)\}", output, re.M)
++                result[name] = [(kind, [records[i] for i in re.findall(r"!(\d+)", refs)]) for kind, refs in entries]
++            else:
++                result[name] = re.findall(r"^Directive\(s\):[ \t]*(.*)$", output, re.M)
+         return result
+ 
+-    original = (directory / "Other.swift").read_text()
++    other = directory / "Other.swift"
++    original = other.read_text()
+     header = directory / "Vendor.h"
+     pragma = header.read_text()
++    if edit == "producer-conditional":
++        pragma = "#ifdef USE_VENDOR\n" + pragma + "#endif\n"
++        header.write_text(pragma)
+     if edit == "header":
++        # The umbrella is already in the import closure. Its second submodule
++        # does not exist when Main's object and dependencies are written.
++        includes = directory / "Headers"
++        includes.mkdir()
++        anchor = includes / "Anchor.h"
++        anchor.write_text("// Stable submodule.\n")
++        module_map = directory / "module.modulemap"
++        module_map.write_text('module CVendor { umbrella "Headers" explicit module * { export * } }\n')
++        # Give unchanged external files an earlier time on coarse filesystems.
++        for path in (anchor, module_map):
++            os.utime(path, (1_000_000_000, 1_000_000_000))
++        header = includes / "Vendor.h"
++        original = "import CVendor.Anchor\n" + original
++        other.write_text(original)
++    if edit == "new-module-header":
+         header.write_text("// No linker option yet.\n")
+     if edit == "remove":
+         (directory / "Other.swift").write_text(original + "\nimport Leaf\n")
+@@ -64,15 +100,24 @@ def scenario(mode, edit, frontend, driver, readobj, dis):
+     client("initial")
+     initial = directives("initial-directives")
+     neutral_compiled = []
+-    if edit in ("producer", "header"):
+-        module = "Leaf" if edit == "producer" else "CVendor"
++    neutral = edit in ("producer", "producer-conditional", "transitive", "header", "new-module-header")
++    if neutral:
++        if edit == "header":
++            header.write_text("// No linker option yet.\n")
++            # An implicit PCM does not discover new umbrella members on disk.
++            # Rebuild CVendor for the new membership; keep all Swift priors,
++            # objects and per-file dependencies across both edits.
++            for pcm in (directory / "Cache").rglob("CVendor-*.pcm"):
++                pcm.unlink()
++        module = {"transitive": "Middle", "header": "CVendor.Vendor",
++                  "new-module-header": "CVendor"}.get(edit, "Leaf")
+         (directory / "Other.swift").write_text(original + "\nimport " + module + "\n")
+         log = client("link-neutral")
+         for line in log.splitlines():
+             if "-primary-file" in line and "-frontend " in line:
+                 words = shlex.split(line)
+                 neutral_compiled.extend(Path(words[i + 1]).name for i, w in enumerate(words) if w == "-primary-file")
+-        if edit == "producer":
++        if edit not in ("header", "new-module-header"):
+             emit("changed-module", True)
+         else:
+             header.write_text(pragma)
+@@ -89,13 +134,22 @@ def scenario(mode, edit, frontend, driver, readobj, dis):
+     client("clean")
+     clean = directives("clean-directives")
+     errors = []
+-    if set(initial.values()) != {edit == "remove"}:
++    def contains_vendor(options):
++        return "vendor.lib" in json.dumps(options).lower()
++
++    if neutral and "Other.swift" not in neutral_compiled:
++        errors.append("Other.swift did not compile after its import changed")
++    # A newly visible top-level Clang module can change name resolution and
++    # requires fresh watches. The submodule and producer cases pin the skip.
++    if neutral and edit != "new-module-header" and "Main.swift" in neutral_compiled:
++        errors.append("Main.swift was recompiled on the link-neutral edit")
++    if set(map(contains_vendor, initial.values())) != {edit == "remove"}:
+         errors.append("unexpected options in parent objects")
+-    if set(clean.values()) != {edit != "remove"}:
++    if set(map(contains_vendor, clean.values())) != {edit != "remove"}:
+         errors.append("unexpected options in clean child objects")
+     if incremental != clean:
+         errors.append("incremental linker options differ from clean")
+-    return dict(mode=mode, edit=edit, initial=initial, link_neutral_compiled=neutral_compiled,
++    return dict(mode=mode, edit=edit, order=names, initial=initial, link_neutral_compiled=neutral_compiled,
+                 incremental=incremental, clean=clean, differences=errors, commands=commands)
+ 
+ 
+@@ -103,12 +157,13 @@ def main():
+     front = sys.argv.index("--frontend")
+     drv = sys.argv.index("--driver")
+     parser = argparse.ArgumentParser()
+-    parser.add_argument("mode", choices=("coff", "elf-thin"))
++    parser.add_argument("mode", choices=("coff", "elf-thin", "elf-full"))
+     parser.add_argument("readobj")
+     parser.add_argument("dis")
++    parser.add_argument("--edits", nargs="+", default=("producer", "direct", "remove", "header", "new-module-header", "transitive"))
+     args = parser.parse_args(sys.argv[1:front])
+-    results = [scenario(args.mode, edit, sys.argv[front + 1:drv], sys.argv[drv + 1:], args.readobj, args.dis)
+-               for edit in ("producer", "direct", "remove", "header")]
++    results = [scenario(args.mode, edit, names, sys.argv[front + 1:drv], sys.argv[drv + 1:], args.readobj, args.dis)
++               for edit in args.edits for names in (("Main", "Other"), ("Other", "Main"))]
+     Path("observations.json").write_text(json.dumps(results, indent=2) + "\n")
+     errors = [r["edit"] + ": " + msg for r in results for msg in r["differences"]]
+     if errors:
+diff --git a/test/InterfaceHash/shared-clang-pragma-client-configuration.swift b/test/InterfaceHash/shared-clang-pragma-client-configuration.swift
+new file mode 100644
+index 00000000000..57b7b18640c
+--- /dev/null
++++ b/test/InterfaceHash/shared-clang-pragma-client-configuration.swift
+@@ -0,0 +1,24 @@
++// REQUIRES: CODEGENERATOR=X86
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-clang-link-edits.py coff llvm-readobj %llvm-dis --edits producer-conditional --frontend %target-swift-frontend --driver %swiftc_driver
++
++// A pragma in the shared Clang translation unit affects each primary,
++// including one last compiled before the import was added.
++
++//--- module.modulemap
++module CVendor { header "Vendor.h" }
++//--- Vendor.h
++#pragma comment(lib, "vendor.lib")
++#pragma comment(linker, "/INCLUDE:vendor_anchor")
++//--- Leaf.swift
++#if VENDOR
++import CVendor
++#endif
++public func leaf() {}
++//--- Main.swift
++public func base() {}
++//--- Other.swift
++public func other() { base() }
+diff --git a/test/InterfaceHash/shared-clang-pragma-elf-full.swift b/test/InterfaceHash/shared-clang-pragma-elf-full.swift
+new file mode 100644
+index 00000000000..e11f1289231
+--- /dev/null
++++ b/test/InterfaceHash/shared-clang-pragma-elf-full.swift
+@@ -0,0 +1,23 @@
++// REQUIRES: CODEGENERATOR=X86
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-clang-link-edits.py elf-full llvm-readobj %llvm-dis --frontend %target-swift-frontend --driver %swiftc_driver
++
++// A pragma in the shared Clang translation unit affects each primary,
++// including one last compiled before the import was added.
++
++//--- module.modulemap
++module CVendor { header "Vendor.h" }
++//--- Vendor.h
++#pragma comment(lib, "vendor.lib")
++//--- Leaf.swift
++#if VENDOR
++import CVendor
++#endif
++public func leaf() {}
++//--- Main.swift
++public func base() {}
++//--- Other.swift
++public func other() { base() }

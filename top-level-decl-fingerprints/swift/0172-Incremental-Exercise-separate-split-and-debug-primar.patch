@@ -1,0 +1,162 @@
+From 7da97ccb5af5c7f557c901a2c280355de336a4b8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:49 -0800
+Subject: [PATCH 172/173] [Incremental] Exercise separate, split and debug
+ primary jobs
+
+Check the actual frontend job boundaries as well as the clean products.
+Exercise operator lookup with separate module emission, and an
+associated type witnessed by another opaque declaration.
+---
+ .../Inputs/compare-batch-edit.py              | 23 ++++++++++---
+ ...cross-module-function-local-operator.swift |  4 +++
+ ...cross-module-hidden-operator-storage.swift |  4 +++
+ ...ule-imported-associated-field-layout.swift |  2 +-
+ ...ss-module-opaque-associated-identity.swift | 33 +++++++++++++++++++
+ 5 files changed, 60 insertions(+), 6 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-opaque-associated-identity.swift
+
+diff --git a/test/InterfaceHash/Inputs/compare-batch-edit.py b/test/InterfaceHash/Inputs/compare-batch-edit.py
+index bf2272ca392..cd89f4b2861 100644
+--- a/test/InterfaceHash/Inputs/compare-batch-edit.py
++++ b/test/InterfaceHash/Inputs/compare-batch-edit.py
+@@ -14,7 +14,7 @@ def digest(data):
+     return hashlib.sha256(data).hexdigest()
+ 
+ 
+-def check_order(directory, names, mode, args, frontend, driver, *, client_flags=()):
++def check_order(directory, names, mode, args, frontend, driver, *, client_flags=(), jobs=1):
+     directory.mkdir()
+     for source in Path.cwd().glob("*.swift"):
+         shutil.copyfile(source, directory / source.name)
+@@ -48,8 +48,10 @@ def check_order(directory, names, mode, args, frontend, driver, *, client_flags=
+                         module + ".swift", "-o", module + ".swiftmodule"])
+ 
+     def build(label, allow_failure=False):
+-        return run(label, [*driver, *client_flags, mode, "-c", "-incremental", "-parse-as-library", "-enable-batch-mode",
+-                           "-driver-batch-count", "1", "-driver-show-incremental", "-v", "-I", ".",
++        batching = (["-enable-batch-mode", "-driver-batch-count", str(jobs)] if jobs
++                    else ["-disable-batch-mode"])
++        return run(label, [*driver, *client_flags, mode, "-c", "-incremental", "-parse-as-library",
++                           *batching, "-driver-show-incremental", "-v", "-I", ".",
+                            "-module-name", "Client", "-output-file-map", "map.json", *names], allow_failure).decode(errors="replace")
+ 
+     def batch_order(log):
+@@ -112,8 +114,10 @@ def check_order(directory, names, mode, args, frontend, driver, *, client_flags=
+     clean_exit = commands[-1]["exit"]
+     clean = {} if clean_exit else objects("clean")
+     orders = [batch_order(first), batch_order(clean_log)]
+-    if orders != [[names], [names]]:
+-        raise RuntimeError("expected one frontend job in the requested order: " + repr(orders))
++    for groups in orders:
++        groups.sort(key=lambda group: names.index(group[0]))
++        if len(groups) != (jobs or len(names)) or sum(groups, []) != names:
++            raise RuntimeError("unexpected frontend jobs: " + repr(orders))
+     updated = {name for batch in batch_order(update) for name in batch}
+     observations = {"order": names, "mode": mode, "initial_and_clean_batches": orders, "compiled_after_edit": sorted(updated),
+                     "parent": parent, "incremental": incremental, "clean": clean, "commands": commands}
+@@ -157,6 +161,7 @@ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--also-define", metavar="NAME", help="repeat each client with this compilation condition")
+     parser.add_argument("--producer", required=True)
++    parser.add_argument("--debug-jobs", action="store_true", help="also check separate and split jobs at -Onone -g")
+     parser.add_argument("--save-producer", action="store_true", help="retain the parent producer for key checks")
+     parser.add_argument("--support", action="append", default=[], help="unchanged producer dependency")
+     parser.add_argument("--append", nargs=2, metavar=("SOURCE", "ADDITION"), help="edit one client source")
+@@ -202,6 +207,14 @@ def main():
+                                     client_flags=("-D", args.also_define))
+                 extra["client_condition"] = args.also_define
+                 results.append(extra)
++    if args.debug_jobs:
++        assert len(args.primaries) >= 3
++        for jobs, layout in [(0, "separate"), (2, "split"), (1, "batch")]:
++            for label in ("forward", "reverse"):
++                entry = check_order(Path(layout + "-g-" + label), orders[label], "-Onone", args, frontend, driver,
++                                    client_flags=("-g",), jobs=jobs)
++                entry["debug_jobs"] = layout
++                results.append(entry)
+     Path("observations.json").write_text(json.dumps(results, indent=2) + "\n")
+     failures = [f"{r['mode']} {r['order']}: {problem}" for r in results for problem in r["differences"]]
+     if failures:
+diff --git a/test/InterfaceHash/cross-module-function-local-operator.swift b/test/InterfaceHash/cross-module-function-local-operator.swift
+index 658c723802b..604579930a5 100644
+--- a/test/InterfaceHash/cross-module-function-local-operator.swift
++++ b/test/InterfaceHash/cross-module-function-local-operator.swift
+@@ -4,6 +4,10 @@
+ // RUN: split-file %s %t
+ // RUN: cd %t
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --full-producer --producer A --primaries Client.swift --observe Client.swift --clean-error ambiguous --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: mkdir separate
++// RUN: cp A.swift Client.swift separate
++// RUN: cd separate
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --clean-error ambiguous --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+ //--- A.swift
+ infix operator <~>
+diff --git a/test/InterfaceHash/cross-module-hidden-operator-storage.swift b/test/InterfaceHash/cross-module-hidden-operator-storage.swift
+index d004c45eae9..db01514c18f 100644
+--- a/test/InterfaceHash/cross-module-hidden-operator-storage.swift
++++ b/test/InterfaceHash/cross-module-hidden-operator-storage.swift
+@@ -4,6 +4,10 @@
+ // RUN: split-file %s %t
+ // RUN: cd %t
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --full-producer --producer A --primaries Client.swift --observe Client.swift --must-change Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: mkdir separate
++// RUN: cp A.swift Client.swift separate
++// RUN: cd separate
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --must-change Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+ //--- A.swift
+ infix operator <~>
+diff --git a/test/InterfaceHash/cross-module-imported-associated-field-layout.swift b/test/InterfaceHash/cross-module-imported-associated-field-layout.swift
+index 0ddadb12fa5..8edd45554e6 100644
+--- a/test/InterfaceHash/cross-module-imported-associated-field-layout.swift
++++ b/test/InterfaceHash/cross-module-imported-associated-field-layout.swift
+@@ -3,7 +3,7 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --support G --save-prior-dependencies --producer A --primaries Reader.swift Again.swift Other.swift --observe Reader.swift Again.swift Other.swift --must-change Reader.swift Again.swift --must-compile Reader.swift Again.swift --must-skip Other.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --debug-jobs --support G --save-prior-dependencies --producer A --primaries Reader.swift Again.swift Other.swift --observe Reader.swift Again.swift Other.swift --must-change Reader.swift Again.swift --must-compile Reader.swift Again.swift --must-skip Other.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift nominal/implementation/1A9KeyStructV/ */parent-Reader.swiftdeps
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Again.swift nominal/implementation/1A9KeyStructV/ */parent-Again.swiftdeps
+ 
+diff --git a/test/InterfaceHash/cross-module-opaque-associated-identity.swift b/test/InterfaceHash/cross-module-opaque-associated-identity.swift
+new file mode 100644
+index 00000000000..2bda314ef61
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-opaque-associated-identity.swift
+@@ -0,0 +1,33 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies --save-producer --emit-flag=-enable-testing --must-change-optimized Reader.swift --primaries Reader.swift --observe Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Reader.swift topLevel/interface//x */parent-Reader.swiftdeps
++// RUN: %{graph} --require-change topLevel/interface//x forward/parent-U.swiftmodule forward/U.swiftmodule
++
++//--- U.swift
++public protocol Step {
++  associatedtype Next: Step
++  func next() -> Next
++}
++public struct Even: Step {
++  public init() {}
++  @inlinable public func next() -> some Step { Odd() }
++}
++public struct Odd: Step {
++  public var first: Int = 1
++  #if CHANGED
++  public var second: Int = 2
++  #endif
++  public init() {}
++  @inlinable public func next() -> some Step { Even() }
++}
++// The opaque declaration belongs to next(), not to x.
++public let x: Even.Next = Even().next()
++
++//--- Reader.swift
++import U
++public func size() -> Int { MemoryLayout.size(ofValue: x) }

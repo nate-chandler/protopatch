@@ -1,7 +1,7 @@
 From ee902ab74fa61796a4bcb75a4cd04bcc799f4cef Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Fri, 4 Dec 2026 18:35:25 -0800
-Subject: [PATCH 040/108] [Sema] Resolve inferred preconcurrency at variable
+Subject: [PATCH 040/173] [Sema] Resolve inferred preconcurrency at variable
  references
 
 A source property can inherit @preconcurrency when its isolation is computed. Reading the attribute before that request ran made the type of a closure depend on which files were primary. Resolve the inherited attribute when it affects a reference in a non-strict context.

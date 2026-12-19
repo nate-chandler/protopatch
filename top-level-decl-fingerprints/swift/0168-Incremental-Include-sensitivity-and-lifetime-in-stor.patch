@@ -1,0 +1,75 @@
+From bcd6f6700facb942b7903c1566722b28246e8ca5 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:42 -0800
+Subject: [PATCH 168/173] [Incremental] Include sensitivity and lifetime in
+ stored layouts
+
+An inline field can change its calling convention or ownership
+requirements without changing its name or storage size. Include the
+lowering attributes of the field and its type.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 14 ++++++++++---
+ .../cross-module-stored-sensitive.swift       | 21 +++++++++++++++++++
+ 2 files changed, 32 insertions(+), 3 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-stored-sensitive.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index f686950888c..8aa3f6b20d2 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -590,9 +590,11 @@ class ModuleFingerprint {
+ 
+   void layoutAttributes(FormHasher &hash, NominalTypeDecl *nominal,
+                         Type instance) {
++    if (auto lifetime = nominal->getLifetimeAnnotation(); lifetime.isSome())
++      hash.combine(lifetime.value);
+     for (auto *attr : nominal->getAttrs()) {
+-      if (isa<AddressableForDependenciesAttr>(attr)) {
+-        // A borrow of an addressable value always stores a pointer.
++      if (isa<AddressableForDependenciesAttr, SensitiveAttr>(attr)) {
++        // Both addressability and sensitive storage affect type lowering.
+         hash.combine(attr->getKind());
+       } else if (isa<AlignmentAttr>(attr)) {
+         hash.combine(attr->getKind(), hashPrinted([&](raw_ostream &out) {
+@@ -1146,7 +1148,13 @@ class ModuleFingerprint {
+   Digest storedPropertyLayout(VarDecl *field, Type fieldType) {
+     llvm::SaveAndRestore<Type> reference(
+         storedReferences, privateStorageReferences(field, fieldType));
+-    return layout(fieldType);
++    auto representation = layout(fieldType);
++    auto lifetime = field->getLifetimeAnnotation();
++    if (!lifetime.isSome())
++      return representation;
++    FormHasher hash;
++    hash.combine(representation, lifetime.value);
++    return hash.finish();
+   }
+ 
+   Digest classLayout(Type instance) {
+diff --git a/test/InterfaceHash/cross-module-stored-sensitive.swift b/test/InterfaceHash/cross-module-stored-sensitive.swift
+new file mode 100644
+index 00000000000..a55d2d1f7b2
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-stored-sensitive.swift
+@@ -0,0 +1,21 @@
++// REQUIRES: PTRSIZE=64, swift_feature_Sensitive
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-experimental-feature --emit-flag=Sensitive --save-prior-dependencies \
++// RUN:   --primaries Reader.swift --observe Reader.swift --must-change Reader.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver -enable-experimental-feature Sensitive
++
++// Address-only storage nested in a public type changes its calling convention.
++
++//--- U.swift
++#if CHANGED
++@sensitive
++#endif
++struct Secret { var key: UInt64 = 0 }
++public struct Envelope { var contents = Secret() }
++
++//--- Reader.swift
++import U
++public func pass(_ e: Envelope) -> Envelope { e }

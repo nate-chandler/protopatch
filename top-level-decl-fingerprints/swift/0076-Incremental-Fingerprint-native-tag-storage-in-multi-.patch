@@ -1,7 +1,7 @@
 From bcbeb6506ff494d3d44d7004455a7c0f8ea1ddea Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 10 Dec 2026 01:21:35 -0800
-Subject: [PATCH 076/108] [Incremental] Fingerprint native tag storage in
+Subject: [PATCH 076/173] [Incremental] Fingerprint native tag storage in
  multi-payload enums
 
 A native enum of empty cases contributes its tag width and alignment to the common spare bits of a multi-payload enum. Preserve individual case values for direct uses and single-payload layouts, including an enum whose other apparent payload has zero size.

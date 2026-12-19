@@ -1,0 +1,86 @@
+From bb2e5094f7d53a8971eeb4e2d8ffb6fc1cc03ac7 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 00:15:16 -0800
+Subject: [PATCH 130/173] [Incremental] Separate re-exported names from changes
+ to operator reachability
+
+---
+ ...ss-module-transitive-reexport-lookup.swift | 36 +++++++++++++++++--
+ 1 file changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift b/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
+index 700a29e7623..2191709c860 100644
+--- a/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
++++ b/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
+@@ -10,10 +10,11 @@
+ // DEFINE: %{scope} = %{key} potentialMember/interface/module\ scope\ A/ --fingerprint
+ // DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -driver-show-incremental -I .
+ // DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{plain} = %{build} -module-name Plain -output-file-map Plain.json Plain.swift
+ // DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
+ // DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
+ // RUN: %{emit} -module-name R R.swift -o R.swiftmodule
+-// RUN: %{M} && %{A} && %{B} && %{C}
++// RUN: %{M} && %{A} && %{B} && %{C} && %{plain}
+ // RUN: %{scope} > before.scope
+ // RUN: %{key} topLevel/interface//pick --fingerprint > before.pick
+ // RUN: %{ir} -module-name B B.swift -o - > stable.ll
+@@ -22,15 +23,34 @@
+ // RUN: %{scope} > after.scope && cmp before.scope after.scope
+ // RUN: %{key} topLevel/interface//pick --fingerprint > after.pick
+ // RUN: not cmp before.pick after.pick
+-// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// R is newly reachable. B performs operator lookup for its addition. The
++// same named calls in Plain perform no operator lookup.
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=OPERATOR
++// RUN: %{plain} 2>&1 | %FileCheck %s --check-prefix=PLAIN
+ // RUN: %{ir} -module-name B B.swift -o - > child.ll && cmp stable.ll child.ll
+ // RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
+ // RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=SPECIFIC
++// Change only the visibility of R while it remains reachable. B keeps its
++// object in both directions and C must change its selected overload.
++// RUN: %{M} -D REACHABLE && %{A}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=GENERIC
++// RUN: %{M} -D REEXPORT && %{A}
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=SPECIFIC
+ // RUN: %{A} -D DIRECT && %{scope} > direct.scope && cmp after.scope direct.scope
+ // RUN: %{key} topLevel/interface//pick --fingerprint > direct.pick && cmp after.pick direct.pick
+ // RUN: %{M} && %{A} && %{scope} > restored.scope && cmp before.scope restored.scope
++// RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=OPERATOR
++// RUN: %{plain} 2>&1 | %FileCheck %s --check-prefix=PLAIN
+ // RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
+ // RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=GENERIC
++// OPERATOR: Traced: {{.*}}'operator lookup unqualified'{{.*}} in B.swift
++// OPERATOR: Queuing {{.*}}B.swift
++// PLAIN-NOT: Queuing {{.*}}Plain.swift
++// PLAIN: Skipping input: {{.*}}Plain.swift
+ // SKIP-NOT: Queuing {{.*}}B.swift
+ // SKIP: Skipping input: {{.*}}B.swift
+ // QUEUE: Queuing {{.*}}C.swift
+@@ -46,6 +66,8 @@
+ //--- M.swift
+ #if REEXPORT
+ @_exported import R
++#elseif REACHABLE
++internal import R
+ #endif
+ @inlinable @inline(__always) public func pick<T>(_ x: T) -> Int { 1 }
+ @inlinable @inline(__always) public func stable() -> Int { 17 }
+@@ -64,3 +86,13 @@ public func independent() -> Int { stable() + unrelated() }
+ //--- C.swift
+ import A
+ public func select() -> Int { pick(7) }
++
++//--- Plain.swift
++import A
++public func independent() -> (Int, Int) { (stable(), unrelated()) }
++
++//--- Plain.json
++{
++  "": {"swift-dependencies": "Plain-master.swiftdeps"},
++  "Plain.swift": {"object": "Plain.o", "swift-dependencies": "Plain.swiftdeps"}
++}

@@ -1,7 +1,7 @@
 From 34f09f2b21880362a04f1f2ad64dceaac7d4ce2c Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 7 Dec 2026 03:53:32 -0800
-Subject: [PATCH 054/108] [Incremental] Track value layouts in extension member
+Subject: [PATCH 054/173] [Incremental] Track value layouts in extension member
  signatures
 
 A conformance can infer an associated type from a foreign extension member whose accessor has no serialized body. Record its concrete value layouts on the member lookup so an optimized caller can safely fold the size of the witness type through a precompiled module.

@@ -1,0 +1,487 @@
+From d77041f9d0cba39a411a2b218a89581fd275ab51 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 17 Dec 2026 21:21:58 -0800
+Subject: [PATCH 173/173] [Frontend] Emit the import closure alongside a
+ compilation
+
+Let an incremental driver seed a new graph without a separate
+import prescan and resolver. Capture the loaded files at the end of
+import resolution, before type checking can load more modules. Use
+the same root collection as the prescan without repeating diagnostics
+or looking up macro plugins.
+
+Compare the snapshot from module emission and from each primary
+against both standalone operations.
+---
+ include/swift/AST/ModuleDependencies.h        |   8 +-
+ .../swift/DependencyScan/ScanDependencies.h   |   3 +
+ include/swift/Frontend/Frontend.h             |   4 +-
+ include/swift/Frontend/FrontendOptions.h      |   3 +
+ include/swift/Option/FrontendOptions.td       |   3 +
+ lib/AST/ModuleDependencies.cpp                |  17 ++-
+ .../ModuleDependencyScanner.cpp               | 117 +++++++++++-------
+ .../ArgsToFrontendOptionsConverter.cpp        |   3 +
+ lib/Frontend/Frontend.cpp                     |   5 +-
+ lib/FrontendTool/FrontendTool.cpp             |  37 +++++-
+ .../Inputs/resolved-import-products.py        |  18 ++-
+ .../InterfaceHash/resolved-import-paths.swift |   2 +
+ 12 files changed, 155 insertions(+), 65 deletions(-)
+
+diff --git a/include/swift/AST/ModuleDependencies.h b/include/swift/AST/ModuleDependencies.h
+index 5517927daeb..bca1cdce8b3 100644
+--- a/include/swift/AST/ModuleDependencies.h
++++ b/include/swift/AST/ModuleDependencies.h
+@@ -165,7 +165,7 @@ using ModuleDependencyIDSetVector =
+ namespace dependencies {
+ std::string createEncodedModuleKindAndName(ModuleDependencyID id);
+ bool checkImportNotTautological(const ImportPath::Module, const SourceLoc,
+-                                const SourceFile &, bool);
++                                const SourceFile &, bool, bool diagnose = true);
+ void registerBackDeployLibraries(
+     const IRGenOptions &IRGenOpts,
+     std::function<void(const LinkLibrary &)> RegistrationCallback);
+@@ -989,10 +989,12 @@ public:
+                           llvm::StringSet<> *alreadyAddedModules = nullptr);
+ 
+   /// Add all of the module imports in the given source
+-  /// file to the set of module imports.
++  /// file to the set of module imports. After import resolution, collect
++  /// just the names without re-diagnosing imports or looking up plugins.
+   void addModuleImports(const SourceFile &sourceFile,
+                         llvm::StringSet<> &alreadyAddedModules,
+-                        const SourceManager *sourceManager);
++                        const SourceManager *sourceManager,
++                        bool namesOnly = false);
+ 
+   /// Add a dependency on the given module, if it was not already in the set.
+   void addModuleImport(ImportPath::Module module, bool isExported,
+diff --git a/include/swift/DependencyScan/ScanDependencies.h b/include/swift/DependencyScan/ScanDependencies.h
+index 24d25f452db..7a9bb010b57 100644
+--- a/include/swift/DependencyScan/ScanDependencies.h
++++ b/include/swift/DependencyScan/ScanDependencies.h
+@@ -47,6 +47,9 @@ class SwiftDependencyScanningService;
+ namespace dependencies {
+ struct ScanQueryContext;
+ 
++/// Collect the same roots as an import prescan from an already parsed module.
++std::vector<std::string> getMainModuleImportNames(CompilerInstance &instance);
++
+ using CompilerArgInstanceCacheMap =
+     llvm::StringMap<std::tuple<std::unique_ptr<CompilerInstance>,
+                                std::unique_ptr<SwiftDependencyScanningService>,
+diff --git a/include/swift/Frontend/Frontend.h b/include/swift/Frontend/Frontend.h
+index 0318a030fec..218bc95af8f 100644
+--- a/include/swift/Frontend/Frontend.h
++++ b/include/swift/Frontend/Frontend.h
+@@ -870,7 +870,9 @@ private:
+ 
+ public:
+   /// Parses and type-checks all input files.
+-  void performSema();
++  /// The optional observer sees the same modules as -resolve-imports,
++  /// before type checking can load additional dependencies.
++  void performSema(llvm::function_ref<void()> afterImports = nullptr);
+ 
+   /// Parses and performs import resolution on all input files.
+   ///
+diff --git a/include/swift/Frontend/FrontendOptions.h b/include/swift/Frontend/FrontendOptions.h
+index fb6b013ef51..898e5d52ba4 100644
+--- a/include/swift/Frontend/FrontendOptions.h
++++ b/include/swift/Frontend/FrontendOptions.h
+@@ -143,6 +143,9 @@ public:
+   /// A set of modules allowed to import this module.
+   std::set<std::string> AllowableClients;
+ 
++  /// Optional import snapshot for the incremental driver.
++  std::string ImportedModulePathsOutputPath;
++
+   /// Options for debugging the compiler.
+   CompilerDebuggingOptions CompilerDebuggingOpts;
+ 
+diff --git a/include/swift/Option/FrontendOptions.td b/include/swift/Option/FrontendOptions.td
+index 6207c28a0b6..6b760d299e2 100644
+--- a/include/swift/Option/FrontendOptions.td
++++ b/include/swift/Option/FrontendOptions.td
+@@ -44,6 +44,9 @@ def emit_variant_module_doc_path
+ def emit_dependencies_path
+   : Separate<["-"], "emit-dependencies-path">, MetaVarName<"<path>">,
+     HelpText<"Output basic Make-compatible dependencies file to <path>">;
++def emit_imported_module_paths
++  : Separate<["-"], "emit-imported-module-paths">, MetaVarName<"<path>">,
++    HelpText<"Write the root imports and resolved module files to <path> as JSON">;
+ def emit_reference_dependencies_path
+   : Separate<["-"], "emit-reference-dependencies-path">, MetaVarName<"<path>">,
+     HelpText<"Output Swift-style dependencies file to <path>">;
+diff --git a/lib/AST/ModuleDependencies.cpp b/lib/AST/ModuleDependencies.cpp
+index ba66e875f8c..42651014a21 100644
+--- a/lib/AST/ModuleDependencies.cpp
++++ b/lib/AST/ModuleDependencies.cpp
+@@ -238,7 +238,7 @@ getExternalMacroPluginModuleName(MacroDecl *macro) {
+ 
+ void ModuleDependencyInfo::addModuleImports(
+     const SourceFile &sourceFile, llvm::StringSet<> &alreadyAddedModules,
+-    const SourceManager *sourceManager) {
++    const SourceManager *sourceManager, bool namesOnly) {
+   // Add all of the module dependencies.
+   SmallVector<Decl *, 32> decls;
+   sourceFile.getTopLevelDecls(decls);
+@@ -258,9 +258,15 @@ void ModuleDependencyInfo::addModuleImports(
+       // Ignore/diagnose tautological imports akin to import resolution
+       if (!swift::dependencies::checkImportNotTautological(
+               realPath, importDecl->getLoc(), sourceFile,
+-              importDecl->isExported()))
++              importDecl->isExported(), /*diagnose=*/!namesOnly))
+         continue;
+ 
++      if (namesOnly) {
++        addModuleImport(realPath, false, AccessLevel::Public,
++                        &alreadyAddedModules);
++        continue;
++      }
++
+       addModuleImport(realPath, importDecl->isExported(),
+                       importDecl->getAccessLevel(),
+                       &alreadyAddedModules, sourceManager,
+@@ -272,6 +278,8 @@ void ModuleDependencyInfo::addModuleImports(
+           importDecl->isTestable())
+         addTestableImport(realPath);
+     } else if (auto macroDecl = dyn_cast<MacroDecl>(decl)) {
++      if (namesOnly)
++        continue;
+       auto pluginModule = getExternalMacroPluginModuleName(macroDecl);
+       if (!pluginModule)
+         continue;
+@@ -558,7 +566,7 @@ bool
+ swift::dependencies::checkImportNotTautological(const ImportPath::Module modulePath,
+                                                 const SourceLoc importLoc,
+                                                 const SourceFile &SF,
+-                                                bool isExported) {
++                                                bool isExported, bool diagnose) {
+   if (modulePath.front().Item != SF.getParentModule()->getName() ||
+       // Overlays use an @_exported self-import to load their clang module.
+       isExported ||
+@@ -568,6 +576,9 @@ swift::dependencies::checkImportNotTautological(const ImportPath::Module moduleP
+       SF.Kind == SourceFileKind::SIL)
+     return true;
+ 
++  if (!diagnose)
++    return false;
++
+   ASTContext &ctx = SF.getASTContext();
+ 
+   StringRef filename = llvm::sys::path::filename(SF.getFilename());
+diff --git a/lib/DependencyScan/ModuleDependencyScanner.cpp b/lib/DependencyScan/ModuleDependencyScanner.cpp
+index b621ddafa11..cfa2087fdad 100644
+--- a/lib/DependencyScan/ModuleDependencyScanner.cpp
++++ b/lib/DependencyScan/ModuleDependencyScanner.cpp
+@@ -11,6 +11,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "swift/DependencyScan/ModuleDependencyScanner.h"
++#include "swift/DependencyScan/ScanDependencies.h"
+ #include "swift/AST/ASTContext.h"
+ #include "swift/AST/DiagnosticEngine.h"
+ #include "swift/AST/DiagnosticSuppression.h"
+@@ -922,39 +923,10 @@ collectBinarySwiftDeps(const ModuleDependenciesCache &cache) {
+   return binarySwiftModuleDepIDs;
+ }
+ 
+-llvm::ErrorOr<ModuleDependencyInfo>
+-ModuleDependencyScanner::getMainModuleDependencyInfo(ModuleDecl *mainModule) {
+-  // Main module file name.
+-  auto newExt = file_types::getExtension(file_types::TY_SwiftModuleFile);
+-  llvm::SmallString<32> mainModulePath = mainModule->getName().str();
+-  llvm::sys::path::replace_extension(mainModulePath, newExt);
+-
+-  std::string apinotesVer = (llvm::Twine("-fapinotes-swift-version=") +
+-                             ScanASTContext.LangOpts.EffectiveLanguageVersion
+-                                 .asAPINotesVersionString())
+-                                .str();
+-
+-  auto clangImporter =
+-      static_cast<ClangImporter *>(ScanASTContext.getClangModuleLoader());
+-  std::vector<std::string> buildArgs;
+-  if (ScanASTContext.ClangImporterOpts.ClangImporterDirectCC1Scan) {
+-    buildArgs.push_back("-direct-clang-cc1-module-build");
+-    for (auto &arg : clangImporter->getSwiftExplicitModuleDirectCC1Args()) {
+-      buildArgs.push_back("-Xcc");
+-      buildArgs.push_back(arg);
+-    }
+-  }
+-
+-  llvm::SmallVector<StringRef> buildCommands;
+-  buildCommands.reserve(buildArgs.size());
+-  llvm::for_each(buildArgs, [&](const std::string &arg) {
+-    buildCommands.emplace_back(arg);
+-  });
+-
+-  auto mainDependencies =
+-      ModuleDependencyInfo::forSwiftSourceModule({}, buildCommands, {}, {}, {});
+-  mainDependencies.setLibraryLevel(ScanASTContext.LangOpts.LibraryLevel);
+-
++static void collectMainModuleImports(
++    ModuleDecl *mainModule, const CompilerInvocation &ScanCompilerInvocation,
++    ModuleDependencyInfo &mainDependencies, bool namesOnly) {
++  auto &ScanASTContext = mainModule->getASTContext();
+   llvm::StringSet<> alreadyAddedModules;
+   // Compute Implicit dependencies of the main module
+   {
+@@ -1037,9 +1009,72 @@ ModuleDependencyScanner::getMainModuleDependencyInfo(ModuleDecl *mainModule) {
+         continue;
+ 
+       mainDependencies.addModuleImports(*sourceFile, alreadyAddedModules,
+-                                        &ScanASTContext.SourceMgr);
++                                        &ScanASTContext.SourceMgr, namesOnly);
++    }
++  }
++
++  // Dependency only imports
++  {
++    for (auto &m : ScanASTContext.SearchPathOpts.DependencyOnlyModuleImports) {
++      // If module is seen, then it is not dependency only, ignore.
++      if (alreadyAddedModules.contains(m))
++        continue;
++
++      mainDependencies.addModuleImport(
++          m,
++          /*isExported=*/false, AccessLevel::Public, &alreadyAddedModules);
++      mainDependencies.addDependencyOnlyImport(m);
++    }
++  }
++}
++
++std::vector<std::string>
++swift::dependencies::getMainModuleImportNames(CompilerInstance &instance) {
++  auto roots = ModuleDependencyInfo::forSwiftSourceModule({}, {}, {}, {}, {});
++  collectMainModuleImports(instance.getMainModule(), instance.getInvocation(),
++                           roots, /*namesOnly=*/true);
++  std::vector<std::string> names;
++  for (const auto &entry : roots.getModuleImports())
++    names.push_back(entry.importIdentifier);
++  return names;
++}
++
++llvm::ErrorOr<ModuleDependencyInfo>
++ModuleDependencyScanner::getMainModuleDependencyInfo(ModuleDecl *mainModule) {
++  // Main module file name.
++  auto newExt = file_types::getExtension(file_types::TY_SwiftModuleFile);
++  llvm::SmallString<32> mainModulePath = mainModule->getName().str();
++  llvm::sys::path::replace_extension(mainModulePath, newExt);
++
++  std::string apinotesVer = (llvm::Twine("-fapinotes-swift-version=") +
++                             ScanASTContext.LangOpts.EffectiveLanguageVersion
++                                 .asAPINotesVersionString())
++                                .str();
++
++  auto clangImporter =
++      static_cast<ClangImporter *>(ScanASTContext.getClangModuleLoader());
++  std::vector<std::string> buildArgs;
++  if (ScanASTContext.ClangImporterOpts.ClangImporterDirectCC1Scan) {
++    buildArgs.push_back("-direct-clang-cc1-module-build");
++    for (auto &arg : clangImporter->getSwiftExplicitModuleDirectCC1Args()) {
++      buildArgs.push_back("-Xcc");
++      buildArgs.push_back(arg);
+     }
++  }
+ 
++  llvm::SmallVector<StringRef> buildCommands;
++  buildCommands.reserve(buildArgs.size());
++  llvm::for_each(buildArgs, [&](const std::string &arg) {
++    buildCommands.emplace_back(arg);
++  });
++
++  auto mainDependencies =
++      ModuleDependencyInfo::forSwiftSourceModule({}, buildCommands, {}, {}, {});
++  mainDependencies.setLibraryLevel(ScanASTContext.LangOpts.LibraryLevel);
++
++  collectMainModuleImports(mainModule, ScanCompilerInvocation, mainDependencies,
++                           /*namesOnly=*/false);
++  {
+     // Pass all the successful canImport checks from the ASTContext as part of
+     // build command to main module to ensure frontend gets the same result.
+     // This needs to happen after visiting all the top-level decls from all
+@@ -1061,20 +1096,6 @@ ModuleDependencyScanner::getMainModuleDependencyInfo(ModuleDecl *mainModule) {
+     mainDependencies.updateCommandLine(buildArgs);
+   }
+ 
+-  // Dependency only imports
+-  {
+-    for (auto &m : ScanASTContext.SearchPathOpts.DependencyOnlyModuleImports) {
+-      // If module is seen, then it is not dependency only, ignore.
+-      if (alreadyAddedModules.contains(m))
+-        continue;
+-
+-      mainDependencies.addModuleImport(
+-          m,
+-          /*isExported=*/false, AccessLevel::Public, &alreadyAddedModules);
+-      mainDependencies.addDependencyOnlyImport(m);
+-    }
+-  }
+-
+   return mainDependencies;
+ }
+ 
+diff --git a/lib/Frontend/ArgsToFrontendOptionsConverter.cpp b/lib/Frontend/ArgsToFrontendOptionsConverter.cpp
+index f182f82a2d2..60b58778178 100644
+--- a/lib/Frontend/ArgsToFrontendOptionsConverter.cpp
++++ b/lib/Frontend/ArgsToFrontendOptionsConverter.cpp
+@@ -201,6 +201,9 @@ bool ArgsToFrontendOptionsConverter::convert(
+   Opts.CompilerDebuggingOpts.DumpAvailabilityScopes |=
+       Args.hasArg(OPT_dump_availability_scopes);
+ 
++  if (const auto *arg = Args.getLastArg(OPT_emit_imported_module_paths))
++    Opts.ImportedModulePathsOutputPath = arg->getValue();
++
+   Opts.CompilerDebuggingOpts.DumpImportedModulePaths |=
+       Args.hasArg(OPT_dump_imported_module_paths);
+ 
+diff --git a/lib/Frontend/Frontend.cpp b/lib/Frontend/Frontend.cpp
+index 20610ab3df5..58b41c60e39 100644
+--- a/lib/Frontend/Frontend.cpp
++++ b/lib/Frontend/Frontend.cpp
+@@ -1788,8 +1788,9 @@ bool CompilerInstance::performParseAndResolveImportsOnly() {
+   return Context->hadError();
+ }
+ 
+-void CompilerInstance::performSema() {
+-  performParseAndResolveImportsOnly();
++void CompilerInstance::performSema(llvm::function_ref<void()> afterImports) {
++  if (!performParseAndResolveImportsOnly() && afterImports)
++    afterImports();
+ 
+   FrontendStatsTracer tracer(getStatsReporter(), "perform-sema");
+ 
+diff --git a/lib/FrontendTool/FrontendTool.cpp b/lib/FrontendTool/FrontendTool.cpp
+index 214a61375c7..9b2db748666 100644
+--- a/lib/FrontendTool/FrontendTool.cpp
++++ b/lib/FrontendTool/FrontendTool.cpp
+@@ -1499,6 +1499,8 @@ static bool printSwiftArguments(CompilerInstance &instance) {
+   return false;
+ }
+ 
++static void emitImportSnapshot(CompilerInstance &instance, StringRef path);
++
+ static bool
+ withSemanticAnalysis(CompilerInstance &Instance, FrontendObserver *observer,
+                      llvm::function_ref<bool(CompilerInstance &)> cont,
+@@ -1508,7 +1510,10 @@ withSemanticAnalysis(CompilerInstance &Instance, FrontendObserver *observer,
+   assert(!FrontendOptions::shouldActionOnlyParse(opts.RequestedAction) &&
+          "Action may only parse, but has requested semantic analysis!");
+ 
+-  Instance.performSema();
++  Instance.performSema([&] {
++    if (!opts.ImportedModulePathsOutputPath.empty())
++      emitImportSnapshot(Instance, opts.ImportedModulePathsOutputPath);
++  });
+   if (observer)
+     observer->performedSemanticAnalysis(Instance);
+ 
+@@ -1553,7 +1558,8 @@ static bool performParseOnly(ModuleDecl &MainModule) {
+ /// An implicit build needs the identities of the modules that entered lookup,
+ /// including transitive imports. A prebuilt Swift module can live far from its
+ /// interface. A Clang module is identified by its name and module map.
+-static void dumpImportedModulePaths(CompilerInstance &instance) {
++static void writeImportedModulePaths(CompilerInstance &instance,
++                                     llvm::json::OStream &output) {
+   auto &ctx = instance.getASTContext();
+   using Entry = std::tuple<StringRef, StringRef, StringRef>;
+   SmallVector<Entry, 32> modules;
+@@ -1588,7 +1594,6 @@ static void dumpImportedModulePaths(CompilerInstance &instance) {
+   }
+ 
+   llvm::sort(modules);
+-  llvm::json::OStream output(llvm::outs());
+   output.array([&] {
+     for (auto &entry : modules) {
+       output.object([&] {
+@@ -1599,7 +1604,24 @@ static void dumpImportedModulePaths(CompilerInstance &instance) {
+       });
+     }
+   });
+-  llvm::outs() << '\n';
++}
++
++/// If this optional output is unavailable, the driver resolves the imports
++/// itself before saving the dependency graph.
++static void emitImportSnapshot(CompilerInstance &instance, StringRef path) {
++  std::error_code error;
++  llvm::raw_fd_ostream stream(path, error);
++  if (error)
++    return;
++  llvm::json::OStream output(stream);
++  output.object([&] {
++    output.attributeBegin("modules");
++    writeImportedModulePaths(instance, output);
++    output.attributeEnd();
++    output.attribute("imports", dependencies::getMainModuleImportNames(instance));
++  });
++  stream.close();
++  stream.clear_error();
+ }
+ 
+ static bool performAction(CompilerInstance &Instance, int &ReturnValue,
+@@ -1682,8 +1704,11 @@ static bool performAction(CompilerInstance &Instance, int &ReturnValue,
+   case FrontendOptions::ActionType::ResolveImports:
+     if (Instance.performParseAndResolveImportsOnly())
+       return true;
+-    if (opts.CompilerDebuggingOpts.DumpImportedModulePaths)
+-      dumpImportedModulePaths(Instance);
++    if (opts.CompilerDebuggingOpts.DumpImportedModulePaths) {
++      llvm::json::OStream output(llvm::outs());
++      writeImportedModulePaths(Instance, output);
++      llvm::outs() << '\n';
++    }
+     return false;
+   case FrontendOptions::ActionType::Typecheck:
+     return withSemanticAnalysis(Instance, observer,
+diff --git a/test/InterfaceHash/Inputs/resolved-import-products.py b/test/InterfaceHash/Inputs/resolved-import-products.py
+index 28bc705002c..0cd2c44df58 100644
+--- a/test/InterfaceHash/Inputs/resolved-import-products.py
++++ b/test/InterfaceHash/Inputs/resolved-import-products.py
+@@ -22,8 +22,23 @@ def clang_products():
+     return {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in cache.rglob("CLeaf-*.pcm")}
+ 
+ 
++def check_imports(action, sources, output):
++    side = Path("imports.json")
++    side.unlink(missing_ok=True)
++    subprocess.check_call([*frontend, action, *flags, *sources, "-o", output,
++                           "-emit-imported-module-paths", str(side)])
++    data = json.loads(side.read_text())
++    assert data["modules"] == resolved, (data, resolved)
++    assert sorted(data["imports"]) == sorted(roots), (data, roots)
++
++
++files = [name + ".swift" for name in names]
++roots = json.loads(subprocess.check_output(
++    [*frontend, "-scan-dependencies", "-import-prescan", *flags, *files]))["imports"]
++assert {"Facade", "CLeaf"} <= set(roots) and "Leaf" not in roots
+ before = clang_products()
+ assert before, "resolver did not cache CLeaf"
++check_imports("-emit-module", files, "Client.swiftmodule")
+ for primary in names:
+     deps = primary + ".swiftdeps"
+     sources = []
+@@ -31,8 +46,7 @@ for primary in names:
+         if name == primary:
+             sources.append("-primary-file")
+         sources.append(name + ".swift")
+-    subprocess.check_call([*frontend, "-c", *flags, *sources, "-o", primary + ".o",
+-                           "-emit-reference-dependencies-path", deps])
++    check_imports("-c", [*sources, "-emit-reference-dependencies-path", deps], primary + ".o")
+     graph = subprocess.check_output(
+         [tool, "--to-yaml", "--input-filename=" + deps, "--output-filename=-"], text=True)
+     paths = {Path(p).resolve() for p in re.findall(r"^\s*name:\s*'?([^'\n]*\.swiftmodule)'?$", graph, re.M)}
+diff --git a/test/InterfaceHash/resolved-import-paths.swift b/test/InterfaceHash/resolved-import-paths.swift
+index 4af1809830b..2b4265b118f 100644
+--- a/test/InterfaceHash/resolved-import-paths.swift
++++ b/test/InterfaceHash/resolved-import-paths.swift
+@@ -4,6 +4,8 @@
+ // RUN: %target-swift-frontend -emit-module -module-name Leaf Leaf.swift -o Leaf.swiftmodule
+ // RUN: %target-swift-frontend -emit-module -module-name Facade -I . Facade.swift -o Facade.swiftmodule
+ // RUN: %target-swift-frontend -resolve-imports -dump-imported-module-paths-for-codegen -module-name Client -I . Client.swift | %FileCheck %s
++// Compare the side output of module emission and each primary with
++// resolution and a separate import prescan, including non-primary imports.
+ // RUN: %{python} %S/Inputs/resolved-import-products.py %swift-dependency-tool %target-swift-frontend
+ // RUN: %target-swift-frontend -resolve-imports -module-name Client -I . Client.swift > empty
+ // RUN: %FileCheck %s --check-prefix=EMPTY --allow-empty < empty

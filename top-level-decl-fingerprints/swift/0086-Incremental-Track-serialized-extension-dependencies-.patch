@@ -1,7 +1,7 @@
 From 6f9cfb7f6e25d391353eddffb23bbd1b616fbf75 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 01:51:50 -0800
-Subject: [PATCH 086/108] [Incremental] Track serialized extension dependencies
+Subject: [PATCH 086/173] [Incremental] Track serialized extension dependencies
  by member name
 
 Attach dependencies of serialized signature and body data to the named member they can change. An imported nominal and its other extension members keep their existing fingerprints when only that lowered dependency changes.

@@ -1,7 +1,7 @@
 From e16242a2e6ffd7086afde2f4a48a1f57aa9472f0 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 19:47:14 -0800
-Subject: [PATCH 015/108] [Frontend] Preserve reference storage in module
+Subject: [PATCH 015/173] [Frontend] Preserve reference storage in module
  layout fingerprints
 
 Retain weak, unowned and unmanaged storage when printing canonical types for the module fingerprint. Clients can observe how a value copies a private stored reference, including through another module that embeds the value.

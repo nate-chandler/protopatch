@@ -1,0 +1,116 @@
+From 0e772ec4033686562d0719559ed028e330dcae43 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:22:01 -0800
+Subject: [PATCH 144/173] [Incremental] Fingerprint hidden operands of visible
+ operators
+
+Literal conversion in a client can construct a value whose type is hidden. Include the operand's representation and accessible conformance witnesses in the selected operator and publish its representation key.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 45 ++++++++++++++-----
+ ...cross-module-hidden-operator-storage.swift | 23 ++++++++++
+ 2 files changed, 56 insertions(+), 12 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-hidden-operator-storage.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 78620bc0229..3f3d99859d6 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -344,6 +344,7 @@ class ModuleFingerprint {
+   using NameMap = llvm::MapVector<StringRef, SmallVector<Digest, 2>>;
+   NameMap topLevelNames, unqualifiedOperators, dynamicNames;
+   llvm::DenseSet<Digest> reexportLookups;
++  llvm::DenseMap<NominalTypeDecl *, Digest> hiddenOperatorOperands;
+   struct TypeContributions {
+     SmallVector<Digest, 4> declaration;
+     std::optional<Digest> nestedValueName;
+@@ -1108,29 +1109,49 @@ class ModuleFingerprint {
+     return true;
+   }
+ 
++  // An implicitly converted literal can have a type the client could never
++  // spell. Its value representation and conformance witnesses are still
++  // part of the call made by the client.
++  Digest hiddenOperatorOperand(NominalTypeDecl *owner) {
++    auto found = hiddenOperatorOperands.find(owner);
++    if (found != hiddenOperatorOperands.end())
++      return found->second;
++    auto operand = owner->getDeclaredInterfaceType();
++    auto shape = isa<ClassDecl>(owner) ? classLayout(operand) : layout(operand);
++    if (collectProviders)
++      typeContributions[owner].representation = shape;
++    FormHasher hash;
++    hash.combine(type(operand), shape);
++    auto start = contributions.size();
++    for (auto *conformance : owner->getAllConformances())
++      addConformance(conformance, type(operand));
++    SmallVector<Digest, 4> witnesses(contributions.begin() + start, contributions.end());
++    contributions.resize(start);
++    combineSet(hash, witnesses);
++    auto result = hash.finish();
++    hiddenOperatorOperands.try_emplace(owner, result);
++    return result;
++  }
++
+   void visit(Decl *decl, Digest parent) {
+     if (!visibility.isVisible(decl)) {
+       forEachVisibleNestedOperator(decl, visibility, [&](FuncDecl *op) {
+         auto *dc = op->getDeclContext();
+-        auto *owner = dc->getSelfNominalTypeDecl();
+         FormHasher context;
+         context.combine(parent, type(dc->getSelfInterfaceType()),
+                         signature(dc->getGenericSignatureOfContext()));
+-        // Literal conversions, promotion and generic constraints can select an
+-        // operand the client never names. Include its conformance requirements.
+-        SmallVector<Digest, 4> conformances;
+-        for (auto *conf : owner->getAllConformances()) {
+-          FormHasher conformance;
+-          conformance.combine(type(conf->getProtocol()->getDeclaredInterfaceType()));
+-          for (auto req : conf->getConditionalRequirements())
+-            conformance.combine(requirement(req));
+-          conformances.push_back(conformance.finish());
+-        }
+-        combineSet(context, conformances);
+         visit(op, context.finish());
+       });
+       return;
+     }
++    if (auto *op = dyn_cast<FuncDecl>(decl); op && op->isOperator()) {
++      auto *owner = op->getDeclContext()->getSelfNominalTypeDecl();
++      if (owner && !visibility.isVisible(owner)) {
++        FormHasher context;
++        context.combine(parent, hiddenOperatorOperand(owner));
++        parent = context.finish();
++      }
++    }
+     llvm::SaveAndRestore<Type> reference(
+         storedReferences, privateStorageReferences(dyn_cast<VarDecl>(decl)));
+     auto start = contributions.size();
+diff --git a/test/InterfaceHash/cross-module-hidden-operator-storage.swift b/test/InterfaceHash/cross-module-hidden-operator-storage.swift
+new file mode 100644
+index 00000000000..d004c45eae9
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-operator-storage.swift
+@@ -0,0 +1,23 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --full-producer --producer A --primaries Client.swift --observe Client.swift --must-change Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++//--- A.swift
++infix operator <~>
++internal struct Token: ExpressibleByStringLiteral {
++  var text: String
++  #if CHANGED
++  var extra: UInt64 = 17
++  #endif
++  init(stringLiteral value: String) { text = value }
++}
++extension Token {
++  public static func <~>(_ a: Token, _ b: Token) -> Int { a.text.count + b.text.count }
++}
++
++//--- Client.swift
++import A
++public func pick() -> Int { "a" <~> "b" }

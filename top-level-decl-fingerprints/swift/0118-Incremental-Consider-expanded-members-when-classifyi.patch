@@ -1,0 +1,106 @@
+From 85b9d144a660babfbd8d78cacdb6346efd8e39bf Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:44:10 -0800
+Subject: [PATCH 118/173] [Incremental] Consider expanded members when
+ classifying extension visibility
+
+---
+ lib/SIL/Utils/DeclVisibility.cpp              |  2 +-
+ ...le-private-extension-macro-isolation.swift | 42 +++++++++++++++++++
+ ...-module-private-extension-macro-peer.swift | 25 +++++++++++
+ 3 files changed, 68 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-private-extension-macro-isolation.swift
+ create mode 100644 test/InterfaceHash/cross-module-private-extension-macro-peer.swift
+
+diff --git a/lib/SIL/Utils/DeclVisibility.cpp b/lib/SIL/Utils/DeclVisibility.cpp
+index 76add95bc7e..c961eef14e4 100644
+--- a/lib/SIL/Utils/DeclVisibility.cpp
++++ b/lib/SIL/Utils/DeclVisibility.cpp
+@@ -241,7 +241,7 @@ class DeclVisibility::Visitor {
+       return false;
+     return llvm::any_of(d->getLocalProtocols(ConformanceLookupKind::All),
+                         [&](auto *proto) { return visit(proto); }) ||
+-           llvm::any_of(d->getMembers(),
++           llvm::any_of(d->getAllMembers(),
+                         [&](auto *member) { return visit(member); });
+   }
+   bool classify(ImportDecl *d) { return d->isExported(); }
+diff --git a/test/InterfaceHash/cross-module-private-extension-macro-isolation.swift b/test/InterfaceHash/cross-module-private-extension-macro-isolation.swift
+new file mode 100644
+index 00000000000..001ed173a0a
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-private-extension-macro-isolation.swift
+@@ -0,0 +1,42 @@
++// REQUIRES: swift_swift_parser, executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %host-build-swift -parse-as-library -emit-library -module-name Peers Peers.swift -o %t/%target-library-name(Peers) -no-toolchain-stdlib-rpath
++// RUN: touch -t 200001010000 %t/%target-library-name(Peers)
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Reader.swift --observe Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend -load-plugin-library %t/%target-library-name(Peers) --driver %target-swiftc_driver
++// RUN: %FileCheck %s < forward/incremental.log
++// CHECK-NOT: Queuing {{.*}}Reader.swift
++// CHECK: Skipping input: {{.*}}Reader.swift
++// CHECK-NOT: Queuing {{.*}}Reader.swift
++
++// A private peer in an extension has no effect on the public member lookup.
++
++//--- Peers.swift
++import SwiftSyntax
++import SwiftSyntaxMacros
++public struct HiddenPeer: PeerMacro {
++  public static func expansion(
++    of node: AttributeSyntax, providingPeersOf declaration: some DeclSyntaxProtocol,
++    in context: some MacroExpansionContext
++  ) throws -> [DeclSyntax] { ["private func hidden() {}"] }
++}
++
++//--- U.swift
++@attached(peer, names: named(hidden))
++macro privatePeer() = #externalMacro(module: "Peers", type: "HiddenPeer")
++public struct Owner {
++  public init() {}
++  public func stable() -> Int { 7 }
++}
++extension Owner {
++  #if CHANGED
++  @privatePeer
++  #endif
++  private func marker() {}
++}
++
++//--- Reader.swift
++import U
++public func read(_ value: Owner) -> Int { value.stable() }
+diff --git a/test/InterfaceHash/cross-module-private-extension-macro-peer.swift b/test/InterfaceHash/cross-module-private-extension-macro-peer.swift
+new file mode 100644
+index 00000000000..1b89ca3d519
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-private-extension-macro-peer.swift
+@@ -0,0 +1,25 @@
++// REQUIRES: swift_swift_parser, executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %S/cross-module-macro-overload-declarations.swift %t
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %host-build-swift -parse-as-library -emit-library -module-name Members Members.swift -o %t/%target-library-name(Members) -no-toolchain-stdlib-rpath
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Reader.swift --observe Reader.swift --must-change Reader.swift --must-compile Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend -load-plugin-library %t/%target-library-name(Members) --driver %target-swiftc_driver
++
++//--- U.swift
++@attached(peer, names: named(size))
++macro withSize() = #externalMacro(module: "Members", type: "SizePeer")
++public protocol Sized {}
++extension Sized { public func size() -> Int { 0 } }
++public struct Owner: Sized { public init() {} }
++extension Owner {
++  #if CHANGED
++  @withSize
++  #endif
++  private func marker() {}
++}
++
++//--- Reader.swift
++import U
++public func read(_ value: Owner) -> Int { value.size() }

@@ -1,7 +1,7 @@
 From b9ae5b353ea380c9468265edac8742731e694ce7 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 14:12:43 -0800
-Subject: [PATCH 001/108] [Tests] Reproduce stale cross-module inferred types
+Subject: [PATCH 001/173] [Tests] Reproduce stale cross-module inferred types
  and inlinable calls
 
 Compare an incremental C against a clean consumer after A changes the meaning of unchanged source in B. Check both the inferred-type diagnostic and the optimized runtime result. Mark the two existing failures until module fingerprints account for the resolved interface.

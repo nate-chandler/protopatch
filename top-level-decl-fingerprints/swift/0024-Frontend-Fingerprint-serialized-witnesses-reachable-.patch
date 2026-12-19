@@ -1,7 +1,7 @@
 From 6d76f8f65c2dbce63acb142713a4b81caa986b15 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 00:06:01 -0800
-Subject: [PATCH 024/108] [Frontend] Fingerprint serialized witnesses reachable
+Subject: [PATCH 024/173] [Frontend] Fingerprint serialized witnesses reachable
  from the importer
 
 ---

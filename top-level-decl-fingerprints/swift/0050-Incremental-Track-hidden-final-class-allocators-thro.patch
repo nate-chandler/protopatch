@@ -1,7 +1,7 @@
 From c05100350ea7f95701dd3863480be400f67f8634 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 6 Dec 2026 20:13:03 -0800
-Subject: [PATCH 050/108] [Incremental] Track hidden final class allocators
+Subject: [PATCH 050/173] [Incremental] Track hidden final class allocators
  through their import view
 
 Testing can serialize an allocator whose class is unavailable to ordinary clients. Defer its body until the class appears in a visible layout or other serialized SIL. Keep the body and its lowered dependencies on the widened import when the class remains hidden, including after merging partial modules.

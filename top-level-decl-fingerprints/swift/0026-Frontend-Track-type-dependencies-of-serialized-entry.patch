@@ -1,7 +1,7 @@
 From ffcee9fd5d2d0b90aac35c416529b4089be0242b Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 00:49:33 -0800
-Subject: [PATCH 026/108] [Frontend] Track type dependencies of serialized
+Subject: [PATCH 026/173] [Frontend] Track type dependencies of serialized
  entry points
 
 An optimized importer can inline a method through a top-level wrapper in an unoptimized module without looking up the receiver type. Record the types used by serialized SIL on its entry point so that changes to the method reach that caller.

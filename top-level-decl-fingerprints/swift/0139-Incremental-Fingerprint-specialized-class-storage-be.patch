@@ -1,0 +1,167 @@
+From 7aac83617c711f48c7e44a663872a077e2fd9e2e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:21:58 -0800
+Subject: [PATCH 139/173] [Incremental] Fingerprint specialized class storage
+ behind opaque witnesses
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 51 +++++++++++--------
+ ...s-module-opaque-class-witness-layout.swift | 41 +++++++++++++++
+ 2 files changed, 72 insertions(+), 20 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-opaque-class-witness-layout.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 6b9ae374a97..6d428919506 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -289,7 +289,7 @@ class ModuleFingerprint {
+   llvm::DenseMap<CanType, SmallString<32>> silTypeNames;
+   llvm::DenseMap<CanType, Digest> layouts;
+   llvm::DenseMap<ProtocolDecl *, bool> protocolsWithTypeWitnesses;
+-  llvm::DenseMap<ClassDecl *, Digest> classLayouts;
++  llvm::DenseMap<CanType, Digest> classLayouts;
+ 
+   // A repeated declaration need not be a cycle: f(f(x)) reaches two
+   // different specializations of f. A recursive associated type, however,
+@@ -618,6 +618,19 @@ class ModuleFingerprint {
+     return hasWitnesses;
+   }
+ 
++  Digest opaqueWitnessLayout(Type witness) {
++    auto value = layout(witness);
++    auto *cls = witness ? witness->getClassDecl() : nullptr;
++    if (!cls || cls->hasClangNode() ||
++        cls->isResilient(module, ResilienceExpansion::Minimal))
++      return value;
++    // A specialized importer can call a required initializer on the witness.
++    // Its allocation includes the fields of this particular specialization.
++    FormHasher hash;
++    hash.combine(value, classLayout(witness));
++    return hash.finish();
++  }
++
+   Digest witnessLayout(ProtocolConformanceRef conformance) {
+     if (conformance.isInvalid())
+       return {};
+@@ -648,7 +661,7 @@ class ModuleFingerprint {
+     concrete->forEachTypeWitness(
+         [&](AssociatedTypeDecl *assoc, Type witness, TypeDecl *) {
+           FormHasher item;
+-          item.combine(name(assoc), layout(witness));
++          item.combine(name(assoc), opaqueWitnessLayout(witness));
+           witnesses.push_back(item.finish());
+           return false;
+         }, /*useResolver=*/true);
+@@ -693,13 +706,8 @@ class ModuleFingerprint {
+     auto add = [&](SubstitutionMap subs) {
+       if (outer)
+         subs = subs.subst(outer);
+-      for (auto replacement : subs.getReplacementTypes()) {
+-        hash.combine(layout(replacement));
+-        if (auto *cls = replacement->getClassDecl())
+-          if (!cls->hasClangNode() &&
+-              !cls->isResilient(module, ResilienceExpansion::Minimal))
+-            hash.combine(classLayout(cls));
+-      }
++      for (auto replacement : subs.getReplacementTypes())
++        hash.combine(opaqueWitnessLayout(replacement));
+       SmallVector<Digest, 8> witnesses;
+       if (auto signature = subs.getGenericSignature()) {
+         for (auto requirement : signature.getRequirements()) {
+@@ -843,27 +851,30 @@ class ModuleFingerprint {
+     return layout(fieldType);
+   }
+ 
+-  Digest classLayout(ClassDecl *cls) {
+-    LayoutExpansion frame{expanding, cls, CanType(), {}};
++  Digest classLayout(Type instance) {
++    auto canonical = instance->getCanonicalType();
++    auto *cls = canonical->getClassDecl();
++    LayoutExpansion frame{expanding, cls, canonical, {}};
+     if (frame.recurs())
+-      return type(cls->getDeclaredInterfaceType());
+-    if (auto found = classLayouts.find(cls); found != classLayouts.end())
++      return type(canonical);
++    if (auto found = classLayouts.find(canonical); found != classLayouts.end())
+       return found->second;
+     llvm::SaveAndRestore<LayoutExpansion *> scope(expanding, &frame);
+     FormHasher hash;
+-    layoutAttributes(hash, cls, cls->getDeclaredInterfaceType());
+-    hash.combine(type(cls->getSuperclass()));
+-    if (auto *base = cls->getSuperclassDecl())
++    layoutAttributes(hash, cls, canonical);
++    auto superclass = canonical->getSuperclass(/*useArchetypes=*/false);
++    hash.combine(type(superclass));
++    if (auto *base = superclass ? superclass->getClassDecl() : nullptr)
+       if (!base->hasClangNode() &&
+           !base->isResilient(module, ResilienceExpansion::Minimal))
+-        hash.combine(classLayout(base));
++        hash.combine(classLayout(superclass));
+     for (auto *field : cls->getStoredProperties())
+       hash.combine(name(field),
+-                   storedPropertyLayout(field, field->getInterfaceType()));
++                   storedPropertyLayout(field, canonical->getTypeOfMember(field)));
+     VTableFingerprint(hash).addVTableEntries(cls);
+     auto result = hash.finish();
+     if (frame.complete)
+-      classLayouts.try_emplace(cls, result);
++      classLayouts.try_emplace(canonical, result);
+     return result;
+   }
+ 
+@@ -1378,7 +1389,7 @@ class ModuleFingerprint {
+ 
+       FormHasher storage;
+       if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
+-        storage.combine(classLayout(cls));
++        storage.combine(classLayout(cls->getDeclaredInterfaceType()));
+       } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
+         protocolRequirements(storage, proto);
+         for (auto *member : proto->getAllMembers())
+diff --git a/test/InterfaceHash/cross-module-opaque-class-witness-layout.swift b/test/InterfaceHash/cross-module-opaque-class-witness-layout.swift
+new file mode 100644
+index 00000000000..107956bc2e1
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-opaque-class-witness-layout.swift
+@@ -0,0 +1,41 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --primaries Generic.swift Witness.swift --observe Generic.swift Witness.swift --must-change-optimized Generic.swift Witness.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// Both optimized clients specialize the allocation. At -Onone, the call
++// through the witness table can stay identical across the edit.
++
++//--- U.swift
++public protocol Maker: AnyObject { init() }
++struct Pad {
++  var a: Int64 = 1
++  #if CHANGED
++  var b: Int64 = 2
++  #endif
++}
++final class Hidden<T>: Maker { var value: T? = nil; init() {} }
++public let factory: some Maker = Hidden<Pad>()
++public protocol HasMaker {
++  associatedtype Made: Maker
++  func kind() -> Made.Type
++}
++final class Product: Maker {
++  var a: Int64 = 1
++  #if CHANGED
++  var b: Int64 = 2
++  #endif
++  init() {}
++}
++struct Factory: HasMaker { func kind() -> Product.Type { Product.self } }
++public let sample: some HasMaker = Factory()
++
++//--- Generic.swift
++import U
++public func makeGeneric() -> AnyObject { type(of: factory).init() }
++
++//--- Witness.swift
++import U
++public func makeWitness() -> AnyObject { sample.kind().init() }

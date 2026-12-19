@@ -1,7 +1,7 @@
 From 086b5575f2076211d581eb6ba0f4e8a0232fb4a9 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 16:35:11 -0800
-Subject: [PATCH 006/108] [Frontend] Fingerprint the order of primary
+Subject: [PATCH 006/173] [Frontend] Fingerprint the order of primary
  associated types
 
 An existential binds its arguments to the primary associated types by position. Include each resolved declaration and its defining protocol so a change of binding invalidates importing clients.

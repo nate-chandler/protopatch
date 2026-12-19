@@ -1,7 +1,7 @@
 From 49b5695652a64f8f7051cd28d78cbc2161dad4de Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 15:27:14 -0800
-Subject: [PATCH 002/108] [Frontend] Fingerprint the client-visible form of
+Subject: [PATCH 002/173] [Frontend] Fingerprint the client-visible form of
  incremental modules
 
 Compute the module dependency root after type checking and SIL generation so that inferred types, selected witnesses and bindings in serialized bodies can invalidate importers. Canonicalize unordered contributions and retain layout, dispatch and control-flow order. Read the same root from the binary module when recording an external dependency.

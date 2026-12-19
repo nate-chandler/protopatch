@@ -1,7 +1,7 @@
 From 270cef3da1591bbb262759ad129937b37f587ec7 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 18:14:14 -0800
-Subject: [PATCH 012/108] [Frontend] Fingerprint the callable interfaces of
+Subject: [PATCH 012/173] [Frontend] Fingerprint the callable interfaces of
  storage accessors
 
 A property's value type does not describe a throwing or async getter. Include each callable accessor's canonical interface type and self access convention in the storage fingerprint so importers recheck reads when the resolved error or receiver changes.

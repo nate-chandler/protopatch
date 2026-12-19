@@ -1,0 +1,697 @@
+From 35a41d49d63da02eea94c414eefabe17130bdab8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:45 -0800
+Subject: [PATCH 170/173] [Incremental] Assert the producer and client keys
+ behind incremental edits
+
+Check the conformance provider in the edited sibling and the
+dependencies of both layout readers. Exercise the opaque producer
+digests directly so that a second invalidation path cannot mask a
+missing producer change. Avoid using an incidental destructor lookup as
+evidence of an inferred conversion.
+
+Check the direct Token layout use in the repeated opaque result
+client here. The original producer test predates the IRGen record.
+
+Two overload edits also reach a reader without hidden storage through
+ordinary lookup keys. Check this independently of the privileged record.
+A cached witness obtained through a sibling still observes the full
+testing view of a hidden class.
+
+Compare signature digests before and after the edit. Check both
+specializations in one frontend job and make the middle module
+incremental for the Clang layout edit. Require the widened lookup only
+where the client can use privileged access. Document the controls that
+also passed without the corresponding fix.
+---
+ .../Inputs/compare-batch-edit.py              |  4 +
+ .../Inputs/module-fingerprint-dependencies.py | 16 ++++
+ ...ibling-inferred-ancestor-conformance.swift |  1 +
+ ...bling-inherited-conformance-overload.swift |  1 +
+ ...ibling-inherited-conformance-readers.swift |  1 +
+ ...-module-batch-generic-protocol-bound.swift | 30 ++++++
+ ...ss-module-batch-hidden-class-witness.swift | 35 +++++++
+ ...-module-batch-hidden-protocol-lookup.swift |  2 +
+ ...ross-module-batch-privileged-queries.swift | 92 +++++++++++++++++++
+ ...oss-module-batch-protocol-refinement.swift |  3 +
+ .../cross-module-batch-raw-like-layout.swift  |  2 +-
+ ...module-cgfloat-conformance-selection.swift |  4 +-
+ ...ross-module-forwarded-protocol-bound.swift |  5 +-
+ ...odule-forwarded-reference-convention.swift |  4 +-
+ ...ss-module-hidden-protocol-visibility.swift | 39 ++++++++
+ ...ule-imported-associated-field-layout.swift |  8 +-
+ ...-opaque-associated-conformance-chain.swift |  7 +-
+ ...s-module-opaque-class-witness-layout.swift |  7 +-
+ .../cross-module-opaque-nested-producer.swift | 43 +++++++++
+ .../cross-module-opaque-repeat-key.swift      |  4 +
+ ...odule-optional-conformance-selection.swift |  5 +-
+ .../cross-module-packed-clang-layout.swift    | 12 ++-
+ .../cross-module-specialized-class-cast.swift |  7 +-
+ .../cross-module-stored-default-actor.swift   |  3 +
+ .../opaque-layout-growing-witness.swift       |  3 +
+ 25 files changed, 325 insertions(+), 13 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-batch-generic-protocol-bound.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-hidden-class-witness.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-privileged-queries.swift
+ create mode 100644 test/InterfaceHash/cross-module-hidden-protocol-visibility.swift
+ create mode 100644 test/InterfaceHash/cross-module-opaque-nested-producer.swift
+
+diff --git a/test/InterfaceHash/Inputs/compare-batch-edit.py b/test/InterfaceHash/Inputs/compare-batch-edit.py
+index 9f969206cd1..bf2272ca392 100644
+--- a/test/InterfaceHash/Inputs/compare-batch-edit.py
++++ b/test/InterfaceHash/Inputs/compare-batch-edit.py
+@@ -77,6 +77,9 @@ def check_order(directory, names, mode, args, frontend, driver, *, client_flags=
+     emit("producer-parent", args.producer)
+     if args.middle:
+         emit("host-parent", args.middle)
++    if args.save_producer:
++        module = args.producer + ".swiftmodule"
++        shutil.copyfile(directory / module, directory / ("parent-" + module))
+     first = build("first")
+     if args.save_typecheck_dependencies:
+         command = [*frontend, *client_flags, "-typecheck", "-parse-as-library", "-I", ".", "-module-name", "Client"]
+@@ -154,6 +157,7 @@ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--also-define", metavar="NAME", help="repeat each client with this compilation condition")
+     parser.add_argument("--producer", required=True)
++    parser.add_argument("--save-producer", action="store_true", help="retain the parent producer for key checks")
+     parser.add_argument("--support", action="append", default=[], help="unchanged producer dependency")
+     parser.add_argument("--append", nargs=2, metavar=("SOURCE", "ADDITION"), help="edit one client source")
+     parser.add_argument("--middle")
+diff --git a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+index 3bc8e2524f6..5b8d7d954db 100644
+--- a/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
++++ b/test/InterfaceHash/Inputs/module-fingerprint-dependencies.py
+@@ -23,6 +23,22 @@ def dependencies_of(nodes, provider):
+     return sorted(nodes[int(number)][0] for number in dependencies)
+ 
+ 
++if sys.argv[2] in ("--require-provider", "--forbid-provider"):
++    tool, _, provider, *modules = sys.argv[1:]
++    assert modules
++    for module in modules:
++        _, providers = read_graph(tool, module)
++        assert (provider in providers) == (sys.argv[2] == "--require-provider"), (module, provider)
++    sys.exit(0)
++
++if sys.argv[2] == "--require-change":
++    tool, _, provider, parent, child = sys.argv[1:]
++    _, before = read_graph(tool, parent)
++    _, after = read_graph(tool, child)
++    assert before.get(provider) and after.get(provider), provider
++    assert before[provider] != after[provider], (provider, before[provider])
++    sys.exit(0)
++
+ if sys.argv[2] in ("--require-use", "--forbid-use"):
+     tool, operation, provider, dependency, *modules = sys.argv[1:]
+     assert modules
+diff --git a/test/InterfaceHash/batch-sibling-inferred-ancestor-conformance.swift b/test/InterfaceHash/batch-sibling-inferred-ancestor-conformance.swift
+index 1f7e7e89b75..08c2b4de155 100644
+--- a/test/InterfaceHash/batch-sibling-inferred-ancestor-conformance.swift
++++ b/test/InterfaceHash/batch-sibling-inferred-ancestor-conformance.swift
+@@ -5,6 +5,7 @@
+ // RUN: cd %t
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --append Adoptions.swift Adopt.txt --primaries Reader.swift Adoptions.swift --observe Reader.swift --must-change Reader.swift --must-compile Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift 'member/interface/1A4BaseC/conformance candidates' */parent-Reader.swiftdeps */typecheck-Reader.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-provider 'member/interface/1A4BaseC/conformance candidates' */Adoptions.swiftdeps
+ 
+ //--- A.swift
+ infix operator <~>
+diff --git a/test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift b/test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift
+index 478c16f6197..037e57585a4 100644
+--- a/test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift
++++ b/test/InterfaceHash/batch-sibling-inherited-conformance-overload.swift
+@@ -5,6 +5,7 @@
+ // RUN: cd %t
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --append Conformance.swift Addition.txt --primaries Conformance.swift Client.swift --observe Client.swift --must-change Client.swift --must-compile Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift 'member/interface/1A4BaseC/conformance candidates' */parent-Client.swiftdeps */typecheck-Client.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-provider 'member/interface/1A4BaseC/conformance candidates' */Conformance.swiftdeps
+ 
+ // A source sibling can introduce the ancestor conformance that makes an overload applicable.
+ 
+diff --git a/test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift b/test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift
+index ba053031f5b..e00e1322b14 100644
+--- a/test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift
++++ b/test/InterfaceHash/batch-sibling-inherited-conformance-readers.swift
+@@ -6,6 +6,7 @@
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --producer A --append Conformance.swift Addition.txt --primaries Conformance.swift Client.swift SpareCaller.swift --observe Client.swift SpareCaller.swift --must-change Client.swift SpareCaller.swift --must-compile Client.swift SpareCaller.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift 'member/interface/1A4BaseC/conformance candidates' */parent-Client.swiftdeps */typecheck-Client.swiftdeps
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//SpareCaller.swift 'member/interface/1A4BaseC/conformance candidates' */parent-SpareCaller.swiftdeps */typecheck-SpareCaller.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-provider 'member/interface/1A4BaseC/conformance candidates' */Conformance.swiftdeps
+ 
+ // A source sibling can introduce the ancestor conformance that makes an overload applicable.
+ 
+diff --git a/test/InterfaceHash/cross-module-batch-generic-protocol-bound.swift b/test/InterfaceHash/cross-module-batch-generic-protocol-bound.swift
+new file mode 100644
+index 00000000000..d03732092c3
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-generic-protocol-bound.swift
+@@ -0,0 +1,30 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN:   --primaries Relay.swift Other.swift --observe Relay.swift Other.swift --must-compile Relay.swift Other.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Relay.swift potentialMember/implementation/1U8DelegateP/ */parent-Relay.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Other.swift potentialMember/implementation/1U8DelegateP/ */parent-Other.swiftdeps
++
++// Both primary files specialize the same constrained declaration.
++
++//--- U.swift
++#if CHANGED
++public protocol Delegate: AnyObject {}
++#else
++public protocol Delegate {}
++#endif
++public final class Impl: Delegate { public init() {} }
++public func keep<T: Delegate>(_ d: T) {}
++
++//--- Relay.swift
++import U
++public func forward() { keep(Impl()) }
++
++//--- Other.swift
++import U
++public func other() { keep(Impl()) }
+diff --git a/test/InterfaceHash/cross-module-batch-hidden-class-witness.swift b/test/InterfaceHash/cross-module-batch-hidden-class-witness.swift
+new file mode 100644
+index 00000000000..fe9795e6e52
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-hidden-class-witness.swift
+@@ -0,0 +1,35 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{tools} = --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{batch} = %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{batch} --emit-flag=-enable-testing --primaries Types.swift Use.swift --observe Types.swift Use.swift --must-change Use.swift %{tools}
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Use.swift 'potentialMember/interface/module U/' */parent-Use.swiftdeps
++
++// The reader uses the associated type of a hidden class through a
++// sibling's witness, even when it never sees the class itself.
++
++//--- U.swift
++public protocol Container { associatedtype Element; func first() -> Element }
++final class Box: Container {
++  var raw: UInt64 = 0x1234
++#if CHANGED
++  func first() -> UInt64 { raw }
++#else
++  func first() -> UInt8 { UInt8(truncatingIfNeeded: raw) }
++#endif
++}
++public func head<C: Container>(_ c: C) -> C.Element { c.first() }
++//--- Types.swift
++@testable import U
++struct Wrapper: Container {
++  var box = Box()
++  func first() -> Box.Element { box.first() }
++}
++func makeWrapper() -> Wrapper { Wrapper() }
++//--- Use.swift
++import U
++public func run() -> Int { Int(head(makeWrapper())) }
+diff --git a/test/InterfaceHash/cross-module-batch-hidden-protocol-lookup.swift b/test/InterfaceHash/cross-module-batch-hidden-protocol-lookup.swift
+index 24291d8291e..0271116a8e1 100644
+--- a/test/InterfaceHash/cross-module-batch-hidden-protocol-lookup.swift
++++ b/test/InterfaceHash/cross-module-batch-hidden-protocol-lookup.swift
+@@ -19,6 +19,8 @@
+ // RUN: %FileCheck %s < forward/incremental.log
+ // CHECK: Fingerprint changed for existing implementation of member '1U9CandidateP' of 'module U'
+ 
++// This checks the protocol key and the unrelated skip. The visibility
++// test shows that ordinary lookup keys can also cover both edits.
+ // A lookup on a public qualifier can probe a protocol the client cannot
+ // name. Using storage in the same module must not make those members
+ // visible. Exposing the protocol or refining a public protocol can make a
+diff --git a/test/InterfaceHash/cross-module-batch-privileged-queries.swift b/test/InterfaceHash/cross-module-batch-privileged-queries.swift
+new file mode 100644
+index 00000000000..f0d0e7d9dc9
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-privileged-queries.swift
+@@ -0,0 +1,92 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{tools} = --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{batch} = %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// DEFINE: %{clients} = %{batch} --emit-flag=-enable-testing --primaries Indirect.swift Both.swift Reader.swift Access.swift --observe Indirect.swift Both.swift Reader.swift
++// DEFINE: %{wide} = --must-compile Indirect.swift Both.swift Reader.swift
++// DEFINE: %{check} = %{graph} --forbid-provider 'member/interface/module U/layout uses only' */parent-Both.swiftdeps */parent-Indirect.swiftdeps */parent-Reader.swiftdeps
++// RUN: %{clients} --must-skip Indirect.swift Both.swift Reader.swift %{tools}
++// RUN: mkdir privileged && cp *.swift privileged && cd privileged
++// RUN: echo '@testable import U' >> Access.swift
++// RUN: %{clients} %{wide} %{tools}
++// RUN: %{check}
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Indirect.swift 'potentialMember/interface/module U/' */parent-Indirect.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Both.swift 'potentialMember/interface/module U/' */parent-Both.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Reader.swift 'potentialMember/interface/module U/' */parent-Reader.swiftdeps
++// RUN: cd .. && mkdir disabled && cp *.swift disabled && cd disabled
++// RUN: %{clients} %{wide} %{tools} -Xfrontend -disable-access-control
++// RUN: %{check}
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Indirect.swift 'potentialMember/interface/module U/' */parent-Indirect.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Both.swift 'potentialMember/interface/module U/' */parent-Both.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Reader.swift 'potentialMember/interface/module U/' */parent-Reader.swiftdeps
++
++// A sibling can see the entire testing view, as can a client that
++// disables access control. This is conservative. The new internal
++// function cannot affect these readers, but their saved queries must
++// still keep the whole module when the larger view is available.
++
++//--- U.swift
++#if CHANGED
++func newlyVisible() {}
++#endif
++public protocol Marker {
++  func pick() -> Int
++}
++
++extension Marker {
++  public func pick() -> Int { 0 }
++}
++
++public final class Second {
++  enum Key { case left, right }
++  var table: [Key: Int] = [:]
++  public var tail: UInt64 = 0
++}
++
++public final class Third {
++  enum Key { case left, right }
++  var table: [Key: Int] = [:]
++  private struct State {
++    var value: Int
++  }
++  private var state: State?
++  public var tail: UInt64 = 0
++}
++
++extension Third.Key: Marker {}
++
++struct Storage { var value: UInt64 }
++public final class Receiver {
++  var state: Storage
++  public var tail: UInt64 = 0
++  init(_ state: Storage) { self.state = state }
++
++  public func choose<T>(_ x: T) -> UInt64 { 1 }
++}
++
++protocol Candidate {}
++extension Receiver: Candidate {}
++extension Candidate {
++  public func choose(_ x: UInt64) -> UInt64 { 2 }
++}
++
++//--- Access.swift
++func unrelated() {}
++
++//--- Indirect.swift
++import U
++func second(_ object: Second) -> UInt64 { object.tail }
++
++//--- Both.swift
++import U
++func third(_ object: Third) -> UInt64 { object.tail }
++
++//--- Reader.swift
++import U
++public func read(_ x: Receiver) -> UInt64 {
++  x.choose(x.tail)
++}
+diff --git a/test/InterfaceHash/cross-module-batch-protocol-refinement.swift b/test/InterfaceHash/cross-module-batch-protocol-refinement.swift
+index e735e81aef7..deff6318a69 100644
+--- a/test/InterfaceHash/cross-module-batch-protocol-refinement.swift
++++ b/test/InterfaceHash/cross-module-batch-protocol-refinement.swift
+@@ -10,6 +10,9 @@
+ // RUN: %{graph} --require-use sourceFileProvide/implementation//Second.swift nominal/implementation/1A1PP/ */parent-Second.swiftdeps */typecheck-Second.swiftdeps
+ // RUN: %{graph} --require-use sourceFileProvide/implementation//Second.swift nominal/implementation/1A1QP/ */parent-Second.swiftdeps */typecheck-Second.swiftdeps
+ 
++// Both primary orders already recorded the refinement. The ranking
++// test distinguishes a missing replay from this control.
++
+ // Both primaries rank the operators, including the one that sees a
+ // previously computed list of inherited protocols.
+ 
+diff --git a/test/InterfaceHash/cross-module-batch-raw-like-layout.swift b/test/InterfaceHash/cross-module-batch-raw-like-layout.swift
+index 492a6dc875d..99e3040c7e9 100644
+--- a/test/InterfaceHash/cross-module-batch-raw-like-layout.swift
++++ b/test/InterfaceHash/cross-module-batch-raw-like-layout.swift
+@@ -5,7 +5,7 @@
+ // RUN: cp %S/Inputs/imported-batch-layout.swift %t/U.swift
+ // RUN: cd %t
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --save-prior-dependencies --producer U --primaries Types.swift Reader.swift --observe Reader.swift --must-change Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver -enable-experimental-feature RawLayout
+-// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift topLevel/interface//Store */parent-Reader.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift nominal/implementation/1U5StoreV/ */parent-Reader.swiftdeps
+ 
+ //--- Types.swift
+ import U
+diff --git a/test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift b/test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift
+index fbe078d38d6..480a5dd3993 100644
+--- a/test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift
++++ b/test/InterfaceHash/cross-module-cgfloat-conformance-selection.swift
+@@ -5,7 +5,9 @@
+ // RUN: cd %t
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --support A --producer B --primaries Client.swift Inferred.swift --observe Client.swift Inferred.swift --must-change Inferred.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift 'potentialMember/implementation/Sd/' */parent-Client.swiftdeps */typecheck-Client.swiftdeps
+-// RUN: %if OS=macosx %{ %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift potentialMember/implementation/14CoreFoundation7CGFloatV/ *forward/parent-Client.swiftdeps %}
++// The direct expression has no change of overload. Check the type of
++// the original operand in either order, not a first-primary lookup from
++// destruction. The inferred expression below does change overload.
+ // RUN: %if OS=macosx %{ %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Inferred.swift potentialMember/implementation/14CoreFoundation7CGFloatV/ */parent-Inferred.swiftdeps */typecheck-Inferred.swiftdeps %}
+ 
+ // An implicit Double to CGFloat conversion can interact with a retroactive conformance.
+diff --git a/test/InterfaceHash/cross-module-forwarded-protocol-bound.swift b/test/InterfaceHash/cross-module-forwarded-protocol-bound.swift
+index 1acadb546ca..c2cd036405d 100644
+--- a/test/InterfaceHash/cross-module-forwarded-protocol-bound.swift
++++ b/test/InterfaceHash/cross-module-forwarded-protocol-bound.swift
+@@ -3,10 +3,13 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies --save-producer \
+ // RUN:   --primaries Relay.swift --observe Relay.swift --must-change Relay.swift \
+ // RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Relay.swift nominal/implementation/1U8DelegateP/ */parent-Relay.swiftdeps
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-change topLevel/interface//makeDelegate forward/parent-U.swiftmodule forward/U.swiftmodule
++// RUN: %{graph} --require-change topLevel/interface//keep forward/parent-U.swiftmodule forward/U.swiftmodule
+ 
+ // Switching a class bound changes an unnamed existential result and argument.
+ 
+diff --git a/test/InterfaceHash/cross-module-forwarded-reference-convention.swift b/test/InterfaceHash/cross-module-forwarded-reference-convention.swift
+index bbf181dd938..3b42da9755c 100644
+--- a/test/InterfaceHash/cross-module-forwarded-reference-convention.swift
++++ b/test/InterfaceHash/cross-module-forwarded-reference-convention.swift
+@@ -4,10 +4,12 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies --save-producer \
+ // RUN:   --primaries Relay.swift --observe Relay.swift --must-change-optimized Relay.swift \
+ // RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Relay.swift nominal/implementation/1U5TokenC/ */parent-Relay.swiftdeps
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-change topLevel/interface//makeToken forward/parent-U.swiftmodule forward/U.swiftmodule
+ 
+ // Forwarding a result twice can change its retain operation under Objective-C ancestry.
+ 
+diff --git a/test/InterfaceHash/cross-module-hidden-protocol-visibility.swift b/test/InterfaceHash/cross-module-hidden-protocol-visibility.swift
+new file mode 100644
+index 00000000000..3bc41d4cad1
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-hidden-protocol-visibility.swift
+@@ -0,0 +1,39 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{tools} = --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{batch} = %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// DEFINE: %{query} = %{batch} --emit-flag=-enable-testing --primaries Reader.swift --observe Reader.swift --must-change Reader.swift
++// RUN: %{query} --emit-flag=-DEXPOSE %{tools}
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Reader.swift nominal/implementation/1U9CandidateP/ */parent-Reader.swiftdeps
++// RUN: mkdir refined && cp *.swift refined && cd refined
++// RUN: %{query} --emit-flag=-DREFINE %{tools}
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Reader.swift potentialMember/implementation/1U8ReceiverC/ */parent-Reader.swiftdeps
++
++// Without hidden storage or privileged imports these changes also
++// reach the reader. The separate privileged protocol record is
++// redundant for these edits. Keep the ordinary lookup dependencies.
++
++//--- U.swift
++public final class Receiver {
++  public var tail: UInt64 = 0
++  public init() {}
++  public func choose<T>(_ x: T) -> UInt64 { 1 }
++}
++#if EXPOSE && CHANGED
++public protocol Candidate {}
++#elseif REFINE && CHANGED
++protocol Candidate: NewRoot {}
++#else
++protocol Candidate {}
++#endif
++public protocol NewRoot {}
++extension NewRoot { public func choose(_ x: UInt64) -> UInt64 { 3 } }
++extension Receiver: Candidate {}
++extension Candidate { public func choose(_ x: UInt64) -> UInt64 { 2 } }
++//--- Reader.swift
++import U
++public func read(_ x: Receiver) -> UInt64 { x.choose(x.tail) }
+diff --git a/test/InterfaceHash/cross-module-imported-associated-field-layout.swift b/test/InterfaceHash/cross-module-imported-associated-field-layout.swift
+index 753ca54838b..0ddadb12fa5 100644
+--- a/test/InterfaceHash/cross-module-imported-associated-field-layout.swift
++++ b/test/InterfaceHash/cross-module-imported-associated-field-layout.swift
+@@ -3,8 +3,9 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --support G --save-prior-dependencies --producer A --primaries Reader.swift Other.swift --observe Reader.swift Other.swift --must-change Reader.swift --must-compile Reader.swift --must-skip Other.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --support G --save-prior-dependencies --producer A --primaries Reader.swift Again.swift Other.swift --observe Reader.swift Again.swift Other.swift --must-change Reader.swift Again.swift --must-compile Reader.swift Again.swift --must-skip Other.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift nominal/implementation/1A9KeyStructV/ */parent-Reader.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Again.swift nominal/implementation/1A9KeyStructV/ */parent-Again.swiftdeps
+ 
+ //--- G.swift
+ public protocol Keyed { associatedtype Key }
+@@ -32,3 +33,8 @@ public func read(_ entry: Entry<Tag>) -> Int { entry.count }
+ 
+ //--- Other.swift
+ public func other() -> Int { 0 }
++
++//--- Again.swift
++import G
++import A
++public func again(_ entry: Entry<Tag>) -> Int { entry.count }
+diff --git a/test/InterfaceHash/cross-module-opaque-associated-conformance-chain.swift b/test/InterfaceHash/cross-module-opaque-associated-conformance-chain.swift
+index bc24b9e3152..5149fab1770 100644
+--- a/test/InterfaceHash/cross-module-opaque-associated-conformance-chain.swift
++++ b/test/InterfaceHash/cross-module-opaque-associated-conformance-chain.swift
+@@ -3,7 +3,12 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --primaries Nested.swift Forward.swift --observe Nested.swift Forward.swift --must-change Nested.swift Forward.swift --must-compile Nested.swift Forward.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-producer --save-prior-dependencies --emit-flag=-enable-testing --primaries Nested.swift Forward.swift --observe Nested.swift Forward.swift --must-change Nested.swift Forward.swift --must-compile Nested.swift Forward.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Nested.swift topLevel/interface//sample */parent-Nested.swiftdeps
++// RUN: %{graph} --require-change topLevel/interface//sample forward/parent-U.swiftmodule forward/U.swiftmodule
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Forward.swift topLevel/interface//item */parent-Forward.swiftdeps
++// RUN: %{graph} --require-change topLevel/interface//item forward/parent-U.swiftmodule forward/U.swiftmodule
+ 
+ // The first witness has no stored fields. The representation is exposed by
+ // its own associated conformance, both directly and via a forwarded value.
+diff --git a/test/InterfaceHash/cross-module-opaque-class-witness-layout.swift b/test/InterfaceHash/cross-module-opaque-class-witness-layout.swift
+index 107956bc2e1..4f5e3821d6e 100644
+--- a/test/InterfaceHash/cross-module-opaque-class-witness-layout.swift
++++ b/test/InterfaceHash/cross-module-opaque-class-witness-layout.swift
+@@ -3,7 +3,12 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --primaries Generic.swift Witness.swift --observe Generic.swift Witness.swift --must-change-optimized Generic.swift Witness.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-producer --save-prior-dependencies --emit-flag=-enable-testing --primaries Generic.swift Witness.swift --observe Generic.swift Witness.swift --must-change-optimized Generic.swift Witness.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Generic.swift topLevel/interface//factory */parent-Generic.swiftdeps
++// RUN: %{graph} --require-change topLevel/interface//factory forward/parent-U.swiftmodule forward/U.swiftmodule
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Witness.swift topLevel/interface//sample */parent-Witness.swiftdeps
++// RUN: %{graph} --require-change topLevel/interface//sample forward/parent-U.swiftmodule forward/U.swiftmodule
+ 
+ // Both optimized clients specialize the allocation. At -Onone, the call
+ // through the witness table can stay identical across the edit.
+diff --git a/test/InterfaceHash/cross-module-opaque-nested-producer.swift b/test/InterfaceHash/cross-module-opaque-nested-producer.swift
+new file mode 100644
+index 00000000000..3f0c55affe7
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-opaque-nested-producer.swift
+@@ -0,0 +1,43 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{tools} = --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{batch} = %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{batch} --save-producer --primaries Reader.swift --observe Reader.swift %{tools}
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Reader.swift topLevel/interface//nested */parent-Reader.swiftdeps
++// RUN: mkdir exposed && cp *.swift exposed && cd exposed
++// RUN: %{batch} --save-producer --emit-flag=-DINLINE --primaries Reader.swift --observe Reader.swift --must-change-optimized Reader.swift %{tools}
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Reader.swift topLevel/interface//nested */parent-Reader.swiftdeps
++// RUN: %{graph} --require-change topLevel/interface//nested forward/parent-U.swiftmodule forward/U.swiftmodule
++
++// The same opaque declaration recurs through an argument with a larger
++// tuple. With ordinary functions the client cannot see the leaf's layout.
++// Exposing the substitutions makes the result change observable.
++
++//--- U.swift
++public protocol P {}
++public struct Box<T>: P { public var value: T; public init(_ v: T) { value = v } }
++@inlinable public func wrap<T>(_ v: T) -> some P { Box(v) }
++#if CHANGED
++#if INLINE
++@inlinable
++#endif
++public func leaf() -> some P { Box("x") }
++#else
++#if INLINE
++@inlinable
++#endif
++public func leaf() -> some P { Box(1) }
++#endif
++#if INLINE
++@inlinable
++#endif
++public func inner() -> some P { wrap((leaf(), 0)) }
++public let nested: some P = wrap(inner())
++
++//--- Reader.swift
++import U
++public func copies() -> (Any, Any) { let c = nested; return (c, c) }
+diff --git a/test/InterfaceHash/cross-module-opaque-repeat-key.swift b/test/InterfaceHash/cross-module-opaque-repeat-key.swift
+index df852fc1b18..ddbe60d3fd1 100644
+--- a/test/InterfaceHash/cross-module-opaque-repeat-key.swift
++++ b/test/InterfaceHash/cross-module-opaque-repeat-key.swift
+@@ -4,12 +4,16 @@
+ // RUN: split-file %s %t
+ // RUN: cd %t
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies --must-change-optimized Reader.swift --primaries Reader.swift --observe Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift nominal/implementation/1U5TokenC/ */parent-Reader.swiftdeps
+ // DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name U U.swift -o U.swiftmodule
+ // DEFINE: %{key} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool U.swiftmodule topLevel/interface//nested --fingerprint
+ // RUN: %{emit} && %{key} > before
+ // RUN: %{emit} -D CHANGED && %{key} > after
+ // RUN: not cmp before after
+ 
++// The producer digest distinguishes the fix. The reader alone also
++// has the Token layout edge and is a control.
++
+ // Two applications of the same function are distinct specializations.
+ // The client's copies reach the reference stored inside both wrappers.
+ 
+diff --git a/test/InterfaceHash/cross-module-optional-conformance-selection.swift b/test/InterfaceHash/cross-module-optional-conformance-selection.swift
+index b483a388b13..ce2d341b546 100644
+--- a/test/InterfaceHash/cross-module-optional-conformance-selection.swift
++++ b/test/InterfaceHash/cross-module-optional-conformance-selection.swift
+@@ -5,7 +5,10 @@
+ // RUN: cd %t
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --save-typecheck-dependencies --support A --producer B --primaries Client.swift Inferred.swift --observe Client.swift Inferred.swift --must-change Inferred.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift 'member/interface/operator lookup unqualified/<~>' */parent-Client.swiftdeps */typecheck-Client.swiftdeps
+-// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift potentialMember/implementation/SqsRi_zRi0_zrlE/ *forward/parent-Client.swiftdeps
++// The direct expression has no change of overload. Check the type of
++// the original operand in either order, not a first-primary lookup from
++// destruction. The inferred expression below does change overload.
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Client.swift potentialMember/implementation/1A5ValueV/ */parent-Client.swiftdeps */typecheck-Client.swiftdeps
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Inferred.swift potentialMember/implementation/SqsRi_zRi0_zrlE/ */parent-Inferred.swiftdeps */typecheck-Inferred.swiftdeps
+ 
+ // Compare the selected overload before and after Optional gains the constrained conformance.
+diff --git a/test/InterfaceHash/cross-module-packed-clang-layout.swift b/test/InterfaceHash/cross-module-packed-clang-layout.swift
+index 218eab547f3..c6dc393ec99 100644
+--- a/test/InterfaceHash/cross-module-packed-clang-layout.swift
++++ b/test/InterfaceHash/cross-module-packed-clang-layout.swift
+@@ -5,7 +5,7 @@
+ // RUN: cd %t
+ // DEFINE: %{frontend} = %target-swift-frontend -parse-as-library -enable-experimental-feature SerializeAbstractTypeLayoutForHiddenTypes
+ // DEFINE: %{library} = %{frontend} -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -module-name Library -internal-import-bridging-header Record.h Library.swift -o Library.swiftmodule
+-// DEFINE: %{middle} = %{frontend} -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -module-name A -I . A.swift -o A.swiftmodule
++// DEFINE: %{middle} = %target-swiftc_driver -enable-experimental-feature SerializeAbstractTypeLayoutForHiddenTypes -O -c -incremental -parse-as-library -module-name A -I . -output-file-map a-map.json -driver-show-incremental -v -emit-module -emit-module-path A.swiftmodule A.swift
+ // DEFINE: %{client} = %{frontend} -O -emit-ir -module-name Client -I . Client.swift
+ // DEFINE: %{build} = %target-swiftc_driver -enable-experimental-feature SerializeAbstractTypeLayoutForHiddenTypes -O -c -incremental -parse-as-library -module-name Client -I . -output-file-map map.json Client.swift
+ // DEFINE: %{object} = llvm-objdump -d -r -t -s Client.o
+@@ -14,7 +14,9 @@
+ // RUN: cp small.h Record.h && %{library} && %{middle} && %{client} > parent.ll
+ // RUN: %{raw} > raw-parent
+ // RUN: %{build} && %{object} > parent.object
+-// RUN: cp wide.h Record.h && %{library} && %{middle} && %{client} > changed.ll
++// RUN: cp wide.h Record.h && %{library} && %{middle} > middle.log 2>&1 && %{client} > changed.ll
++// RUN: %FileCheck %s --check-prefix=REBUILT < middle.log
++// REBUILT: -frontend {{.*}}-primary-file {{.*}}A.swift
+ // RUN: %{raw} > raw-changed
+ // RUN: %{build} && %{object} > incremental.object
+ // RUN: rm -f Client.o Client.swiftdeps master.priors master.swiftdeps
+@@ -28,8 +30,8 @@
+ // RUN: not cmp parent changed
+ // RUN: not cmp raw-parent raw-changed
+ 
+-// Check the defining module as well as the client. Independently
+-// re-emitting the middle module can hide a stale definition of Raw.
++// Check the defining module as well as the client. The driver
++// must invalidate the middle module when Raw changes its layout.
+ 
+ //--- small.h
+ typedef struct { unsigned char a; unsigned int b; } HiddenRecord;
+@@ -41,6 +43,8 @@ typedef struct __attribute__((packed)) { unsigned char a; unsigned int b; } Hidd
+ public struct Raw {
+   var record: HiddenRecord
+ }
++//--- a-map.json
++{"": {"swift-dependencies": "a.priors"}, "A.swift": {"object": "A.o", "swift-dependencies": "A.swiftdeps"}}
+ //--- A.swift
+ import Library
+ public struct Envelope {
+diff --git a/test/InterfaceHash/cross-module-specialized-class-cast.swift b/test/InterfaceHash/cross-module-specialized-class-cast.swift
+index 296e449ee9e..17be86f2740 100644
+--- a/test/InterfaceHash/cross-module-specialized-class-cast.swift
++++ b/test/InterfaceHash/cross-module-specialized-class-cast.swift
+@@ -4,9 +4,10 @@
+ // RUN: split-file %s %t
+ // RUN: cd %t
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
+-// RUN:   --primaries Reader.swift --observe Reader.swift --must-change-optimized Reader.swift \
++// RUN:   --primaries Reader.swift Second.swift --observe Reader.swift Second.swift --must-change-optimized Reader.swift Second.swift \
+ // RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift potentialMember/implementation/1U5ChildC/ */parent-Reader.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Second.swift potentialMember/implementation/1U5ChildC/ */parent-Second.swiftdeps
+ 
+ // Folding a cast relies on the inheritance chain at this specialization.
+ 
+@@ -24,3 +25,7 @@ public func make() -> Child { Child() }
+ //--- Reader.swift
+ import U
+ public func check() -> Bool { isMiddle(make()) }
++
++//--- Second.swift
++import U
++public func second() -> Bool { isMiddle(make()) }
+diff --git a/test/InterfaceHash/cross-module-stored-default-actor.swift b/test/InterfaceHash/cross-module-stored-default-actor.swift
+index a4a26c1a67d..d4b1d122a79 100644
+--- a/test/InterfaceHash/cross-module-stored-default-actor.swift
++++ b/test/InterfaceHash/cross-module-stored-default-actor.swift
+@@ -9,6 +9,9 @@
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift topLevel/interface//labelOf */parent-Reader.swiftdeps
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift nominal/implementation/1U7CounterC/ forward/parent-Reader.swiftdeps
+ 
++// Removing the actor header also adds a member. This control cannot
++// isolate the header from the change to the class key.
++
+ // A custom serial executor removes the default actor header before the label.
+ 
+ //--- U.swift
+diff --git a/test/InterfaceHash/opaque-layout-growing-witness.swift b/test/InterfaceHash/opaque-layout-growing-witness.swift
+index 009d472733d..431009b23e0 100644
+--- a/test/InterfaceHash/opaque-layout-growing-witness.swift
++++ b/test/InterfaceHash/opaque-layout-growing-witness.swift
+@@ -1,6 +1,9 @@
+ // RUN: %empty-directory(%t)
+ // RUN: %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -module-name M %s -o %t/M.swiftmodule
+ 
++// This is a termination control. The growing sequence already
++// terminated before the repeated-specialization fix.
++
+ // The associated witness returns to the method with a larger argument.
+ public protocol P { associatedtype Next: P; func next() -> Next }
+ public struct Impl<T>: P {

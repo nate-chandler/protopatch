@@ -1,7 +1,7 @@
 From efd6e5f8ee43d9378d1880c6386123e403540e41 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 01:41:49 -0800
-Subject: [PATCH 084/108] [Frontend] Accept a list of libraries to exclude from
+Subject: [PATCH 084/173] [Frontend] Accept a list of libraries to exclude from
  autolinking
 
 Allow a build system with an explicit list of link libraries to forward it in one option. Use the same IRGen suppression list for individual and comma-separated names.

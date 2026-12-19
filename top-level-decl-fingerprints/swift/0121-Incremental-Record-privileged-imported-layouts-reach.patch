@@ -1,0 +1,79 @@
+From 35c984bc17b6ff1b89c78cfb526bc6825b5b6501 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:47:02 -0800
+Subject: [PATCH 121/173] [Incremental] Record privileged imported layouts
+ reached through sibling storage
+
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 16 ++++++++++---
+ ...ross-module-batch-privileged-sibling.swift | 24 +++++++++++++++++++
+ 2 files changed, 37 insertions(+), 3 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-batch-privileged-sibling.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index a5be6b1d434..a623d73e421 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -23,6 +23,7 @@
+ #include "swift/AST/ASTWalker.h"
+ #include "swift/AST/AbstractSourceFileDepGraphFactory.h"
+ #include "swift/AST/Decl.h"
++#include "swift/AST/DeclExportabilityVisitor.h"
+ #include "swift/AST/DiagnosticEngine.h"
+ #include "swift/AST/Expr.h"
+ #include "swift/AST/FineGrainedDependencies.h"
+@@ -1039,12 +1040,21 @@ public:
+                          enumerator);
+         }
+       }
+-      for (auto *nominal : uses.siblingStorage.imports)
++      auto useImportedLayout = [&](NominalTypeDecl *nominal) {
+         enumerateUse(nominalKey(nominal).correspondingImplementation(),
+                      enumerator);
++        // A sibling can expose a stored type reached through a testable or
++        // private import. Its defining module may publish only the widened
++        // fingerprint for that declaration.
++        auto *provider = nominal->getModuleContext();
++        if ((provider->isTestingEnabled() || provider->arePrivateImportsEnabled()) &&
++            !DeclExportabilityVisitor::getExportScope(nominal).isPublicOrPackage())
++          enumerateUse(privilegedImportKey(provider), enumerator);
++      };
++      for (auto *nominal : uses.siblingStorage.imports)
++        useImportedLayout(nominal);
+       for (auto *nominal : uses.importedLayouts)
+-        enumerateUse(nominalKey(nominal).correspondingImplementation(),
+-                     enumerator);
++        useImportedLayout(nominal);
+       for (auto *enumeration : uses.localEnums)
+         enumerateUse(nominalKey(enumeration), enumerator);
+       for (auto *nested : uses.nestedValueTypes)
+diff --git a/test/InterfaceHash/cross-module-batch-privileged-sibling.swift b/test/InterfaceHash/cross-module-batch-privileged-sibling.swift
+new file mode 100644
+index 00000000000..a5180744b23
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-privileged-sibling.swift
+@@ -0,0 +1,24 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --primaries State.swift Reader.swift --observe State.swift Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// A sibling projected field can have an imported hidden component with no ordinary provider.
++
++//--- U.swift
++struct InternalStore {
++  var first: UInt64 = 1
++  #if CHANGED
++  var more: UInt64 = 2
++  #endif
++  init() {}
++}
++
++//--- State.swift
++@testable import U
++struct AppState { var store = InternalStore(); var count = 7 }
++
++//--- Reader.swift
++func read(_ s: AppState) -> Int { s.count }

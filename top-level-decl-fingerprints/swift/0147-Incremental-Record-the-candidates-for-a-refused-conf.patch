@@ -1,0 +1,484 @@
+From d869080295d028bcb2202c7d176b5de61d5da46d Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:22:02 -0800
+Subject: [PATCH 147/173] [Incremental] Record the candidates for a refused
+ conformance lookup
+
+Publish adoption, type witnesses and conditional requirements separately from the full member view. A refused lookup can gain a conformance on the type or a superclass. Keep the resolved dependency for earlier drivers and for clients that also selected a member or witness.
+---
+ include/swift/AST/DependencyCollector.h       |  6 ++
+ include/swift/AST/FineGrainedDependencies.h   |  2 +
+ lib/AST/Evaluator.cpp                         |  6 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 33 +++++++++-
+ lib/AST/NameLookupRequests.cpp                |  3 +-
+ lib/Frontend/DependencyVerifier.cpp           |  1 +
+ lib/FrontendTool/ModuleFingerprint.cpp        | 34 ++++++++++-
+ lib/Sema/TypeCheckStorage.cpp                 |  3 +-
+ test/InterfaceHash/Inputs/check-type-body.py  | 60 ++++++++++++++++---
+ .../cross-module-conformance-candidates.swift | 28 +++++++++
+ .../cross-module-type-body.swift              |  4 +-
+ ...cross-module-value-destructor-lookup.swift |  5 +-
+ 12 files changed, 163 insertions(+), 22 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-conformance-candidates.swift
+
+diff --git a/include/swift/AST/DependencyCollector.h b/include/swift/AST/DependencyCollector.h
+index 7914e11396c..290986207c9 100644
+--- a/include/swift/AST/DependencyCollector.h
++++ b/include/swift/AST/DependencyCollector.h
+@@ -47,6 +47,7 @@ struct DependencyCollector {
+       UsedMember,
+       PotentialMember,
+       UsedConformance,
++      MissingConformance,
+       TopLevel,
+       Dynamic,
+       NestedTypeName,
+@@ -75,6 +76,9 @@ struct DependencyCollector {
+     static Reference usedConformance(DeclContext *subject) {
+       return {Kind::UsedConformance, subject, DeclBaseName()};
+     }
++    static Reference missingConformance(DeclContext *subject) {
++      return {Kind::MissingConformance, subject, DeclBaseName()};
++    }
+ 
+     static Reference topLevel(DeclBaseName name) {
+       return {Kind::TopLevel, nullptr, name};
+@@ -134,6 +138,8 @@ public:
+   void addPotentialMember(DeclContext *subject);
+   /// Records a concrete conformance supplied by an imported module.
+   void addUsedConformance(DeclContext *subject);
++  /// A lookup can start succeeding when the type or an ancestor gains a conformance.
++  void addMissingConformance(DeclContext *subject);
+   /// Registers a reference from the current dependency scope to a given
+   /// top-level \p name.
+   ///
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 8e00fe6fb3a..acbf7dc4eb6 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -360,6 +360,8 @@ struct ModuleDependencyInfo {
+     Fingerprint extensions;
+     /// The nominal declaration and conformances used by resolved SIL.
+     std::optional<Fingerprint> resolved;
++    /// Supertype and conformance facts that can make a refused query succeed.
++    Fingerprint conformanceCandidates;
+     /// Overload sets introduced by this module, keyed by member base name.
+     SmallVector<std::pair<StringRef, Fingerprint>, 2> members;
+   };
+diff --git a/lib/AST/Evaluator.cpp b/lib/AST/Evaluator.cpp
+index 8da8c8cfadb..09e174dc3fa 100644
+--- a/lib/AST/Evaluator.cpp
++++ b/lib/AST/Evaluator.cpp
+@@ -229,6 +229,11 @@ void evaluator::DependencyCollector::addUsedConformance(DeclContext *subject) {
+   return parent.recordDependency(Reference::usedConformance(subject));
+ }
+ 
++void evaluator::DependencyCollector::addMissingConformance(DeclContext *subject) {
++  assert(subject->isTypeContext());
++  return parent.recordDependency(Reference::missingConformance(subject));
++}
++
+ void evaluator::DependencyCollector::addTopLevelName(DeclBaseName name) {
+   return parent.recordDependency(Reference::topLevel(name));
+ }
+@@ -253,6 +258,7 @@ void evaluator::DependencyRecorder::enumerateReferencesInFile(
+     case DependencyCollector::Reference::Kind::UsedMember:
+     case DependencyCollector::Reference::Kind::PotentialMember:
+     case DependencyCollector::Reference::Kind::UsedConformance:
++    case DependencyCollector::Reference::Kind::MissingConformance:
+     case DependencyCollector::Reference::Kind::TopLevel:
+     case DependencyCollector::Reference::Kind::Dynamic:
+       f(ref);
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 8e78864ee67..efb5d3d928e 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -163,6 +163,7 @@ DependencyKey::Builder DependencyKey::Builder::fromReference(
+   case Kind::Tombstone:
+     llvm_unreachable("Cannot enumerate dead reference!");
+   case Kind::UsedConformance:
++  case Kind::MissingConformance:
+   case Kind::PotentialMember:
+     return Builder{kind, aspect}.withContext(ref.subject->getAsDecl());
+   case Kind::TopLevel:
+@@ -1038,6 +1039,8 @@ class UsedDeclEnumerator {
+   using ReferenceKind = Reference::Kind;
+   llvm::SmallDenseSet<DeclBaseName, 4> qualifiers;
+   llvm::SmallPtrSet<const NominalTypeDecl *, 4> qualifierTypes;
++  llvm::SmallPtrSet<const NominalTypeDecl *, 8> resolvedUses;
++  llvm::SmallSetVector<NominalTypeDecl *, 8> refusedConformances;
+ 
+ public:
+   UsedDeclEnumerator(const SourceFile *SF, StringRef swiftDeps)
+@@ -1109,12 +1112,23 @@ public:
+         useImportedLayout(nominal);
+       for (auto *enumeration : uses.localEnums)
+         enumerateUse(nominalKey(enumeration), enumerator);
+-      for (auto *nested : uses.nestedValueTypes)
++      for (auto *nested : uses.nestedValueTypes) {
++        resolvedUses.insert(nested);
+         enumerateUse(resolvedKey(nested), enumerator);
++      }
+     }
+     Ctx.evaluator.enumerateReferencesInFile(SF, [&](const auto &ref) {
+       enumerateReference(ref, enumerator);
+     });
++    for (auto *nominal : refusedConformances) {
++      if (nominal->getModuleContext() == SF->getParentModule() ||
++          resolvedUses.contains(nominal))
++        continue;
++      // Older drivers use the full resolved key. A current driver can drop
++      // that edge only when no other lookup here needs the resolved view.
++      enumerateUse(resolvedKey(nominal), enumerator);
++      enumerateUse(memberKey(nominal, "conformance candidates"), enumerator);
++    }
+     if (SF->hasImports()) {
+       for (const auto &import : SF->getImports()) {
+         if (import.options.contains(ImportFlags::Testable) ||
+@@ -1135,6 +1149,14 @@ private:
+                           UseEnumerator enumerator) {
+     auto *subject = ref.subject;
+     auto *nominal = subject ? subject->getSelfNominalTypeDecl() : nullptr;
++    if (ref.kind == ReferenceKind::MissingConformance) {
++      // An extension on an ancestor can make a subclass satisfy a requirement.
++      while (nominal && refusedConformances.insert(nominal)) {
++        auto *cls = dyn_cast<ClassDecl>(nominal);
++        nominal = cls ? cls->getSuperclassDecl() : nullptr;
++      }
++      return;
++    }
+     bool resolvedImport =
+         nominal && nominal->getModuleContext() != SF->getParentModule() &&
+         subject->getParentModule() != SF->getParentModule() &&
+@@ -1184,6 +1206,8 @@ private:
+                    enumerator);
+       return;
+     }
++    if (resolvedImport)
++      resolvedUses.insert(nominal);
+     enumerateUse(resolvedImport ? resolvedKey(nominal) : nominalKey(nominal),
+                  enumerator);
+     if (isa<ExtensionDecl>(subject)) {
+@@ -1200,6 +1224,7 @@ private:
+     case ReferenceKind::UsedMember:
+       return NodeKind::member;
+     case ReferenceKind::UsedConformance:
++    case ReferenceKind::MissingConformance:
+     case ReferenceKind::PotentialMember:
+       return NodeKind::potentialMember;
+     case ReferenceKind::TopLevel:
+@@ -1365,12 +1390,16 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
+     g.addArc(scope, node);
+     return node;
+   };
+-  for (auto &[nominal, bodyFingerprint, representation, extensions, resolved,
++  for (auto &[nominal, bodyFingerprint, representation, extensions, resolved, candidates,
+               memberNames] : info.typeFingerprints) {
+     // Clients of an extension already record the extended nominal's key.
+     // In particular, no parser fingerprint is needed to identify the
+     // extension across two versions of a binary module.
+     auto *body = provideTypeKey(nominalKey(nominal), bodyFingerprint);
++    // An empty definition distinguishes a precise binary from older producers
++    // on which a missed conformance still depends through the full type.
++    g.findExistingNodeOrCreateIfNew(memberKey(nominal, "conformance candidates"),
++                                    candidates, /*isProvides=*/true);
+     SourceFileDepGraphNode *loweredType = nullptr;
+     if (representation)
+       loweredType = provideTypeKey(body->getKey().correspondingImplementation(),
+diff --git a/lib/AST/NameLookupRequests.cpp b/lib/AST/NameLookupRequests.cpp
+index 7acb85e119c..27be3747ff1 100644
+--- a/lib/AST/NameLookupRequests.cpp
++++ b/lib/AST/NameLookupRequests.cpp
+@@ -457,8 +457,7 @@ void LookupConformanceRequest::writeDependencySink(
+     // when any visible module introduces a conformance on this nominal.
+     if (Adoptee->getModuleContext()->isMainModule())
+       reqTracker.addPotentialMember(Adoptee);
+-    else
+-      reqTracker.addUsedConformance(Adoptee);
++    reqTracker.addMissingConformance(Adoptee);
+     return;
+   }
+   if (!lookupResult.isConcrete())
+diff --git a/lib/Frontend/DependencyVerifier.cpp b/lib/Frontend/DependencyVerifier.cpp
+index b07366c0e8f..7eb93e72f87 100644
+--- a/lib/Frontend/DependencyVerifier.cpp
++++ b/lib/Frontend/DependencyVerifier.cpp
+@@ -381,6 +381,7 @@ bool DependencyVerifier::constructObligations(const SourceFile *SF,
+       llvm_unreachable("Cannot enumerate dead dependency!");
+ 
+     case NodeKind::UsedConformance:
++    case NodeKind::MissingConformance:
+     case NodeKind::PotentialMember: {
+       auto key = copyQualifiedTypeName(Ctx, reference.subject->getSelfNominalTypeDecl());
+       Obligations.insert({Obligation::Key::forPotentialMember(key),
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 97428664d6d..3efb807d9f7 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -351,6 +351,7 @@ class ModuleFingerprint {
+     std::optional<SmallVector<Digest, 4>> resolvedDeclaration;
+     SmallVector<Digest, 4> extensions;
+     SmallVector<Digest, 2> extensionConformances;
++    SmallVector<Digest, 2> conformanceCandidates;
+     NameMap members;
+     std::optional<Digest> representation;
+   };
+@@ -943,6 +944,9 @@ class ModuleFingerprint {
+           return false;
+         },
+         /*useResolver=*/true);
++    if (collectProviders)
++      if (auto *nominal = conformance->getType()->getAnyNominal())
++        typeContributions[nominal].conformanceCandidates.push_back(hash.finish());
+     conformance->getRootConformance()->forEachValueWitness(
+         [&](ValueDecl *req, Witness w) {
+           if (auto *impl = w.getDecl()) {
+@@ -1053,8 +1057,10 @@ class ModuleFingerprint {
+       } else if (auto *ext = dyn_cast<ExtensionDecl>(decl)) {
+         auto &type = typeContributions[ext->getExtendedNominal()];
+         type.extensions.push_back(fact);
+-        if (!ext->getLocalConformances().empty())
++        if (!ext->getLocalConformances().empty()) {
+           type.extensionConformances.push_back(fact);
++          type.conformanceCandidates.push_back(fact);
++        }
+         for (auto *member : ext->getAllMembers()) {
+           pending.push_back(member);
+           if (auto *value = dyn_cast<ValueDecl>(member)) {
+@@ -1442,6 +1448,20 @@ class ModuleFingerprint {
+         addConformance(conf, context, &conformances);
+       combineSet(hash, conformances);
+       if (collectProviders) {
++        FormHasher eligibility;
++        eligibility.combine(signature(nominal->getGenericSignature()),
++                            nominal->suppressesConformance(KnownProtocolKind::Copyable),
++                            nominal->suppressesConformance(KnownProtocolKind::Escapable));
++        if (auto *cls = dyn_cast<ClassDecl>(nominal)) {
++          if (auto superclass = cls->getSuperclass())
++            eligibility.combine(type(superclass));
++        } else if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
++          SmallVector<Digest, 4> bases;
++          for (auto *base : proto->getInheritedProtocols())
++            bases.push_back(type(base->getDeclaredInterfaceType()));
++          combineSet(eligibility, bases);
++        }
++        typeContributions[nominal].conformanceCandidates.push_back(eligibility.finish());
+         auto header = hash.finish();
+         addLookupFacts(nominal, header);
+         if (isa<StructDecl, EnumDecl>(nominal) &&
+@@ -2211,7 +2231,17 @@ public:
+         providers.push_back(digest);
+         shape.emplace(digest);
+       }
+-      typeFingerprints.push_back({nominal, body, shape, extensions, selected, {}});
++      auto candidates = Fingerprint::ZERO();
++      if (!facts.conformanceCandidates.empty()) {
++        FormHasher lookup;
++        lookup.combine(hashText("conformance candidates"), hashText(key));
++        combineSet(lookup, facts.conformanceCandidates);
++        auto digest = lookup.finish();
++        providers.push_back(digest);
++        candidates = Fingerprint(digest);
++      }
++      typeFingerprints.push_back(
++          {nominal, body, shape, extensions, selected, candidates, {}});
+       for (auto &[name, overloads] : facts.members) {
+         auto fp = finishNode(NodeKind::member, key, overloads, name);
+         typeFingerprints.back().members.emplace_back(name, fp);
+diff --git a/lib/Sema/TypeCheckStorage.cpp b/lib/Sema/TypeCheckStorage.cpp
+index 6dd2ce7eb01..1467172bb97 100644
+--- a/lib/Sema/TypeCheckStorage.cpp
++++ b/lib/Sema/TypeCheckStorage.cpp
+@@ -170,7 +170,8 @@ static void recordWrapperForFieldLayout(Evaluator &evaluator, VarDecl *var,
+                      ref.subject->getSelfNominalTypeDecl();
+         }))
+       return Reference::topLevel(wrapper->getBaseName());
+-    if (ref.kind == Reference::Kind::UsedConformance &&
++    if ((ref.kind == Reference::Kind::UsedConformance ||
++         ref.kind == Reference::Kind::MissingConformance) &&
+         indirectArguments.contains(ref.subject->getSelfNominalTypeDecl()))
+       return Reference::topLevel(wrapper->getBaseName());
+     return ref;
+diff --git a/test/InterfaceHash/Inputs/check-type-body.py b/test/InterfaceHash/Inputs/check-type-body.py
+index e58e274f66d..265de40a360 100644
+--- a/test/InterfaceHash/Inputs/check-type-body.py
++++ b/test/InterfaceHash/Inputs/check-type-body.py
+@@ -1,14 +1,19 @@
+ """Check the primaries scheduled after successive changes to A.T."""
++import hashlib
+ import json
+ from pathlib import Path
+ import re
+ import subprocess
+ import sys
++from tempfile import TemporaryDirectory
++
++
++graph, dependency_tool, objdump, *driver = sys.argv[1:]
+ 
+ 
+ def build(module, sources):
+     command = [
+-        *sys.argv[2:], "-c", "-parse-as-library", "-incremental",
++        *driver, "-c", "-parse-as-library", "-incremental",
+         "-enable-batch-mode", "-driver-show-job-lifecycle", "-driver-show-incremental", "-emit-module",
+         "-module-name", module, "-emit-module-path", module + ".swiftmodule",
+         "-I", ".", "-output-file-map", module + ".json", *map(str, sources),
+@@ -31,17 +36,45 @@ for module, sources in modules.items():
+     Path(module + ".json").write_text(json.dumps(mapping))
+     assert build(module, sources)[0] == {source.name for source in sources}
+ 
+-graph = Path(__file__).with_name("module-fingerprint-dependencies.py")
+ def dependencies(file, key, *options):
+-    return subprocess.check_output([sys.executable, graph, sys.argv[1], file, key, *options], text=True)
++    return subprocess.check_output([sys.executable, graph, dependency_tool, file, key, *options], text=True)
+ 
+ direct = dependencies("C/Copy.swiftdeps", "sourceFileProvide/implementation//C/Copy.swift").splitlines()
+ assert "nominal/implementation/1B1WV/" in direct
+ assert "potentialMember/implementation/1A1TV/" in direct
+-assert "nominal/implementation/1A1TV/" not in direct
++# IRGen lays out the stored T inside W for MemoryLayout.size(ofValue:).
++# The conformance lookup is a separate dependency from that storage.
++assert "nominal/implementation/1A1TV/" in direct
+ layout = "nominal/implementation/1A1TV/"
+ initial_layout = dependencies("A.swiftmodule", layout, "--fingerprint")
+ 
++def products():
++    result = {}
++    for source in modules["C"]:
++        obj = source.with_suffix(".o")
++        output = subprocess.check_output([objdump, "-d", "-r", "-t", "-s", obj])
++        result[source.name] = hashlib.sha256(output.replace(str(obj).encode(), b"OBJECT")).hexdigest()
++    return result
++
++
++def clean_products():
++    # The serialized module hash in the object depends on the invocation.
++    # Rebuild with the same paths and flags, with every C output removed.
++    outputs = [p for p in Path("C").iterdir() if p not in modules["C"]]
++    outputs.extend(p for p in Path(".").glob("C*") if p.is_file() and p.name != "C.json")
++    with TemporaryDirectory(dir=".") as scratch:
++        for path in outputs:
++            path.rename(Path(scratch) / path.name)
++        try:
++            assert build("C", modules["C"])[0] == {s.name for s in modules["C"]}
++            return products()
++        finally:
++            for path in outputs:
++                (Path(scratch) / path.name).replace(path)
++
++
++parent_products = products()
++observations = []
+ source = Path("A/Types.swift")
+ original = source.read_text()
+ users = {"UsesT.swift", "Wrapper.swift"}
+@@ -50,9 +83,9 @@ errors = []
+ for marker, member, expected_b, expected_c in [
+     ("PRIVATE_METHOD", "private func hidden() {}", set(), set()),
+     ("PRIVATE_EXTENSION_METHOD", "private func helper() {}", set(), set()),
+-    # A method in the body changes the resolved view used by conformance
+-    # queries. Copy still observes W's storage independently.
+-    ("PUBLIC_METHOD", "public func added() {}", users, copies),
++    # Copy lowers W's storage. Adding a method to T changes no field or
++    # conformance needed to copy that value.
++    ("PUBLIC_METHOD", "public func added() {}", users, set()),
+     # B looks up init and twice. The extension introduces a different base name.
+     ("PUBLIC_EXTENSION_METHOD", "public func extra() {}", set(), set()),
+     ("FIELD", "private var bits: Int = 0", users, copies),
+@@ -66,10 +99,19 @@ for marker, member, expected_b, expected_c in [
+             if module == "A":
+                 same_layout = dependencies("A.swiftmodule", layout, "--fingerprint") == initial_layout
+                 assert same_layout == (marker != "FIELD" or action == "remove"), (action, marker)
+-            if module == "C" and marker == "PUBLIC_METHOD":
+-                assert "implementation of potential members of '1A1TV' -> implementation of source file Copy" in remarks, remarks
+             if actual != expected:
+                 errors.append(f"{action} {marker}, {module}: expected "
+                               f"{sorted(expected)}, compiled {sorted(actual)}")
++            if module == "C" and marker in ("PUBLIC_METHOD", "FIELD"):
++                incremental = products()
++                child = clean_products()
++                observations.append(dict(edit=marker, action=action, compiled=sorted(actual),
++                                         parent=parent_products, incremental=incremental, clean=child))
++                if incremental != child:
++                    errors.append(f"{action} {marker}: C's incremental objects differ from clean")
++                changed = {name for name in child if child[name] != parent_products[name]}
++                if changed != (copies if (marker, action) == ("FIELD", "add") else set()):
++                    errors.append(f"{action} {marker}: changed clean objects {sorted(changed)}")
++Path("observations.json").write_text(json.dumps(observations, indent=2) + "\n")
+ if errors:
+     sys.exit("\n".join(errors))
+diff --git a/test/InterfaceHash/cross-module-conformance-candidates.swift b/test/InterfaceHash/cross-module-conformance-candidates.swift
+new file mode 100644
+index 00000000000..a66ff62fb07
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-conformance-candidates.swift
+@@ -0,0 +1,28 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{candidates} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool U.swiftmodule 'member/interface/1U1TV/conformance candidates' --fingerprint
++// RUN: %{emit} -module-name U U.swift -o U.swiftmodule
++// RUN: %{candidates} > parent
++// RUN: %{emit} -module-name U U.swift -D METHOD -o U.swiftmodule
++// RUN: %{candidates} > method && cmp parent method
++// RUN: %{emit} -module-name U U.swift -D METHOD -D ADOPT -o U.swiftmodule
++// RUN: %{candidates} > conformance && not cmp method conformance
++// RUN: %{emit} -module-name U U.swift -D METHOD -D ADOPT -D CONSTRAIN -o U.swiftmodule
++// RUN: %{candidates} > constrained && not cmp conformance constrained
++
++//--- U.swift
++public protocol Tag {}
++public struct T<Value> {
++  #if METHOD
++  public func added() {}
++  #endif
++}
++#if ADOPT
++#if CONSTRAIN
++extension T: Tag where Value: Equatable {}
++#else
++extension T: Tag {}
++#endif
++#endif
+diff --git a/test/InterfaceHash/cross-module-type-body.swift b/test/InterfaceHash/cross-module-type-body.swift
+index 7a8888b0d24..67c4d1484ee 100644
+--- a/test/InterfaceHash/cross-module-type-body.swift
++++ b/test/InterfaceHash/cross-module-type-body.swift
+@@ -1,10 +1,10 @@
+ // UNSUPPORTED: legacy_swift_driver
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+-// RUN: cd %t && %{python} %S/Inputs/check-type-body.py %swift-dependency-tool %target-swiftc_driver
++// RUN: cd %t && %{python} %S/Inputs/check-type-body.py %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool llvm-objdump %target-swiftc_driver
+ 
+ // UsesT and Wrapper depend on T. Copy depends on its representation through
+-// W without naming T. Conformance queries also record T's resolved view.
++// W without naming T. Adding an unrelated method leaves that copy unchanged.
+ // The other two primaries depend only on U.
+ //--- A/Types.swift
+ public struct T {
+diff --git a/test/InterfaceHash/cross-module-value-destructor-lookup.swift b/test/InterfaceHash/cross-module-value-destructor-lookup.swift
+index 18c4721a4a1..121edb443ad 100644
+--- a/test/InterfaceHash/cross-module-value-destructor-lookup.swift
++++ b/test/InterfaceHash/cross-module-value-destructor-lookup.swift
+@@ -22,8 +22,7 @@
+ // RUN: %{client} 2>&1 | %FileCheck %s --check-prefix=DESTROY
+ // STORAGE-DAG: nominal/implementation/1U9WorkspaceV/
+ // STORAGE-DAG: potentialMember/implementation/1U9WorkspaceV4PaneV/
+-// WIDTH-DAG: Traced: implementation of potential members of '1U9WorkspaceV4PaneV' -> implementation of source file Delegate
+-// WIDTH-DAG: Queuing {{.*}}Delegate.swift
++// WIDTH-DAG: Skipping input: {{.*}}Delegate.swift
+ // WIDTH-DAG: Queuing {{.*}}Observer.swift
+ // OLD: ret {{i[0-9]+}} 8
+ // NEW: ret {{i[0-9]+}} 16
+@@ -31,8 +30,6 @@
+ 
+ // The optional Workspace has the same representation when an element behind
+ // its array changes. Its implicit destruction does not call Pane's witnesses.
+-// Conformance queries about Pane still use the resolved nominal view. A width
+-// change invalidates this broader key even though Delegate's IR is identical.
+ // A move-only value can gain a destructor. Losing Copyable also lets a
+ // formerly copyable value acquire one. Both edits affect the consuming caller.
+ 

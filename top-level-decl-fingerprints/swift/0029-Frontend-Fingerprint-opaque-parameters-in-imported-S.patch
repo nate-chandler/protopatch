@@ -1,7 +1,7 @@
 From 313285af89f044bc9ba1701e9b1135b3c2b5f9aa Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 02:45:54 -0800
-Subject: [PATCH 029/108] [Frontend] Fingerprint opaque parameters in imported
+Subject: [PATCH 029/173] [Frontend] Fingerprint opaque parameters in imported
  SIL bodies
 
 Use the SIL spelling for contextual generic parameters when hashing a type. A deserialized opaque parameter can lack the source context needed to reconstruct its existential constraint. Its generic position still identifies the block argument in the serialized body.

@@ -1,0 +1,246 @@
+From 56a2932a82ab53449661f161072ee9e6e498c1c3 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:25 -0800
+Subject: [PATCH 155/173] [Incremental] Fingerprint storage nested in a pack
+ expansion
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 144 +++++++++++++++---
+ .../cross-module-pack-pattern-layout.swift    |  26 ++++
+ 2 files changed, 152 insertions(+), 18 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-pack-pattern-layout.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index fbc2c47b3b6..374d16b6526 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -864,48 +864,85 @@ class ModuleFingerprint {
+   Digest computeLayout(CanType t, Digest fingerprint) {
+     FormHasher hash;
+     hash.combine(fingerprint);
+-    if (auto archetype = t->getAs<OpaqueTypeArchetypeType>()) {
++    switch (t->getKind()) {
++    case TypeKind::OpaqueTypeArchetype: {
++      auto archetype = cast<OpaqueTypeArchetypeType>(t);
+       opaqueLayout(hash, archetype->getDecl(), archetype->getSubstitutions());
+-    } else if (auto storage = t->getAs<ReferenceStorageType>()) {
+-      hash.combine(layout(storage->getReferentType()));
+-    } else if (t->getClassDecl()) {
++      break;
++    }
++#define REF_STORAGE(Name, ...) case TypeKind::Name##Storage:
++#include "swift/AST/ReferenceStorage.def"
++      {
++        auto storage = cast<ReferenceStorageType>(t);
++        hash.combine(layout(storage->getReferentType()));
++        break;
++      }
++    case TypeKind::Class:
+       // A class field has a fixed size, but value witnesses must retain and
+       // release it using the convention of the concrete class.
+       hash.combine(t->getReferenceCounting());
+-    } else if (auto meta = t->getAs<MetatypeType>()) {
++      break;
++    case TypeKind::Metatype: {
++      auto meta = cast<MetatypeType>(t);
+       // A class metatype can carry the dynamic subclass; a singleton
+       // metatype has no storage. The instance's own fields are immaterial.
+       hash.combine(Lowering::TypeConverter::hasSingletonMetatype(
+           meta->getInstanceType()->getCanonicalType()));
+-    } else if (auto meta = t->getAs<ExistentialMetatypeType>()) {
++      break;
++    }
++    case TypeKind::ExistentialMetatype: {
++      auto meta = cast<ExistentialMetatypeType>(t);
+       // An existential metatype carries the instance's required witness tables.
+       hash.combine(layout(meta->getInstanceType()));
+-    } else if (t->isExistentialType()) {
++      break;
++    }
++    case TypeKind::Protocol:
++    case TypeKind::ProtocolComposition:
++    case TypeKind::ParameterizedProtocol:
++    case TypeKind::Existential: {
+       auto existential = t->getExistentialLayout();
+       hash.combine(existential.getKind(), existential.isObjC());
+       if (existential.requiresClass())
+         hash.combine(t->getReferenceCounting());
+       for (auto *protocol : existential.getProtocols())
+-        hash.combine(Lowering::TypeConverter::protocolRequiresWitnessTable(protocol));
+-    } else if (auto tuple = t->getAs<TupleType>()) {
++        hash.combine(
++            Lowering::TypeConverter::protocolRequiresWitnessTable(protocol));
++      break;
++    }
++    case TypeKind::Tuple: {
++      auto tuple = cast<TupleType>(t);
+       for (auto elt : tuple->getElements())
+         hash.combine(layout(elt.getType()));
+-    } else if (auto array = t->getAs<BuiltinFixedArrayType>()) {
++      break;
++    }
++    case TypeKind::BuiltinFixedArray: {
++      auto array = cast<BuiltinFixedArrayType>(t);
+       // A statically empty array has no element storage.
+       if (array->getFixedInhabitedSize() == 0 || array->isFixedNegativeSize())
+         return fingerprint;
+       hash.combine(layout(array->getElementType()));
+-    } else if (auto borrow = t->getAs<BuiltinBorrowType>()) {
++      break;
++    }
++    case TypeKind::BuiltinBorrow: {
++      auto borrow = cast<BuiltinBorrowType>(t);
+       // IRGen can pass a fixed, bitwise-borrowable referent inline.
+       hash.combine(layout(borrow->getReferentType()));
+-    } else if (auto hidden = t->getAs<HiddenType>()) {
++      break;
++    }
++    case TypeKind::Hidden: {
++      auto hidden = cast<HiddenType>(t);
+       auto *abstract = hidden->getLayoutInfoDecl()->Layout;
+       hash.combine(hashText(hidden->getMangledName()),
+                    abstract->typeProperties.Flags);
+       if (auto counting = abstract->referenceCountingSystem)
+         hash.combine(*counting);
+       hiddenLayout(hash, *abstract->typeInfoRepresentation);
+-    } else if (auto nominal = t->getAnyNominal()) {
++      break;
++    }
++    case TypeKind::Struct:
++    case TypeKind::Enum: {
++      auto *nominal = t->getAnyNominal();
++      // An external resilient value is laid out through its metadata.
+       if (nominal->isResilient(module, ResilienceExpansion::Minimal))
+         return fingerprint;
+       layoutAttributes(hash, nominal, t);
+@@ -936,10 +973,12 @@ class ModuleFingerprint {
+         for (auto *field : nominal->getStoredProperties())
+           hash.combine(name(field),
+                        storedPropertyLayout(field, t->getTypeOfMember(field)));
+-      } else if (auto *enumeration = dyn_cast<EnumDecl>(nominal)) {
++      } else {
++        auto *enumeration = cast<EnumDecl>(nominal);
+         // IRGen represents C-compatible enums with their raw integer storage.
+         if (enumeration->hasClangNode() || enumeration->isCCompatibleEnum())
+-          hash.combine(hashText("C enum storage"), layout(enumeration->getRawType()));
++          hash.combine(hashText("C enum storage"),
++                       layout(enumeration->getRawType()));
+         llvm::SmallDenseMap<EnumElementDecl *, Digest, 4> tags;
+         // IRGen can lower a case with an empty payload as a no-payload case.
+         // Count only types known to occupy storage before substitutions.
+@@ -972,11 +1011,80 @@ class ModuleFingerprint {
+             hash.combine(indirect ? type(payload) : layout(payload));
+           }
+         }
+-      } else {
+-        return fingerprint;
+       }
+-    } else {
++      break;
++    }
++    case TypeKind::DynamicSelf:
++      hash.combine(layout(cast<DynamicSelfType>(t)->getSelfType()));
++      break;
++    case TypeKind::Pack:
++      for (auto element : cast<PackType>(t)->getElementTypes())
++        hash.combine(layout(element));
++      break;
++    case TypeKind::PackExpansion:
++      hash.combine(layout(cast<PackExpansionType>(t)->getPatternType()));
++      break;
++    case TypeKind::PackElement:
++      hash.combine(layout(cast<PackElementType>(t)->getPackType()));
++      break;
++    case TypeKind::SILBlockStorage:
++      hash.combine(layout(cast<SILBlockStorageType>(t)->getCaptureType()));
++      break;
++    case TypeKind::SILMoveOnlyWrapped:
++      hash.combine(layout(cast<SILMoveOnlyWrappedType>(t)->getInnerType()));
++      break;
++
++    // The target ABI fixes these builtins' representations; the printed
++    // integer width, vector shape or floating-point kind distinguishes them.
++    case TypeKind::BuiltinInteger:
++    case TypeKind::BuiltinIntegerLiteral:
++    case TypeKind::BuiltinExecutor:
++    case TypeKind::BuiltinFloat:
++    case TypeKind::BuiltinJob:
++    case TypeKind::BuiltinPackIndex:
++    case TypeKind::BuiltinRawPointer:
++    case TypeKind::BuiltinRawUnsafeContinuation:
++    case TypeKind::BuiltinNativeObject:
++    case TypeKind::BuiltinBridgeObject:
++    case TypeKind::BuiltinUnsafeValueBuffer:
++    case TypeKind::BuiltinDefaultActorStorage:
++    case TypeKind::BuiltinNonDefaultDistributedActorStorage:
++    case TypeKind::BuiltinVector:
++    case TypeKind::BuiltinImplicitActor:
++    // Function values, boxes, addresses and SIL packs of addresses do not
++    // store the fields of the types they reference inline.
++    case TypeKind::Function:
++    case TypeKind::GenericFunction:
++    case TypeKind::SILFunction:
++    case TypeKind::SILBox:
++    case TypeKind::InOut:
++    case TypeKind::LValue:
++    case TypeKind::SILPack:
++    // Dependent types use metadata until substituted. A concrete field
++    // reaches this switch again after its enclosing type is specialized.
++    case TypeKind::PrimaryArchetype:
++    case TypeKind::ExistentialArchetype:
++    case TypeKind::ElementArchetype:
++    case TypeKind::PackArchetype:
++    case TypeKind::GenericTypeParam:
++    case TypeKind::DependentMember:
++    // These tokens, compile-time values and recovery types have no inline
++    // runtime storage of their own.
++    case TypeKind::SILToken:
++    case TypeKind::Integer:
++    case TypeKind::Module:
++    case TypeKind::BuiltinUnboundGeneric:
++    case TypeKind::BuiltinTuple:
++    case TypeKind::Error:
++#define UNCHECKED_TYPE(Id, Parent) case TypeKind::Id:
++#define TYPE(Id, Parent)
++#include "swift/AST/TypeNodes.def"
+       return fingerprint;
++
++#define SUGARED_TYPE(Id, Parent) case TypeKind::Id:
++#define TYPE(Id, Parent)
++#include "swift/AST/TypeNodes.def"
++      llvm_unreachable("a canonical storage type cannot be sugared");
+     }
+     return hash.finish();
+   }
+diff --git a/test/InterfaceHash/cross-module-pack-pattern-layout.swift b/test/InterfaceHash/cross-module-pack-pattern-layout.swift
+new file mode 100644
+index 00000000000..caf1923d8f1
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-pack-pattern-layout.swift
+@@ -0,0 +1,26 @@
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --must-change-optimized Client.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{shape} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule nominal/implementation/1A5GroupV/ --fingerprint
++// RUN: %{emit} && %{shape} > parent
++// RUN: %{emit} -D CHANGED && %{shape} > changed
++// RUN: not cmp parent changed
++
++//--- A.swift
++struct Hidden {
++  var first: UInt8
++  #if CHANGED
++  var added: UInt64
++  #endif
++}
++@available(macOS 14.0, iOS 17.0, watchOS 10.0, tvOS 17.0, *)
++public struct Group<each T> {
++  var values: (repeat (each T, Hidden))
++}
++//--- Client.swift
++import A
++@available(macOS 14.0, iOS 17.0, watchOS 10.0, tvOS 17.0, *)
++public func size() -> Int { MemoryLayout<Group<UInt8, UInt16>>.size }

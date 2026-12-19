@@ -1,7 +1,7 @@
 From ffc1e67c5beaf6a0f873842438b3680bf71bc4de Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 13:04:20 -0800
-Subject: [PATCH 100/108] [Incremental] Publish privately stored class bodies
+Subject: [PATCH 100/173] [Incremental] Publish privately stored class bodies
  when reachable
 
 Keep allocation and witness bodies visible through serialized uses. A

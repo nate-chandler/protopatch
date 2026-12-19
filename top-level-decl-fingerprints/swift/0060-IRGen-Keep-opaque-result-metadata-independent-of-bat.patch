@@ -1,7 +1,7 @@
 From 9475a001700bf6c9718ae490b2ec4f6d243b6f16 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Tue, 8 Dec 2026 15:24:59 -0800
-Subject: [PATCH 060/108] [IRGen] Keep opaque result metadata independent of
+Subject: [PATCH 060/173] [IRGen] Keep opaque result metadata independent of
  batch composition
 
 A second primary can make its opaque result's underlying type available while compiling the caller. Use the opaque descriptor for a sibling source file in primary-file compilation, so changing the driver batch does not change its emitted metadata or symbols. Whole-module compilation and serialized declarations retain their existing substitution rules.

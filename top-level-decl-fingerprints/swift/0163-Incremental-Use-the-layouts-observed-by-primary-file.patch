@@ -1,0 +1,355 @@
+From 4bb7fc6e9f02418d1fd74d8b747fd0c806408eec Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:36 -0800
+Subject: [PATCH 163/173] [Incremental] Use the layouts observed by
+ primary-file IR generation
+
+A non-fixed type can acquire a fixed representation. A caller can then
+use a different result convention or field offset even when it refers
+only to a local container.
+
+Projecting a local subclass field uses the layout of each non-resilient
+ancestor, including a hidden class imported by a sibling file. Holding a
+reference alone needs no field offsets.
+---
+ include/swift/AST/SourceFileExtras.h          |  3 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 33 +++++++------
+ lib/IRGen/GenClass.cpp                        |  2 +
+ lib/IRGen/GenType.cpp                         |  8 ++--
+ lib/IRGen/IRGenModule.cpp                     |  5 +-
+ ...oss-module-batch-hidden-base-control.swift | 33 +++++++++++++
+ ...module-batch-nonfixed-layout-control.swift | 36 +++++++++++++++
+ ...le-layout-of-forwarded-hidden-values.swift | 41 +++++++++++++++++
+ ...ss-module-layout-of-forwarded-values.swift | 46 +++++++++++++++++++
+ 9 files changed, 188 insertions(+), 19 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-batch-hidden-base-control.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-nonfixed-layout-control.swift
+ create mode 100644 test/InterfaceHash/cross-module-layout-of-forwarded-hidden-values.swift
+ create mode 100644 test/InterfaceHash/cross-module-layout-of-forwarded-values.swift
+
+diff --git a/include/swift/AST/SourceFileExtras.h b/include/swift/AST/SourceFileExtras.h
+index cd75076967c..0fc83d31a1e 100644
+--- a/include/swift/AST/SourceFileExtras.h
++++ b/include/swift/AST/SourceFileExtras.h
+@@ -37,6 +37,9 @@ struct SourceFileExtras {
+   /// Imported nominal layouts observed while generating this primary's SIL
+   /// or object, including layouts queried by the optimizer's IRGenModule.
+   llvm::SmallSetVector<NominalTypeDecl *, 8> ImportedLayoutDependencies;
++  /// The primary had its own object-code IRGenModule, even if it never
++  /// requested the layout of any imported value.
++  bool HasPrimaryIRGen = false;
+ 
+   /// Set of compatibility memberwise initializers that we have emitted a
+   /// warning for.
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 5846ada2321..8c372089172 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -966,7 +966,7 @@ public:
+     if (!instance)
+       return;
+     auto *nominal = instance->getDecl();
+-    if (!isa<StructDecl, EnumDecl>(nominal))
++    if (!isa<StructDecl, EnumDecl>(nominal) || nominal->hasClangNode())
+       return;
+     if (nominal->getModuleContext() != module) {
+       if (nominal->getModuleContext()->hasIncrementalInfo()) {
+@@ -1002,6 +1002,7 @@ public:
+ /// without using their representations here.
+ class PrimaryTypeUses : public ASTWalker, private TypeWalker {
+   const SourceFile *file;
++  const bool needsASTLayouts;
+   llvm::SmallPtrSet<TypeBase *, 16> seenTypes;
+   llvm::SmallPtrSet<TypeBase *, 16> seenSiblingTypes;
+   bool fromSibling = false;
+@@ -1028,12 +1029,12 @@ class PrimaryTypeUses : public ASTWalker, private TypeWalker {
+         if (nominal->getModuleContext()->hasIncrementalInfo()) {
+           if (isa<NominalTypeDecl>(nominal->getDeclContext()))
+             nestedValueTypes.insert(nominal);
+-          // The selected expression or declaration materializes this type in
+-          // this primary, even if a sibling first lowered the same type.
+-          importedLayouts.insert(nominal);
++          if (needsASTLayouts)
++            importedLayouts.insert(nominal);
+         }
+       } else if (nominal->getParentSourceFile() != file) {
+-        siblingStorage.record(type);
++        if (needsASTLayouts)
++          siblingStorage.record(type);
+         if (fromSibling)
+           if (auto *enumeration = dyn_cast<EnumDecl>(nominal))
+             localEnums.insert(enumeration);
+@@ -1051,11 +1052,13 @@ public:
+ 
+   InlineLayoutUses siblingStorage;
+   explicit PrimaryTypeUses(const SourceFile *file)
+-      : file(file), siblingStorage(file->getParentModule()) {}
++      : file(file), needsASTLayouts(!file->getExtras().HasPrimaryIRGen),
++        siblingStorage(file->getParentModule()) {}
+ 
+   PreWalkAction walkToDeclPre(Decl *decl) override {
+-    if (auto *cls = dyn_cast<ClassDecl>(decl))
+-      siblingStorage.recordInstance(cls->getDeclaredInterfaceType());
++    if (needsASTLayouts)
++      if (auto *cls = dyn_cast<ClassDecl>(decl))
++        siblingStorage.recordInstance(cls->getDeclaredInterfaceType());
+     if (auto *value = dyn_cast<ValueDecl>(decl))
+       if (value->hasInterfaceType())
+         record(value->getInterfaceType());
+@@ -1068,12 +1071,14 @@ public:
+                       : nullptr;
+     bool fromSibling = scope && scope != file &&
+                        scope->getParentModule() == file->getParentModule();
+-    if (auto *member = dyn_cast<MemberRefExpr>(expr)) {
+-      if (auto *field = dyn_cast<VarDecl>(member->getMember().getDecl()))
+-        if (field->hasStorage() && !field->isStatic())
+-          siblingStorage.recordInstance(member->getBase()->getType());
+-    } else if (auto *init = dyn_cast<ConstructorRefCallExpr>(expr)) {
+-      siblingStorage.recordInstance(init->getBase()->getType());
++    if (needsASTLayouts) {
++      if (auto *member = dyn_cast<MemberRefExpr>(expr)) {
++        if (auto *field = dyn_cast<VarDecl>(member->getMember().getDecl()))
++          if (field->hasStorage() && !field->isStatic())
++            siblingStorage.recordInstance(member->getBase()->getType());
++      } else if (auto *init = dyn_cast<ConstructorRefCallExpr>(expr)) {
++        siblingStorage.recordInstance(init->getBase()->getType());
++      }
+     }
+     record(expr->getType(), fromSibling);
+     if (auto *cast = dyn_cast<ExplicitCastExpr>(expr))
+diff --git a/lib/IRGen/GenClass.cpp b/lib/IRGen/GenClass.cpp
+index fbf45471826..6e828110d05 100644
+--- a/lib/IRGen/GenClass.cpp
++++ b/lib/IRGen/GenClass.cpp
+@@ -281,6 +281,8 @@ namespace {
+         } else {
+           // Otherwise, we are allowed to have total knowledge of the superclass
+           // fields, so walk them to compute the layout.
++          if (IGM.LayoutDependencies)
++            IGM.recordImportedLayout(superclassDecl);
+           addFieldsForClassImpl(rootClass, rootClassType, superclassDecl,
+                                 superclassType, /*superclass=*/true);
+         }
+diff --git a/lib/IRGen/GenType.cpp b/lib/IRGen/GenType.cpp
+index 1af653297ff..e3e39581601 100644
+--- a/lib/IRGen/GenType.cpp
++++ b/lib/IRGen/GenType.cpp
+@@ -2660,7 +2660,7 @@ const TypeInfo *TypeConverter::getTypeEntry(CanType canonicalTy) {
+                                   LoweringMode);
+ 
+   auto recordLayout = [&](CanType type, const TypeInfo *info) {
+-    if (!IGM.LayoutDependencies || !info || !info->isFixedSize())
++    if (!IGM.LayoutDependencies || !info)
+       return;
+     auto *decl = type.getAnyNominal();
+     if (EnumPayloadLayout.first && decl == EnumPayloadLayout.first)
+@@ -2709,9 +2709,9 @@ const TypeInfo *TypeConverter::getTypeEntry(CanType canonicalTy) {
+   // Convert the type.
+   auto *convertedTI = convertType(exemplarTy);
+ 
+-  // This cache belongs to one IRGenModule. Every fixed struct or enum
+-  // reached through a field, payload or substituted type witness passes
+-  // here when first converted, even in code with no corresponding AST.
++  // This cache belongs to one IRGenModule. Record the first conversion
++  // even for address-only values. Becoming fixed can change the calling
++  // convention or a field offset in a type that contains this value.
+   recordLayout(exemplarTy, convertedTI);
+ 
+   // Cache the entry under the original type and the exemplar type, so that
+diff --git a/lib/IRGen/IRGenModule.cpp b/lib/IRGen/IRGenModule.cpp
+index ae15547aa60..84db59ce8cc 100644
+--- a/lib/IRGen/IRGenModule.cpp
++++ b/lib/IRGen/IRGenModule.cpp
+@@ -244,8 +244,11 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
+     // The optimizer can query target layout through its own IRGenModule.
+     // Its SIL module carries the primary even without a separate IR output.
+     auto *primary = irgen.SIL.getAssociatedContext()->getParentSourceFile();
+-    if (primary && primary->isPrimary())
++    if (primary && primary->isPrimary()) {
+       LayoutDependencies = &primary->getExtras();
++      if (SF == primary)
++        LayoutDependencies->HasPrimaryIRGen = true;
++    }
+   }
+ 
+   auto &opts = irgen.Opts;
+diff --git a/test/InterfaceHash/cross-module-batch-hidden-base-control.swift b/test/InterfaceHash/cross-module-batch-hidden-base-control.swift
+new file mode 100644
+index 00000000000..32221581050
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-hidden-base-control.swift
+@@ -0,0 +1,33 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --save-prior-dependencies \
++// RUN:   --primaries Types.swift Use.swift Spare.swift --observe Types.swift Use.swift Spare.swift --must-change Use.swift --must-skip Spare.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Use.swift 'potentialMember/interface/module U/' */parent-Use.swiftdeps
++
++// A projection from a local subclass relies on its imported base fields.
++
++//--- U.swift
++class HiddenBase {
++  var a: UInt64 = 1
++#if CHANGED
++  var b: UInt64 = 2
++#endif
++  init() {}
++}
++
++//--- Types.swift
++@testable import U
++final class Derived: HiddenBase {
++  var tail: UInt64 = 7
++  override init() { super.init() }
++}
++
++//--- Use.swift
++func read(_ d: Derived) -> UInt64 { d.tail }
++
++//--- Spare.swift
++func pass(_ d: Derived) -> Derived { d }
+diff --git a/test/InterfaceHash/cross-module-batch-nonfixed-layout-control.swift b/test/InterfaceHash/cross-module-batch-nonfixed-layout-control.swift
+new file mode 100644
+index 00000000000..4abbcfe443a
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-nonfixed-layout-control.swift
+@@ -0,0 +1,36 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN:   --primaries Types.swift Use.swift Spare.swift --observe Types.swift Use.swift Spare.swift --must-change Use.swift --must-skip Spare.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Use.swift nominal/implementation/1U4PairV/ */parent-Use.swiftdeps
++
++// The result convention and field offset depend on a non-fixed generic field.
++
++//--- U.swift
++public final class Ref<T> { public init() {} }
++public struct Pair<T> {
++#if CHANGED
++  var first = Ref<T>()
++#else
++  var first: T? = nil
++#endif
++  public init() {}
++}
++
++//--- Types.swift
++import U
++public struct Holder<T> {
++  public var pair = Pair<T>()
++  public var count: UInt64 = 7
++  public init() {}
++}
++
++//--- Use.swift
++public func read<T>(_ h: Holder<T>) -> UInt64 { h.count }
++
++//--- Spare.swift
++public func count<T>(_ value: Holder<T>.Type) -> Int { 1 }
+diff --git a/test/InterfaceHash/cross-module-layout-of-forwarded-hidden-values.swift b/test/InterfaceHash/cross-module-layout-of-forwarded-hidden-values.swift
+new file mode 100644
+index 00000000000..91cea0979d4
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-layout-of-forwarded-hidden-values.swift
+@@ -0,0 +1,41 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer Elements --emit-flag=-enable-testing --save-prior-dependencies \
++// RUN:   --primaries State.swift Array.swift Function.swift Metadata.swift Reference.swift Value.swift \
++// RUN:   --observe Array.swift Function.swift Metadata.swift Reference.swift Value.swift \
++// RUN:   --must-change Value.swift --must-compile Value.swift \
++// RUN:   --must-skip Array.swift Function.swift Metadata.swift Reference.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// The sibling alone can look up the element by name. Forwarding an array,
++// closure, metatype or class handle does not use its inline storage. Reading
++// a field past an inline value does use it. The driver must distinguish them.
++
++//--- Elements.swift
++struct Element {
++  public var first: UInt64 = 1
++  #if CHANGED
++  public var second: UInt64 = 2
++  #endif
++}
++//--- State.swift
++@testable import Elements
++struct ArrayState { var tabs: [Element]; var count: UInt64 }
++typealias Handler = ([Element]) -> Void
++typealias Metadata = Element.Type
++final class Reference<T> {}
++typealias ElementReference = Reference<Element>
++struct ValueState { var entry: Element; var count: UInt64 }
++//--- Array.swift
++func count(_ state: borrowing ArrayState) -> UInt64 { state.count }
++//--- Function.swift
++func forward(_ fn: @escaping Handler) -> Handler { fn }
++//--- Metadata.swift
++func forward(_ meta: Metadata) -> Metadata { meta }
++//--- Reference.swift
++func forward(_ ref: ElementReference) -> ElementReference { ref }
++//--- Value.swift
++func count(_ state: borrowing ValueState) -> UInt64 { state.count }
+diff --git a/test/InterfaceHash/cross-module-layout-of-forwarded-values.swift b/test/InterfaceHash/cross-module-layout-of-forwarded-values.swift
+new file mode 100644
+index 00000000000..85f499837ae
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-layout-of-forwarded-values.swift
+@@ -0,0 +1,46 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer Elements --save-prior-dependencies \
++// RUN:   --primaries State.swift Array.swift Function.swift Metadata.swift Reference.swift Value.swift \
++// RUN:   --observe Array.swift Function.swift Metadata.swift Reference.swift Value.swift \
++// RUN:   --must-change Value.swift --must-compile Value.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// DEFINE: %{edge} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{edge} --require-use sourceFileProvide/implementation//Value.swift nominal/implementation/8Elements7ElementV/ */parent-Value.swiftdeps
++// RUN: %{edge} --forbid-use sourceFileProvide/implementation//Array.swift nominal/implementation/8Elements7ElementV/ */parent-Array.swiftdeps
++// RUN: %{edge} --forbid-use sourceFileProvide/implementation//Metadata.swift nominal/implementation/8Elements7ElementV/ */parent-Metadata.swiftdeps
++// RUN: %{edge} --forbid-use sourceFileProvide/implementation//Reference.swift nominal/implementation/8Elements7ElementV/ */parent-Reference.swiftdeps
++
++// The public name also has a lookup dependency. Inspect the direct layout
++// observations independently of any queue reached through that name. IRGen
++// can query Element's argument ABI when lowering the function type Handler.
++
++//--- Elements.swift
++public struct Element {
++  public var first: UInt64 = 1
++  #if CHANGED
++  public var second: UInt64 = 2
++  #endif
++}
++//--- State.swift
++import Elements
++struct ArrayState { var tabs: [Element]; var count: UInt64 }
++typealias Handler = (Element) -> Void
++typealias Metadata = Element.Type
++final class Reference<T> {}
++typealias ElementReference = Reference<Element>
++struct ValueState { var entry: Element; var count: UInt64 }
++//--- Array.swift
++func count(_ state: borrowing ArrayState) -> UInt64 { state.count }
++//--- Function.swift
++func forward(_ fn: @escaping Handler) -> Handler { fn }
++//--- Metadata.swift
++func forward(_ meta: Metadata) -> Metadata { meta }
++//--- Reference.swift
++func forward(_ ref: ElementReference) -> ElementReference { ref }
++//--- Value.swift
++func count(_ state: borrowing ValueState) -> UInt64 { state.count }

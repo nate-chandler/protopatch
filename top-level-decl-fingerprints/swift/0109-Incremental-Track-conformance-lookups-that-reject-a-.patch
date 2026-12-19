@@ -1,0 +1,90 @@
+From 0126bd4443224f5f8eb7665d35f66761e0401454 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 12:14:10 -0800
+Subject: [PATCH 109/173] [Incremental] Track conformance lookups that reject a
+ candidate
+
+A visible extension can supply a previously missing conformance and make an overload viable. Record that nominal lookup when the conformance request fails, just as a successful lookup records its witness dependency.
+---
+ lib/AST/NameLookupRequests.cpp                | 15 +++++--
+ .../cross-module-missing-conformance.swift    | 40 +++++++++++++++++++
+ 2 files changed, 52 insertions(+), 3 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-missing-conformance.swift
+
+diff --git a/lib/AST/NameLookupRequests.cpp b/lib/AST/NameLookupRequests.cpp
+index 51098f1821e..7acb85e119c 100644
+--- a/lib/AST/NameLookupRequests.cpp
++++ b/lib/AST/NameLookupRequests.cpp
+@@ -447,14 +447,23 @@ void ModuleQualifiedLookupRequest::writeDependencySink(
+ void LookupConformanceRequest::writeDependencySink(
+     evaluator::DependencyCollector &reqTracker,
+     ProtocolConformanceRef lookupResult) const {
+-  if (lookupResult.isInvalid() || !lookupResult.isConcrete())
+-    return;
+-
+   auto &desc = std::get<0>(getStorage());
+   auto *Adoptee = desc.Ty->getAnyNominal();
+   if (!Adoptee)
+     return;
+ 
++  if (lookupResult.isInvalid()) {
++    // An otherwise viable overload can start satisfying its requirements
++    // when any visible module introduces a conformance on this nominal.
++    if (Adoptee->getModuleContext()->isMainModule())
++      reqTracker.addPotentialMember(Adoptee);
++    else
++      reqTracker.addUsedConformance(Adoptee);
++    return;
++  }
++  if (!lookupResult.isConcrete())
++    return;
++
+   // Decline to record lookups if the module in question has no incremental
+   // dependency information available.
+   auto *conformance = lookupResult.getConcrete();
+diff --git a/test/InterfaceHash/cross-module-missing-conformance.swift b/test/InterfaceHash/cross-module-missing-conformance.swift
+new file mode 100644
+index 00000000000..a8e51781baa
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-missing-conformance.swift
+@@ -0,0 +1,40 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{module} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -I .
++// RUN: %{module} -module-name A A.swift -o A.swiftmodule
++// RUN: %{module} -module-name B B.swift -o B.swiftmodule
++// RUN: %target-swift-frontend -typecheck -parse-as-library -I . -primary-file C.swift -module-name C -emit-reference-dependencies-path C.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool C.swiftdeps sourceFileProvide/implementation//C.swift > deps
++// RUN: %FileCheck %s --check-prefix=USED < deps
++// RUN: not grep 1A5SpareV deps
++// RUN: %{module} -module-name B -D CONFORM B.swift -o B.swiftmodule
++// RUN: not %target-swift-frontend -typecheck -parse-as-library -I . C.swift 2>&1 | %FileCheck %s --check-prefix=AMBIGUOUS
++
++// Both the successful and unsuccessful conformance queries can affect the
++// overload decision. An unrelated nominal whose conformance was never queried
++// contributes no dependency.
++// USED-DAG: potentialMember/implementation/1A5FirstV/
++// USED-DAG: potentialMember/implementation/1A9AlternateV/
++// AMBIGUOUS: ambiguous use of 'make()'
++
++//--- A.swift
++infix operator <~>: ComparisonPrecedence
++public protocol Fits {}
++public struct First: Fits {}
++public struct Alternate {}
++public struct Spare {}
++public func make() -> First { First() }
++public func make() -> Alternate { Alternate() }
++public func <~> <T: Fits>(_ lhs: T, _ rhs: T) -> Bool { true }
++
++//--- B.swift
++import A
++#if CONFORM
++extension Alternate: @retroactive Fits {}
++#endif
++
++//--- C.swift
++import A
++import B
++public func choose() -> Bool { make() <~> make() }

@@ -1,7 +1,7 @@
 From 1b0290cb40210c9ea307287d15541e197a3432f5 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 23:53:07 -0800
-Subject: [PATCH 107/108] [Incremental] Track Swift autolink providers behind
+Subject: [PATCH 107/173] [Incremental] Track Swift autolink providers behind
  Clang imports
 
 Follow Clang modules and bridging headers to their first Swift overlays. A primary observes those providers even if it has no Swift import of its own. Serialize the additional roots for a driver reusing a published module.

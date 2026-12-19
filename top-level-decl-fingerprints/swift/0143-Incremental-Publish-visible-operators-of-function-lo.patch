@@ -1,0 +1,91 @@
+From 1eef805d12be26a1c02f761a2a0735098ab27fbf Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:22:00 -0800
+Subject: [PATCH 143/173] [Incremental] Publish visible operators of
+ function-local types
+
+Enumerate the same local types that serialization indexes. Their operator methods participate in unqualified lookup by a client even though it cannot name the operand type.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 24 +++++++++++++++++++
+ ...cross-module-function-local-operator.swift | 23 ++++++++++++++++++
+ 2 files changed, 47 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-function-local-operator.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 1786c6eaac5..78620bc0229 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1010,6 +1010,23 @@ class ModuleFingerprint {
+     }
+   }
+ 
++  // Serialization includes operators of already discovered function-local
++  // types. A body skipped by the module emitter contributes no such type.
++  static void forEachLocalOperator(ModuleDecl *owner, DeclVisibility &view,
++                                   llvm::function_ref<void(FuncDecl *)> visit) {
++    SmallVector<TypeDecl *, 16> locals;
++    owner->getLocalTypeDecls(locals);
++    llvm::SmallPtrSet<FuncDecl *, 8> seen;
++    for (auto *local : locals) {
++      if (local->getDeclContext()->getInnermostSkippedFunctionContext())
++        continue;
++      forEachVisibleNestedOperator(local, view, [&](FuncDecl *op) {
++        if (seen.insert(op).second)
++          visit(op);
++      });
++    }
++  }
++
+   void addReexportedModuleNames(ModuleDecl *exported, Digest fact) {
+     if (!reexportLookups.insert(fact).second)
+       return;
+@@ -1017,6 +1034,9 @@ class ModuleFingerprint {
+     DeclVisibility exposed(exported, DeclVisibility::Importer::Ordinary);
+     SmallVector<Decl *, 32> pending;
+     exported->getTopLevelDeclsWithAuxiliaryDecls(pending);
++    forEachLocalOperator(exported, exposed, [&](FuncDecl *op) {
++      addLookupFacts(op, fact);
++    });
+     while (!pending.empty()) {
+       auto *decl = pending.pop_back_val();
+       if (!exposed.isVisible(decl)) {
+@@ -1971,6 +1991,10 @@ public:
+     const auto moduleOptions = hash.finish();
+     SmallVector<Decl *, 32> decls;
+     module->getTopLevelDeclsWithAuxiliaryDecls(decls);
++    forEachLocalOperator(module, visibility, [&](FuncDecl *op) {
++      visit(op, Digest{});
++      contributions.clear();
++    });
+     MergedFunctionDecls functionDecls(sil, visibility);
+     collectSerializedBodies(sil, functionDecls);
+     // Both views share module options and the bodies reachable from them.
+diff --git a/test/InterfaceHash/cross-module-function-local-operator.swift b/test/InterfaceHash/cross-module-function-local-operator.swift
+new file mode 100644
+index 00000000000..658c723802b
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-function-local-operator.swift
+@@ -0,0 +1,23 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --full-producer --producer A --primaries Client.swift --observe Client.swift --clean-error ambiguous --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++//--- A.swift
++infix operator <~>
++public func <~>(_ a: Substring, _ b: Substring) -> Int { 1 }
++public func declareLocalType() {
++  struct Token: ExpressibleByStringLiteral {
++    init(stringLiteral value: String) {}
++    #if CHANGED
++    public static func <~>(_ a: Token, _ b: Token) -> Int { 2 }
++    #endif
++  }
++  _ = Token(stringLiteral: "")
++}
++
++//--- Client.swift
++import A
++public func pick() -> Int { "a" <~> "b" }

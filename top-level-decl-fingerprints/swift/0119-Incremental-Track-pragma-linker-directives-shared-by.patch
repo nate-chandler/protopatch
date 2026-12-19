@@ -1,0 +1,228 @@
+From 7225f8b4e95e26df5e55193984e2b372d4134512 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:44:22 -0800
+Subject: [PATCH 119/173] [Incremental] Track pragma linker directives shared
+ by object files
+
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  18 +++
+ .../Inputs/compare-clang-link-edits.py        | 119 ++++++++++++++++++
+ .../shared-clang-pragma-coff.swift            |  23 ++++
+ .../shared-clang-pragma-elf-thin.swift        |  23 ++++
+ 4 files changed, 183 insertions(+)
+ create mode 100644 test/InterfaceHash/Inputs/compare-clang-link-edits.py
+ create mode 100644 test/InterfaceHash/shared-clang-pragma-coff.swift
+ create mode 100644 test/InterfaceHash/shared-clang-pragma-elf-thin.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 11d19f801f7..a5be6b1d434 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -482,6 +482,24 @@ fine_grained_dependencies::getEmittedAutolinkFingerprint(
+ static std::optional<Fingerprint>
+ getSharedObjectAutolinkFingerprint(const ModuleDecl *module,
+                                   const IRGenOptions &opts) {
++  // IRGen emits the Clang translation unit's pragma comments into every
++  // primary on these targets. A file last compiled before an import was
++  // added can acquire a directive even when its own libraries stay the same.
++  const auto &triple = module->getASTContext().LangOpts.Target;
++  if (triple.isWindowsMSVCEnvironment() || triple.isWindowsItaniumEnvironment() ||
++      opts.LLVMLTOKind != IRGenLLVMLTOKind::None) {
++    auto hash = StableHasher::defaultHasher();
++    bool hasPragma = false;
++    collectClangPragmaLinkerOptions(module, [&](bool library, StringRef option) {
++      hasPragma = true;
++      hash.combine(StringRef("clang pragma comment"), library, option);
++    });
++    if (hasPragma) {
++      hash.combine(fingerprintLinkLibraries(module, opts));
++      return Fingerprint(std::move(hash));
++    }
++  }
++
+   // Identical roots in both of IRGen's import traversals always yield the
+   // same libraries. Avoid walking the dependencies of each source in that case.
+   using Kind = ModuleDecl::ImportFilterKind;
+diff --git a/test/InterfaceHash/Inputs/compare-clang-link-edits.py b/test/InterfaceHash/Inputs/compare-clang-link-edits.py
+new file mode 100644
+index 00000000000..2c15fc049d9
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/compare-clang-link-edits.py
+@@ -0,0 +1,119 @@
++"""Check which Clang linker options reach both objects after local and imported edits."""
++import argparse
++import json
++from pathlib import Path
++import shlex
++import shutil
++import subprocess
++import sys
++
++
++def scenario(mode, edit, frontend, driver, readobj, dis):
++    directory = Path(mode + "-" + edit)
++    directory.mkdir()
++    for name in ("Main.swift", "Other.swift", "Leaf.swift", "Vendor.h", "module.modulemap"):
++        shutil.copyfile(name, directory / name)
++    thin = mode == "elf-thin"
++    triple = "x86_64-unknown-linux-gnu" if thin else "x86_64-unknown-windows-msvc"
++    suffix, kind = (".bc", "llvm-bc") if thin else (".obj", "object")
++    names = ("Main", "Other")
++    outputs = {"": {"swift-dependencies": "Client.priors"}}
++    for name in names:
++        outputs[name + ".swift"] = {kind: name + suffix, "swift-dependencies": name + ".swiftdeps"}
++    (directory / "map.json").write_text(json.dumps(outputs))
++    commands = []
++
++    def run(label, argv):
++        result = subprocess.run(argv, cwd=directory, capture_output=True, text=True)
++        output = result.stdout + result.stderr
++        (directory / (label + ".log")).write_text(output)
++        commands.append(dict(argv=argv, exit=result.returncode, log=label + ".log"))
++        if result.returncode:
++            raise RuntimeError(label + ": " + output)
++        return output
++
++    common = ["-target", triple, "-I", ".", "-module-cache-path", "Cache"]
++    def emit(label, vendor=False):
++        run(label, [*frontend, "-emit-module", "-parse-stdlib", "-parse-as-library", *common,
++                    "-experimental-skip-non-inlinable-function-bodies-without-types", "-module-name", "Leaf",
++                    *(["-D", "VENDOR"] if vendor else []), "Leaf.swift", "-o", "Leaf.swiftmodule"])
++
++    def client(label):
++        return run(label, [*driver, *common, "-Xfrontend", "-parse-stdlib", "-parse-as-library",
++                           "-disable-bridging-pch", "-c", "-incremental", "-v", "-driver-show-incremental",
++                           *(["-lto=llvm-thin"] if thin else []), "-module-name", "Client",
++                           "-output-file-map", "map.json", "Main.swift", "Other.swift"])
++
++    def directives(label):
++        result = {}
++        for name in names:
++            product = name + suffix
++            argv = [dis, product, "-o", "-"] if thin else [readobj, "--coff-directives", product]
++            output = run(label + "-" + name, argv)
++            result[name] = any("vendor.lib" in line.lower() for line in output.splitlines())
++        return result
++
++    original = (directory / "Other.swift").read_text()
++    header = directory / "Vendor.h"
++    pragma = header.read_text()
++    if edit == "header":
++        header.write_text("// No linker option yet.\n")
++    if edit == "remove":
++        (directory / "Other.swift").write_text(original + "\nimport Leaf\n")
++    emit("parent-module", edit in ("direct", "remove"))
++    client("initial")
++    initial = directives("initial-directives")
++    neutral_compiled = []
++    if edit in ("producer", "header"):
++        module = "Leaf" if edit == "producer" else "CVendor"
++        (directory / "Other.swift").write_text(original + "\nimport " + module + "\n")
++        log = client("link-neutral")
++        for line in log.splitlines():
++            if "-primary-file" in line and "-frontend " in line:
++                words = shlex.split(line)
++                neutral_compiled.extend(Path(words[i + 1]).name for i, w in enumerate(words) if w == "-primary-file")
++        if edit == "producer":
++            emit("changed-module", True)
++        else:
++            header.write_text(pragma)
++    elif edit == "direct":
++        (directory / "Other.swift").write_text(original + "\nimport Leaf\n")
++    else:
++        (directory / "Other.swift").write_text(original)
++    client("incremental")
++    incremental = directives("incremental-directives")
++    for entries in outputs.values():
++        for path in entries.values():
++            (directory / path).unlink(missing_ok=True)
++    shutil.rmtree(directory / "Cache", ignore_errors=True)
++    client("clean")
++    clean = directives("clean-directives")
++    errors = []
++    if set(initial.values()) != {edit == "remove"}:
++        errors.append("unexpected options in parent objects")
++    if set(clean.values()) != {edit != "remove"}:
++        errors.append("unexpected options in clean child objects")
++    if incremental != clean:
++        errors.append("incremental linker options differ from clean")
++    return dict(mode=mode, edit=edit, initial=initial, link_neutral_compiled=neutral_compiled,
++                incremental=incremental, clean=clean, differences=errors, commands=commands)
++
++
++def main():
++    front = sys.argv.index("--frontend")
++    drv = sys.argv.index("--driver")
++    parser = argparse.ArgumentParser()
++    parser.add_argument("mode", choices=("coff", "elf-thin"))
++    parser.add_argument("readobj")
++    parser.add_argument("dis")
++    args = parser.parse_args(sys.argv[1:front])
++    results = [scenario(args.mode, edit, sys.argv[front + 1:drv], sys.argv[drv + 1:], args.readobj, args.dis)
++               for edit in ("producer", "direct", "remove", "header")]
++    Path("observations.json").write_text(json.dumps(results, indent=2) + "\n")
++    errors = [r["edit"] + ": " + msg for r in results for msg in r["differences"]]
++    if errors:
++        raise SystemExit("\n".join(errors))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/test/InterfaceHash/shared-clang-pragma-coff.swift b/test/InterfaceHash/shared-clang-pragma-coff.swift
+new file mode 100644
+index 00000000000..d0157ace111
+--- /dev/null
++++ b/test/InterfaceHash/shared-clang-pragma-coff.swift
+@@ -0,0 +1,23 @@
++// REQUIRES: CODEGENERATOR=X86
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-clang-link-edits.py coff llvm-readobj %llvm-dis --frontend %target-swift-frontend --driver %swiftc_driver
++
++// A pragma in the shared Clang translation unit affects each primary,
++// including one last compiled before the import was added.
++
++//--- module.modulemap
++module CVendor { header "Vendor.h" }
++//--- Vendor.h
++#pragma comment(lib, "vendor.lib")
++//--- Leaf.swift
++#if VENDOR
++import CVendor
++#endif
++public func leaf() {}
++//--- Main.swift
++public func base() {}
++//--- Other.swift
++public func other() { base() }
+diff --git a/test/InterfaceHash/shared-clang-pragma-elf-thin.swift b/test/InterfaceHash/shared-clang-pragma-elf-thin.swift
+new file mode 100644
+index 00000000000..3d3568b8058
+--- /dev/null
++++ b/test/InterfaceHash/shared-clang-pragma-elf-thin.swift
+@@ -0,0 +1,23 @@
++// REQUIRES: CODEGENERATOR=X86
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-clang-link-edits.py elf-thin llvm-readobj %llvm-dis --frontend %target-swift-frontend --driver %swiftc_driver
++
++// A pragma in the shared Clang translation unit affects each primary,
++// including one last compiled before the import was added.
++
++//--- module.modulemap
++module CVendor { header "Vendor.h" }
++//--- Vendor.h
++#pragma comment(lib, "vendor.lib")
++//--- Leaf.swift
++#if VENDOR
++import CVendor
++#endif
++public func leaf() {}
++//--- Main.swift
++public func base() {}
++//--- Other.swift
++public func other() { base() }

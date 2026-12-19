@@ -1,7 +1,7 @@
 From d3b0ed297846acbad2ac0f5d2452c654afedf0b0 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 23:53:07 -0800
-Subject: [PATCH 105/108] [Incremental] Track the representation of opaque
+Subject: [PATCH 105/173] [Incremental] Track the representation of opaque
  result substitutions
 
 Optimized clients can take the size of a hidden value or allocate a hidden class from an inferred opaque result. Publish its representation on the declaration that exposes it, including each conditionally available substitution.

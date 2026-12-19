@@ -1,0 +1,135 @@
+From 44828ae25399ae86eee72b6c56465f3e2266349a Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:38:51 -0800
+Subject: [PATCH 113/173] [Incremental] Record instance layout for class
+ allocations and field projections
+
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 35 +++++++++++++++++++
+ ...s-module-batch-sibling-class-storage.swift | 21 +++++++++++
+ ...oss-module-batch-subclass-allocation.swift | 21 +++++++++++
+ 3 files changed, 77 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-batch-sibling-class-storage.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-subclass-allocation.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index a1c3b542fa7..7bcdabcb5c3 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -781,6 +781,7 @@ class InlineLayoutUses {
+   ModuleDecl *module;
+   llvm::SmallPtrSet<TypeBase *, 16> seen;
+   SmallVector<CanType, 4> unindexedArguments;
++  llvm::SmallPtrSet<TypeBase *, 8> seenInstances;
+ 
+   bool shouldVisitArguments(CanType type, NominalTypeDecl *nominal) const {
+     for (CanType ancestor : llvm::reverse(unindexedArguments)) {
+@@ -802,6 +803,31 @@ public:
+ 
+   explicit InlineLayoutUses(ModuleDecl *module) : module(module) {}
+ 
++  /// A class reference is pointer-sized. Allocation of the instance or
++  /// projection of its fields also uses inline storage inherited from bases.
++  void recordInstance(Type type) {
++    if (!type || type->hasError())
++      return;
++    type = type->getRValueType();
++    if (auto *meta = type->getAs<AnyMetatypeType>())
++      type = meta->getInstanceType();
++    for (; type; type = type->getSuperclass()) {
++      auto t = type->getCanonicalType();
++      auto *cls = t->getClassDecl();
++      if (!cls || cls->hasClangNode() ||
++          !seenInstances.insert(t.getPointer()).second)
++        return;
++      if (cls->getModuleContext() != module) {
++        if (cls->getModuleContext()->hasIncrementalInfo())
++          imports.insert(cls);
++        if (cls->isResilient(module, ResilienceExpansion::Minimal))
++          return;
++      }
++      for (auto *field : cls->getStoredProperties())
++        record(t->getTypeOfMember(field));
++    }
++  }
++
+   void record(Type type) {
+     if (!type || type->hasError())
+       return;
+@@ -911,6 +937,8 @@ public:
+       : file(file), siblingStorage(file->getParentModule()) {}
+ 
+   PreWalkAction walkToDeclPre(Decl *decl) override {
++    if (auto *cls = dyn_cast<ClassDecl>(decl))
++      siblingStorage.recordInstance(cls->getDeclaredInterfaceType());
+     if (auto *value = dyn_cast<ValueDecl>(decl))
+       if (value->hasInterfaceType())
+         record(value->getInterfaceType());
+@@ -923,6 +951,13 @@ public:
+                       : nullptr;
+     bool fromSibling = scope && scope != file &&
+                        scope->getParentModule() == file->getParentModule();
++    if (auto *member = dyn_cast<MemberRefExpr>(expr)) {
++      if (auto *field = dyn_cast<VarDecl>(member->getMember().getDecl()))
++        if (field->hasStorage() && !field->isStatic())
++          siblingStorage.recordInstance(member->getBase()->getType());
++    } else if (auto *init = dyn_cast<ConstructorRefCallExpr>(expr)) {
++      siblingStorage.recordInstance(init->getBase()->getType());
++    }
+     record(expr->getType(), fromSibling);
+     if (auto *cast = dyn_cast<ExplicitCastExpr>(expr))
+       record(cast->getCastType());
+diff --git a/test/InterfaceHash/cross-module-batch-sibling-class-storage.swift b/test/InterfaceHash/cross-module-batch-sibling-class-storage.swift
+new file mode 100644
+index 00000000000..68de01cb6cb
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-sibling-class-storage.swift
+@@ -0,0 +1,21 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cp %S/Inputs/imported-batch-layout.swift %t/U.swift
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries State.swift Reader.swift --observe Reader.swift --must-change Reader.swift --must-compile Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// A stored property projection and a subclass allocation use instance layout.
++// Forwarding a class reference alone only uses a pointer.
++
++//--- State.swift
++import U
++public final class AppState {
++  public var store = Store()
++  public var count = 7
++  public init() {}
++}
++
++//--- Reader.swift
++public func read(_ state: AppState) -> Int { state.count }
+diff --git a/test/InterfaceHash/cross-module-batch-subclass-allocation.swift b/test/InterfaceHash/cross-module-batch-subclass-allocation.swift
+new file mode 100644
+index 00000000000..5bf3d791b6f
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-subclass-allocation.swift
+@@ -0,0 +1,21 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cp %S/Inputs/imported-batch-layout.swift %t/U.swift
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Base.swift Child.swift --observe Child.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// A stored property projection and a subclass allocation use instance layout.
++// Forwarding a class reference alone only uses a pointer.
++
++//--- Base.swift
++import U
++open class Parent {
++  public let store = Store()
++  public init() {}
++}
++
++//--- Child.swift
++public final class Child: Parent { public var tail: Int = 7 }
++public func allocate() -> Child { Child() }

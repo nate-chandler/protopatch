@@ -1,7 +1,7 @@
 From e6418b0a60bb5fecbeff5b939e1c0e2e899715c8 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 10 Dec 2026 01:31:57 -0800
-Subject: [PATCH 079/108] [Incremental] Track the reference returned by a
+Subject: [PATCH 079/173] [Incremental] Track the reference returned by a
  forwarding witness
 
 ---

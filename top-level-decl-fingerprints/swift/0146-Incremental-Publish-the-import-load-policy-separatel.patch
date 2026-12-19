@@ -1,0 +1,95 @@
+From 41e6f5f4162e6d591a5d3a6d22b69d4d79106f54 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:22:02 -0800
+Subject: [PATCH 146/173] [Incremental] Publish the import load policy
+ separately from the import list
+
+Allow the driver to distinguish a change in the producer's loading options from the addition of an already visible module. Keep the full import fingerprint for existing consumers.
+---
+ include/swift/AST/FineGrainedDependencies.h   |  2 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  5 ++--
+ lib/FrontendTool/ModuleFingerprint.cpp        |  4 ++++
+ .../cross-module-import-load-policy.swift     | 23 +++++++++++++++++++
+ 4 files changed, 32 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-import-load-policy.swift
+
+diff --git a/include/swift/AST/FineGrainedDependencies.h b/include/swift/AST/FineGrainedDependencies.h
+index 676c0c2321f..8e00fe6fb3a 100644
+--- a/include/swift/AST/FineGrainedDependencies.h
++++ b/include/swift/AST/FineGrainedDependencies.h
+@@ -345,6 +345,8 @@ struct ModuleDependencyInfo {
+   Fingerprint autolinkFingerprint;
+   /// Imports that can affect which Clang framework names a client loads.
+   Fingerprint importSetFingerprint;
++  /// Options that can change which recorded imports will be loaded.
++  Fingerprint importLoadPolicy;
+   using NamedFingerprints = SmallVector<std::pair<StringRef, Fingerprint>, 16>;
+   NamedFingerprints topLevelFingerprints;
+   NamedFingerprints unqualifiedOperatorFingerprints;
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 4a3fe5587df..8e78864ee67 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -1294,8 +1294,9 @@ ModuleDepGraphFactory::ModuleDepGraphFactory(
+ 
+ void ModuleDepGraphFactory::addAllDefinedDecls() {
+   recordEmittedAutolink(g, Mod, info.emittedAutolinkFingerprint);
+-  g.findExistingNodePairOrCreateAndAddIfNew(importSetKey(Mod),
+-                                            info.importSetFingerprint);
++  auto importSet = g.findExistingNodePairOrCreateAndAddIfNew(
++      importSetKey(Mod), info.importSetFingerprint);
++  importSet.getImplementation()->setFingerprint(info.importLoadPolicy);
+   g.findExistingNodePairOrCreateAndAddIfNew(autolinkKey(Mod),
+                                             info.autolinkFingerprint);
+   // The serialized root includes every type body. Use a separate definition
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 3f3d99859d6..97428664d6d 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -2220,6 +2220,9 @@ public:
+     // Clang can select a framework's link name based on the set of modules
+     // loaded in a client. An internal import in a non-resilient module can
+     // affect that set without contributing libraries along a re-export.
++    FormHasher loadPolicy;
++    loadPolicy.combine(hashText("module import load policy"), module->getResilienceStrategy(),
++                       opts.SerializeBridgingHeader);
+     FormHasher importSet;
+     importSet.combine(module->getResilienceStrategy(), opts.SerializeBridgingHeader);
+     using Kind = ModuleDecl::ImportFilterKind;
+@@ -2276,6 +2279,7 @@ public:
+                               unenumeratedImports.empty(),
+                               Fingerprint(links),
+                               Fingerprint(loaderInputs),
++                              Fingerprint(loadPolicy.finish()),
+                               std::move(topLevel),
+                               std::move(operatorNames),
+                               std::move(dynamic),
+diff --git a/test/InterfaceHash/cross-module-import-load-policy.swift b/test/InterfaceHash/cross-module-import-load-policy.swift
+new file mode 100644
+index 00000000000..d7e4d82edbf
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-import-load-policy.swift
+@@ -0,0 +1,23 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++// DEFINE: %{node} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Facade.swiftmodule
++// DEFINE: %{imports} = %{node} 'potentialMember/interface/module imports Facade/' --fingerprint
++// DEFINE: %{policy} = %{node} 'potentialMember/implementation/module imports Facade/' --fingerprint
++// RUN: %{emit} -module-name Leaf Leaf.swift -o Leaf.swiftmodule
++// RUN: %{emit} -module-name Facade Facade.swift -o Facade.swiftmodule
++// RUN: %{imports} > before.imports && %{policy} > before.policy
++// RUN: %{emit} -D IMPORT -module-name Facade Facade.swift -o Facade.swiftmodule
++// RUN: %{imports} > after.imports && %{policy} > after.policy
++// RUN: not cmp before.imports after.imports && cmp before.policy after.policy
++// RUN: %{emit} -D IMPORT -enable-library-evolution -module-name Facade Facade.swift -o Facade.swiftmodule
++// RUN: %{policy} > resilient.policy && not cmp after.policy resilient.policy
++
++//--- Leaf.swift
++public func value() {}
++//--- Facade.swift
++#if IMPORT
++internal import Leaf
++#endif
++public func stable() {}

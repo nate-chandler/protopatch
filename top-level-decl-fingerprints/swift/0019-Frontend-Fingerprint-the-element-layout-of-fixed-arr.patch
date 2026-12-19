@@ -1,7 +1,7 @@
 From 9c42a9a4638303f9042053184fbfb059292c034e Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 21:22:34 -0800
-Subject: [PATCH 019/108] [Frontend] Fingerprint the element layout of fixed
+Subject: [PATCH 019/173] [Frontend] Fingerprint the element layout of fixed
  arrays
 
 Follow the specialized element storage of a nonempty Builtin.FixedArray when computing the importing module graph. This makes an optimized client rebuild when a private element changes size inside an InlineArray. Statically empty arrays have no element storage.

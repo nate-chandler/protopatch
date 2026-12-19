@@ -1,0 +1,82 @@
+From 04ccf1358fc79bddbb7978a9ccffb183b99f9ea4 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:22 -0800
+Subject: [PATCH 152/173] [Incremental] Fingerprint the storage of a borrowed
+ referent
+
+A Builtin.Borrow can store a fixed referent inline. Follow its layout, including the addressable-for-dependencies attribute that can switch the borrow to a pointer without changing any stored field.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  8 +++-
+ .../cross-module-borrow-referent-layout.swift | 37 +++++++++++++++++++
+ 2 files changed, 44 insertions(+), 1 deletion(-)
+ create mode 100644 test/InterfaceHash/cross-module-borrow-referent-layout.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 3efb807d9f7..fcc3438dcba 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -569,7 +569,10 @@ class ModuleFingerprint {
+   void layoutAttributes(FormHasher &hash, NominalTypeDecl *nominal,
+                         Type instance) {
+     for (auto *attr : nominal->getAttrs()) {
+-      if (isa<AlignmentAttr>(attr)) {
++      if (isa<AddressableForDependenciesAttr>(attr)) {
++        // A borrow of an addressable value always stores a pointer.
++        hash.combine(attr->getKind());
++      } else if (isa<AlignmentAttr>(attr)) {
+         hash.combine(attr->getKind(), hashPrinted([&](raw_ostream &out) {
+                        attr->print(out, nominal);
+                      }));
+@@ -810,6 +813,9 @@ class ModuleFingerprint {
+       if (array->getFixedInhabitedSize() == 0 || array->isFixedNegativeSize())
+         return fingerprint;
+       hash.combine(layout(array->getElementType()));
++    } else if (auto borrow = t->getAs<BuiltinBorrowType>()) {
++      // IRGen can pass a fixed, bitwise-borrowable referent inline.
++      hash.combine(layout(borrow->getReferentType()));
+     } else if (auto nominal = t->getAnyNominal()) {
+       if (nominal->isResilient(module, ResilienceExpansion::Minimal))
+         return fingerprint;
+diff --git a/test/InterfaceHash/cross-module-borrow-referent-layout.swift b/test/InterfaceHash/cross-module-borrow-referent-layout.swift
+new file mode 100644
+index 00000000000..d9b8311390f
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-borrow-referent-layout.swift
+@@ -0,0 +1,37 @@
++// REQUIRES: swift_feature_BuiltinModule, swift_feature_Lifetimes, swift_feature_AddressableTypes
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{features} = -enable-experimental-feature BuiltinModule -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableTypes
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types %{features} -module-name A A.swift -o A.swiftmodule
++// DEFINE: %{shape} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule nominal/implementation/1A4LoanV/ --fingerprint
++// DEFINE: %{check} = %{python} %S/Inputs/compare-batch-edit.py --producer A --primaries Client.swift --observe Client.swift --must-change Client.swift --objdump llvm-objdump
++// RUN: mkdir addressable && cp A.swift Client.swift addressable
++// RUN: cd addressable && %{check} --frontend %target-swift-frontend %{features} -D ADDRESSABLE --driver %target-swiftc_driver %{features}
++// RUN: cd %t
++// RUN: %{check} --frontend %target-swift-frontend %{features} --driver %target-swiftc_driver %{features}
++// RUN: %{emit} && %{shape} > parent
++// RUN: %{emit} -D CHANGED && %{shape} > changed
++// RUN: not cmp parent changed
++
++//--- A.swift
++import Builtin
++#if CHANGED && ADDRESSABLE
++@_addressableForDependencies
++#endif
++struct Payload {
++  let first: UInt8
++  #if CHANGED && !ADDRESSABLE
++  let second: UInt32
++  #endif
++}
++public struct Loan: ~Escapable {
++  let referent: Builtin.Borrow<Payload>
++  let trailing: UInt8
++  @_lifetime(immortal) public init() { fatalError() }
++}
++
++//--- Client.swift
++import A
++public func size() -> Int { MemoryLayout<Loan>.size }

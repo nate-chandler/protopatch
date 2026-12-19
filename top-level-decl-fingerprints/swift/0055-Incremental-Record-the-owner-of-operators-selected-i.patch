@@ -1,7 +1,7 @@
 From 195c3b18ad80e46bd3dabc5506fd726a0ec9ec40 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 7 Dec 2026 07:20:54 -0800
-Subject: [PATCH 055/108] [Incremental] Record the owner of operators selected
+Subject: [PATCH 055/173] [Incremental] Record the owner of operators selected
  in serialized SIL
 
 ---

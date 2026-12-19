@@ -1,0 +1,322 @@
+From 19259ff2a3ce1d157bf429d5927539b4e8449e30 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:35 -0800
+Subject: [PATCH 162/173] [Incremental] Retain layout uses consumed by the SIL
+ optimizer
+
+An optimization can remove the only instruction that needs the
+representation of a value. Record function-level lowering and property
+queries before consulting the shared type converter, including queries
+satisfied from its cache. Merely moving the address of the value does
+not require its representation.
+
+The optimizer consumes properties of a whole value, including the fields
+of a sibling struct, enum payloads and tuple elements. Record the
+queried types before consulting the type converter and visit their
+physical storage once when emitting dependencies.
+---
+ include/swift/AST/SourceFileExtras.h          |  4 ++
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 17 ++++++-
+ lib/SIL/IR/SILFunction.cpp                    | 39 ++++++++++++++
+ ...module-batch-composite-destroy-array.swift | 51 +++++++++++++++++++
+ .../cross-module-batch-destroy-array.swift    | 39 ++++++++++++++
+ ...ss-module-batch-nested-destroy-array.swift | 31 +++++++++++
+ 6 files changed, 179 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-batch-composite-destroy-array.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-destroy-array.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-nested-destroy-array.swift
+
+diff --git a/include/swift/AST/SourceFileExtras.h b/include/swift/AST/SourceFileExtras.h
+index 0b6885463e5..cd75076967c 100644
+--- a/include/swift/AST/SourceFileExtras.h
++++ b/include/swift/AST/SourceFileExtras.h
+@@ -21,10 +21,14 @@ namespace swift {
+ class ConstructorDecl;
+ class Decl;
+ class NominalTypeDecl;
++class TypeBase;
+ 
+ /// Extra information associated with a source file that is lazily created and
+ /// stored in a separately-allocated side structure.
+ struct SourceFileExtras {
++  /// Composite values whose properties SIL consumed in this primary.
++  llvm::SmallSetVector<TypeBase *, 8> SILLayoutQueries;
++
+   /// Imported enum payloads and the enclosing enums whose storage used them.
+   /// Keep these observations separate from independent uses of the same type.
+   llvm::SmallSetVector<std::pair<NominalTypeDecl *, NominalTypeDecl *>, 4>
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 295980dc475..5846ada2321 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -893,6 +893,7 @@ namespace {
+ class InlineLayoutUses {
+   ModuleDecl *module;
+   llvm::SmallPtrSet<TypeBase *, 16> seen;
++  const bool includeUnindexedArguments;
+   SmallVector<CanType, 4> unindexedArguments;
+   llvm::SmallPtrSet<TypeBase *, 8> seenInstances;
+ 
+@@ -914,7 +915,9 @@ class InlineLayoutUses {
+ public:
+   llvm::SmallSetVector<NominalTypeDecl *, 8> imports;
+ 
+-  explicit InlineLayoutUses(ModuleDecl *module) : module(module) {}
++  explicit InlineLayoutUses(ModuleDecl *module,
++                            bool includeUnindexedArguments = true)
++      : module(module), includeUnindexedArguments(includeUnindexedArguments) {}
+ 
+   /// A class reference is pointer-sized. Allocation of the instance or
+   /// projection of its fields also uses inline storage inherited from bases.
+@@ -968,7 +971,8 @@ public:
+     if (nominal->getModuleContext() != module) {
+       if (nominal->getModuleContext()->hasIncrementalInfo()) {
+         imports.insert(nominal);
+-      } else if (!instance->getGenericArgs().empty() &&
++      } else if (includeUnindexedArguments &&
++                 !instance->getGenericArgs().empty() &&
+                  shouldVisitArguments(t, nominal)) {
+         unindexedArguments.push_back(t);
+         for (auto arg : instance->getGenericArgs())
+@@ -1164,6 +1168,15 @@ public:
+       for (auto *nominal : SF->getExtras().ImportedLayoutDependencies)
+         if (nominal->getModuleContext()->hasIncrementalInfo())
+           useImportedLayout(nominal);
++      // A SIL property query observes inline storage, not arbitrary
++      // arguments such as the pointee of an UnsafePointer. Share the walk
++      // across all the queries made while optimizing this primary.
++      InlineLayoutUses queried(SF->getParentModule(),
++                               /*includeUnindexedArguments=*/false);
++      for (auto *type : SF->getExtras().SILLayoutQueries)
++        queried.record(type);
++      for (auto *nominal : queried.imports)
++        useImportedLayout(nominal);
+       for (auto *nominal : uses.siblingStorage.imports)
+         useImportedLayout(nominal);
+       for (auto *nominal : uses.importedLayouts)
+diff --git a/lib/SIL/IR/SILFunction.cpp b/lib/SIL/IR/SILFunction.cpp
+index 0bbc965a067..c2ace99b611 100644
+--- a/lib/SIL/IR/SILFunction.cpp
++++ b/lib/SIL/IR/SILFunction.cpp
+@@ -24,6 +24,8 @@
+ #include "swift/AST/LocalArchetypeRequirementCollector.h"
+ #include "swift/AST/Module.h"
+ #include "swift/AST/SemanticAttrs.h"
++#include "swift/AST/SourceFile.h"
++#include "swift/AST/SourceFileExtras.h"
+ #include "swift/AST/Stmt.h"
+ #include "swift/Basic/CodeGenerationModel.h"
+ #include "swift/Basic/OptimizationMode.h"
+@@ -821,29 +823,65 @@ ResilienceExpansion SILFunction::getResilienceExpansion() const {
+           : ResilienceExpansion::Maximal);
+ }
+ 
++// An optimizer can consume a type property and erase the operation before
++// IRGen sees it. Record the query in the current primary, even when a
++// different primary populated the type converter's cache.
++static void recordLayoutUse(const SILFunction &function, Type type) {
++  auto &module = function.getModule();
++  if (!module.getASTContext().LangOpts.RecordRequestReferences ||
++      function.getFunctionStage() != SILStage::Canonical)
++    return;
++
++  auto *decl = type->getAnyNominal();
++  bool value = isa_and_nonnull<StructDecl, EnumDecl>(decl) &&
++               !decl->hasClangNode();
++  if (!value && !type->is<TupleType>() && !type->is<BuiltinFixedArrayType>())
++    return;
++  auto *file = module.getAssociatedContext()->getParentSourceFile();
++  if (!file || !file->isPrimary())
++    return;
++
++  auto &extras = file->getExtras();
++  if (value && decl->getModuleContext() != module.getSwiftModule()) {
++    extras.ImportedLayoutDependencies.insert(decl);
++    // The declaration suffices for an imported, non-generic value.
++    auto *instance = type->getAs<NominalType>();
++    if (!instance || (!instance->hasGenericArgs() && !instance->getParent()))
++      return;
++  }
++  // Keep the substituted type for a tuple, a local value, or a generic
++  // whose arguments (including a parent's) can determine its storage.
++  extras.SILLayoutQueries.insert(type.getPointer());
++}
++
+ SILTypeProperties
+ SILFunction::getTypeProperties(AbstractionPattern orig, Type subst) const {
++  recordLayoutUse(*this, subst);
+   return getModule().Types.getTypeProperties(orig, subst,
+                                              TypeExpansionContext(*this));
+ }
+ 
+ SILTypeProperties SILFunction::getTypeProperties(Type subst) const {
++  recordLayoutUse(*this, subst);
+   return getModule().Types.getTypeProperties(subst,
+                                              TypeExpansionContext(*this));
+ }
+ 
+ SILTypeProperties SILFunction::getTypeProperties(SILType type) const {
++  recordLayoutUse(*this, type.getASTType());
+   return getModule().Types.getTypeProperties(type,
+                                              TypeExpansionContext(*this));
+ }
+ 
+ const TypeLowering &
+ SILFunction::getTypeLowering(AbstractionPattern orig, Type subst) const {
++  recordLayoutUse(*this, subst);
+   return getModule().Types.getTypeLowering(orig, subst,
+                                            TypeExpansionContext(*this));
+ }
+ 
+ const TypeLowering &SILFunction::getTypeLowering(Type t) const {
++  recordLayoutUse(*this, t);
+   return getModule().Types.getTypeLowering(t, TypeExpansionContext(*this));
+ }
+ 
+@@ -876,6 +914,7 @@ SILType SILFunction::getLoweredLoadableType(Type t) const {
+ }
+ 
+ const TypeLowering &SILFunction::getTypeLowering(SILType type) const {
++  recordLayoutUse(*this, type.getASTType());
+   return getModule().Types.getTypeLowering(type, *this);
+ }
+ 
+diff --git a/test/InterfaceHash/cross-module-batch-composite-destroy-array.swift b/test/InterfaceHash/cross-module-batch-composite-destroy-array.swift
+new file mode 100644
+index 00000000000..8001317ea7c
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-composite-destroy-array.swift
+@@ -0,0 +1,51 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{tools} = --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{batch} = %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{batch} --primaries Types.swift Use.swift Tuple.swift Optional.swift Enum.swift \
++// RUN:   --observe Types.swift Use.swift Tuple.swift Optional.swift Enum.swift \
++// RUN:   --must-change-optimized Use.swift Tuple.swift Optional.swift Enum.swift %{tools}
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Use.swift nominal/implementation/1U5StoreV/ forward/parent-Use.swiftdeps reverse/parent-Use.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Tuple.swift nominal/implementation/1U5StoreV/ forward/parent-Tuple.swiftdeps reverse/parent-Tuple.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Optional.swift nominal/implementation/1U5StoreV/ forward/parent-Optional.swiftdeps reverse/parent-Optional.swiftdeps
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Enum.swift nominal/implementation/1U5StoreV/ forward/parent-Enum.swiftdeps reverse/parent-Enum.swiftdeps
++
++// A property query on a tuple, generic container or sibling value can
++// consume the triviality of an imported field. An address does not.
++
++//--- U.swift
++public struct Store {
++  public var a = 1
++#if CHANGED
++  public var owner: AnyObject? = nil
++#endif
++  public init() {}
++}
++
++//--- Types.swift
++import U
++public struct Item { public var store = Store(); public init() {} }
++public enum Payload { case item(Store), empty }
++public struct Pool {
++  public var storage = UnsafeMutablePointer<Item>.allocate(capacity: 4)
++  public var pair = UnsafeMutablePointer<(Store, Int)>.allocate(capacity: 4)
++  public var maybe = UnsafeMutablePointer<Store?>.allocate(capacity: 4)
++  public var payload = UnsafeMutablePointer<Payload>.allocate(capacity: 4)
++  public init() {}
++}
++
++//--- Use.swift
++public func tearDownUse(_ p: Pool) { p.storage.deinitialize(count: 4) }
++
++//--- Tuple.swift
++public func tearDownTuple(_ p: Pool) { p.pair.deinitialize(count: 4) }
++
++//--- Optional.swift
++public func tearDownOptional(_ p: Pool) { p.maybe.deinitialize(count: 4) }
++
++//--- Enum.swift
++public func tearDownEnum(_ p: Pool) { p.payload.deinitialize(count: 4) }
+diff --git a/test/InterfaceHash/cross-module-batch-destroy-array.swift b/test/InterfaceHash/cross-module-batch-destroy-array.swift
+new file mode 100644
+index 00000000000..849390306c3
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-destroy-array.swift
+@@ -0,0 +1,39 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN:   --primaries Types.swift Use.swift Address.swift --observe Types.swift Use.swift Address.swift --must-change-optimized Use.swift --must-skip Address.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Use.swift nominal/implementation/1U5StoreV/ forward/parent-Use.swiftdeps reverse/parent-Use.swiftdeps order-*/parent-Use.swiftdeps
++// RUN: %{graph} --forbid-use sourceFileProvide/implementation//Address.swift nominal/implementation/1U5StoreV/ */parent-Address.swiftdeps
++
++// The optimizer may remove the destruction of trivial elements.
++
++//--- U.swift
++public struct Store {
++  public var a = 1
++#if CHANGED
++  public var owner: AnyObject? = nil
++#endif
++  public init() {}
++}
++
++//--- Types.swift
++import U
++public struct Pool {
++  public var storage = UnsafeMutablePointer<Store>.allocate(capacity: 4)
++  public init() {}
++}
++
++//--- Use.swift
++public func tearDown(_ p: Pool) { p.storage.deinitialize(count: 4) }
++
++//--- Address.swift
++// Taking an address through a pointer to unrelated storage has no
++// dependency on the element destroyed by tearDown.
++public func address(_ p: UnsafeMutablePointer<Int>) -> UnsafeMutableRawPointer {
++  UnsafeMutableRawPointer(p)
++}
+diff --git a/test/InterfaceHash/cross-module-batch-nested-destroy-array.swift b/test/InterfaceHash/cross-module-batch-nested-destroy-array.swift
+new file mode 100644
+index 00000000000..e61062f4aca
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-nested-destroy-array.swift
+@@ -0,0 +1,31 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{tools} = --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// DEFINE: %{batch} = %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool
++// RUN: %{batch} --primaries Types.swift Use.swift --observe Types.swift Use.swift --must-change-optimized Use.swift %{tools}
++// RUN: %{graph} --require-use sourceFileProvide/implementation//Use.swift nominal/implementation/1U5StoreV/ forward/parent-Use.swiftdeps reverse/parent-Use.swiftdeps
++
++// Deinitialization queries the triviality of a local wrapper. Only its
++// stored property has an imported type.
++
++//--- U.swift
++public struct Store {
++  public var a = 1
++#if CHANGED
++  public var owner: AnyObject? = nil
++#endif
++  public init() {}
++}
++//--- Types.swift
++import U
++public struct Item { public var store = Store(); public init() {} }
++public struct Pool {
++  public var storage = UnsafeMutablePointer<Item>.allocate(capacity: 4)
++  public init() {}
++}
++//--- Use.swift
++public func tearDown(_ p: Pool) { p.storage.deinitialize(count: 4) }

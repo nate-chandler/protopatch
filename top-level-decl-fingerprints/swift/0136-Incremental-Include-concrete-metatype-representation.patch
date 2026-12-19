@@ -1,0 +1,109 @@
+From 6e185bb3e665b0b9322a8b00b11af6e14da531ce Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:21:57 -0800
+Subject: [PATCH 136/173] [Incremental] Include concrete metatype
+ representation in stored layout
+
+Reuse the singleton predicate from type lowering so a metatype whose instance changes from a struct to a class invalidates a fixed field offset. Changing only the size of the instance keeps the metatype storage fingerprint stable.
+---
+ include/swift/SIL/TypeLowering.h              |  3 ++
+ lib/FrontendTool/ModuleFingerprint.cpp        |  5 +++
+ lib/SIL/IR/TypeLowering.cpp                   |  6 ++--
+ ...oss-module-concrete-metatype-storage.swift | 34 +++++++++++++++++++
+ 4 files changed, 45 insertions(+), 3 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-concrete-metatype-storage.swift
+
+diff --git a/include/swift/SIL/TypeLowering.h b/include/swift/SIL/TypeLowering.h
+index 6083ff19716..f1fffcb221d 100644
+--- a/include/swift/SIL/TypeLowering.h
++++ b/include/swift/SIL/TypeLowering.h
+@@ -852,6 +852,9 @@ public:
+   /// FIXME: This is going away soon.
+   uint32_t getTypeSubElementCount(SILType type, TypeExpansionContext context);
+ 
++  /// Whether an ordinary metatype of this instance type can be thin.
++  static bool hasSingletonMetatype(CanType instanceType);
++
+   /// True if a protocol uses witness tables for dynamic dispatch.
+   static bool protocolRequiresWitnessTable(ProtocolDecl *P) {
+     if (P->isMarkerProtocol())
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index e77c3900000..663aa62cb01 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -713,6 +713,11 @@ class ModuleFingerprint {
+       // A class field has a fixed size, but value witnesses must retain and
+       // release it using the convention of the concrete class.
+       hash.combine(t->getReferenceCounting());
++    } else if (auto meta = t->getAs<MetatypeType>()) {
++      // A class metatype can carry the dynamic subclass; a singleton
++      // metatype has no storage. The instance's own fields are immaterial.
++      hash.combine(Lowering::TypeConverter::hasSingletonMetatype(
++          meta->getInstanceType()->getCanonicalType()));
+     } else if (auto meta = t->getAs<ExistentialMetatypeType>()) {
+       // An existential metatype carries the instance's required witness tables.
+       hash.combine(layout(meta->getInstanceType()));
+diff --git a/lib/SIL/IR/TypeLowering.cpp b/lib/SIL/IR/TypeLowering.cpp
+index d5fd9bb7680..20d3d0fd319 100644
+--- a/lib/SIL/IR/TypeLowering.cpp
++++ b/lib/SIL/IR/TypeLowering.cpp
+@@ -123,7 +123,7 @@ namespace {
+ 
+ /// Does the metatype for the given type have a known-singleton
+ /// representation?
+-static bool hasSingletonMetatype(CanType instanceType) {
++bool TypeConverter::hasSingletonMetatype(CanType instanceType) {
+   return HasSingletonMetatype().visit(instanceType);
+ }
+ 
+@@ -4185,8 +4185,8 @@ TypeConverter::computeLoweredRValueType(TypeExpansionContext forExpansion,
+       } else {
+         // Otherwise, we're thin if the metatype is thinnable both
+         // substituted and in the abstraction pattern.
+-        if (hasSingletonMetatype(substMeta.getInstanceType()) &&
+-            hasSingletonMetatype(origMeta.getInstanceType()))
++        if (TypeConverter::hasSingletonMetatype(substMeta.getInstanceType()) &&
++            TypeConverter::hasSingletonMetatype(origMeta.getInstanceType()))
+           repr = MetatypeRepresentation::Thin;
+         else
+           repr = MetatypeRepresentation::Thick;
+diff --git a/test/InterfaceHash/cross-module-concrete-metatype-storage.swift b/test/InterfaceHash/cross-module-concrete-metatype-storage.swift
+new file mode 100644
+index 00000000000..41a9cbef229
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-concrete-metatype-storage.swift
+@@ -0,0 +1,34 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{emit} = %target-swift-frontend -emit-module -experimental-skip-non-inlinable-function-bodies-without-types -parse-as-library -module-name U U.swift -o U.swiftmodule
++// DEFINE: %{storage} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool U.swiftmodule potentialMember/implementation/1U5OwnerV/ --fingerprint
++// RUN: %{emit} && %{storage} > narrow
++// RUN: %{emit} -D WIDE && %{storage} > wide
++// RUN: cmp narrow wide
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Reader.swift Spare.swift --observe Reader.swift Spare.swift --must-change Reader.swift --must-compile Reader.swift --must-skip Spare.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++//--- U.swift
++#if CHANGED
++final class Kind {}
++#else
++struct Kind {
++  #if WIDE
++  var padding: UInt64 = 0
++  #endif
++}
++#endif
++public struct Owner {
++  private let kind: Kind.Type = Kind.self
++  public var count = 7
++  public init() {}
++}
++
++//--- Reader.swift
++import U
++public func read(_ owner: Owner) -> Int { owner.count }
++
++//--- Spare.swift
++public func spare() -> Int { 7 }

@@ -1,7 +1,7 @@
 From 868f565dee04c5a0af00ec0124bd0722cad2e84d Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 02:00:07 -0800
-Subject: [PATCH 028/108] [Tests] Check per-file invalidation for widened
+Subject: [PATCH 028/173] [Tests] Check per-file invalidation for widened
  imports
 
 Exercise ordinary, testable and file-specific private imports of the same incremental module in separate primary files. Check which primaries the driver schedules after a new internal declaration is added.

@@ -1,0 +1,58 @@
+From 198f07598c58af420d07bad891f37ce1aa45c2e7 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:30 -0800
+Subject: [PATCH 159/173] [Incremental] Ignore Swift libraries when objects
+ omit autolinking
+
+Debugger expressions read libraries from their modules, and Embedded objects omit the Swift link entries entirely. Avoid walking each sibling's imports to fingerprint a sequence that is always empty.
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp |  5 ++++
+ .../object-autolink-debugger.swift            | 23 +++++++++++++++++++
+ 2 files changed, 28 insertions(+)
+ create mode 100644 test/InterfaceHash/object-autolink-debugger.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 183739ba5a4..295980dc475 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -421,6 +421,11 @@ static Fingerprint
+ fingerprintLinkLibraries(const ModuleDecl *module, const IRGenOptions &opts,
+                          const SourceFile *source = nullptr) {
+   auto hasher = StableHasher::defaultHasher();
++  // The debugger reads Swift libraries from the module. Embedded objects
++  // carry neither Swift link directives nor Swift force-load symbols.
++  const auto &lang = module->getASTContext().LangOpts;
++  if (lang.DebuggerSupport || lang.hasFeature(Feature::Embedded))
++    return Fingerprint(std::move(hasher));
+   if (hasComparableDarwinAutolink(module, opts)) {
+     hashDarwinAutolink(hasher, module, opts, source);
+     return Fingerprint(std::move(hasher));
+diff --git a/test/InterfaceHash/object-autolink-debugger.swift b/test/InterfaceHash/object-autolink-debugger.swift
+new file mode 100644
+index 00000000000..4a0c55ffa36
+--- /dev/null
++++ b/test/InterfaceHash/object-autolink-debugger.swift
+@@ -0,0 +1,23 @@
++// REQUIRES: OS=macosx
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// DEFINE: %{module} = %target-swift-frontend -emit-module -parse-as-library -module-link-name ProjectLibrary -module-name P P.swift -o P.swiftmodule
++// DEFINE: %{compile} = %target-swift-frontend -emit-object -parse-as-library -I . -module-name Client -emit-reference-dependencies-path Client.swiftdeps -primary-file Use.swift Sibling.swift -o Client.o
++// DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Client.swiftdeps "potentialMember/interface/object autolink Client/"
++// DEFINE: %{directives} = llvm-objdump --macho --private-headers Client.o
++// RUN: %{module} && %{compile}
++// RUN: %{directives} | %FileCheck %s
++// RUN: %{graph} --fingerprint
++// RUN: %{compile} -debugger-support
++// RUN: %{directives} > debugger.txt && not grep ProjectLibrary debugger.txt
++// RUN: %{graph} --not-provided
++// CHECK: -lProjectLibrary
++
++//--- P.swift
++public func p() {}
++//--- Use.swift
++import P
++public func use() { p() }
++//--- Sibling.swift
++public func sibling() {}

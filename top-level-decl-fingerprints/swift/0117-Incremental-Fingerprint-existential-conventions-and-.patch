@@ -1,0 +1,170 @@
+From b18ca6c9a4af589e66f03fb4db0b9caa9ced42db Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:43:52 -0800
+Subject: [PATCH 117/173] [Incremental] Fingerprint existential conventions and
+ C enum storage
+
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        |  8 ++++++
+ ...ss-module-class-existential-counting.swift | 26 +++++++++++++++++++
+ ...s-module-existential-metatype-layout.swift | 25 ++++++++++++++++++
+ .../cross-module-native-enum-storage.swift    | 24 +++++++++++++++++
+ .../cross-module-objc-enum-storage.swift      | 24 +++++++++++++++++
+ 5 files changed, 107 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-class-existential-counting.swift
+ create mode 100644 test/InterfaceHash/cross-module-existential-metatype-layout.swift
+ create mode 100644 test/InterfaceHash/cross-module-native-enum-storage.swift
+ create mode 100644 test/InterfaceHash/cross-module-objc-enum-storage.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 602a1e13438..a15c379de15 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -603,9 +603,14 @@ class ModuleFingerprint {
+       // A class field has a fixed size, but value witnesses must retain and
+       // release it using the convention of the concrete class.
+       hash.combine(t->getReferenceCounting());
++    } else if (auto meta = t->getAs<ExistentialMetatypeType>()) {
++      // An existential metatype carries the instance's required witness tables.
++      hash.combine(layout(meta->getInstanceType()));
+     } else if (t->isExistentialType()) {
+       auto existential = t->getExistentialLayout();
+       hash.combine(existential.getKind(), existential.isObjC());
++      if (existential.requiresClass())
++        hash.combine(t->getReferenceCounting());
+       for (auto *protocol : existential.getProtocols())
+         hash.combine(Lowering::TypeConverter::protocolRequiresWitnessTable(protocol));
+     } else if (auto tuple = t->getAs<TupleType>()) {
+@@ -625,6 +630,9 @@ class ModuleFingerprint {
+           hash.combine(name(field),
+                        storedPropertyLayout(field, t->getTypeOfMember(field)));
+       } else if (auto *enumeration = dyn_cast<EnumDecl>(nominal)) {
++        // IRGen represents C-compatible enums with their raw integer storage.
++        if (enumeration->hasClangNode() || enumeration->isCCompatibleEnum())
++          hash.combine(hashText("C enum storage"), layout(enumeration->getRawType()));
+         llvm::SmallDenseMap<EnumElementDecl *, Digest, 4> tags;
+         // IRGen can lower a case with an empty payload as a no-payload case.
+         // Count only types known to occupy storage before substitutions.
+diff --git a/test/InterfaceHash/cross-module-class-existential-counting.swift b/test/InterfaceHash/cross-module-class-existential-counting.swift
+new file mode 100644
+index 00000000000..5f3390f67cd
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-class-existential-counting.swift
+@@ -0,0 +1,26 @@
++// REQUIRES: OS=macosx, objc_interop, PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --must-change Strong.swift Unowned.swift --primaries Strong.swift Unowned.swift --observe Strong.swift Unowned.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// A superclass constraint can change the reference-counting convention of a private existential.
++
++//--- U.swift
++#if CHANGED
++class Base {}
++protocol D: Base {}
++#else
++protocol D: AnyObject {}
++#endif
++public struct Strong { private let d: any D; init(_ d: any D) { self.d = d } }
++public struct Unowned { private unowned let d: any D; init(_ d: any D) { self.d = d } }
++
++//--- Strong.swift
++import U
++public func duplicate(_ x: Strong) -> (Strong, Strong) { (x, x) }
++
++//--- Unowned.swift
++import U
++public func duplicateUnowned(_ x: Unowned) -> (Unowned, Unowned) { (x, x) }
+diff --git a/test/InterfaceHash/cross-module-existential-metatype-layout.swift b/test/InterfaceHash/cross-module-existential-metatype-layout.swift
+new file mode 100644
+index 00000000000..5fc2cd47f32
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-existential-metatype-layout.swift
+@@ -0,0 +1,25 @@
++// REQUIRES: OS=macosx, objc_interop, PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --must-change Meta.swift --primaries Meta.swift --observe Meta.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// An existential metatype may carry a witness table as well as the type metadata.
++
++//--- U.swift
++import Foundation
++#if CHANGED
++@objc protocol D: AnyObject {}
++#else
++protocol D: AnyObject {}
++#endif
++public struct Owner {
++  private let kind: any D.Type
++  public let count: Int
++  init(_ d: any D.Type) { kind = d; count = 7 }
++}
++
++//--- Meta.swift
++import U
++public func count(_ x: Owner) -> Int { x.count }
+diff --git a/test/InterfaceHash/cross-module-native-enum-storage.swift b/test/InterfaceHash/cross-module-native-enum-storage.swift
+new file mode 100644
+index 00000000000..e526b9bf020
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-native-enum-storage.swift
+@@ -0,0 +1,24 @@
++// REQUIRES: OS=macosx, objc_interop, PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --must-change Raw.swift --primaries Raw.swift --observe Raw.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// C-compatible enums use their raw integer representation inside aggregates.
++
++//--- U.swift
++#if CHANGED
++enum Mode: Int { case a, b }
++#else
++@objc enum Mode: Int { case a, b }
++#endif
++public struct Owner {
++  private var mode: Mode = .a
++  public var count: Int32 = 7
++  public init() {}
++}
++
++//--- Raw.swift
++import U
++public func count(_ x: Owner) -> Int32 { x.count }
+diff --git a/test/InterfaceHash/cross-module-objc-enum-storage.swift b/test/InterfaceHash/cross-module-objc-enum-storage.swift
+new file mode 100644
+index 00000000000..0f71e440f87
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-objc-enum-storage.swift
+@@ -0,0 +1,24 @@
++// REQUIRES: OS=macosx, objc_interop, PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --must-change Raw.swift --primaries Raw.swift --observe Raw.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// C-compatible enums use their raw integer representation inside aggregates.
++
++//--- U.swift
++#if CHANGED
++@objc enum Mode: Int { case a, b }
++#else
++@objc enum Mode: Int32 { case a, b }
++#endif
++public struct Owner {
++  private var mode: Mode = .a
++  public var count: Int32 = 7
++  public init() {}
++}
++
++//--- Raw.swift
++import U
++public func count(_ x: Owner) -> Int32 { x.count }

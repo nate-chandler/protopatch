@@ -1,0 +1,114 @@
+From 6f00bfff7781e6e8c4cfaf0f19a2cf65eba1c9fb Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 14 Dec 2026 11:02:18 -0800
+Subject: [PATCH 133/173] [Incremental] Look up nested type contributions
+ without inserting
+
+A hidden nested type may contribute an operator without providing a type name. Reading that optional name must leave the parent entry valid. Keep the hidden operator and the storage of its parent on their respective keys.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 10 ++++-
+ .../Inputs/check-nested-operator-parent.py    | 44 +++++++++++++++++++
+ ...odule-operator-in-hidden-nested-type.swift | 18 ++++++++
+ 3 files changed, 70 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/Inputs/check-nested-operator-parent.py
+ create mode 100644 test/InterfaceHash/cross-module-operator-in-hidden-nested-type.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index 0d355e50b1c..c9b5978e8fb 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1242,12 +1242,18 @@ class ModuleFingerprint {
+         // lookups that depend on all members.
+         auto facts = ArrayRef(contributions);
+         auto &owner = typeContributions[nominal];
++        // An invisible nested type can contribute a public operator without
++        // publishing a lookup name. Read its optional name without inserting
++        // a new type while a reference to the parent's contributions is live.
++        auto nestedInfo = nested ? typeContributions.find(nested)
++                                 : typeContributions.end();
+         auto &overloads = owner.members[value->getBaseName().userFacingName()];
+         // Resolving a nested value type in a candidate's signature can happen
+         // in another primary. Its declaration determines lookup. A selected
+         // value separately depends on its storage, members and cases.
+-        if (nested && typeContributions[nested].nestedValueName)
+-          overloads.push_back(*typeContributions[nested].nestedValueName);
++        if (nestedInfo != typeContributions.end() &&
++            nestedInfo->second.nestedValueName)
++          overloads.push_back(*nestedInfo->second.nestedValueName);
+         else
+           llvm::append_range(overloads, facts.drop_front(before));
+         if (!owner.resolvedDeclaration)
+diff --git a/test/InterfaceHash/Inputs/check-nested-operator-parent.py b/test/InterfaceHash/Inputs/check-nested-operator-parent.py
+new file mode 100644
+index 00000000000..2e66ba95c59
+--- /dev/null
++++ b/test/InterfaceHash/Inputs/check-nested-operator-parent.py
+@@ -0,0 +1,44 @@
++"""Compare an enclosing class's fingerprints across provider-table growth."""
++import json
++from pathlib import Path
++import subprocess
++import sys
++
++
++graph, tool, *frontend = sys.argv[1:]
++body = Path("ViewModel.swift").read_text()
++source = Path("Input.swift")
++module = "A.swiftmodule"
++owner = "potentialMember/implementation/1A9ViewModelC/"
++operator = "member/interface/operator lookup unqualified/=="
++spelling = "member/interface/1A9ViewModelC/Item"
++
++
++def lookup(key, option):
++    return subprocess.check_output(
++        [sys.executable, graph, tool, module, key, option], text=True
++    ).strip()
++
++
++observations = []
++for count in (0, 2, 6, 14):
++    source.write_text("".join(f"public struct Padding{i} {{}}\n" for i in range(count)) + body)
++    row = {"preceding_types": count}
++    for variant, flags in (("parent", []), ("changed", ["-D", "CHANGED"])):
++        subprocess.run([*frontend, "-emit-module", "-parse-as-library", "-module-name", "A",
++                        "-experimental-skip-non-inlinable-function-bodies-without-types",
++                        *flags, source, "-o", module], check=True)
++        name = subprocess.run([sys.executable, graph, tool, module, spelling, "--not-provided"],
++                              capture_output=True, text=True)
++        assert not name.stderr and name.returncode in (0, 1), name
++        row[variant] = {"owner": lookup(owner, "--fingerprint"),
++                        "operator": lookup(operator, "--fingerprint"),
++                        "publishes_hidden_name": name.returncode == 1}
++    observations.append(row)
++Path("observations.json").write_text(json.dumps(observations, indent=2) + "\n")
++
++for variant in ("parent", "changed"):
++    assert all(row[variant] == observations[0][variant] for row in observations), observations
++for row in observations:
++    assert row["parent"]["operator"] == row["changed"]["operator"], row
++    assert row["parent"]["owner"] != row["changed"]["owner"], row
+diff --git a/test/InterfaceHash/cross-module-operator-in-hidden-nested-type.swift b/test/InterfaceHash/cross-module-operator-in-hidden-nested-type.swift
+new file mode 100644
+index 00000000000..4b1f1d39699
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-operator-in-hidden-nested-type.swift
+@@ -0,0 +1,18 @@
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t && %{python} %S/Inputs/check-nested-operator-parent.py %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool %target-swift-frontend
++
++// Visiting an invisible nested type that contributes an operator must
++// preserve its enclosing type's facts across growth of the provider table.
++// The operator's operand can have a representation without a lookup name.
++//--- ViewModel.swift
++public final class ViewModel {
++  struct Item: Equatable {
++    let id: Int
++    public static func == (l: Item, r: Item) -> Bool { l.id == r.id }
++  }
++  #if CHANGED
++  public var stored: Int = 0
++  #endif
++  public init() {}
++}

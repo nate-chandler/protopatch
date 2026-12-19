@@ -1,7 +1,7 @@
 From 5c3111836aa4bf08d918ce86a90d1b1e248bff9c Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 09:06:48 -0800
-Subject: [PATCH 032/108] [Frontend] Fingerprint named extension member
+Subject: [PATCH 032/173] [Frontend] Fingerprint named extension member
  overload sets
 
 ---

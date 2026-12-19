@@ -1,7 +1,7 @@
 From 6bdecd4d879c299aa7db4a02cabf7bf4fd553029 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 5 Dec 2026 17:44:04 -0800
-Subject: [PATCH 043/108] [Incremental] Preserve sibling objects for
+Subject: [PATCH 043/173] [Incremental] Preserve sibling objects for
  link-neutral imports
 
 Compare the ordered libraries a source contributes alone with the records IRGen emits for the whole module. A new import can preserve that sequence, in which case existing objects stay current. Keep tracking the imported module so a subsequent library change reaches a sibling that skipped the source edit.

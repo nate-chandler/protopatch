@@ -1,0 +1,173 @@
+From 49e37d74fffb0acb05a2516cad05ccbc48a46a91 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 17:55:33 -0800
+Subject: [PATCH 161/173] [Incremental] Fingerprint reference conventions in
+ public signatures
+
+A caller forwarding a metatype need not name its instance type or ask
+IRGen to lay it out. Its argument can become thick without changing the
+printed signature. Include nominal kind, reference counting and
+existential representation without following stored properties.
+---
+ lib/FrontendTool/ModuleFingerprint.cpp        | 16 ++++++++++++
+ ...s-module-batch-stored-protocol-bound.swift | 25 +++++++++++++++++++
+ .../cross-module-forwarded-metatype.swift     | 25 +++++++++++++++++++
+ ...ross-module-forwarded-protocol-bound.swift | 25 +++++++++++++++++++
+ ...odule-forwarded-reference-convention.swift | 25 +++++++++++++++++++
+ 5 files changed, 116 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-batch-stored-protocol-bound.swift
+ create mode 100644 test/InterfaceHash/cross-module-forwarded-metatype.swift
+ create mode 100644 test/InterfaceHash/cross-module-forwarded-protocol-bound.swift
+ create mode 100644 test/InterfaceHash/cross-module-forwarded-reference-convention.swift
+
+diff --git a/lib/FrontendTool/ModuleFingerprint.cpp b/lib/FrontendTool/ModuleFingerprint.cpp
+index b6ab66ddc2d..88f2a1b9327 100644
+--- a/lib/FrontendTool/ModuleFingerprint.cpp
++++ b/lib/FrontendTool/ModuleFingerprint.cpp
+@@ -1545,6 +1545,22 @@ class ModuleFingerprint {
+     hash.combine(name(value), type(interfaceType), value->getFormalAccess(),
+                  value->isStatic(), value->isFinal(), value->isDynamic(),
+                  value->isImplicitlyUnwrappedOptional());
++    // A caller can forward a value without looking up its type. Record
++    // the representation that the printed signature leaves out, without
++    // making every reference depend on the fields of its referent.
++    if (interfaceType)
++      interfaceType->getCanonicalType().visit([&](CanType part) {
++        auto *decl = part.getAnyNominal();
++        if (!decl)
++          return;
++        hash.combine(decl->getKind());
++        if (auto *cls = dyn_cast<ClassDecl>(decl))
++          hash.combine(cls->getObjectModel());
++        if (auto *proto = dyn_cast<ProtocolDecl>(decl))
++          hash.combine(proto->requiresClass(), proto->isObjC(),
++                       Lowering::TypeConverter::protocolRequiresWitnessTable(
++                           proto));
++      });
+     attributes(hash, value);
+     auto isolation = getActorIsolation(value);
+     hash.combine(isolation.getKind());
+diff --git a/test/InterfaceHash/cross-module-batch-stored-protocol-bound.swift b/test/InterfaceHash/cross-module-batch-stored-protocol-bound.swift
+new file mode 100644
+index 00000000000..caeffbad2de
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-stored-protocol-bound.swift
+@@ -0,0 +1,25 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN:   --primaries Types.swift Use.swift --observe Types.swift Use.swift --must-change Use.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Use.swift nominal/implementation/1U1PP/ */parent-Use.swiftdeps
++
++// An imported protocol bound determines the offset after a sibling existential.
++
++//--- U.swift
++#if CHANGED
++public protocol P: AnyObject {}
++#else
++public protocol P {}
++#endif
++
++//--- Types.swift
++import U
++public struct State { public var p: any P; public var count = 7 }
++
++//--- Use.swift
++public func read(_ s: State) -> Int { s.count }
+diff --git a/test/InterfaceHash/cross-module-forwarded-metatype.swift b/test/InterfaceHash/cross-module-forwarded-metatype.swift
+new file mode 100644
+index 00000000000..421bc415bf9
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-forwarded-metatype.swift
+@@ -0,0 +1,25 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN:   --primaries Relay.swift --observe Relay.swift --must-change Relay.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Relay.swift topLevel/interface//kind */parent-Relay.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Relay.swift topLevel/interface//store */parent-Relay.swiftdeps
++
++// A metatype becomes thick without changing the printed signatures.
++
++//--- U.swift
++#if CHANGED
++public final class Kind { public init() {} }
++#else
++public struct Kind { public init() {} }
++#endif
++public func kind() -> Kind.Type { Kind.self }
++public func store(_ k: Kind.Type) {}
++
++//--- Relay.swift
++import U
++public func relay() { store(kind()) }
+diff --git a/test/InterfaceHash/cross-module-forwarded-protocol-bound.swift b/test/InterfaceHash/cross-module-forwarded-protocol-bound.swift
+new file mode 100644
+index 00000000000..1acadb546ca
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-forwarded-protocol-bound.swift
+@@ -0,0 +1,25 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN:   --primaries Relay.swift --observe Relay.swift --must-change Relay.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Relay.swift nominal/implementation/1U8DelegateP/ */parent-Relay.swiftdeps
++
++// Switching a class bound changes an unnamed existential result and argument.
++
++//--- U.swift
++#if CHANGED
++public protocol Delegate: AnyObject {}
++#else
++public protocol Delegate {}
++#endif
++public final class Impl: Delegate { public init() {} }
++public func makeDelegate() -> any Delegate { Impl() }
++public func keep(_ d: any Delegate) {}
++
++//--- Relay.swift
++import U
++public func forward() { keep(makeDelegate()) }
+diff --git a/test/InterfaceHash/cross-module-forwarded-reference-convention.swift b/test/InterfaceHash/cross-module-forwarded-reference-convention.swift
+new file mode 100644
+index 00000000000..bbf181dd938
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-forwarded-reference-convention.swift
+@@ -0,0 +1,25 @@
++// REQUIRES: objc_interop
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --save-prior-dependencies \
++// RUN:   --primaries Relay.swift --observe Relay.swift --must-change-optimized Relay.swift \
++// RUN:   --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Relay.swift nominal/implementation/1U5TokenC/ */parent-Relay.swiftdeps
++
++// Forwarding a result twice can change its retain operation under Objective-C ancestry.
++
++//--- U.swift
++import Foundation
++#if CHANGED
++public final class Token: NSObject {}
++#else
++public final class Token {}
++#endif
++public func makeToken() -> Token { Token() }
++
++//--- Relay.swift
++import U
++public func relay() -> (Any, Any) { let t = makeToken(); return (t, t) }

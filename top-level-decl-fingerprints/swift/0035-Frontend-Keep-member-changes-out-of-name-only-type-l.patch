@@ -1,7 +1,7 @@
 From 2f0d6f14286e1008c7a229f2d8bf042acc42d8ba Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 10:57:21 -0800
-Subject: [PATCH 035/108] [Frontend] Keep member changes out of name-only type
+Subject: [PATCH 035/173] [Frontend] Keep member changes out of name-only type
  lookups
 
 A typealias or metatype lookup need not look up a member of its type. Propagate changes to the nominal representation and declaration header to these clients. Continue to trace member lookups from the nominal body.

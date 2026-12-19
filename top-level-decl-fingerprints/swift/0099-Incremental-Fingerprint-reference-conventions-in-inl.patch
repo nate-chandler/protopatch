@@ -1,7 +1,7 @@
 From 654c573ed5df5da9e23c404b28ec71555303103d Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 23:53:07 -0800
-Subject: [PATCH 099/108] [Incremental] Fingerprint reference conventions in
+Subject: [PATCH 099/173] [Incremental] Fingerprint reference conventions in
  inline storage
 
 Importers can copy private fields of a public value. Include the reference-counting convention of a class field or its unowned referent and the witness-table requirements of an existential. Exercise both ordinary and testing-enabled producers.

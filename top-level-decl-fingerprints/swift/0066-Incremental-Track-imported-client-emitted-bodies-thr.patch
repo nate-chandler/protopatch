@@ -1,7 +1,7 @@
 From 480967e9a549605d267285e9134fb0d874a0f7e0 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 9 Dec 2026 23:19:14 -0800
-Subject: [PATCH 066/108] [Incremental] Track imported client-emitted bodies
+Subject: [PATCH 066/173] [Incremental] Track imported client-emitted bodies
  through serialized calls
 
 ---

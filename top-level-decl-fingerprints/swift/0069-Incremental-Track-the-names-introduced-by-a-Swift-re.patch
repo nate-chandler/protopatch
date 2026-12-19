@@ -1,7 +1,7 @@
 From 621e1a14d8b4b3b698f21f7b320385c1700e6f7f Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 9 Dec 2026 23:38:53 -0800
-Subject: [PATCH 069/108] [Incremental] Track the names introduced by a Swift
+Subject: [PATCH 069/173] [Incremental] Track the names introduced by a Swift
  re-export
 
 Record the lookup sets exposed by a re-exported Swift leaf module. This lets a client keep an unrelated serialized function while recompiling both a free call and an extension member whose selected overload changes. Retain the module scope dependency when the imported visibility cannot be enumerated.

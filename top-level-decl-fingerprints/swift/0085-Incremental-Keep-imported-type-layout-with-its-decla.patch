@@ -1,7 +1,7 @@
 From bc19a0c6b9ecee75452032dfa6b174740a3e67d4 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 01:46:55 -0800
-Subject: [PATCH 085/108] [Incremental] Keep imported type layout with its
+Subject: [PATCH 085/173] [Incremental] Keep imported type layout with its
  declaring module
 
 A source extension can affect lookup but cannot supply the stored layout used by an imported serialized function. Publish its nominal lookup without also publishing the binary representation in the extending primary.

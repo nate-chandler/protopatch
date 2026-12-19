@@ -1,7 +1,7 @@
 From 919bf04f8bcd38f21d8566209e877f001820e09d Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Fri, 4 Dec 2026 16:55:19 -0800
-Subject: [PATCH 039/108] [IRGen] Keep Objective-C category numbering local to
+Subject: [PATCH 039/173] [IRGen] Keep Objective-C category numbering local to
  each output module
 
 A primary file can share its frontend process with a different set of files after an incremental edit. Count implicit Objective-C category names in each IRGenModule so the same primary emits identical category metadata and relocations when compiled alone or in a batch.

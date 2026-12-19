@@ -1,0 +1,201 @@
+From 3fbbac9aec6ff39c36ad015f6d0a0c604e6b643f Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 16 Dec 2026 00:22:01 -0800
+Subject: [PATCH 145/173] [Tests] Require observable layout changes and check
+ the saved use edges
+
+Check peer and extension macro primaries separately, exercise raw storage through a concrete type and an associated witness, and require the pointer-only primary to be skipped in the subclass allocation test.
+---
+ .../cross-module-batch-cast-layout.swift      |  2 +-
+ .../cross-module-batch-macro-layout-use.swift | 49 +++++++++++++++++++
+ ...ross-module-batch-privileged-sibling.swift |  2 +-
+ ...s-module-batch-raw-associated-layout.swift | 21 ++++++++
+ .../cross-module-batch-raw-like-layout.swift  | 20 ++++++++
+ ...oss-module-batch-subclass-allocation.swift |  5 +-
+ ...-module-specialized-superclass-prior.swift |  2 +-
+ .../cross-module-specialized-superclass.swift |  2 +-
+ 8 files changed, 98 insertions(+), 5 deletions(-)
+ create mode 100644 test/InterfaceHash/cross-module-batch-macro-layout-use.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-raw-associated-layout.swift
+ create mode 100644 test/InterfaceHash/cross-module-batch-raw-like-layout.swift
+
+diff --git a/test/InterfaceHash/cross-module-batch-cast-layout.swift b/test/InterfaceHash/cross-module-batch-cast-layout.swift
+index 79f82a3a062..3ed99881266 100644
+--- a/test/InterfaceHash/cross-module-batch-cast-layout.swift
++++ b/test/InterfaceHash/cross-module-batch-cast-layout.swift
+@@ -3,7 +3,7 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Other.swift Check.swift Pattern.swift --observe Check.swift Pattern.swift --must-compile Check.swift Pattern.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Other.swift Check.swift Pattern.swift --observe Check.swift Pattern.swift --must-compile Check.swift Pattern.swift --must-change Check.swift Pattern.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+ // A checked cast materializes its destination even if the result type of the
+ // expression is Bool. Using that nominal as a qualifier elsewhere in the
+diff --git a/test/InterfaceHash/cross-module-batch-macro-layout-use.swift b/test/InterfaceHash/cross-module-batch-macro-layout-use.swift
+new file mode 100644
+index 00000000000..5186f59b9b4
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-macro-layout-use.swift
+@@ -0,0 +1,49 @@
++// REQUIRES: swift_swift_parser, executable_test, PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cp %S/Inputs/imported-batch-layout.swift %t/U.swift
++// RUN: cd %t
++// RUN: %host-build-swift -parse-as-library -emit-library -module-name Forwarders Forwarders.swift -o %t/%target-library-name(Forwarders) -no-toolchain-stdlib-rpath
++// RUN: %{python} -c "import os,sys; os.utime(sys.argv[1], (1, 1))" %t/%target-library-name(Forwarders)
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-prior-dependencies --producer U --primaries Sibling.swift Peer.swift Extension.swift --observe Peer.swift Extension.swift --must-change Peer.swift Extension.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver -load-plugin-library %t/%target-library-name(Forwarders)
++
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Peer.swift topLevel/interface//Store */parent-Peer.swiftdeps
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Extension.swift potentialMember/implementation/1U5StoreV/ */parent-Extension.swiftdeps
++
++//--- Forwarders.swift
++import SwiftSyntax
++import SwiftSyntaxMacros
++public struct ForwardPeer: PeerMacro {
++  public static func expansion(
++    of node: AttributeSyntax, providingPeersOf declaration: some DeclSyntaxProtocol,
++    in context: some MacroExpansionContext
++  ) throws -> [DeclSyntax] {
++    ["public func forwarded() -> Int { weighSibling(makeSibling()) }"]
++  }
++}
++public struct ForwardExtension: ExtensionMacro {
++  public static func expansion(
++    of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++    providingExtensionsOf type: some TypeSyntaxProtocol, conformingTo protocols: [TypeSyntax],
++    in context: some MacroExpansionContext
++  ) throws -> [ExtensionDeclSyntax] {
++    let ext: DeclSyntax = "extension \(type) { public static func size() -> Int { MemoryLayout.size(ofValue: makeSibling()) } }"
++    return [ext.cast(ExtensionDeclSyntax.self)]
++  }
++}
++
++//--- Sibling.swift
++import U
++public func makeSibling() -> Store { makeStore() }
++public func weighSibling(_ store: Store) -> Int { weigh(store) }
++
++//--- Peer.swift
++@attached(peer, names: named(forwarded))
++macro addForwarder() = #externalMacro(module: "Forwarders", type: "ForwardPeer")
++@addForwarder public func marker() {}
++
++//--- Extension.swift
++@attached(extension, names: named(size))
++macro addSize() = #externalMacro(module: "Forwarders", type: "ForwardExtension")
++@addSize public struct Reader {}
+diff --git a/test/InterfaceHash/cross-module-batch-privileged-sibling.swift b/test/InterfaceHash/cross-module-batch-privileged-sibling.swift
+index a5180744b23..0d0de13d610 100644
+--- a/test/InterfaceHash/cross-module-batch-privileged-sibling.swift
++++ b/test/InterfaceHash/cross-module-batch-privileged-sibling.swift
+@@ -3,7 +3,7 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --primaries State.swift Reader.swift --observe State.swift Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --emit-flag=-enable-testing --primaries State.swift Reader.swift --observe State.swift Reader.swift --must-change Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+ // A sibling projected field can have an imported hidden component with no ordinary provider.
+ 
+diff --git a/test/InterfaceHash/cross-module-batch-raw-associated-layout.swift b/test/InterfaceHash/cross-module-batch-raw-associated-layout.swift
+new file mode 100644
+index 00000000000..1aec727b778
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-raw-associated-layout.swift
+@@ -0,0 +1,21 @@
++// REQUIRES: PTRSIZE=64, swift_feature_RawLayout, stdlib_6_2_runtime
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cp %S/Inputs/imported-batch-layout.swift %t/U.swift
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-prior-dependencies --producer U --primaries Types.swift Reader.swift --observe Reader.swift --must-change Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver -enable-experimental-feature RawLayout
++
++//--- Types.swift
++import U
++private protocol Layout { associatedtype Storage }
++private enum Tag: Layout { typealias Storage = Store }
++@_rawLayout(like: Kind.Storage)
++private struct Cell<Kind: Layout>: ~Copyable {}
++public struct State: ~Copyable {
++  private var storage: Cell<Tag>
++  public var count: Int
++}
++
++//--- Reader.swift
++public func read(_ state: borrowing State) -> Int { state.count }
+diff --git a/test/InterfaceHash/cross-module-batch-raw-like-layout.swift b/test/InterfaceHash/cross-module-batch-raw-like-layout.swift
+new file mode 100644
+index 00000000000..492a6dc875d
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-batch-raw-like-layout.swift
+@@ -0,0 +1,20 @@
++// REQUIRES: PTRSIZE=64, swift_feature_RawLayout, stdlib_6_2_runtime
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cp %S/Inputs/imported-batch-layout.swift %t/U.swift
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --save-prior-dependencies --producer U --primaries Types.swift Reader.swift --observe Reader.swift --must-change Reader.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver -enable-experimental-feature RawLayout
++// RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift topLevel/interface//Store */parent-Reader.swiftdeps
++
++//--- Types.swift
++import U
++@_rawLayout(like: Element)
++private struct Cell<Element>: ~Copyable {}
++public struct State: ~Copyable {
++  private var storage: Cell<Store>
++  public var count: Int
++}
++
++//--- Reader.swift
++public func read(_ state: borrowing State) -> Int { state.count }
+diff --git a/test/InterfaceHash/cross-module-batch-subclass-allocation.swift b/test/InterfaceHash/cross-module-batch-subclass-allocation.swift
+index 5bf3d791b6f..88f22d92833 100644
+--- a/test/InterfaceHash/cross-module-batch-subclass-allocation.swift
++++ b/test/InterfaceHash/cross-module-batch-subclass-allocation.swift
+@@ -4,7 +4,7 @@
+ // RUN: split-file %s %t
+ // RUN: cp %S/Inputs/imported-batch-layout.swift %t/U.swift
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Base.swift Child.swift --observe Child.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Base.swift Child.swift Forward.swift --observe Child.swift Forward.swift --must-change Child.swift --must-skip Forward.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+ // A stored property projection and a subclass allocation use instance layout.
+ // Forwarding a class reference alone only uses a pointer.
+@@ -19,3 +19,6 @@ open class Parent {
+ //--- Child.swift
+ public final class Child: Parent { public var tail: Int = 7 }
+ public func allocate() -> Child { Child() }
++
++//--- Forward.swift
++public func forward(_ value: Parent) -> Parent { value }
+diff --git a/test/InterfaceHash/cross-module-specialized-superclass-prior.swift b/test/InterfaceHash/cross-module-specialized-superclass-prior.swift
+index 573d96788e4..538a4710314 100644
+--- a/test/InterfaceHash/cross-module-specialized-superclass-prior.swift
++++ b/test/InterfaceHash/cross-module-specialized-superclass-prior.swift
+@@ -3,7 +3,7 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --middle H --primaries First.swift Second.swift --observe First.swift Second.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --middle H --primaries First.swift Second.swift --observe First.swift Second.swift --must-change First.swift Second.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+ // A client can observe the imported generic superclass even before the intermediate module is emitted again.
+ 
+diff --git a/test/InterfaceHash/cross-module-specialized-superclass.swift b/test/InterfaceHash/cross-module-specialized-superclass.swift
+index 3eb492700fe..0ea5abdb154 100644
+--- a/test/InterfaceHash/cross-module-specialized-superclass.swift
++++ b/test/InterfaceHash/cross-module-specialized-superclass.swift
+@@ -3,7 +3,7 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --middle H --reemit-middle --primaries First.swift Second.swift --observe First.swift Second.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --middle H --reemit-middle --primaries First.swift Second.swift --observe First.swift Second.swift --must-change First.swift Second.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+ // The producer can recompute the layout of inherited fields in the concrete superclass.
+ 

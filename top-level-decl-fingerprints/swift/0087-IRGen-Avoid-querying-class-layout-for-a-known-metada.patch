@@ -1,7 +1,7 @@
 From 32934deb1abf7a65dfbff46d5a1561c47a6c58d2 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 02:37:05 -0800
-Subject: [PATCH 087/108] [IRGen] Avoid querying class layout for a known
+Subject: [PATCH 087/173] [IRGen] Avoid querying class layout for a known
  metadata accessor
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

@@ -1,0 +1,181 @@
+From 15c9206869942073f3ce12acf4f4aad7b0883565 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:43:38 -0800
+Subject: [PATCH 116/173] [Incremental] Publish expanded members in source
+ dependency graphs
+
+---
+ lib/AST/FrontendSourceFileDepGraphFactory.cpp | 12 ++---
+ .../Inputs/compare-batch-edit.py              | 54 ++++++++++++++-----
+ ...source-extension-batch-peer-overload.swift | 15 ++++++
+ 3 files changed, 61 insertions(+), 20 deletions(-)
+ create mode 100644 test/InterfaceHash/source-extension-batch-peer-overload.swift
+
+diff --git a/lib/AST/FrontendSourceFileDepGraphFactory.cpp b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+index 7bcdabcb5c3..11d19f801f7 100644
+--- a/lib/AST/FrontendSourceFileDepGraphFactory.cpp
++++ b/lib/AST/FrontendSourceFileDepGraphFactory.cpp
+@@ -639,15 +639,13 @@ private:
+   void findNominalsAndOperatorsIn(const NominalTypeDecl *const NTD,
+                                   const ExtensionDecl *ED = nullptr) {
+     allNominals.push_back(NTD);
+-    // FIXME: Does not handle peer macros.
+-    findNominalsAndOperatorsInMembers(ED ? ED->getMembers()
+-                                         : NTD->getMembers());
++    // Sibling lookups can select declarations added by member or peer macros.
++    findNominalsAndOperatorsInMembers(ED ? ED->getAllMembers()
++                                         : NTD->getAllMembers());
+   }
+ 
+   /// Search through the members to find nominals and operators.
+-  /// (indirectly recursive)
+-  /// TODO: clean this up, maybe recurse separately for each purpose.
+-  void findNominalsAndOperatorsInMembers(const DeclRange members) {
++  void findNominalsAndOperatorsInMembers(ArrayRef<Decl *> members) {
+     for (const Decl *const D : members) {
+       auto *VD = dyn_cast<ValueDecl>(D);
+       if (!VD)
+@@ -667,7 +665,7 @@ private:
+         continue;
+       }
+ 
+-      for (const auto *member : ED->getMembers()) {
++      for (const auto *member : ED->getAllMembers()) {
+         const auto *VD = dyn_cast<ValueDecl>(member);
+         if (!VD || !VD->hasName()) {
+           continue;
+diff --git a/test/InterfaceHash/Inputs/compare-batch-edit.py b/test/InterfaceHash/Inputs/compare-batch-edit.py
+index c1f1536c7a4..79ac8f6d278 100644
+--- a/test/InterfaceHash/Inputs/compare-batch-edit.py
++++ b/test/InterfaceHash/Inputs/compare-batch-edit.py
+@@ -24,24 +24,24 @@ def check_order(directory, names, args, frontend, driver):
+     (directory / "map.json").write_text(json.dumps(outputs))
+     commands = []
+ 
+-    def run(label, argv):
++    def run(label, argv, allow_failure=False):
+         result = subprocess.run(argv, cwd=directory, capture_output=True)
+         output = result.stdout + result.stderr
+         (directory / (label + ".log")).write_bytes(output)
+         commands.append({"command": argv, "exit": result.returncode, "log": label + ".log"})
+-        if result.returncode:
++        if result.returncode and not allow_failure:
+             raise RuntimeError(label + ": " + output.decode(errors="replace"))
+         return output
+ 
+     def emit(label, module, *flags):
++        module_flags = [] if args.full_producer else ["-experimental-skip-non-inlinable-function-bodies-without-types"]
+         run(label, [*frontend, "-emit-module", "-parse-as-library", "-I", ".",
+-                    "-experimental-skip-non-inlinable-function-bodies-without-types",
+-                    *args.emit_flag, *flags, "-module-name", module, module + ".swift", "-o", module + ".swiftmodule"])
++                    *module_flags, *args.emit_flag, *flags, "-module-name", module, module + ".swift", "-o", module + ".swiftmodule"])
+ 
+-    def build(label):
++    def build(label, allow_failure=False):
+         return run(label, [*driver, "-O", "-c", "-incremental", "-parse-as-library", "-enable-batch-mode",
+                            "-driver-batch-count", "1", "-driver-show-incremental", "-v", "-I", ".",
+-                           "-module-name", "Client", "-output-file-map", "map.json", *names]).decode(errors="replace")
++                           "-module-name", "Client", "-output-file-map", "map.json", *names], allow_failure).decode(errors="replace")
+ 
+     def batch_order(log):
+         batches = []
+@@ -61,21 +61,31 @@ def check_order(directory, names, args, frontend, driver):
+             result[name] = {"object": digest(product), "code_symbols_relocations": digest(disassembly)}
+         return result
+ 
++    for support in args.support:
++        emit("support-" + support, support)
+     emit("producer-parent", args.producer)
+     if args.middle:
+         emit("host-parent", args.middle)
+     first = build("first")
+     parent = objects("parent")
+-    emit("producer-child", args.producer, "-D", "CHANGED")
+-    if args.middle and args.reemit_middle:
+-        emit("host-child", args.middle)
+-    update = build("incremental")
+-    incremental = objects("incremental")
++    if args.append:
++        source, addition = args.append
++        with (directory / source).open("ab") as stream:
++            stream.write(Path(addition).read_bytes())
++    else:
++        emit("producer-child", args.producer, "-D", "CHANGED")
++        if args.middle and args.reemit_middle:
++            emit("host-child", args.middle)
++    diagnostic = args.clean_error or args.allow_error
++    update = build("incremental", bool(diagnostic))
++    update_exit = commands[-1]["exit"]
++    incremental = {} if update_exit else objects("incremental")
+     for files in outputs.values():
+         for artifact in files.values():
+             (directory / artifact).unlink(missing_ok=True)
+-    clean_log = build("clean")
+-    clean = objects("clean")
++    clean_log = build("clean", bool(diagnostic))
++    clean_exit = commands[-1]["exit"]
++    clean = {} if clean_exit else objects("clean")
+     orders = [batch_order(first), batch_order(clean_log)]
+     if orders != [[names], [names]]:
+         raise RuntimeError("expected one frontend job in the requested order: " + repr(orders))
+@@ -83,7 +93,19 @@ def check_order(directory, names, args, frontend, driver):
+     observations = {"order": names, "initial_and_clean_batches": orders, "compiled_after_edit": sorted(updated),
+                     "parent": parent, "incremental": incremental, "clean": clean, "commands": commands}
+     failures = []
++    observations["incremental_exit"] = update_exit
++    observations["clean_exit"] = clean_exit
++    if clean_exit or update_exit or args.clean_error:
++        if clean_exit == 0 and args.clean_error:
++            failures.append("independent clean child did not diagnose " + args.clean_error)
++        if bool(update_exit) != bool(clean_exit):
++            failures.append("incremental and clean builds disagreed on success")
++        for label, status, log in (("incremental", update_exit, update), ("clean", clean_exit, clean_log)):
++            if status and diagnostic not in log:
++                failures.append(label + " failed without the expected diagnostic: " + diagnostic)
+     for name in args.observe:
++        if update_exit or clean_exit:
++            continue
+         key = "code_symbols_relocations"
+         if incremental[name][key] != clean[name][key]:
+             failures.append(name + " differs from the clean build in code, symbols or relocations")
+@@ -100,13 +122,19 @@ def main():
+     driver_start = sys.argv.index("--driver")
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--producer", required=True)
++    parser.add_argument("--support", action="append", default=[], help="unchanged producer dependency")
++    parser.add_argument("--append", nargs=2, metavar=("SOURCE", "ADDITION"), help="edit one client source")
+     parser.add_argument("--middle")
+     parser.add_argument("--reemit-middle", action="store_true")
+     parser.add_argument("--emit-flag", action="append", default=[])
++    parser.add_argument("--full-producer", action="store_true", help="also type-check non-inlinable producer bodies")
+     parser.add_argument("--primaries", nargs="+", required=True)
+     parser.add_argument("--observe", nargs="+", required=True)
+     parser.add_argument("--must-compile", nargs="+", default=[])
+     parser.add_argument("--must-change", nargs="+", default=[])
++    diagnostics = parser.add_mutually_exclusive_group()
++    diagnostics.add_argument("--clean-error", help="require both children to diagnose this error")
++    diagnostics.add_argument("--allow-error", help="compare children whether the edit succeeds or diagnoses this error")
+     parser.add_argument("--objdump", required=True)
+     args = parser.parse_args(sys.argv[1:frontend_start])
+     frontend = sys.argv[frontend_start + 1:driver_start]
+diff --git a/test/InterfaceHash/source-extension-batch-peer-overload.swift b/test/InterfaceHash/source-extension-batch-peer-overload.swift
+new file mode 100644
+index 00000000000..492e238bac0
+--- /dev/null
++++ b/test/InterfaceHash/source-extension-batch-peer-overload.swift
+@@ -0,0 +1,15 @@
++// REQUIRES: swift_swift_parser, executable_test
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %S/source-extension-peer-overload.swift %t
++// RUN: cd %t
++// RUN: %host-build-swift -parse-as-library -emit-library -module-name Peer Peer.swift -o %t/%target-library-name(Peer) -no-toolchain-stdlib-rpath
++// RUN: touch -t 200001010000 %t/%target-library-name(Peer)
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer Kit --append Local.swift Addition.txt --primaries Local.swift LocalUser.swift --observe LocalUser.swift --must-change LocalUser.swift --must-compile LocalUser.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver -load-plugin-library %t/%target-library-name(Peer)
++
++// RUN: %FileCheck %s --allow-empty --check-prefix=PLUGIN < forward/incremental.log
++// RUN: %FileCheck %s --allow-empty --check-prefix=PLUGIN < reverse/incremental.log
++// PLUGIN-NOT: Invalidating all nodes in newer: {{.*}}Peer
++
++// Parsing the extension as a primary must still record its new peer in
++// the graph used to invalidate calls compiled in the same batch.

@@ -1,7 +1,7 @@
 From 8b78d56d866a4b702645bf38be1e89fd4f009ceb Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 20:12:05 -0800
-Subject: [PATCH 016/108] [Frontend] Fingerprint the global actor of protocol
+Subject: [PATCH 016/173] [Frontend] Fingerprint the global actor of protocol
  conformances
 
 Include the resolved global actor in the client-visible form of a conformance. An isolation change can invalidate a conversion to an existential even when the conforming type and its witnesses have unchanged signatures. Cover direct and inherited conformances, equivalent actor names and a change between distinct global actors.

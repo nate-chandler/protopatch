@@ -1,7 +1,7 @@
 From ae13ce33c90a2df78757747cb86022db3b4d8681 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 10 Dec 2026 00:37:34 -0800
-Subject: [PATCH 074/108] [Incremental] Track lookup through transitive Swift
+Subject: [PATCH 074/173] [Incremental] Track lookup through transitive Swift
  re-exports
 
 Collect the visible names of ordinary Swift re-exports across module boundaries. Use the defining module to distinguish overloads reached through a common import and to collapse duplicate paths.

@@ -1,7 +1,7 @@
 From daff5a14a592764b2b7915e890413f0d1e6abec8 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 11:08:31 -0800
-Subject: [PATCH 036/108] [Tests] Check that copying a wrapper only follows
+Subject: [PATCH 036/173] [Tests] Check that copying a wrapper only follows
  representation changes
 
 The wrapper and direct member users still recompile for a public method. The client that just copies the wrapper now skips both method additions and removals. Retain the positive control which recompiles it when a stored field changes the layout.

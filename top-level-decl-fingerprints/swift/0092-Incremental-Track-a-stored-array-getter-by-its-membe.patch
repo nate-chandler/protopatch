@@ -1,7 +1,7 @@
 From c0726878e660a2adc12e8afa9518ef65d8d6140f Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sat, 12 Dec 2026 03:58:34 -0800
-Subject: [PATCH 092/108] [Incremental] Track a stored array getter by its
+Subject: [PATCH 092/173] [Incremental] Track a stored array getter by its
  member name
 
 Keep its serialized element dependency on the getter so inferred element users are invalidated. Looking up another nested type does not call the getter or use its element layout.

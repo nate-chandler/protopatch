@@ -1,7 +1,7 @@
 From cc3351a11ff7f0dbf8d0fd46e28ca677ae1458c1 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 9 Dec 2026 23:45:33 -0800
-Subject: [PATCH 070/108] [Incremental] Preserve the empty conformance view of
+Subject: [PATCH 070/173] [Incremental] Preserve the empty conformance view of
  a foreign extension
 
 A driver reading an older module must assume that a missing resolved view inherits the entire nominal lookup. Publish an independent empty fingerprint for member-only extensions so unrelated overloads cannot invalidate an already resolved call.

@@ -1,7 +1,7 @@
 From a0b95ab0fa907176cc95546e93e2155ca3e342d3 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 10 Dec 2026 01:35:17 -0800
-Subject: [PATCH 080/108] [Incremental] Hash force-load symbols when linker
+Subject: [PATCH 080/173] [Incremental] Hash force-load symbols when linker
  directives are disabled
 
 ---

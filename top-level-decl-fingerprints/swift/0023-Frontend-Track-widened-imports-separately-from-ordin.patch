@@ -1,7 +1,7 @@
 From 837ef8fa0a06488b68f65f584a1ade6de8b4a898 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 3 Dec 2026 00:00:13 -0800
-Subject: [PATCH 023/108] [Frontend] Track widened imports separately from
+Subject: [PATCH 023/173] [Frontend] Track widened imports separately from
  ordinary module lookup
 
 ---

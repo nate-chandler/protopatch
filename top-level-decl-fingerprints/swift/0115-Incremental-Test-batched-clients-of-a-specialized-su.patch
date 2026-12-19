@@ -1,0 +1,95 @@
+From 886c09268191908e8720cce7d3b00971360825ac Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 13 Dec 2026 22:43:31 -0800
+Subject: [PATCH 115/173] [Incremental] Test batched clients of a specialized
+ superclass
+
+---
+ ...-module-specialized-superclass-prior.swift | 35 +++++++++++++++++++
+ .../cross-module-specialized-superclass.swift | 35 +++++++++++++++++++
+ 2 files changed, 70 insertions(+)
+ create mode 100644 test/InterfaceHash/cross-module-specialized-superclass-prior.swift
+ create mode 100644 test/InterfaceHash/cross-module-specialized-superclass.swift
+
+diff --git a/test/InterfaceHash/cross-module-specialized-superclass-prior.swift b/test/InterfaceHash/cross-module-specialized-superclass-prior.swift
+new file mode 100644
+index 00000000000..573d96788e4
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-specialized-superclass-prior.swift
+@@ -0,0 +1,35 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --middle H --primaries First.swift Second.swift --observe First.swift Second.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// A client can observe the imported generic superclass even before the intermediate module is emitted again.
++
++//--- U.swift
++public struct Service {
++  public var first: UInt64 = 1
++  #if CHANGED
++  public var more: UInt64 = 2
++  #endif
++  public init() {}
++}
++
++//--- H.swift
++import U
++open class Base<Value> {
++  var value: Value
++  public init(_ value: Value) { self.value = value }
++}
++public final class Derived: Base<Service> {
++  public var count: UInt64 = 7
++}
++
++//--- First.swift
++import H
++public func first(_ v: Derived) -> UInt64 { v.count }
++
++//--- Second.swift
++import H
++public func second(_ v: Derived) -> UInt64 { v.count }
+diff --git a/test/InterfaceHash/cross-module-specialized-superclass.swift b/test/InterfaceHash/cross-module-specialized-superclass.swift
+new file mode 100644
+index 00000000000..3eb492700fe
+--- /dev/null
++++ b/test/InterfaceHash/cross-module-specialized-superclass.swift
+@@ -0,0 +1,35 @@
++// REQUIRES: PTRSIZE=64
++// UNSUPPORTED: legacy_swift_driver
++// RUN: %empty-directory(%t)
++// RUN: split-file %s %t
++// RUN: cd %t
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --middle H --reemit-middle --primaries First.swift Second.swift --observe First.swift Second.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++
++// The producer can recompute the layout of inherited fields in the concrete superclass.
++
++//--- U.swift
++public struct Service {
++  public var first: UInt64 = 1
++  #if CHANGED
++  public var more: UInt64 = 2
++  #endif
++  public init() {}
++}
++
++//--- H.swift
++import U
++open class Base<Value> {
++  var value: Value
++  public init(_ value: Value) { self.value = value }
++}
++public final class Derived: Base<Service> {
++  public var count: UInt64 = 7
++}
++
++//--- First.swift
++import H
++public func first(_ v: Derived) -> UInt64 { v.count }
++
++//--- Second.swift
++import H
++public func second(_ v: Derived) -> UInt64 { v.count }

@@ -1,7 +1,7 @@
 From c6d110fda8fd53a1315ea02d89ff732bc0c3ff08 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 2 Dec 2026 15:54:57 -0800
-Subject: [PATCH 003/108] [Serialization] Reuse SIL function name hashes across
+Subject: [PATCH 003/173] [Serialization] Reuse SIL function name hashes across
  module tables
 
 Compute the on-disk key once when looking for a callee across loaded modules. Hashing the same mangled name in every module was visible in profiles of emit-module with many dependencies.

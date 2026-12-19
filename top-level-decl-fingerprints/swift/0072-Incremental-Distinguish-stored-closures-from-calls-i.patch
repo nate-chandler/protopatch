@@ -1,7 +1,7 @@
 From 50f5a661ed1dd3240f0e8d58e9115c63dab3cfe0 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 10 Dec 2026 00:08:07 -0800
-Subject: [PATCH 072/108] [Incremental] Distinguish stored closures from calls
+Subject: [PATCH 072/173] [Incremental] Distinguish stored closures from calls
  in serialized SIL
 
 Track the parameter and result representations at a native closure call. Moving the closure value itself only moves its entry point and context.

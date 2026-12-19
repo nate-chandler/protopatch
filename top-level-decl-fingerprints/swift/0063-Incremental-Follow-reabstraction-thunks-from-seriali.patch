@@ -1,7 +1,7 @@
 From 514840a36b272dd9c66eb47a9a46d96c55538ef2 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 9 Dec 2026 23:01:05 -0800
-Subject: [PATCH 063/108] [Incremental] Follow reabstraction thunks from
+Subject: [PATCH 063/173] [Incremental] Follow reabstraction thunks from
  serialized uses
 
 Attach a shared adapter's body and lowered types to the serialized function that references it. Keep references from serialized static initializers reachable. An unrelated lookup does not depend on the argument convention of an enum constructor.
