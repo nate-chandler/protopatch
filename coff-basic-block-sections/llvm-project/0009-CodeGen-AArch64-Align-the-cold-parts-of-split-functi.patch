@@ -1,7 +1,7 @@
 From 5cad4be3b06489251b552b825488107420b2b598 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 20 Dec 2026 21:51:23 -0800
-Subject: [PATCH 09/19] [CodeGen][AArch64] Align the cold parts of split
+Subject: [PATCH 09/22] [CodeGen][AArch64] Align the cold parts of split
  functions on Windows
 
 The section of a function's cold part got the alignment of its first

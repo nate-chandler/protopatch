@@ -1,0 +1,205 @@
+From 88f53111a7a68289d6f564fb3ed747c1d2a79bb1 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 14:49:54 -0800
+Subject: [PATCH 21/22] [AsmPrinter] Emit call graph profile edges from basic
+ block sections on COFF
+
+The call graph profile counts every call of a function as a call from
+the function, so the linker's call graph sort places a function's hot
+and warm parts by the calls of the whole function, or not at all, since
+they are not COMDAT leaders. On COFF, count each direct call made from
+another section of a function than its own, such as its warm part, as a
+call from that section's symbol, weighted by the count of its block, and
+take those counts off the function's edges.
+
+Functions with the MSVC C++ personality are left out, so that the
+linker, which leaves the sections it doesn't order after those it
+does, keeps their sections in the order their EH tables need.
+---
+ llvm/include/llvm/CodeGen/AsmPrinter.h        | 18 +++++
+ llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp    | 81 +++++++++++++++++++
+ ...hine-function-splitter-coff-temperature.ll | 15 +++-
+ 3 files changed, 110 insertions(+), 4 deletions(-)
+
+diff --git a/llvm/include/llvm/CodeGen/AsmPrinter.h b/llvm/include/llvm/CodeGen/AsmPrinter.h
+index 1926ae5ab624..a25318480f0e 100644
+--- a/llvm/include/llvm/CodeGen/AsmPrinter.h
++++ b/llvm/include/llvm/CodeGen/AsmPrinter.h
+@@ -159,6 +159,16 @@ public:
+ 
+   MapVector<MBBSectionID, MBBSectionRange> MBBSectionRanges;
+ 
++  /// The direct calls made from the sections of functions other than their
++  /// own, for the call graph profile: the section's symbol, the callee and the
++  /// count of the call.
++  SmallVector<std::tuple<MCSymbol *, const Function *, uint64_t>, 0>
++      SectionCallEdges;
++  /// For each caller and callee of SectionCallEdges, the count of those calls,
++  /// which the module's call graph profile counts from the caller.
++  DenseMap<std::pair<const Function *, const Function *>, uint64_t>
++      SectionCallCounts;
++
+   /// Map global GOT equivalent MCSymbols to GlobalVariables and keep track of
+   /// its number of uses by other globals.
+   using GOTEquivUsePair = std::pair<const GlobalVariable *, unsigned>;
+@@ -475,6 +485,14 @@ public:
+ 
+   void emitStackSizeSection(const MachineFunction &MF);
+ 
++  /// Records the direct calls made from the function's sections other than
++  /// its own (SectionCallEdges), on COFF.
++  void collectSectionCallEdges(const MachineFunction &MF);
++
++  /// Emits SectionCallEdges into the call graph profile, taking their counts
++  /// off the module's edges from their functions.
++  void emitSectionCallEdges(Module &M);
++
+   void emitStackUsage(const MachineFunction &MF);
+ 
+   void emitBBAddrMapSection(const MachineFunction &MF);
+diff --git a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+index 2e0c6d142513..d1782a5a7d55 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+@@ -2056,6 +2056,84 @@ void AsmPrinter::emitDanglingPrefetchTargets() {
+ 
+ /// EmitFunctionBody - This method emits the body and trailer for a
+ /// function.
++// On COFF, where the linker orders sections by the call graph profile, a call
++// from a section of a function other than its own, such as its hot or warm
++// part, is a call from that section: the linker can then place it close to
++// what it calls. The sections of functions with the MSVC C++ personality are
++// left out: their EH tables need them after the function's own section, where
++// the linker leaves sections it doesn't order.
++void AsmPrinter::collectSectionCallEdges(const MachineFunction &MF) {
++  const Function &F = MF.getFunction();
++  if (!TM.getTargetTriple().isOSBinFormatCOFF() || !MF.hasBBSections() ||
++      !F.getEntryCount() || !F.getParent()->getModuleFlag("CG Profile") ||
++      (F.hasPersonalityFn() &&
++       classifyEHPersonality(F.getPersonalityFn()) == EHPersonality::MSVC_CXX))
++    return;
++  const MachineBlockFrequencyInfo *MBFI = nullptr;
++  for (const MachineBasicBlock &MBB : MF) {
++    if (MBB.sameSection(&MF.front()))
++      continue;
++    MCSymbol *SectionSym = MBBSectionRanges[MBB.getSectionID()].BeginLabel;
++    for (const MachineInstr &MI : MBB) {
++      if (!MI.isCall())
++        continue;
++      for (const MachineOperand &MO : MI.operands()) {
++        const auto *Callee =
++            MO.isGlobal() ? dyn_cast<Function>(MO.getGlobal()) : nullptr;
++        if (!Callee || Callee->isIntrinsic() ||
++            Callee->hasDLLImportStorageClass())
++          continue;
++        if (!MBFI)
++          MBFI = &getAnalysis<LazyMachineBlockFrequencyInfoPass>().getBFI();
++        std::optional<uint64_t> Count = MBFI->getBlockProfileCount(&MBB);
++        if (Count && *Count) {
++          SectionCallEdges.push_back({SectionSym, Callee, *Count});
++          SectionCallCounts[{&F, Callee}] += *Count;
++        }
++        break;
++      }
++    }
++  }
++}
++
++void AsmPrinter::emitSectionCallEdges(Module &M) {
++  if (SectionCallEdges.empty())
++    return;
++  // Take the calls off the edges from their functions.
++  auto *CGProfile = cast<MDNode>(M.getModuleFlag("CG Profile"));
++  SmallVector<Metadata *, 16> Edges;
++  for (const MDOperand &Op : CGProfile->operands()) {
++    auto *E = cast<MDNode>(Op);
++    auto GetF = [&](unsigned I) -> const Function * {
++      if (auto *V = dyn_cast_or_null<ValueAsMetadata>(E->getOperand(I)))
++        return dyn_cast<Function>(V->getValue()->stripPointerCasts());
++      return nullptr;
++    };
++    auto It = SectionCallCounts.find({GetF(0), GetF(1)});
++    if (It == SectionCallCounts.end()) {
++      Edges.push_back(E);
++      continue;
++    }
++    auto *C = cast<ConstantAsMetadata>(E->getOperand(2));
++    uint64_t Count = C->getValue()->getUniqueInteger().getZExtValue();
++    if (Count <= It->second)
++      continue;
++    Metadata *Ops[] = {E->getOperand(0), E->getOperand(1),
++                       ConstantAsMetadata::get(
++                           ConstantInt::get(C->getType(), Count - It->second))};
++    Edges.push_back(MDNode::get(M.getContext(), Ops));
++  }
++  M.setModuleFlag(Module::Append, "CG Profile",
++                  MDNode::get(M.getContext(), Edges));
++
++  for (auto [From, Callee, Count] : SectionCallEdges)
++    OutStreamer->emitCGProfileEntry(
++        MCSymbolRefExpr::create(From, OutContext),
++        MCSymbolRefExpr::create(getSymbol(Callee), OutContext), Count);
++  SectionCallEdges.clear();
++  SectionCallCounts.clear();
++}
++
+ void AsmPrinter::emitFunctionBody() {
+   emitFunctionHeader();
+ 
+@@ -2523,6 +2601,8 @@ void AsmPrinter::emitFunctionBody() {
+   // Emit section containing stack size metadata.
+   emitStackSizeSection(*MF);
+ 
++  collectSectionCallEdges(*MF);
++
+   // Emit section containing call graph metadata.
+   emitCallGraphSection(*MF, FuncCGInfo);
+ 
+@@ -2990,6 +3070,7 @@ bool AsmPrinter::doFinalization(Module &M) {
+   if (remarks::RemarkStreamer *RS = M.getContext().getMainRemarkStreamer())
+     emitRemarksSection(*RS);
+ 
++  emitSectionCallEdges(M);
+   TLOF.emitModuleMetadata(*OutStreamer, M);
+ 
+   if (Target.isOSBinFormatELF()) {
+diff --git a/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
+index ce5e56004247..30c339047a31 100644
+--- a/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
++++ b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
+@@ -8,9 +8,10 @@
+ 
+ ;; With -mfs-split-by-temperature, the warm blocks of a hot function go in a
+ ;; section of their own, .text, and its cold blocks in .text$split, so that the
+-;; linker can lay out the hot code of several functions together. Functions
+-;; with the MSVC C++ personality keep their warm blocks, since their EH tables
+-;; need their sections in order.
++;; linker can lay out the hot code of several functions together. Calls from
++;; those sections are calls from them in the call graph profile, and no longer
++;; from the function. Functions with the MSVC C++ personality keep their warm
++;; blocks, since their EH tables need their sections in order.
+ ;;
+ ;; Every function with a hot block has the hot section prefix. Without the
+ ;; prefixes, the function's section is hot when its entry block is, and the hot
+@@ -36,6 +37,11 @@
+ ; CHECK-NOT:   hot_cxx.warm
+ ; CHECK:         .seh_endproc
+ 
++; CHECK-DAG:   .cg_profile hot.warm, work, 1000
++; CHECK-DAG:   .cg_profile hot, work, 198000
++; CHECK-DAG:   .cg_profile hot_cxx, work, 199000
++; CHECK-NOT:   .cg_profile hot_cxx.
++
+ ; NOPREFIX:       .section .text,"xr",one_only,loop,unique,[[#]]
+ ; NOPREFIX-LABEL: loop:
+ ; NOPREFIX:       .section .text$hot,"xr",associative,loop,unique,[[#]]
+@@ -46,7 +52,8 @@
+ ; NOPREFIX-NOT:   hot.hot
+ ; NOPREFIX:       hot.warm:
+ ; NOPREFIX-NOT:   hot.hot
+-; NOPREFIX:         .seh_endproc
++; NOPREFIX-DAG:   .cg_profile loop.hot, work, 100100
++; NOPREFIX-DAG:   .cg_profile hot.warm, work, 1000
+ 
+ ; MIR-LABEL: name: hot
+ ; MIR:       bb.{{[0-9]+}}.warm (bbsections Warm):

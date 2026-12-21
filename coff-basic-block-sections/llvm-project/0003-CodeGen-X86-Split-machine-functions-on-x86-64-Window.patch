@@ -1,7 +1,7 @@
 From 9a7fcbf8aebe2a6a0d7774a55c53b660a8283b8e Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 20 Dec 2026 20:59:24 -0800
-Subject: [PATCH 03/19] [CodeGen][X86] Split machine functions on x86-64
+Subject: [PATCH 03/22] [CodeGen][X86] Split machine functions on x86-64
  Windows
 
 Let the machine function splitter separate a function's cold blocks on

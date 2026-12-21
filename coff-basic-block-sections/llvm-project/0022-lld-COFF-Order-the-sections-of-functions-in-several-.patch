@@ -1,0 +1,291 @@
+From 67cb41175c46c6bec7979e2c001bb99af6176621 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 14:51:42 -0800
+Subject: [PATCH 22/22] [lld][COFF] Order the sections of functions in several
+ sections
+
+/order and the call graph sort ordered only COMDAT sections, by their
+leaders. The parts of a function in several sections, such as its hot
+or warm part, are associative sections with no leader, so they stayed in
+input order, after the ordered sections, and the call graph sort could
+not place a function's hot part next to what it calls.
+
+Name a code section without a leader by the function defined at its
+start, when it is associative or all its functions start there (a
+section with several functions, as .text without function sections, is
+still not ordered), for /order, the call graph sort and
+/print-symbol-order. The call graph sort now orders sections directly
+instead of through their symbols' names.
+---
+ lld/COFF/COFFLinkerContext.h      | 11 ++++
+ lld/COFF/CallGraphSort.cpp        |  5 ++
+ lld/COFF/Driver.cpp               | 41 ++++++++++++-
+ lld/COFF/Writer.cpp               | 29 ++++-----
+ lld/test/COFF/order-associative.s | 97 +++++++++++++++++++++++++++++++
+ 5 files changed, 167 insertions(+), 16 deletions(-)
+ create mode 100644 lld/test/COFF/order-associative.s
+
+diff --git a/lld/COFF/COFFLinkerContext.h b/lld/COFF/COFFLinkerContext.h
+index 0f8f2062b9f2..de92bee6cbb1 100644
+--- a/lld/COFF/COFFLinkerContext.h
++++ b/lld/COFF/COFFLinkerContext.h
+@@ -33,6 +33,17 @@ public:
+   SymbolTable symtab;
+   COFFOptTable optTable;
+ 
++  // The symbols that name the code sections without a COMDAT leader for
++  // /order and the call graph sort: the function defined at the start of
++  // each, such as the hot part of a function split by basic block sections.
++  llvm::DenseMap<const SectionChunk *, DefinedRegular *> orderSymbols;
++
++  // The symbol that names a section for ordering: its COMDAT leader, or the
++  // one of orderSymbols.
++  DefinedRegular *getOrderSymbol(const SectionChunk *sc) const {
++    return sc->sym ? sc->sym : orderSymbols.lookup(sc);
++  }
++
+   // A native ARM64 symbol table on ARM64X target.
+   std::optional<SymbolTable> hybridSymtab;
+ 
+diff --git a/lld/COFF/CallGraphSort.cpp b/lld/COFF/CallGraphSort.cpp
+index 395bef5e923b..b3188da4bb43 100644
+--- a/lld/COFF/CallGraphSort.cpp
++++ b/lld/COFF/CallGraphSort.cpp
+@@ -229,6 +229,11 @@ DenseMap<const SectionChunk *, int> CallGraphSort::run() {
+             if (d->isCOMDAT && !d->getCOFFSymbol().isSection() &&
+                 sc == d->getChunk())
+               os << sym->getName() << "\n";
++        // A section without a COMDAT symbol is printed by the symbol that
++        // orders it, if any.
++        if (!sc->sym)
++          if (DefinedRegular *d = ctx.orderSymbols.lookup(sc))
++            os << d->getName() << "\n";
+         i = clusters[i].next;
+         if (i == leader)
+           break;
+diff --git a/lld/COFF/Driver.cpp b/lld/COFF/Driver.cpp
+index 6583e43271ad..0477d466d335 100644
+--- a/lld/COFF/Driver.cpp
++++ b/lld/COFF/Driver.cpp
+@@ -1162,6 +1162,38 @@ bool LinkerDriver::run() {
+ // Parse an /order file. If an option is given, the linker places
+ // COMDAT sections in the same order as their names appear in the
+ // given file.
++// Code sections that are not COMDAT leaders are ordered by the function
++// defined at their start: an associative section, such as a part of a function
++// in several sections, or a section whose functions all start at its start.
++// (A section with several functions, as .text without -ffunction-sections, is
++// not ordered.)
++static void setOrderSymbols(COFFLinkerContext &ctx) {
++  for (ObjFile *file : ctx.objFileInstances) {
++    DenseMap<const SectionChunk *, bool> severalFunctions;
++    for (Symbol *s : file->getSymbols()) {
++      auto *d = dyn_cast_or_null<DefinedRegular>(s);
++      if (!d || d->getFile() != file)
++        continue;
++      SectionChunk *sc = d->getChunk();
++      COFFSymbolRef cs = d->getCOFFSymbol();
++      if (!sc || sc->sym ||
++          !(sc->getOutputCharacteristics() & IMAGE_SCN_CNT_CODE) ||
++          cs.isSection() ||
++          cs.getComplexType() != COFF::IMAGE_SYM_DTYPE_FUNCTION)
++        continue;
++      if (d->getValue() != 0) {
++        if (sc->selection != IMAGE_COMDAT_SELECT_ASSOCIATIVE)
++          severalFunctions[sc] = true;
++        continue;
++      }
++      ctx.orderSymbols.try_emplace(sc, d);
++    }
++    for (auto [sc, several] : severalFunctions)
++      if (several)
++        ctx.orderSymbols.erase(sc);
++  }
++}
++
+ void LinkerDriver::parseOrderFile(StringRef arg) {
+   // For some reason, the MSVC linker requires a filename to be
+   // preceded by "@".
+@@ -1170,12 +1202,13 @@ void LinkerDriver::parseOrderFile(StringRef arg) {
+     return;
+   }
+ 
+-  // Get a list of all comdat sections for error checking.
++  // Get a list of all comdat sections, and of the other sections ordered by a
++  // symbol, for error checking.
+   DenseSet<StringRef> set;
+   for (Chunk *c : ctx.driver.getChunks())
+     if (auto *sec = dyn_cast<SectionChunk>(c))
+-      if (sec->sym)
+-        set.insert(sec->sym->getName());
++      if (DefinedRegular *sym = ctx.getOrderSymbol(sec))
++        set.insert(sym->getName());
+ 
+   // Open a file.
+   StringRef path = arg.substr(1);
+@@ -2958,6 +2991,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
+             !config->manifestDependencies.empty()))
+     createSideBySideManifest();
+ 
++  setOrderSymbols(ctx);
++
+   // Handle /order. We want to do this at this moment because we
+   // need a complete list of comdat sections to warn on nonexistent
+   // functions.
+diff --git a/lld/COFF/Writer.cpp b/lld/COFF/Writer.cpp
+index 3cab426df55c..05feb2084455 100644
+--- a/lld/COFF/Writer.cpp
++++ b/lld/COFF/Writer.cpp
+@@ -265,6 +265,9 @@ private:
+   void sortCRTSectionChunks(std::vector<Chunk *> &chunks);
+   void addSyntheticIdata();
+   void sortBySectionOrder(std::vector<Chunk *> &chunks);
++
++  // The order of the call graph sort, if any.
++  DenseMap<const SectionChunk *, int> callGraphOrder;
+   void fixPartialSectionChars(StringRef name, uint32_t chars);
+   bool fixGnuImportChunks();
+   void fixTlsAlignment(SymbolTable &symtab);
+@@ -853,10 +856,14 @@ static StringRef getOutputSectionName(StringRef name, bool isMinGW) {
+ 
+ // For /order.
+ void Writer::sortBySectionOrder(std::vector<Chunk *> &chunks) {
+-  auto getPriority = [&ctx = ctx](const Chunk *c) {
+-    if (auto *sec = dyn_cast<SectionChunk>(c))
+-      if (sec->sym)
+-        return ctx.config.order.lookup(sec->sym->getName());
++  auto getPriority = [&](const Chunk *c) {
++    if (auto *sec = dyn_cast<SectionChunk>(c)) {
++      auto it = callGraphOrder.find(sec);
++      if (it != callGraphOrder.end())
++        return it->second;
++      if (DefinedRegular *sym = ctx.getOrderSymbol(sec))
++        return ctx.config.order.lookup(sym->getName());
++    }
+     return 0;
+   };
+ 
+@@ -1041,15 +1048,11 @@ static bool shouldStripSectionSuffix(SectionChunk *sc, StringRef name,
+ }
+ 
+ void Writer::sortSections() {
+-  if (!ctx.config.callGraphProfile.empty()) {
+-    DenseMap<const SectionChunk *, int> order =
+-        computeCallGraphProfileOrder(ctx);
+-    for (auto it : order) {
+-      if (DefinedRegular *sym = it.first->sym)
+-        ctx.config.order[sym->getName()] = it.second;
+-    }
+-  }
+-  if (!ctx.config.order.empty())
++  // The call graph sort orders sections, including those without a symbol to
++  // name them by.
++  if (!ctx.config.callGraphProfile.empty())
++    callGraphOrder = computeCallGraphProfileOrder(ctx);
++  if (!ctx.config.order.empty() || !callGraphOrder.empty())
+     for (auto it : partialSections)
+       sortBySectionOrder(it.second->chunks);
+ }
+diff --git a/lld/test/COFF/order-associative.s b/lld/test/COFF/order-associative.s
+new file mode 100644
+index 000000000000..91eadccb0257
+--- /dev/null
++++ b/lld/test/COFF/order-associative.s
+@@ -0,0 +1,97 @@
++# REQUIRES: x86
++
++## The parts of functions in several sections, such as their hot parts, are
++## ordered by the functions defined at their starts: by /order, and by the
++## call graph sort, among the other sections of the same name. A section with
++## several functions is not ordered by any of them.
++
++# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-win32 %s -o %t.obj
++# RUN: lld-link /subsystem:console /entry:A %t.obj /out:%t.exe /debug:symtab \
++# RUN:   /call-graph-profile-sort:no
++# RUN: llvm-nm --numeric-sort %t.exe | FileCheck %s --check-prefix=INPUT
++# RUN: lld-link /subsystem:console /entry:A %t.obj /out:%t-cg.exe /debug:symtab \
++# RUN:   /print-symbol-order:%t-cg.txt
++# RUN: llvm-nm --numeric-sort %t-cg.exe | FileCheck %s --check-prefix=CG
++# RUN: FileCheck %s --check-prefix=PRINT < %t-cg.txt
++# RUN: printf 'C.hot\nD.hot\nB.hot\nE\n' > %t.order
++# RUN: lld-link /subsystem:console /entry:A %t.obj /out:%t-order.exe /debug:symtab \
++# RUN:   /order:@%t.order 2>&1 | FileCheck %s --check-prefix=WARN
++# RUN: llvm-nm --numeric-sort %t-order.exe | FileCheck %s --check-prefix=ORDER
++
++# INPUT:      T E
++# INPUT-NEXT: T F
++# INPUT-NEXT: t D.hot
++# INPUT-NEXT: T A
++# INPUT-NEXT: T B
++# INPUT-NEXT: T C
++# INPUT-NEXT: t B.hot
++# INPUT-NEXT: t C.hot
++
++## A calls C.hot, which calls B.hot, more than anything else.
++# CG:      T E
++# CG-NEXT: T F
++# CG-NEXT: T A
++# CG-NEXT: t C.hot
++# CG-NEXT: t B.hot
++
++# PRINT:      A
++# PRINT-NEXT: C.hot
++# PRINT-NEXT: B.hot
++
++# WARN: /order:E: missing symbol: E
++
++# ORDER:      T E
++# ORDER-NEXT: T F
++# ORDER-NEXT: t C.hot
++# ORDER-NEXT: t D.hot
++# ORDER-NEXT: t B.hot
++# ORDER-NEXT: T A
++
++    .text
++    .globl E
++E:
++    retq
++    .globl F
++F:
++    retq
++
++    .section .text$hot,"xr",one_only,A
++    .globl A
++A:
++    retq
++
++    .section .text$hot,"xr",one_only,B
++    .globl B
++B:
++    retq
++    .section .text$hot,"xr",associative,B,unique,1
++    .def B.hot
++    .scl 3
++    .type 32
++    .endef
++B.hot:
++    retq
++
++    .section .text$hot,"xr",one_only,C
++    .globl C
++C:
++    retq
++    .section .text$hot,"xr",associative,C,unique,2
++    .def C.hot
++    .scl 3
++    .type 32
++    .endef
++C.hot:
++    retq
++
++    .section .text$hot,"xr",unique,3
++    .def D.hot
++    .scl 3
++    .type 32
++    .endef
++D.hot:
++    retq
++
++    .cg_profile A, C.hot, 100
++    .cg_profile C.hot, B.hot, 90
++    .cg_profile A, B, 10

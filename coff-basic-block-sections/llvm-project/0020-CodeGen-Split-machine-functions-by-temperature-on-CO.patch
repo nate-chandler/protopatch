@@ -1,0 +1,374 @@
+From c3379b19cef1cc95528fd13a8699818ce40b0f56 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 14:48:49 -0800
+Subject: [PATCH 20/22] [CodeGen] Split machine functions by temperature on
+ COFF
+
+The machine function splitter places the cold blocks of a function in a
+section of its own; its hot and warm blocks stay together in the
+function's section. With -mfs-split-by-temperature, also place the warm
+blocks of a hot function (one with the "hot" section prefix, in
+.text$hot) in a section of their own, named .text as other functions'
+code is, and the hot blocks of a function that is not hot in one named
+.text$hot, so that the linker can lay out the hot code of several
+functions together. Blocks count as hot by -mfs-hot-psi-cutoff.
+
+The new sections are the special sections Hot and Warm, with the
+symbols <function>.hot and <function>.warm. Functions with the MSVC C++
+personality are left out: the ip2state table of their EH data needs
+their sections in address order, which a layout of hot code wouldn't
+keep.
+---
+ llvm/include/llvm/CodeGen/MachineBasicBlock.h |  11 +-
+ llvm/lib/CodeGen/MIRParser/MIParser.cpp       |   4 +
+ llvm/lib/CodeGen/MachineBasicBlock.cpp        |  12 ++
+ llvm/lib/CodeGen/MachineFunctionSplitter.cpp  |  55 ++++++++
+ .../CodeGen/TargetLoweringObjectFileImpl.cpp  |  15 +-
+ ...hine-function-splitter-coff-temperature.ll | 133 ++++++++++++++++++
+ 6 files changed, 224 insertions(+), 6 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
+
+diff --git a/llvm/include/llvm/CodeGen/MachineBasicBlock.h b/llvm/include/llvm/CodeGen/MachineBasicBlock.h
+index 47430a100b3c..fbe900d358a4 100644
+--- a/llvm/include/llvm/CodeGen/MachineBasicBlock.h
++++ b/llvm/include/llvm/CodeGen/MachineBasicBlock.h
+@@ -62,14 +62,21 @@ struct MBBSectionID {
+                  // Number field).
+     Exception,   // Special section type for exception handling blocks
+     Cold,        // Special section type for cold blocks
++    Hot,         // Special section type for hot blocks, when the function's
++                 // own section is not hot
++    Warm,        // Special section type for warm blocks, when the function's
++                 // own section is hot
+   } Type;
+   unsigned Number;
+ 
+   MBBSectionID(unsigned N) : Type(Default), Number(N) {}
+ 
+-  // Special unique sections for cold and exception blocks.
++  // Special unique sections for cold and exception blocks, and for the hot
++  // and warm blocks of a function split by temperature.
+   LLVM_ABI const static MBBSectionID ColdSectionID;
+   LLVM_ABI const static MBBSectionID ExceptionSectionID;
++  LLVM_ABI const static MBBSectionID HotSectionID;
++  LLVM_ABI const static MBBSectionID WarmSectionID;
+ 
+   bool operator==(const MBBSectionID &Other) const {
+     return Type == Other.Type && Number == Other.Number;
+@@ -78,7 +85,7 @@ struct MBBSectionID {
+   bool operator!=(const MBBSectionID &Other) const { return !(*this == Other); }
+ 
+ private:
+-  // This is only used to construct the special cold and exception sections.
++  // This is only used to construct the special sections.
+   MBBSectionID(SectionType T) : Type(T), Number(0) {}
+ };
+ 
+diff --git a/llvm/lib/CodeGen/MIRParser/MIParser.cpp b/llvm/lib/CodeGen/MIRParser/MIParser.cpp
+index bbe1bff497c6..5577c9a4f1b7 100644
+--- a/llvm/lib/CodeGen/MIRParser/MIParser.cpp
++++ b/llvm/lib/CodeGen/MIRParser/MIParser.cpp
+@@ -650,6 +650,10 @@ bool MIParser::parseSectionID(std::optional<MBBSectionID> &SID) {
+       SID = MBBSectionID::ExceptionSectionID;
+     else if (S == "Cold")
+       SID = MBBSectionID::ColdSectionID;
++    else if (S == "Hot")
++      SID = MBBSectionID::HotSectionID;
++    else if (S == "Warm")
++      SID = MBBSectionID::WarmSectionID;
+     else
+       return error("Unknown Section ID");
+   }
+diff --git a/llvm/lib/CodeGen/MachineBasicBlock.cpp b/llvm/lib/CodeGen/MachineBasicBlock.cpp
+index 274a150e0e3c..839fd63ce810 100644
+--- a/llvm/lib/CodeGen/MachineBasicBlock.cpp
++++ b/llvm/lib/CodeGen/MachineBasicBlock.cpp
+@@ -84,6 +84,10 @@ MCSymbol *MachineBasicBlock::getSymbol() const {
+         Suffix += ".cold";
+       } else if (SectionID == MBBSectionID::ExceptionSectionID) {
+         Suffix += ".eh";
++      } else if (SectionID == MBBSectionID::HotSectionID) {
++        Suffix += ".hot";
++      } else if (SectionID == MBBSectionID::WarmSectionID) {
++        Suffix += ".warm";
+       } else {
+         // For symbols that represent basic block sections, we add ".__part." to
+         // allow tools like symbolizers to know that this represents a part of
+@@ -598,6 +602,12 @@ void MachineBasicBlock::printName(raw_ostream &os, unsigned printNameFlags,
+       case MBBSectionID::SectionType::Cold:
+         os << "Cold";
+         break;
++      case MBBSectionID::SectionType::Hot:
++        os << "Hot";
++        break;
++      case MBBSectionID::SectionType::Warm:
++        os << "Warm";
++        break;
+       default:
+         os << getSectionID().Number;
+       }
+@@ -1878,3 +1888,5 @@ void MachineBasicBlock::removePHIsIncomingValuesForPredecessor(
+ const MBBSectionID MBBSectionID::ColdSectionID(MBBSectionID::SectionType::Cold);
+ const MBBSectionID
+     MBBSectionID::ExceptionSectionID(MBBSectionID::SectionType::Exception);
++const MBBSectionID MBBSectionID::HotSectionID(MBBSectionID::SectionType::Hot);
++const MBBSectionID MBBSectionID::WarmSectionID(MBBSectionID::SectionType::Warm);
+diff --git a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+index cfe25bb1c4e0..df5ec016ae20 100644
+--- a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
++++ b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+@@ -37,6 +37,7 @@
+ #include "llvm/CodeGen/MachineModuleInfo.h"
+ #include "llvm/CodeGen/Passes.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
++#include "llvm/IR/EHPersonalities.h"
+ #include "llvm/IR/Function.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Support/CommandLine.h"
+@@ -63,6 +64,19 @@ static cl::opt<unsigned> ColdCountThreshold(
+         "Minimum number of times a block must be executed to be retained."),
+     cl::init(1), cl::Hidden);
+ 
++static cl::opt<bool> SplitByTemperature(
++    "mfs-split-by-temperature",
++    cl::desc("Also place the hot blocks of a function that is not hot, and "
++             "the warm blocks of a function that is, in sections of their own, "
++             "so that the linker can lay out hot code together. Only on COFF."),
++    cl::init(false), cl::Hidden);
++
++static cl::opt<unsigned> HotPercentileCutoff(
++    "mfs-hot-psi-cutoff",
++    cl::desc("Percentile profile summary cutoff used to determine hot blocks "
++             "with -mfs-split-by-temperature."),
++    cl::init(990000), cl::Hidden);
++
+ static cl::opt<bool> SplitAllEHCode(
+     "mfs-split-ehcode",
+     cl::desc("Splits all EH code and it's descendants by default."),
+@@ -96,6 +110,42 @@ static void setDescendantEHBlocksCold(MachineFunction &MF) {
+   }
+ }
+ 
++static bool isHotBlock(const MachineBasicBlock &MBB,
++                       const MachineBlockFrequencyInfo *MBFI,
++                       ProfileSummaryInfo *PSI) {
++  std::optional<uint64_t> Count = MBFI->getBlockProfileCount(&MBB);
++  return Count && PSI->isHotCountNthPercentile(HotPercentileCutoff, *Count);
++}
++
++/// Places the blocks left in the function's own section that are hot when the
++/// section is not, or warm when it is hot, in the hot or warm section. The
++/// section is hot when the function's section prefix is "hot", as for the hot
++/// functions of the profile, which are those with any hot block; without a
++/// prefix, it is hot when the entry block is. The C++ EH tables of Windows need
++/// a function's sections in the order of their addresses, which the linker's
++/// layout of hot code wouldn't keep, so functions with them are left alone.
++static void splitByTemperature(
++    MachineFunction &MF, const MachineBlockFrequencyInfo *MBFI,
++    ProfileSummaryInfo *PSI, const TargetInstrInfo &TII,
++    function_ref<bool(const MachineBasicBlock &)> StaysWithEntry) {
++  const Function &F = MF.getFunction();
++  if (!MF.getTarget().getTargetTriple().isOSBinFormatCOFF() ||
++      (F.hasPersonalityFn() &&
++       classifyEHPersonality(F.getPersonalityFn()) == EHPersonality::MSVC_CXX))
++    return;
++  std::optional<StringRef> Prefix = F.getSectionPrefix();
++  bool EntryIsHot =
++      Prefix ? *Prefix == "hot" : isHotBlock(MF.front(), MBFI, PSI);
++  for (MachineBasicBlock &MBB : MF) {
++    if (MBB.isEntryBlock() || MBB.getSectionID() != MF.front().getSectionID() ||
++        StaysWithEntry(MBB) || !TII.isMBBSafeToSplitToCold(MBB))
++      continue;
++    if (isHotBlock(MBB, MBFI, PSI) != EntryIsHot)
++      MBB.setSectionID(EntryIsHot ? MBBSectionID::WarmSectionID
++                                  : MBBSectionID::HotSectionID);
++  }
++}
++
+ static void finishAdjustingBasicBlocksAndLandingPads(MachineFunction &MF) {
+   auto Comparator = [](const MachineBasicBlock &X, const MachineBasicBlock &Y) {
+     return X.getSectionID().Type < Y.getSectionID().Type;
+@@ -221,6 +271,11 @@ bool MachineFunctionSplitter::runOnMachineFunction(MachineFunction &MF) {
+     }
+   }
+ 
++  if (SplitByTemperature && UseProfileData)
++    splitByTemperature(MF, MBFI, PSI, TII, [&](const MachineBasicBlock &MBB) {
++      return MBB.isEHPad() || IsInFunclet(MBB);
++    });
++
+   finishAdjustingBasicBlocksAndLandingPads(MF);
+   return true;
+ }
+diff --git a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+index 2ddc4befef7c..a3e5660a3616 100644
+--- a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
++++ b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+@@ -1954,7 +1954,10 @@ MCSection *TargetLoweringObjectFileCOFF::getUniqueSectionForFunction(
+ /// linker places after the .text and .text$hot input sections of every object
+ /// file, and so after all hot code. Every other cluster goes in a section of
+ /// its own named as the function's, which the linker places among the
+-/// function sections of the same name. If the function is in a COMDAT
++/// function sections of the same name. The hot and warm blocks of a function
++/// split by temperature go in sections of their own named as hot and other
++/// functions are, .text$hot and .text, among which the linker can order them
++/// with other functions' code. If the function is in a COMDAT
+ /// section, its other sections are too, associative with it, so that they are
+ /// kept and discarded together with the function.
+ MCSection *TargetLoweringObjectFileCOFF::getSectionForMachineBasicBlock(
+@@ -1969,9 +1972,13 @@ MCSection *TargetLoweringObjectFileCOFF::getSectionForMachineBasicBlock(
+ 
+   const auto *FunctionSection =
+       static_cast<const MCSectionCOFF *>(MBB.getParent()->getSection());
+-  StringRef Name = MBB.getSectionID() == MBBSectionID::ColdSectionID
+-                       ? StringRef(".text$split")
+-                       : FunctionSection->getName();
++  StringRef Name = FunctionSection->getName();
++  if (MBB.getSectionID() == MBBSectionID::ColdSectionID)
++    Name = ".text$split";
++  else if (MBB.getSectionID() == MBBSectionID::HotSectionID)
++    Name = ".text$hot";
++  else if (MBB.getSectionID() == MBBSectionID::WarmSectionID)
++    Name = ".text";
+   unsigned Characteristics = getCOFFSectionFlags(SectionKind::getText(), TM);
+   if (!(FunctionSection->getCharacteristics() & COFF::IMAGE_SCN_LNK_COMDAT)) {
+     if (MBB.getSectionID() == MBBSectionID::ColdSectionID)
+diff --git a/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
+new file mode 100644
+index 000000000000..ce5e56004247
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
+@@ -0,0 +1,133 @@
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions -mfs-split-by-temperature | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions -mfs-split-by-temperature \
++; RUN:   -stop-after=machine-function-splitter -o %t.mir
++; RUN: FileCheck %s --input-file=%t.mir --check-prefix=MIR
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -run-pass=none %t.mir -o - | FileCheck %s --check-prefix=MIR
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions -mfs-split-by-temperature \
++; RUN:   -profile-guided-section-prefix=false | FileCheck %s --check-prefix=NOPREFIX
++
++;; With -mfs-split-by-temperature, the warm blocks of a hot function go in a
++;; section of their own, .text, and its cold blocks in .text$split, so that the
++;; linker can lay out the hot code of several functions together. Functions
++;; with the MSVC C++ personality keep their warm blocks, since their EH tables
++;; need their sections in order.
++;;
++;; Every function with a hot block has the hot section prefix. Without the
++;; prefixes, the function's section is hot when its entry block is, and the hot
++;; blocks of the others, such as the loop of @loop, go in .text$hot.
++
++; CHECK:       .section .text$hot,"xr",one_only,hot,unique,[[#]]
++; CHECK-LABEL: hot:
++; CHECK:         je hot.warm
++; CHECK:         je hot.cold
++; CHECK:         .section .text$split,"xr",associative,hot,unique,[[#]]
++; CHECK:       hot.cold:
++; CHECK-NEXT:    .seh_startfragment hot
++; CHECK:         .section .text,"xr",associative,hot,unique,[[#]]
++; CHECK:       hot.warm:
++; CHECK-NEXT:    .seh_startfragment hot
++; CHECK-NEXT:    movl $1, %ecx
++; CHECK:         callq work
++; CHECK:         .seh_endproc
++
++; CHECK-LABEL: hot_cxx:
++; CHECK-NOT:   hot_cxx.warm
++; CHECK:       hot_cxx.cold:
++; CHECK-NOT:   hot_cxx.warm
++; CHECK:         .seh_endproc
++
++; NOPREFIX:       .section .text,"xr",one_only,loop,unique,[[#]]
++; NOPREFIX-LABEL: loop:
++; NOPREFIX:       .section .text$hot,"xr",associative,loop,unique,[[#]]
++; NOPREFIX:       loop.hot:
++; NOPREFIX:         .seh_startfragment loop
++; NOPREFIX:         callq work
++; NOPREFIX-LABEL: {{^}}hot:
++; NOPREFIX-NOT:   hot.hot
++; NOPREFIX:       hot.warm:
++; NOPREFIX-NOT:   hot.hot
++; NOPREFIX:         .seh_endproc
++
++; MIR-LABEL: name: hot
++; MIR:       bb.{{[0-9]+}}.warm (bbsections Warm):
++
++define void @loop(i32 %n) uwtable !prof !20 {
++entry:
++  %c = icmp sgt i32 %n, 0
++  br i1 %c, label %body, label %exit, !prof !21
++body:
++  %i = phi i32 [ 0, %entry ], [ %i1, %body ]
++  call void @work(i32 %i)
++  %i1 = add i32 %i, 1
++  %d = icmp slt i32 %i1, %n
++  br i1 %d, label %body, label %exit, !prof !22
++exit:
++  call void @work(i32 -1)
++  ret void
++}
++
++define void @hot(i32 %x) uwtable !prof !23 {
++entry:
++  %a = icmp eq i32 %x, 0
++  br i1 %a, label %warm, label %next, !prof !24
++next:
++  %b = icmp eq i32 %x, 1
++  br i1 %b, label %cold, label %common, !prof !25
++warm:
++  call void @work(i32 1)
++  br label %common
++cold:
++  call void @work(i32 2)
++  br label %common
++common:
++  call void @work(i32 3)
++  ret void
++}
++
++define void @hot_cxx(i32 %x) uwtable personality ptr @__CxxFrameHandler3 !prof !23 {
++entry:
++  %a = icmp eq i32 %x, 0
++  br i1 %a, label %warm, label %next, !prof !24
++next:
++  %b = icmp eq i32 %x, 1
++  br i1 %b, label %cold, label %common, !prof !25
++warm:
++  call void @work(i32 1)
++  br label %common
++cold:
++  call void @work(i32 2)
++  br label %common
++common:
++  call void @work(i32 3)
++  ret void
++}
++
++declare void @work(i32)
++declare i32 @__CxxFrameHandler3(...)
++
++!llvm.module.flags = !{!0, !30}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 1000000}
++!4 = !{!"MaxCount", i64 100000}
++!5 = !{!"MaxInternalCount", i64 100000}
++!6 = !{!"MaxFunctionCount", i64 100000}
++!7 = !{!"NumCounts", i64 10}
++!8 = !{!"NumFunctions", i64 2}
++!9 = !{!"DetailedSummary", !10}
++!10 = !{!11, !12, !13}
++!11 = !{i32 990000, i64 5000, i32 4}
++!12 = !{i32 999950, i64 100, i32 6}
++!13 = !{i32 999999, i64 1, i32 8}
++!20 = !{!"function_entry_count", i64 100}
++!21 = !{!"branch_weights", i32 100, i32 0}
++!22 = !{!"branch_weights", i32 100000, i32 100}
++!23 = !{!"function_entry_count", i64 100000}
++!24 = !{!"branch_weights", i32 1000, i32 99000}
++!25 = !{!"branch_weights", i32 0, i32 99000}
++!30 = !{i32 5, !"CG Profile", !31}
++!31 = !{!32, !33, !34}
++!32 = !{ptr @hot, ptr @work, i64 199000}
++!33 = !{ptr @loop, ptr @work, i64 100100}
++!34 = !{ptr @hot_cxx, ptr @work, i64 199000}

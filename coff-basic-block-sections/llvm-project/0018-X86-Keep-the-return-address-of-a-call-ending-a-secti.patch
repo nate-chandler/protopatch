@@ -1,7 +1,7 @@
 From 603afb86c4ebd83075a887afe54e3abdb46d29f5 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 14:14:08 -0800
-Subject: [PATCH 18/19] [X86] Keep the return address of a call ending a
+Subject: [PATCH 18/22] [X86] Keep the return address of a call ending a
  section in the section
 
 On Windows x64 a call that ends a function with an EH personality is
