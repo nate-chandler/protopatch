@@ -1,0 +1,646 @@
+From ffdcd4dcfc3936dcfa8471d457d20e553db481dd Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 13:34:43 -0800
+Subject: [PATCH 15/19] [CodeGen] Support basic block sections with Windows
+ exception handling
+
+Split functions with the MSVC C++ and table-based SEH personalities into
+basic block sections too, as the machine function splitter does:
+
+- The EH pads and the blocks of funclets stay in the entry block's
+  section, after the function's own blocks, whatever cluster they are
+  in, so that the other sections are fragments with the function's
+  frame. Blocks in a cluster's section that the cluster does not list
+  follow the listed ones.
+- The ip2state table of __CxxFrameHandler3 starts a region at each
+  section other than the entry block's, as at a funclet, and the scope
+  table of __C_specific_handler has its ranges within one section each.
+  Since the linker places the sections in order, the ip2state table
+  stays sorted by address.
+- The comparator no longer looks the blocks' IDs up in the cluster
+  information under -basic-block-sections=all, where blocks have none.
+---
+ llvm/lib/CodeGen/AsmPrinter/WinException.cpp  |  56 +++--
+ llvm/lib/CodeGen/BasicBlockSections.cpp       |  41 +++-
+ .../AArch64/basic-block-sections-coff-eh.ll   | 201 ++++++++++++++++
+ .../X86/basic-block-sections-coff-eh.ll       | 226 ++++++++++++++++++
+ 4 files changed, 493 insertions(+), 31 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/basic-block-sections-coff-eh.ll
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-coff-eh.ll
+
+diff --git a/llvm/lib/CodeGen/AsmPrinter/WinException.cpp b/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
+index a77899c16aec..cfc52c8b7159 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
+@@ -246,14 +246,14 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB,
+   }
+ }
+ 
+-// The machine function splitter places a function's cold blocks in a section
+-// of their own, after the function's funclets; their unwind information is a
+-// fragment of the function's. The blocks of funclets are not split. On x86-64
+-// the fragment's unwind information is chained to the function's, and the
+-// unwinder uses the function's handler for it. On ARM64 the fragment has a
+-// handler of its own, the function's, with the same handler data. The EH
+-// tables cover the cold blocks too (emitCSpecificHandlerTable,
+-// computeIP2StateTable).
++// Basic block sections, such as the cold part of a function the machine
++// function splitter makes, come after the function's funclets, which stay in
++// the entry block's section; the unwind information of each is a fragment of
++// the function's. On x86-64 the fragment's unwind information is chained to
++// the function's, and the unwinder uses the function's handler for it. On
++// ARM64 the fragment has a handler of its own, the function's, with the same
++// handler data. The EH tables cover the other sections too
++// (emitCSpecificHandlerTable, computeIP2StateTable).
+ void WinException::beginBasicBlockSection(const MachineBasicBlock &MBB) {
+   if (MBB.sameSection(&Asm->MF->front()) ||
+       !(shouldEmitMoves || shouldEmitPersonality))
+@@ -298,10 +298,10 @@ void WinException::endBasicBlockSection(const MachineBasicBlock &MBB) {
+   Asm->OutStreamer->emitWinCFIEndFragment();
+ }
+ 
+-/// The cold blocks the machine function splitter placed in a section of their
+-/// own, after the function's funclets, or MF->end().
++/// The first block of the function's sections other than the entry block's,
++/// which come after the function's funclets, or MF->end().
+ static MachineFunction::const_iterator
+-getColdBlocks(const MachineFunction *MF) {
++getOtherSections(const MachineFunction *MF) {
+   for (auto I = MF->begin(), E = MF->end(); I != E; ++I)
+     if (I->isBeginSection() && !I->sameSection(&MF->front()))
+       return I;
+@@ -671,14 +671,21 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
+   int LastEHState = -1;
+   // Break out before we enter into a finally funclet.
+   // FIXME: We need to emit separate EH tables for cleanups.
+-  MachineFunction::const_iterator Cold = getColdBlocks(MF);
++  MachineFunction::const_iterator Other = getOtherSections(MF);
+   MachineFunction::const_iterator Stop = std::next(MF->begin());
+-  while (Stop != Cold && !Stop->isEHFuncletEntry())
++  while (Stop != Other && !Stop->isEHFuncletEntry())
+     ++Stop;
+-  // The cold blocks of a split function are part of the function too; each
+-  // range of the table is within one section.
+-  std::pair<MachineFunction::const_iterator, MachineFunction::const_iterator>
+-      Ranges[] = {{MF->begin(), Stop}, {Cold, MF->end()}};
++  // The function's other sections are part of the function too; each range of
++  // the table is within one section.
++  SmallVector<std::pair<MachineFunction::const_iterator,
++                        MachineFunction::const_iterator>>
++      Ranges = {{MF->begin(), Stop}};
++  for (auto I = Other, E = MF->end(); I != E;) {
++    auto Begin = I;
++    while (++I != E && !I->isBeginSection())
++      ;
++    Ranges.push_back({Begin, I});
++  }
+   for (auto [Begin, End] : Ranges) {
+     if (Begin == End)
+       continue;
+@@ -980,17 +987,20 @@ void WinException::computeIP2StateTable(
+     const MachineFunction *MF, const WinEHFuncInfo &FuncInfo,
+     SmallVectorImpl<std::pair<const MCExpr *, int>> &IPToStateTable) {
+ 
+-  // The cold blocks of a split function come after its funclets, in a section
+-  // of their own which the linker places after the function's, so the table
+-  // stays sorted by address.
+-  MachineFunction::const_iterator Cold = getColdBlocks(MF);
++  // The function's other sections come after its funclets, and the linker
++  // places them after the function's section in the same order, so the table
++  // stays sorted by address. Each of them starts a range of the table, as a
++  // funclet does.
++  const MachineBasicBlock &EntryBB = MF->front();
+   for (MachineFunction::const_iterator FuncletStart = MF->begin(),
+                                        FuncletEnd = MF->begin(),
+                                        End = MF->end();
+        FuncletStart != End; FuncletStart = FuncletEnd) {
+     // Find the end of the funclet
+     while (++FuncletEnd != End) {
+-      if (FuncletEnd->isEHFuncletEntry() || FuncletEnd == Cold) {
++      if (FuncletEnd->isEHFuncletEntry() ||
++          (FuncletEnd->isBeginSection() &&
++           !FuncletEnd->sameSection(&EntryBB))) {
+         break;
+       }
+     }
+@@ -1006,7 +1016,7 @@ void WinException::computeIP2StateTable(
+     if (FuncletStart == MF->begin()) {
+       BaseState = NullState;
+       StartLabel = Asm->getFunctionBegin();
+-    } else if (FuncletStart == Cold) {
++    } else if (!FuncletStart->sameSection(&EntryBB)) {
+       BaseState = NullState;
+       StartLabel = FuncletStart->getSymbol();
+     } else {
+diff --git a/llvm/lib/CodeGen/BasicBlockSections.cpp b/llvm/lib/CodeGen/BasicBlockSections.cpp
+index 2c005f88f5fb..af713bc6ba0f 100644
+--- a/llvm/lib/CodeGen/BasicBlockSections.cpp
++++ b/llvm/lib/CodeGen/BasicBlockSections.cpp
+@@ -70,6 +70,7 @@
+ 
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/StringRef.h"
++#include "llvm/CodeGen/Analysis.h"
+ #include "llvm/CodeGen/BasicBlockMatchingAndInference.h"
+ #include "llvm/CodeGen/BasicBlockSectionUtils.h"
+ #include "llvm/CodeGen/BasicBlockSectionsProfileReader.h"
+@@ -303,6 +304,22 @@ assignSections(MachineFunction &MF,
+     }
+   }
+ 
++  // With funclet-based exception handling (Windows), the EH pads and the
++  // blocks of funclets stay in the section of the entry block: the other
++  // sections are fragments of the function, with the function's frame.
++  if (MF.hasEHFunclets()) {
++    DenseMap<const MachineBasicBlock *, int> EHScopeMembership =
++        getEHScopeMembership(MF);
++    const MachineBasicBlock &EntryBB = MF.front();
++    for (auto &MBB : MF) {
++      auto It = EHScopeMembership.find(&MBB);
++      if (MBB.isEHPad() ||
++          (It != EHScopeMembership.end() && It->second != EntryBB.getNumber()))
++        MBB.setSectionID(EntryBB.getSectionID());
++    }
++    return;
++  }
++
+   // If EHPads are in more than one section, this places all of them in the
+   // special exception section.
+   if (EHPadsSectionID == MBBSectionID::ExceptionSectionID)
+@@ -433,11 +450,8 @@ bool BasicBlockSections::handleBBSections(MachineFunction &MF) {
+     return false;
+ 
+   // On COFF the sections of a function but the first get unwind information
+-  // of their own, which not every function can have. Functions with Windows
+-  // exception handling are not split into sections yet.
+-  if (!isFunctionSafeToSplitOnCOFF(MF) ||
+-      (MF.getTarget().getTargetTriple().isOSBinFormatCOFF() &&
+-       MF.hasEHFunclets()))
++  // of their own, which not every function can have.
++  if (!isFunctionSafeToSplitOnCOFF(MF))
+     return false;
+ 
+   DenseMap<UniqueBBID, BBClusterInfo> FuncClusterInfo;
+@@ -498,9 +512,20 @@ bool BasicBlockSections::handleBBSections(MachineFunction &MF) {
+       return &X == &EntryBB;
+     // If the two basic block are in the same section, the order is decided by
+     // their position within the section.
+-    if (XSectionID.Type == MBBSectionID::SectionType::Default)
+-      return FuncClusterInfo.lookup(*X.getBBID()).PositionInCluster <
+-             FuncClusterInfo.lookup(*Y.getBBID()).PositionInCluster;
++    // Blocks which are in a cluster's section without being listed in the
++    // cluster, such as the blocks of funclets on Windows, follow those listed,
++    // in their original order.
++    if (XSectionID.Type == MBBSectionID::SectionType::Default &&
++        !FuncClusterInfo.empty()) {
++      auto XI = FuncClusterInfo.find(*X.getBBID());
++      auto YI = FuncClusterInfo.find(*Y.getBBID());
++      bool XListed = XI != FuncClusterInfo.end();
++      bool YListed = YI != FuncClusterInfo.end();
++      if (XListed && YListed)
++        return XI->second.PositionInCluster < YI->second.PositionInCluster;
++      if (XListed != YListed)
++        return XListed;
++    }
+     return X.getNumber() < Y.getNumber();
+   };
+ 
+diff --git a/llvm/test/CodeGen/AArch64/basic-block-sections-coff-eh.ll b/llvm/test/CodeGen/AArch64/basic-block-sections-coff-eh.ll
+new file mode 100644
+index 000000000000..abd6ad1152c8
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/basic-block-sections-coff-eh.ll
+@@ -0,0 +1,201 @@
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -basic-block-sections=all | FileCheck %s
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -basic-block-sections=all -filetype=obj -o %t.obj
++; RUN: llvm-readobj --unwind %t.obj | FileCheck %s --check-prefix=UNWIND
++
++;; Basic block sections with Windows exception handling on ARM64. The EH pads
++;; and the funclets stay in the section of the entry block; every other section
++;; is a fragment whose unwind information has the function's handler and
++;; handler data: the reference to the C++ EH data, or the whole scope table of
++;; __C_specific_handler. The ip2state table starts a region at each fragment.
++
++; CHECK-LABEL: "?catch_cold@@YAHHH@Z":
++; CHECK:         .seh_handler __CxxFrameHandler3, @unwind, @except
++; CHECK:       "?catch$[[CATCH:[0-9]+]]@?0??catch_cold@@YAHHH@Z@4HA":
++; CHECK:       "?dtor$[[DTOR:[0-9]+]]@?0??catch_cold@@YAHHH@Z@4HA":
++; CHECK:         .section .text$hot,"xr",associative,"?catch_cold@@YAHHH@Z",unique,1
++; CHECK:       "?catch_cold@@YAHHH@Z.__part.1":
++; CHECK:         .seh_startfragment "?catch_cold@@YAHHH@Z"
++; CHECK:         .seh_handler __CxxFrameHandler3, @unwind, @except
++; CHECK:         .seh_handlerdata
++; CHECK-NEXT:    .word "$cppxdata$?catch_cold@@YAHHH@Z"@IMGREL
++; CHECK:         .seh_endfragment
++; CHECK:       "$ip2state$?catch_cold@@YAHHH@Z":
++; CHECK-NEXT:    .word .Lfunc_begin0@IMGREL
++; CHECK-NEXT:    .word -1
++; CHECK-NEXT:    .word .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .word 0
++; CHECK-NEXT:    .word .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .word -1
++; CHECK-NEXT:    .word "?catch$[[CATCH]]@?0??catch_cold@@YAHHH@Z@4HA"@IMGREL
++; CHECK-NEXT:    .word 2
++; CHECK-NEXT:    .word "?catch_cold@@YAHHH@Z.__part.1"@IMGREL
++; CHECK-NEXT:    .word -1
++; CHECK-NEXT:    .word "?catch_cold@@YAHHH@Z.__part.2"@IMGREL
++; CHECK-NEXT:    .word -1
++
++; UNWIND:      Function: ?catch_cold@@YAHHH@Z (0x0)
++; UNWIND:        Routine: __CxxFrameHandler3
++; UNWIND:      Function: ?catch_cold@@YAHHH@Z.__part.1 (0x0)
++; UNWIND:        Routine: __CxxFrameHandler3
++; UNWIND:      Function: ?seh_cold@@YAHHH@Z (0x0)
++; UNWIND:        Routine: __C_specific_handler
++; UNWIND-NEXT:   Parameter: 0x3
++; UNWIND:      Function: ?seh_cold@@YAHHH@Z.__part.1 (0x0)
++; UNWIND:        Routine: __C_specific_handler
++; UNWIND-NEXT:   Parameter: 0x3
++
++%rtti.TypeDescriptor8 = type { ptr, ptr, [9 x i8] }
++%struct.Guard = type { i8 }
++
++$"??_R0?AUEx@@@8" = comdat any
++
++@"??_7type_info@@6B@" = external constant ptr
++@"??_R0?AUEx@@@8" = linkonce_odr global %rtti.TypeDescriptor8 { ptr @"??_7type_info@@6B@", ptr null, [9 x i8] c".?AUEx@@\00" }, comdat
++
++define dso_local noundef i32 @"?catch_cold@@YAHHH@Z"(i32 noundef %C, i32 noundef %X) #0 personality ptr @__CxxFrameHandler3 !prof !14 {
++entry:
++  %G = alloca %struct.Guard, align 1
++  %E = alloca ptr, align 8
++  %call = tail call noundef i32 @"?work@@YAHH@Z"(i32 noundef %X)
++  %call1 = invoke noundef i32 @"?work@@YAHH@Z"(i32 noundef %call)
++          to label %invoke.cont unwind label %catch.dispatch
++
++invoke.cont:                                      ; preds = %entry
++  %add = add i32 %call1, %call
++  %tobool.not = icmp eq i32 %C, 0
++  br i1 %tobool.not, label %if.end, label %if.then, !prof !17
++
++if.then:                                          ; preds = %invoke.cont
++  call void @llvm.lifetime.start.p0(ptr nonnull %G)
++  invoke void @"?may_throw@@YAXH@Z"(i32 noundef %X)
++          to label %invoke.cont2 unwind label %ehcleanup
++
++invoke.cont2:                                     ; preds = %if.then
++  %mul = mul i32 %X, 3
++  %call4 = invoke noundef i32 @"?work@@YAHH@Z"(i32 noundef %mul)
++          to label %invoke.cont3 unwind label %ehcleanup
++
++invoke.cont3:                                     ; preds = %invoke.cont2
++  %add5 = add i32 %call4, %add
++  call void @"??1Guard@@QEAA@XZ"(ptr noundef nonnull align 1 dereferenceable(1) %G)
++  call void @llvm.lifetime.end.p0(ptr nonnull %G)
++  br label %if.end
++
++ehcleanup:                                        ; preds = %invoke.cont2, %if.then
++  %0 = cleanuppad within none []
++  call void @"??1Guard@@QEAA@XZ"(ptr noundef nonnull align 1 dereferenceable(1) %G) [ "funclet"(token %0) ]
++  call void @llvm.lifetime.end.p0(ptr nonnull %G)
++  cleanupret from %0 unwind label %catch.dispatch
++
++if.end:                                           ; preds = %invoke.cont3, %invoke.cont
++  %R.0 = phi i32 [ %add5, %invoke.cont3 ], [ %add, %invoke.cont ]
++  %call8 = invoke noundef i32 @"?work@@YAHH@Z"(i32 noundef %R.0)
++          to label %invoke.cont7 unwind label %catch.dispatch
++
++catch.dispatch:                                   ; preds = %if.end, %ehcleanup, %entry
++  %1 = catchswitch within none [label %catch] unwind to caller
++
++catch:                                            ; preds = %catch.dispatch
++  %2 = catchpad within %1 [ptr @"??_R0?AUEx@@@8", i32 8, ptr %E]
++  %3 = load ptr, ptr %E, align 8, !nonnull !8, !align !9
++  %4 = load i32, ptr %3, align 4
++  %mul10 = mul i32 %4, 7
++  catchret from %2 to label %try.cont
++
++try.cont:                                         ; preds = %catch, %invoke.cont7
++  %R.1 = phi i32 [ %add9, %invoke.cont7 ], [ %mul10, %catch ]
++  ret i32 %R.1
++
++invoke.cont7:                                     ; preds = %if.end
++  %add9 = add i32 %call8, %R.0
++  br label %try.cont
++}
++
++declare void @llvm.lifetime.start.p0(ptr captures(none))
++
++declare dso_local noundef i32 @"?work@@YAHH@Z"(i32 noundef)
++
++declare dso_local i32 @__CxxFrameHandler3(...)
++
++declare dso_local void @"?may_throw@@YAXH@Z"(i32 noundef)
++
++declare dso_local void @"??1Guard@@QEAA@XZ"(ptr noundef nonnull align 1 dereferenceable(1))
++
++declare void @llvm.lifetime.end.p0(ptr captures(none))
++
++define dso_local noundef i32 @"?seh_cold@@YAHHH@Z"(i32 noundef %C, i32 noundef %X) #0 personality ptr @__C_specific_handler !prof !14 {
++entry:
++  %call = tail call noundef i32 @"?work@@YAHH@Z"(i32 noundef %X)
++  %tobool.not = icmp eq i32 %C, 0
++  br i1 %tobool.not, label %if.end, label %if.then, !prof !17
++
++if.then:                                          ; preds = %entry
++  invoke void @"?may_throw@@YAXH@Z"(i32 noundef %X)
++          to label %invoke.cont unwind label %catch.dispatch
++
++invoke.cont:                                      ; preds = %if.then
++  %call2 = invoke noundef i32 @"?work@@YAHH@Z"(i32 noundef %call)
++          to label %invoke.cont1 unwind label %catch.dispatch
++
++invoke.cont1:                                     ; preds = %invoke.cont
++  %add = add i32 %call2, %call
++  br label %if.end
++
++if.end:                                           ; preds = %invoke.cont1, %entry
++  %R.0 = phi i32 [ %add, %invoke.cont1 ], [ %call, %entry ]
++  %call4 = invoke noundef i32 @"?work@@YAHH@Z"(i32 noundef 3)
++          to label %invoke.cont3 unwind label %catch.dispatch
++
++catch.dispatch:                                   ; preds = %if.end, %invoke.cont, %if.then
++  %0 = catchswitch within none [label %__except.ret] unwind to caller
++
++__except.ret:                                     ; preds = %catch.dispatch
++  %1 = catchpad within %0 [ptr @"?filt$0@0@seh_cold@@"]
++  catchret from %1 to label %__except
++
++__except:                                         ; preds = %__except.ret
++  %2 = tail call i32 @llvm.eh.exceptioncode(token %1)
++  br label %__try.cont
++
++__try.cont:                                       ; preds = %__except, %invoke.cont3
++  %R.1 = phi i32 [ %add5, %invoke.cont3 ], [ -1, %__except ]
++  ret i32 %R.1
++
++invoke.cont3:                                     ; preds = %if.end
++  %add5 = add i32 %call4, %R.0
++  br label %__try.cont
++}
++
++define internal noundef i32 @"?filt$0@0@seh_cold@@"(ptr %exception_pointers, ptr %frame_pointer) #0 {
++entry:
++  %call = tail call noundef i32 @"?filter@@YAHXZ"()
++  ret i32 %call
++}
++
++declare dso_local noundef i32 @"?filter@@YAHXZ"()
++
++declare dso_local i32 @__C_specific_handler(...)
++
++declare i32 @llvm.eh.exceptioncode(token)
++
++attributes #0 = { uwtable }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !10, !11}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 10}
++!5 = !{!"MaxInternalCount", i64 1}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{}
++!9 = !{i64 4}
++!10 = !{!"NumFunctions", i64 5}
++!11 = !{!"DetailedSummary", !12}
++!12 = !{!13, !15, !16}
++!13 = !{i32 10000, i64 100, i32 1}
++!14 = !{!"function_entry_count", i64 7000}
++!15 = !{i32 999900, i64 100, i32 1}
++!16 = !{i32 999999, i64 1, i32 2}
++!17 = !{!"branch_weights", i32 7000, i32 0}
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-coff-eh.ll b/llvm/test/CodeGen/X86/basic-block-sections-coff-eh.ll
+new file mode 100644
+index 000000000000..c307bdb6cfae
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-coff-eh.ll
+@@ -0,0 +1,226 @@
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -basic-block-sections=all | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -basic-block-sections=all -filetype=obj -o %t.obj
++; RUN: llvm-readobj --unwind %t.obj | FileCheck %s --check-prefix=UNWIND
++
++;; Basic block sections with Windows exception handling. The EH pads and the
++;; funclets stay in the section of the entry block; every other section is a
++;; fragment with chained unwind information. The ip2state table of
++;; __CxxFrameHandler3 starts a region at each of those sections, and the scope
++;; table of __C_specific_handler has an entry for each invoke, whichever
++;; section it is in.
++
++; CHECK-LABEL: "?catch_cold@@YAHHH@Z":
++; CHECK:         .seh_handler __CxxFrameHandler3, @unwind, @except
++; CHECK:       "?catch$[[CATCH:[0-9]+]]@?0??catch_cold@@YAHHH@Z@4HA":
++; CHECK:       "?dtor$[[DTOR:[0-9]+]]@?0??catch_cold@@YAHHH@Z@4HA":
++; CHECK:         .section .text$hot,"xr",associative,"?catch_cold@@YAHHH@Z",unique,[[#]]
++; CHECK:       "?catch_cold@@YAHHH@Z.__part.1":
++; CHECK:         .seh_endproc
++; CHECK-NEXT:    .section .text$hot,"xr",associative,"?catch_cold@@YAHHH@Z",unique,[[#]]
++; CHECK-NEXT:    .seh_startfragment "?catch_cold@@YAHHH@Z"
++; CHECK-NOT:     .seh_handler
++; CHECK:         .seh_endfragment
++; CHECK:       "$ip2state$?catch_cold@@YAHHH@Z":
++; CHECK-NEXT:    .long .Lfunc_begin0@IMGREL
++; CHECK-NEXT:    .long -1
++; CHECK-NEXT:    .long .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .long 0
++; CHECK-NEXT:    .long .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .long -1
++; CHECK-NEXT:    .long "?catch$[[CATCH]]@?0??catch_cold@@YAHHH@Z@4HA"@IMGREL
++; CHECK-NEXT:    .long 2
++; CHECK-NEXT:    .long "?catch_cold@@YAHHH@Z.__part.1"@IMGREL
++; CHECK-NEXT:    .long -1
++; CHECK-NEXT:    .long "?catch_cold@@YAHHH@Z.__part.2"@IMGREL
++; CHECK-NEXT:    .long -1
++
++; CHECK-LABEL: "?seh_cold@@YAHHH@Z":
++; CHECK:         .seh_handler __C_specific_handler, @unwind, @except
++; CHECK:       "?seh_cold@@YAHHH@Z.__part.1":
++; CHECK:         .seh_startfragment "?seh_cold@@YAHHH@Z"
++; CHECK:         .seh_handlerdata
++; CHECK:         .long (.Llsda_end0-.Llsda_begin0)/16
++; CHECK-NEXT:  .Llsda_begin0:
++; CHECK-NEXT:    .long .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .long .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .long "?filt$0@0@seh_cold@@"@IMGREL
++; CHECK-NEXT:    .long .LBB1_[[#]]@IMGREL
++; CHECK-NEXT:    .long .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .long .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .long "?filt$0@0@seh_cold@@"@IMGREL
++; CHECK-NEXT:    .long .LBB1_[[#]]@IMGREL
++; CHECK-NEXT:    .long .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .long .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .long "?filt$0@0@seh_cold@@"@IMGREL
++; CHECK-NEXT:    .long .LBB1_[[#]]@IMGREL
++; CHECK-NEXT:  .Llsda_end0:
++
++; UNWIND:      StartAddress: ?catch_cold@@YAHHH@Z (0x0)
++; UNWIND:        Handler: __CxxFrameHandler3
++; UNWIND:      StartAddress: ?catch_cold@@YAHHH@Z.__part.1 (0x0)
++; UNWIND:        Chained {
++; UNWIND-NEXT:     StartAddress: ?catch_cold@@YAHHH@Z (0x4)
++; UNWIND:      StartAddress: ?seh_cold@@YAHHH@Z (0x0)
++; UNWIND:        Handler: __C_specific_handler
++; UNWIND:      StartAddress: ?seh_cold@@YAHHH@Z.__part.1 (0x0)
++; UNWIND:        Chained {
++; UNWIND-NEXT:     StartAddress: ?seh_cold@@YAHHH@Z (0x4)
++
++
++
++
++%rtti.TypeDescriptor8 = type { ptr, ptr, [9 x i8] }
++%struct.Guard = type { i8 }
++
++$"??_R0?AUEx@@@8" = comdat any
++
++@"??_7type_info@@6B@" = external constant ptr
++@"??_R0?AUEx@@@8" = linkonce_odr global %rtti.TypeDescriptor8 { ptr @"??_7type_info@@6B@", ptr null, [9 x i8] c".?AUEx@@\00" }, comdat
++
++define dso_local noundef i32 @"?catch_cold@@YAHHH@Z"(i32 noundef %C, i32 noundef %X) #0 personality ptr @__CxxFrameHandler3 !prof !14 {
++entry:
++  %G = alloca %struct.Guard, align 1
++  %E = alloca ptr, align 8
++  %call = tail call noundef i32 @"?work@@YAHH@Z"(i32 noundef %X)
++  %call1 = invoke noundef i32 @"?work@@YAHH@Z"(i32 noundef %call)
++          to label %invoke.cont unwind label %catch.dispatch
++
++invoke.cont:                                      ; preds = %entry
++  %add = add i32 %call1, %call
++  %tobool.not = icmp eq i32 %C, 0
++  br i1 %tobool.not, label %if.end, label %if.then, !prof !17
++
++if.then:                                          ; preds = %invoke.cont
++  call void @llvm.lifetime.start.p0(ptr nonnull %G)
++  invoke void @"?may_throw@@YAXH@Z"(i32 noundef %X)
++          to label %invoke.cont2 unwind label %ehcleanup
++
++invoke.cont2:                                     ; preds = %if.then
++  %mul = mul i32 %X, 3
++  %call4 = invoke noundef i32 @"?work@@YAHH@Z"(i32 noundef %mul)
++          to label %invoke.cont3 unwind label %ehcleanup
++
++invoke.cont3:                                     ; preds = %invoke.cont2
++  %add5 = add i32 %call4, %add
++  call void @"??1Guard@@QEAA@XZ"(ptr noundef nonnull align 1 dereferenceable(1) %G)
++  call void @llvm.lifetime.end.p0(ptr nonnull %G)
++  br label %if.end
++
++ehcleanup:                                        ; preds = %invoke.cont2, %if.then
++  %0 = cleanuppad within none []
++  call void @"??1Guard@@QEAA@XZ"(ptr noundef nonnull align 1 dereferenceable(1) %G) [ "funclet"(token %0) ]
++  call void @llvm.lifetime.end.p0(ptr nonnull %G)
++  cleanupret from %0 unwind label %catch.dispatch
++
++if.end:                                           ; preds = %invoke.cont3, %invoke.cont
++  %R.0 = phi i32 [ %add5, %invoke.cont3 ], [ %add, %invoke.cont ]
++  %call8 = invoke noundef i32 @"?work@@YAHH@Z"(i32 noundef %R.0)
++          to label %invoke.cont7 unwind label %catch.dispatch
++
++catch.dispatch:                                   ; preds = %if.end, %ehcleanup, %entry
++  %1 = catchswitch within none [label %catch] unwind to caller
++
++catch:                                            ; preds = %catch.dispatch
++  %2 = catchpad within %1 [ptr @"??_R0?AUEx@@@8", i32 8, ptr %E]
++  %3 = load ptr, ptr %E, align 8, !nonnull !8, !align !9
++  %4 = load i32, ptr %3, align 4
++  %mul10 = mul i32 %4, 7
++  catchret from %2 to label %try.cont
++
++try.cont:                                         ; preds = %catch, %invoke.cont7
++  %R.1 = phi i32 [ %add9, %invoke.cont7 ], [ %mul10, %catch ]
++  ret i32 %R.1
++
++invoke.cont7:                                     ; preds = %if.end
++  %add9 = add i32 %call8, %R.0
++  br label %try.cont
++}
++
++declare void @llvm.lifetime.start.p0(ptr captures(none))
++
++declare dso_local noundef i32 @"?work@@YAHH@Z"(i32 noundef)
++
++declare dso_local i32 @__CxxFrameHandler3(...)
++
++declare dso_local void @"?may_throw@@YAXH@Z"(i32 noundef)
++
++declare dso_local void @"??1Guard@@QEAA@XZ"(ptr noundef nonnull align 1 dereferenceable(1))
++
++declare void @llvm.lifetime.end.p0(ptr captures(none))
++
++define dso_local noundef i32 @"?seh_cold@@YAHHH@Z"(i32 noundef %C, i32 noundef %X) #0 personality ptr @__C_specific_handler !prof !14 {
++entry:
++  %call = tail call noundef i32 @"?work@@YAHH@Z"(i32 noundef %X)
++  %tobool.not = icmp eq i32 %C, 0
++  br i1 %tobool.not, label %if.end, label %if.then, !prof !17
++
++if.then:                                          ; preds = %entry
++  invoke void @"?may_throw@@YAXH@Z"(i32 noundef %X)
++          to label %invoke.cont unwind label %catch.dispatch
++
++invoke.cont:                                      ; preds = %if.then
++  %call2 = invoke noundef i32 @"?work@@YAHH@Z"(i32 noundef %call)
++          to label %invoke.cont1 unwind label %catch.dispatch
++
++invoke.cont1:                                     ; preds = %invoke.cont
++  %add = add i32 %call2, %call
++  br label %if.end
++
++if.end:                                           ; preds = %invoke.cont1, %entry
++  %R.0 = phi i32 [ %add, %invoke.cont1 ], [ %call, %entry ]
++  %call4 = invoke noundef i32 @"?work@@YAHH@Z"(i32 noundef 3)
++          to label %invoke.cont3 unwind label %catch.dispatch
++
++catch.dispatch:                                   ; preds = %if.end, %invoke.cont, %if.then
++  %0 = catchswitch within none [label %__except.ret] unwind to caller
++
++__except.ret:                                     ; preds = %catch.dispatch
++  %1 = catchpad within %0 [ptr @"?filt$0@0@seh_cold@@"]
++  catchret from %1 to label %__except
++
++__except:                                         ; preds = %__except.ret
++  %2 = tail call i32 @llvm.eh.exceptioncode(token %1)
++  br label %__try.cont
++
++__try.cont:                                       ; preds = %__except, %invoke.cont3
++  %R.1 = phi i32 [ %add5, %invoke.cont3 ], [ -1, %__except ]
++  ret i32 %R.1
++
++invoke.cont3:                                     ; preds = %if.end
++  %add5 = add i32 %call4, %R.0
++  br label %__try.cont
++}
++
++define internal noundef i32 @"?filt$0@0@seh_cold@@"(ptr %exception_pointers, ptr %frame_pointer) #0 {
++entry:
++  %call = tail call noundef i32 @"?filter@@YAHXZ"()
++  ret i32 %call
++}
++
++declare dso_local noundef i32 @"?filter@@YAHXZ"()
++
++declare dso_local i32 @__C_specific_handler(...)
++
++declare i32 @llvm.eh.exceptioncode(token)
++
++attributes #0 = { uwtable }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !10, !11}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 10}
++!5 = !{!"MaxInternalCount", i64 1}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{}
++!9 = !{i64 4}
++!10 = !{!"NumFunctions", i64 5}
++!11 = !{!"DetailedSummary", !12}
++!12 = !{!13, !15, !16}
++!13 = !{i32 10000, i64 100, i32 1}
++!14 = !{!"function_entry_count", i64 7000}
++!15 = !{i32 999900, i64 100, i32 1}
++!16 = !{i32 999999, i64 1, i32 2}
++!17 = !{!"branch_weights", i32 7000, i32 0}

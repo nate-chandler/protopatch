@@ -1,0 +1,445 @@
+From 9a7fcbf8aebe2a6a0d7774a55c53b660a8283b8e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 20 Dec 2026 20:59:24 -0800
+Subject: [PATCH 03/19] [CodeGen][X86] Split machine functions on x86-64
+ Windows
+
+Let the machine function splitter separate a function's cold blocks on
+x86-64 Windows (COFF), as it does on ELF. The cold blocks go in a
+.text$split section, a COMDAT associative with the function's section, so
+that the linker keeps or drops it with the function and, since it groups
+sections by name, places all cold code after the hot .text and .text$hot
+code. A function that is split gets a COMDAT section of its own even
+without -function-sections, to associate the cold section with. The cold
+part starts with a static function symbol, <function>.cold.
+
+The cold part needs unwind information of its own, so WinException starts a
+fragment (.seh_startfragment) where the cold section begins and ends it
+where it ends: chained unwind information pointing at the function's.
+
+Only functions which the unwind information handles are split: without
+exception handling, whose prolog is in the entry block, with unwind
+information version 1, and without debug information, which does not
+describe code in more than one section yet.
+---
+ .../CodeGen/TargetLoweringObjectFileImpl.h    |   8 +
+ llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp    |   9 +
+ llvm/lib/CodeGen/AsmPrinter/WinException.cpp  |  18 ++
+ llvm/lib/CodeGen/AsmPrinter/WinException.h    |   5 +
+ llvm/lib/CodeGen/MachineFunctionSplitter.cpp  |  44 +++-
+ .../CodeGen/TargetLoweringObjectFileImpl.cpp  |  50 +++++
+ .../X86/machine-function-splitter-coff.ll     | 191 ++++++++++++++++++
+ 7 files changed, 324 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/X86/machine-function-splitter-coff.ll
+
+diff --git a/llvm/include/llvm/CodeGen/TargetLoweringObjectFileImpl.h b/llvm/include/llvm/CodeGen/TargetLoweringObjectFileImpl.h
+index 78954a8bb212..68092abe2915 100644
+--- a/llvm/include/llvm/CodeGen/TargetLoweringObjectFileImpl.h
++++ b/llvm/include/llvm/CodeGen/TargetLoweringObjectFileImpl.h
+@@ -204,6 +204,14 @@ public:
+   bool shouldPutJumpTableInFunctionSection(bool UsesLabelDifference,
+                                            const Function &F) const override;
+ 
++  MCSection *
++  getSectionForMachineBasicBlock(const Function &F,
++                                 const MachineBasicBlock &MBB,
++                                 const TargetMachine &TM) const override;
++
++  MCSection *getUniqueSectionForFunction(const Function &F,
++                                         const TargetMachine &TM) const override;
++
+   /// Emit Obj-C garbage collection and linker options.
+   void emitModuleMetadata(MCStreamer &Streamer, Module &M) const override;
+ 
+diff --git a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+index 3129d9d4ce3e..d49e8bc5bdcb 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+@@ -4828,6 +4828,15 @@ void AsmPrinter::emitBasicBlockStart(const MachineBasicBlock &MBB) {
+         getObjFileLowering().getSectionForMachineBasicBlock(MF->getFunction(),
+                                                             MBB, TM));
+     CurrentSectionBeginSym = MBB.getSymbol();
++    if (TM.getTargetTriple().isOSBinFormatCOFF()) {
++      // Describe the part of the function in this section as a function with
++      // internal linkage.
++      OutStreamer->beginCOFFSymbolDef(CurrentSectionBeginSym);
++      OutStreamer->emitCOFFSymbolStorageClass(COFF::IMAGE_SYM_CLASS_STATIC);
++      OutStreamer->emitCOFFSymbolType(COFF::IMAGE_SYM_DTYPE_FUNCTION
++                                      << COFF::SCT_COMPLEX_TYPE_SHIFT);
++      OutStreamer->endCOFFSymbolDef();
++    }
+   }
+ 
+   for (auto &Handler : Handlers)
+diff --git a/llvm/lib/CodeGen/AsmPrinter/WinException.cpp b/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
+index b37b19d54b47..9cd50d7c80f8 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
+@@ -246,6 +246,24 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB,
+   }
+ }
+ 
++// The machine function splitter places a function's cold blocks in a section
++// of their own; their unwind information is a fragment of the function's. The
++// splitter leaves functions with EH funclets or a personality whole, so there
++// is no handler or funclet to deal with here.
++void WinException::beginBasicBlockSection(const MachineBasicBlock &MBB) {
++  if (MBB.sameSection(&Asm->MF->front()) || !shouldEmitMoves)
++    return;
++  assert(!shouldEmitPersonality && !shouldEmitLSDA &&
++         "Splitting a function with exception handling");
++  Asm->OutStreamer->emitWinCFIStartFragment();
++}
++
++void WinException::endBasicBlockSection(const MachineBasicBlock &MBB) {
++  if (MBB.sameSection(&Asm->MF->front()) || !shouldEmitMoves)
++    return;
++  Asm->OutStreamer->emitWinCFIEndFragment();
++}
++
+ void WinException::endFunclet() {
+   if (isAArch64 && CurrentFuncletEntry &&
+       (shouldEmitMoves || shouldEmitPersonality)) {
+diff --git a/llvm/lib/CodeGen/AsmPrinter/WinException.h b/llvm/lib/CodeGen/AsmPrinter/WinException.h
+index 47dd30cef133..dfac1e03fa66 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/WinException.h
++++ b/llvm/lib/CodeGen/AsmPrinter/WinException.h
+@@ -113,6 +113,11 @@ public:
+   /// Emit target-specific EH funclet machinery.
+   void beginFunclet(const MachineBasicBlock &MBB, MCSymbol *Sym) override;
+   void endFunclet() override;
++
++  /// Start and end the unwind information of the cold part of a function
++  /// split by the machine function splitter.
++  void beginBasicBlockSection(const MachineBasicBlock &MBB) override;
++  void endBasicBlockSection(const MachineBasicBlock &MBB) override;
+ };
+ }
+ 
+diff --git a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+index 6adda8a345cf..b37072b0ea10 100644
+--- a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
++++ b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+@@ -37,6 +37,9 @@
+ #include "llvm/CodeGen/Passes.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
+ #include "llvm/IR/Function.h"
++#include "llvm/IR/Module.h"
++#include "llvm/MC/MCAsmInfo.h"
++#include "llvm/Target/TargetMachine.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Support/CommandLine.h"
+ #include <optional>
+@@ -126,6 +129,45 @@ static bool isColdBlock(const MachineBasicBlock &MBB,
+   return (*Count < ColdCountThreshold);
+ }
+ 
++/// On COFF the cold part of a function needs unwind information of its own,
++/// a fragment of the function's (WinException). That is implemented for
++/// x86-64 Windows, with unwind information version 1, for functions whose
++/// prolog is in the entry block and which have no exception handling. The cold
++/// part is not described in debug information: CodeView line tables cover a
++/// function as one range of code, and DWARF for COFF does not handle a
++/// function in more than one section. So functions with debug information are
++/// not split either.
++static bool isCOFFFunctionSafeToSplit(const MachineFunction &MF) {
++  const TargetMachine &TM = MF.getTarget();
++  const Triple &TT = TM.getTargetTriple();
++  if (!TT.isOSBinFormatCOFF())
++    return true;
++  if (!TT.isOSWindows() || TT.getArch() != Triple::x86_64 ||
++      !TM.getMCAsmInfo().hasCOFFAssociativeComdats())
++    return false;
++
++  const Function &F = MF.getFunction();
++  const Module &M = *F.getParent();
++  if (F.hasPersonalityFn() || MF.hasEHFunclets() ||
++      !MF.getLandingPads().empty())
++    return false;
++  if (F.getSubprogram())
++    return false;
++  if (TT.getArch() == Triple::x86_64 &&
++      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1)
++    return false;
++
++  // A cold block may then run only after the whole prolog.
++  for (const MachineBasicBlock &MBB : MF) {
++    if (MBB.isEntryBlock())
++      continue;
++    for (const MachineInstr &MI : MBB)
++      if (MI.getFlag(MachineInstr::FrameSetup))
++        return false;
++  }
++  return true;
++}
++
+ bool MachineFunctionSplitter::runOnMachineFunction(MachineFunction &MF) {
+   if (skipFunction(MF.getFunction()))
+     return false;
+@@ -141,7 +183,7 @@ bool MachineFunctionSplitter::runOnMachineFunction(MachineFunction &MF) {
+     return false;
+ 
+   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+-  if (!TII.isFunctionSafeToSplit(MF))
++  if (!TII.isFunctionSafeToSplit(MF) || !isCOFFFunctionSafeToSplit(MF))
+     return false;
+ 
+   // Do not split functions with BasicBlockSections profiles as they will
+diff --git a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+index 73ea18cedb61..664239c052f4 100644
+--- a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
++++ b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+@@ -1924,6 +1924,56 @@ bool TargetLoweringObjectFileCOFF::shouldPutJumpTableInFunctionSection(
+     UsesLabelDifference, F);
+ }
+ 
++/// Returns a COMDAT section of its own for a function whose blocks are split
++/// into sections, as -ffunction-sections would, so that the linker can
++/// discard the function with its other sections.
++MCSection *TargetLoweringObjectFileCOFF::getUniqueSectionForFunction(
++    const Function &F, const TargetMachine &TM) const {
++  MCSection *Section = SectionForGlobal(&F, TM);
++  if ((static_cast<MCSectionCOFF *>(Section)->getCharacteristics() &
++       COFF::IMAGE_SCN_LNK_COMDAT) ||
++      F.hasSection() || F.hasPrivateLinkage())
++    return Section;
++
++  SmallString<256> Name(".text");
++  if (std::optional<StringRef> Prefix = F.getSectionPrefix())
++    raw_svector_ostream(Name) << '$' << *Prefix;
++  unsigned Characteristics = getCOFFSectionFlags(SectionKind::getText(), TM) |
++                             COFF::IMAGE_SCN_LNK_COMDAT;
++  return getContext().getCOFFSection(Name, Characteristics,
++                                     TM.getSymbol(&F)->getName(),
++                                     COFF::IMAGE_COMDAT_SELECT_NODUPLICATES,
++                                     NextUniqueID++);
++}
++
++/// Returns the section for the cold blocks of a function split by the machine
++/// function splitter, the only basic block section supported on COFF. It is
++/// named .text$split, which the linker places after the .text and .text$hot
++/// input sections of every object file, and so after all hot code. If the
++/// function is in a COMDAT section, the cold blocks are too, associative with
++/// it, so that they are kept and discarded together with the function.
++MCSection *TargetLoweringObjectFileCOFF::getSectionForMachineBasicBlock(
++    const Function &F, const MachineBasicBlock &MBB,
++    const TargetMachine &TM) const {
++  assert(MBB.isBeginSection() && "Basic block does not start a section!");
++  if (MBB.getSectionID() != MBBSectionID::ColdSectionID)
++    report_fatal_error("basic block sections other than the cold section of "
++                       "the machine function splitter are not supported on "
++                       "COFF");
++
++  const auto *FunctionSection =
++      static_cast<const MCSectionCOFF *>(MBB.getParent()->getSection());
++  unsigned Characteristics = getCOFFSectionFlags(SectionKind::getText(), TM);
++  if (!(FunctionSection->getCharacteristics() & COFF::IMAGE_SCN_LNK_COMDAT))
++    return getContext().getCOFFSection(".text$split", Characteristics);
++
++  Characteristics |= COFF::IMAGE_SCN_LNK_COMDAT;
++  return getContext().getCOFFSection(
++      ".text$split", Characteristics,
++      FunctionSection->getCOMDATSymbol()->getName(),
++      COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE, NextUniqueID++);
++}
++
+ void TargetLoweringObjectFileCOFF::emitModuleMetadata(MCStreamer &Streamer,
+                                                       Module &M) const {
+   emitLinkerDirectives(Streamer, M);
+diff --git a/llvm/test/CodeGen/X86/machine-function-splitter-coff.ll b/llvm/test/CodeGen/X86/machine-function-splitter-coff.ll
+new file mode 100644
+index 000000000000..9a817cf794e3
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-function-splitter-coff.ll
+@@ -0,0 +1,191 @@
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s
++; RUN: sed -e 's/^!llvm.module.flags = !{!0, !20, !21}/!llvm.module.flags = !{!0, !21}/' %s | \
++; RUN:   llc -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions -filetype=obj -o %t.obj
++; RUN: llvm-readobj --unwind %t.obj | FileCheck %s --check-prefix=UNWIND
++; RUN: llvm-readobj --sections %t.obj | FileCheck %s --check-prefix=SECTIONS
++
++; COM: Machine function splitting on Windows: the cold part of a function goes
++; COM: in a .text$split section associated with the function's COMDAT, and
++; COM: gets unwind information of its own, chained to the function's.
++
++declare i32 @bar()
++declare i32 @baz()
++declare void @use(ptr)
++declare i32 @__CxxFrameHandler3(...)
++
++; CHECK-LABEL: split:
++; CHECK:         .seh_endprologue
++; CHECK:         jne split.cold
++; CHECK:       .LBB0_2:
++; CHECK:         .seh_startepilogue
++; CHECK:         .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:    .section .text$split,"xr",associative,split,unique,[[#]]
++; CHECK:       split.cold:
++; CHECK-NEXT:    .seh_startfragment
++; CHECK-NEXT:    callq baz
++; CHECK-NEXT:    imull %esi, %eax
++; CHECK-NEXT:    jmp .LBB0_2
++; CHECK-NEXT:    .seh_endfragment
++; CHECK-NEXT:    .section .text$hot,"xr",one_only,split,unique,[[#]]
++; CHECK:         .seh_endproc
++
++; UNWIND:      RuntimeFunction {
++; UNWIND:        StartAddress: split.cold
++; UNWIND-NEXT:   EndAddress: split.cold
++; UNWIND-NEXT:   UnwindInfoAddress:
++; UNWIND-NEXT:   UnwindInfo {
++; UNWIND-NEXT:     Version: 1
++; UNWIND-NEXT:     Flags [
++; UNWIND-NEXT:       ChainInfo
++; UNWIND-NEXT:     ]
++; UNWIND-NEXT:     PrologSize: 0
++; UNWIND-NEXT:     FrameRegister: -
++; UNWIND-NEXT:     FrameOffset: -
++; UNWIND-NEXT:     UnwindCodeCount: 0
++; UNWIND-NEXT:     UnwindCodes [
++; UNWIND-NEXT:     ]
++; UNWIND-NEXT:     Chained {
++; UNWIND-NEXT:       StartAddress: split
++; UNWIND-NEXT:       EndAddress: split
++
++; SECTIONS:      Name: .text$split
++; SECTIONS:      Characteristics [
++; SECTIONS-NEXT:   IMAGE_SCN_ALIGN_1BYTES
++; SECTIONS-NEXT:   IMAGE_SCN_CNT_CODE
++; SECTIONS-NEXT:   IMAGE_SCN_LNK_COMDAT
++; SECTIONS-NEXT:   IMAGE_SCN_MEM_EXECUTE
++; SECTIONS-NEXT:   IMAGE_SCN_MEM_READ
++; SECTIONS-NEXT: ]
++define i32 @split(i1 zeroext %c, i32 %x) !prof !14 {
++entry:
++  %buf = alloca [64 x i8]
++  call void @use(ptr %buf)
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar()
++  br label %exit
++cold:
++  %k = call i32 @baz()
++  %m = mul i32 %k, %x
++  br label %exit
++exit:
++  %r = phi i32 [%h, %hot], [%m, %cold]
++  %s = add i32 %r, %x
++  ret i32 %s
++}
++
++; COM: The cold part has an epilog of its own.
++; CHECK-LABEL: split_epilog2:
++; CHECK:       split_epilog2.cold:
++; CHECK-NEXT:    .seh_startfragment
++; CHECK:         .seh_startepilogue
++; CHECK:         .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:    .seh_endfragment
++; CHECK-NEXT:    .section .text$hot,"xr",one_only,split_epilog2,unique,[[#]]
++; CHECK:         .seh_endproc
++; UNWIND:        StartAddress: split_epilog2.cold
++; UNWIND:          Flags [
++; UNWIND-NEXT:       ChainInfo
++; UNWIND:          Chained {
++; UNWIND-NEXT:       StartAddress: split_epilog2
++define i32 @split_epilog2(i1 zeroext %c, i32 %x) !prof !14 {
++entry:
++  %buf = alloca [64 x i8]
++  call void @use(ptr %buf)
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = tail call i32 @bar()
++  ret i32 %h
++cold:
++  %k = call i32 @baz()
++  %m = mul i32 %k, %x
++  ret i32 %m
++}
++
++; COM: A frame pointer.
++; CHECK-LABEL: split_fp:
++; CHECK:         .seh_setframe %rbp
++; CHECK:       split_fp.cold:
++; CHECK-NEXT:    .seh_startfragment
++; CHECK:         .seh_endfragment
++; UNWIND:        StartAddress: split_fp.cold
++; UNWIND:          Flags [
++; UNWIND-NEXT:       ChainInfo
++; UNWIND:          Chained {
++; UNWIND-NEXT:       StartAddress: split_fp
++define i32 @split_fp(i1 zeroext %c, i64 %n) !prof !14 {
++entry:
++  %buf = alloca i8, i64 %n
++  call void @use(ptr %buf)
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar()
++  ret i32 %h
++cold:
++  %k = call i32 @baz()
++  call void @use(ptr %buf)
++  ret i32 %k
++}
++
++; COM: A personality: not split.
++; CHECK-LABEL: no_split_personality:
++; CHECK-NOT:   .section
++; CHECK-NOT:   .seh_startfragment
++; CHECK:       .seh_endproc
++define i32 @no_split_personality(i1 zeroext %c) personality ptr @__CxxFrameHandler3 !prof !14 {
++entry:
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar()
++  ret i32 %h
++cold:
++  %k = call i32 @baz()
++  ret i32 %k
++}
++
++; COM: Debug information, CodeView or DWARF: not split.
++; CHECK-LABEL: no_split_codeview:
++; CHECK-NOT:   .section .text$split
++; CHECK-NOT:   .seh_startfragment
++; CHECK:       .seh_endproc
++define i32 @no_split_codeview(i1 zeroext %c) !prof !14 !dbg !31 {
++entry:
++  %buf = alloca [64 x i8]
++  call void @use(ptr %buf)
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar(), !dbg !34
++  ret i32 %h
++cold:
++  %k = call i32 @baz(), !dbg !34
++  ret i32 %k
++}
++
++!llvm.module.flags = !{!0, !20, !21}
++!llvm.dbg.cu = !{!30}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 10}
++!5 = !{!"MaxInternalCount", i64 1}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 5}
++!9 = !{!"DetailedSummary", !10}
++!10 = !{!11, !12, !13}
++!11 = !{i32 10000, i64 100, i32 1}
++!12 = !{i32 999900, i64 100, i32 1}
++!13 = !{i32 999999, i64 1, i32 2}
++!14 = !{!"function_entry_count", i64 7000}
++!17 = !{!"branch_weights", i32 0, i32 7000}
++!20 = !{i32 2, !"CodeView", i32 1}
++!21 = !{i32 2, !"Debug Info Version", i32 3}
++!30 = distinct !DICompileUnit(language: DW_LANG_C99, file: !32, emissionKind: FullDebug)
++!31 = distinct !DISubprogram(name: "no_split_codeview", scope: !32, file: !32, line: 1, type: !33, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !30)
++!32 = !DIFile(filename: "t.c", directory: "/")
++!33 = !DISubroutineType(types: !{})
++!34 = !DILocation(line: 2, scope: !31)

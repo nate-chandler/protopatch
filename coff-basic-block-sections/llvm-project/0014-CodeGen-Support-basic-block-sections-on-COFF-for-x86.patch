@@ -1,0 +1,541 @@
+From 5682e70c1039c34e78fa1c2851b3fea417ae9d9b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 13:33:41 -0800
+Subject: [PATCH 14/19] [CodeGen] Support basic block sections on COFF for
+ x86-64 and ARM64
+
+Only the cold section of the machine function splitter was supported on
+COFF. Support the sections of -basic-block-sections=list and =all too,
+built on the same unwind information: every section of a function but
+the entry block's is a fragment of the function's unwind information,
+and on ARM64 branches between sections target $bb symbols.
+
+Clusters other than the entry block's go in sections named as the
+function's own section, unique, so that the linker places them among the
+function sections of that name, and the blocks in no cluster go in
+.text$split, as cold blocks do. In a COMDAT function they are all
+associative with the function's section.
+
+The same functions as for the machine function splitter can be split;
+the others are left in one section. Functions with Windows exception
+handling are not split yet.
+---
+ llvm/lib/CodeGen/BasicBlockSections.cpp       |   8 +
+ .../CodeGen/TargetLoweringObjectFileImpl.cpp  |  38 ++--
+ .../AArch64/basic-block-sections-coff.ll      | 123 +++++++++++++
+ .../CodeGen/X86/basic-block-sections-coff.ll  | 124 +++++++++++++
+ .../DebugInfo/COFF/basic-block-sections.ll    | 164 ++++++++++++++++++
+ 5 files changed, 444 insertions(+), 13 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/basic-block-sections-coff.ll
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-coff.ll
+ create mode 100644 llvm/test/DebugInfo/COFF/basic-block-sections.ll
+
+diff --git a/llvm/lib/CodeGen/BasicBlockSections.cpp b/llvm/lib/CodeGen/BasicBlockSections.cpp
+index 09a9668719c8..2c005f88f5fb 100644
+--- a/llvm/lib/CodeGen/BasicBlockSections.cpp
++++ b/llvm/lib/CodeGen/BasicBlockSections.cpp
+@@ -432,6 +432,14 @@ bool BasicBlockSections::handleBBSections(MachineFunction &MF) {
+       hasInstrProfHashMismatch(MF))
+     return false;
+ 
++  // On COFF the sections of a function but the first get unwind information
++  // of their own, which not every function can have. Functions with Windows
++  // exception handling are not split into sections yet.
++  if (!isFunctionSafeToSplitOnCOFF(MF) ||
++      (MF.getTarget().getTargetTriple().isOSBinFormatCOFF() &&
++       MF.hasEHFunclets()))
++    return false;
++
+   DenseMap<UniqueBBID, BBClusterInfo> FuncClusterInfo;
+   if (BBSectionsType == BasicBlockSection::List) {
+     SmallVector<BBClusterInfo> ClusterInfo;
+diff --git a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+index 664239c052f4..2ddc4befef7c 100644
+--- a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
++++ b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+@@ -1946,31 +1946,43 @@ MCSection *TargetLoweringObjectFileCOFF::getUniqueSectionForFunction(
+                                      NextUniqueID++);
+ }
+ 
+-/// Returns the section for the cold blocks of a function split by the machine
+-/// function splitter, the only basic block section supported on COFF. It is
+-/// named .text$split, which the linker places after the .text and .text$hot
+-/// input sections of every object file, and so after all hot code. If the
+-/// function is in a COMDAT section, the cold blocks are too, associative with
+-/// it, so that they are kept and discarded together with the function.
++/// Returns the section for a basic block section of a function other than the
++/// one of its entry block.
++///
++/// The cold blocks of the machine function splitter, and those -basic-block-
++/// sections=list leaves out of every cluster, go in .text$split, which the
++/// linker places after the .text and .text$hot input sections of every object
++/// file, and so after all hot code. Every other cluster goes in a section of
++/// its own named as the function's, which the linker places among the
++/// function sections of the same name. If the function is in a COMDAT
++/// section, its other sections are too, associative with it, so that they are
++/// kept and discarded together with the function.
+ MCSection *TargetLoweringObjectFileCOFF::getSectionForMachineBasicBlock(
+     const Function &F, const MachineBasicBlock &MBB,
+     const TargetMachine &TM) const {
+   assert(MBB.isBeginSection() && "Basic block does not start a section!");
+-  if (MBB.getSectionID() != MBBSectionID::ColdSectionID)
+-    report_fatal_error("basic block sections other than the cold section of "
+-                       "the machine function splitter are not supported on "
++  // Landing pads stay in the function's own section on Windows, where
++  // exception handling has funclets instead.
++  if (MBB.getSectionID() == MBBSectionID::ExceptionSectionID)
++    report_fatal_error("an exception basic block section is not supported on "
+                        "COFF");
+ 
+   const auto *FunctionSection =
+       static_cast<const MCSectionCOFF *>(MBB.getParent()->getSection());
++  StringRef Name = MBB.getSectionID() == MBBSectionID::ColdSectionID
++                       ? StringRef(".text$split")
++                       : FunctionSection->getName();
+   unsigned Characteristics = getCOFFSectionFlags(SectionKind::getText(), TM);
+-  if (!(FunctionSection->getCharacteristics() & COFF::IMAGE_SCN_LNK_COMDAT))
+-    return getContext().getCOFFSection(".text$split", Characteristics);
++  if (!(FunctionSection->getCharacteristics() & COFF::IMAGE_SCN_LNK_COMDAT)) {
++    if (MBB.getSectionID() == MBBSectionID::ColdSectionID)
++      return getContext().getCOFFSection(Name, Characteristics);
++    return getContext().getCOFFSection(Name, Characteristics, "", 0,
++                                       NextUniqueID++);
++  }
+ 
+   Characteristics |= COFF::IMAGE_SCN_LNK_COMDAT;
+   return getContext().getCOFFSection(
+-      ".text$split", Characteristics,
+-      FunctionSection->getCOMDATSymbol()->getName(),
++      Name, Characteristics, FunctionSection->getCOMDATSymbol()->getName(),
+       COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE, NextUniqueID++);
+ }
+ 
+diff --git a/llvm/test/CodeGen/AArch64/basic-block-sections-coff.ll b/llvm/test/CodeGen/AArch64/basic-block-sections-coff.ll
+new file mode 100644
+index 000000000000..5beaf157833c
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/basic-block-sections-coff.ll
+@@ -0,0 +1,123 @@
++;; Basic block sections on COFF: the clusters of a function are emitted as
++;; fragments of it, in sections associative with the function's section, and
++;; the blocks in no cluster go in .text$split. Branches to blocks in other
++;; sections target $bb symbols.
++; RUN: echo 'v1' > %t.prof
++; RUN: echo 'f foo' >> %t.prof
++; RUN: echo 'c 0 2' >> %t.prof
++; RUN: echo 'c 1' >> %t.prof
++; RUN: echo 'f inl' >> %t.prof
++; RUN: echo 'c 0 1 3' >> %t.prof
++; RUN: echo 'f nosplit' >> %t.prof
++; RUN: echo 'c 0 2' >> %t.prof
++; RUN: llc < %s -O0 -global-isel=0 -mtriple=aarch64-pc-windows-msvc -basic-block-sections=%t.prof | FileCheck %s
++; RUN: llc < %s -O0 -global-isel=0 -mtriple=aarch64-pc-windows-msvc -basic-block-sections=%t.prof -filetype=obj -o %t.o
++; RUN: llvm-readobj --unwind %t.o | FileCheck %s --check-prefix=UNWIND
++; RUN: llc < %s -O0 -global-isel=0 -mtriple=aarch64-pc-windows-msvc -basic-block-sections=all | FileCheck %s --check-prefix=ALL
++
++; CHECK:       .section .text,"xr",one_only,foo,unique,0
++; CHECK-LABEL: foo:
++; CHECK-NEXT:  .seh_proc foo
++; CHECK:       .seh_endprologue
++; CHECK:       b foo.__part.1
++; CHECK:       bl baz
++; CHECK:       b foo.cold
++; CHECK:       .section .text,"xr",associative,foo,unique,1
++; CHECK:       foo.__part.1:
++; CHECK:       .seh_startfragment foo
++; CHECK-NEXT:  bl bar
++; CHECK:       b foo.cold
++; CHECK:       .seh_endfragment
++; CHECK-NEXT:  .section .text$split,"xr",associative,foo,unique,2
++; CHECK:       foo.cold:
++; CHECK:       .seh_startfragment foo
++; CHECK-NEXT:  .seh_startepilogue
++; CHECK:       ret
++; CHECK:       .seh_endfragment
++; CHECK-NEXT:  .section .text,"xr",one_only,foo,unique,0
++; CHECK-NEXT:  .seh_endfunclet
++; CHECK-NEXT:  .seh_endproc
++
++; CHECK:       .section .text,"xr",discard,inl
++; CHECK-LABEL: inl:
++; CHECK:       bl bar
++; CHECK-NEXT:  inl$bb2:
++; CHECK:       ret
++; CHECK:       b inl.cold
++; CHECK:       .section .text$split,"xr",associative,inl,unique,3
++; CHECK:       inl.cold:
++; CHECK:       .seh_startfragment inl
++; CHECK-NEXT:  bl baz
++; CHECK:       b inl$bb2
++; CHECK:       .seh_endfragment
++; CHECK-NEXT:  .section .text,"xr",discard,inl
++; CHECK-NEXT:  .seh_endfunclet
++; CHECK-NEXT:  .seh_endproc
++
++;; A function with another personality than the MSVC ones is not split.
++; CHECK-LABEL: nosplit:
++; CHECK-NOT:   .seh_startfragment
++; CHECK:       .seh_endproc
++
++; UNWIND:      Function: foo (0x0)
++; UNWIND:      Function: foo.__part.1 (0x0)
++; UNWIND:      Function: foo.cold (0x0)
++; UNWIND:      Function: inl (0x0)
++; UNWIND:      Function: inl.cold (0x0)
++
++; ALL-LABEL: foo:
++; ALL:       foo.__part.1:
++; ALL:       .seh_startfragment foo
++; ALL:       foo.__part.2:
++; ALL:       .seh_startfragment foo
++; ALL:       foo.__part.3:
++; ALL:       .seh_startfragment foo
++; ALL:       .seh_endproc
++
++define void @foo(i1 zeroext %c) nounwind uwtable {
++entry:
++  br i1 %c, label %t, label %f
++t:
++  %0 = call i32 @bar()
++  br label %end
++f:
++  %1 = call i32 @baz()
++  br label %end
++end:
++  ret void
++}
++
++$inl = comdat any
++
++define linkonce_odr void @inl(i1 zeroext %c) nounwind uwtable comdat {
++entry:
++  br i1 %c, label %t, label %f
++t:
++  %0 = call i32 @bar()
++  br label %end
++f:
++  %1 = call i32 @baz()
++  br label %end
++end:
++  ret void
++}
++
++;; Nor is a function with another personality than the MSVC ones.
++define void @nosplit(i1 zeroext %c) uwtable personality ptr @__gxx_personality_seh0 {
++entry:
++  br i1 %c, label %t, label %end
++t:
++  invoke void @use()
++          to label %end unwind label %lpad
++lpad:
++  %lp = landingpad { ptr, i32 }
++          cleanup
++  resume { ptr, i32 } %lp
++end:
++  ret void
++}
++
++declare i32 @bar()
++declare i32 @baz()
++declare void @use()
++declare i32 @__gxx_personality_seh0(...)
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-coff.ll b/llvm/test/CodeGen/X86/basic-block-sections-coff.ll
+new file mode 100644
+index 000000000000..76caee59dbff
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-coff.ll
+@@ -0,0 +1,124 @@
++;; Basic block sections on COFF: the clusters of a function are emitted as
++;; fragments of it, in sections associative with the function's section, and
++;; the blocks in no cluster go in .text$split.
++; RUN: echo 'v1' > %t.prof
++; RUN: echo 'f foo' >> %t.prof
++; RUN: echo 'c 0 2' >> %t.prof
++; RUN: echo 'c 1' >> %t.prof
++; RUN: echo 'f inl' >> %t.prof
++; RUN: echo 'c 0 1 3' >> %t.prof
++; RUN: echo 'f nosplit' >> %t.prof
++; RUN: echo 'c 0 2' >> %t.prof
++; RUN: llc < %s -O0 -mtriple=x86_64-pc-windows-msvc -basic-block-sections=%t.prof | FileCheck %s
++; RUN: llc < %s -O0 -mtriple=x86_64-pc-windows-msvc -basic-block-sections=%t.prof -filetype=obj -o %t.o
++; RUN: llvm-readobj --unwind %t.o | FileCheck %s --check-prefix=UNWIND
++; RUN: llc < %s -O0 -mtriple=x86_64-pc-windows-msvc -basic-block-sections=all | FileCheck %s --check-prefix=ALL
++
++; CHECK:       .section .text,"xr",one_only,foo,unique,0
++; CHECK-LABEL: foo:
++; CHECK-NEXT:  .seh_proc foo
++; CHECK:       .seh_endprologue
++; CHECK:       jne foo.__part.1
++; CHECK:       callq baz
++; CHECK:       jmp foo.cold
++; CHECK:       .section .text,"xr",associative,foo,unique,1
++; CHECK:       foo.__part.1:
++; CHECK-NEXT:  .seh_startfragment foo
++; CHECK-NEXT:  callq bar
++; CHECK-NEXT:  jmp foo.cold
++; CHECK:       .seh_endfragment
++; CHECK-NEXT:  .section .text$split,"xr",associative,foo,unique,2
++; CHECK:       foo.cold:
++; CHECK-NEXT:  .seh_startfragment foo
++; CHECK-NEXT:  .seh_startepilogue
++; CHECK:       retq
++; CHECK:       .seh_endfragment
++; CHECK-NEXT:  .section .text,"xr",one_only,foo,unique,0
++; CHECK-NEXT:  .seh_endproc
++
++; CHECK:       .section .text,"xr",discard,inl
++; CHECK-LABEL: inl:
++; CHECK:       je inl.cold
++; CHECK:       callq bar
++; CHECK:       retq
++; CHECK:       .section .text$split,"xr",associative,inl,unique,3
++; CHECK:       inl.cold:
++; CHECK-NEXT:  .seh_startfragment inl
++; CHECK-NEXT:  callq baz
++; CHECK:       .seh_endfragment
++; CHECK-NEXT:  .section .text,"xr",discard,inl
++; CHECK-NEXT:  .seh_endproc
++
++;; A function with another personality than the MSVC ones is not split.
++; CHECK-LABEL: nosplit:
++; CHECK-NOT:   .seh_startfragment
++; CHECK:       .seh_endproc
++
++; UNWIND:       StartAddress: foo (0x0)
++; UNWIND:       StartAddress: foo.__part.1 (0x0)
++; UNWIND:       Chained {
++; UNWIND-NEXT:    StartAddress: foo (0x4)
++; UNWIND:       StartAddress: foo.cold (0x0)
++; UNWIND:       Chained {
++; UNWIND-NEXT:    StartAddress: foo (0x4)
++; UNWIND:       StartAddress: inl (0x0)
++; UNWIND:       StartAddress: inl.cold (0x0)
++; UNWIND:       Chained {
++; UNWIND-NEXT:    StartAddress: inl (0x4)
++
++; ALL-LABEL: foo:
++; ALL:       foo.__part.1:
++; ALL-NEXT:  .seh_startfragment foo
++; ALL:       foo.__part.2:
++; ALL-NEXT:  .seh_startfragment foo
++; ALL:       foo.__part.3:
++; ALL-NEXT:  .seh_startfragment foo
++; ALL:       .seh_endproc
++
++define void @foo(i1 zeroext %c) nounwind uwtable {
++entry:
++  br i1 %c, label %t, label %f
++t:
++  %0 = call i32 @bar()
++  br label %end
++f:
++  %1 = call i32 @baz()
++  br label %end
++end:
++  ret void
++}
++
++$inl = comdat any
++
++define linkonce_odr void @inl(i1 zeroext %c) nounwind uwtable comdat {
++entry:
++  br i1 %c, label %t, label %f
++t:
++  %0 = call i32 @bar()
++  br label %end
++f:
++  %1 = call i32 @baz()
++  br label %end
++end:
++  ret void
++}
++
++;; Nor is a function with another personality than the MSVC ones.
++define void @nosplit(i1 zeroext %c) uwtable personality ptr @__gxx_personality_seh0 {
++entry:
++  br i1 %c, label %t, label %end
++t:
++  invoke void @use()
++          to label %end unwind label %lpad
++lpad:
++  %lp = landingpad { ptr, i32 }
++          cleanup
++  resume { ptr, i32 } %lp
++end:
++  ret void
++}
++
++declare i32 @bar()
++declare i32 @baz()
++declare void @use()
++declare i32 @__gxx_personality_seh0(...)
+diff --git a/llvm/test/DebugInfo/COFF/basic-block-sections.ll b/llvm/test/DebugInfo/COFF/basic-block-sections.ll
+new file mode 100644
+index 000000000000..b0d1cfe4abcb
+--- /dev/null
++++ b/llvm/test/DebugInfo/COFF/basic-block-sections.ll
+@@ -0,0 +1,164 @@
++; Functions in basic block sections have a line table for each section and an
++; S_SEPCODE record for each section but the entry block's, and def ranges are
++; split at the sections' boundaries.
++;
++; RUN: llc -basic-block-sections=all -filetype=obj %s -o %t.obj
++; RUN: llvm-readobj --codeview %t.obj | FileCheck %s --check-prefix=OBJ
++; RUN: llc -basic-block-sections=all %s -o %t.s
++; RUN: FileCheck %s --input-file=%t.s --check-prefix=ASM
++; RUN: llvm-mc -triple x86_64-pc-windows-msvc -filetype=obj %t.s -o %t2.obj
++; RUN: llvm-readobj --codeview %t2.obj | FileCheck %s --check-prefix=OBJ
++;
++; The IR is that of machine-function-splitter.ll.
++
++; ASM:      .section .text$hot,"xr",associative,"?f@@YAHHH@Z",unique,1
++; ASM:      "?f@@YAHHH@Z.__part.1":
++; ASM:      .section .text$hot,"xr",associative,"?f@@YAHHH@Z",unique,2
++; ASM:      "?f@@YAHHH@Z.__part.2":
++; ASM:      .cv_def_range .Lfunc_begin0 .LBB_END0_0 "?f@@YAHHH@Z.__part.2" .Ltmp{{[0-9]+}}, reg, 18
++; ASM:      .cv_linetable 0, "?f@@YAHHH@Z", .Lfunc_end0
++; ASM:      .cv_linetable 0, "?f@@YAHHH@Z.__part.1", .LBB_END0_{{[0-9]+}}
++; ASM:      .cv_linetable 0, "?f@@YAHHH@Z.__part.2", .LBB_END0_{{[0-9]+}}
++
++; OBJ:      GlobalProcIdSym {
++; OBJ:        CodeOffset: ?f@@YAHHH@Z+0x0
++; OBJ:        DisplayName: f
++; OBJ:      LocalSym {
++; OBJ:        VarName: C
++; OBJ:      DefRangeRegisterSym {
++; OBJ:          OffsetStart: .text$hot+0x0
++; OBJ:      DefRangeRegisterSym {
++; OBJ:          OffsetStart: ?f@@YAHHH@Z.__part.2+0x0
++; OBJ:      ProcEnd {
++; OBJ:      SepCodeSym {
++; OBJ-NEXT:   Kind: S_SEPCODE (0x1132)
++; OBJ:        CodeOffset: ?f@@YAHHH@Z.__part.1+0x0
++; OBJ-NEXT:   ParentCodeOffset: ?f@@YAHHH@Z+0x0
++; OBJ:      SepCodeSym {
++; OBJ-NEXT:   Kind: S_SEPCODE (0x1132)
++; OBJ:        CodeOffset: ?f@@YAHHH@Z.__part.2+0x0
++; OBJ-NEXT:   ParentCodeOffset: ?f@@YAHHH@Z+0x0
++; OBJ:      FunctionLineTable [
++; OBJ-NEXT:   LinkageName: ?f@@YAHHH@Z
++; OBJ:      FunctionLineTable [
++; OBJ-NEXT:   LinkageName: ?f@@YAHHH@Z.__part.1
++; OBJ:      FunctionLineTable [
++; OBJ-NEXT:   LinkageName: ?f@@YAHHH@Z.__part.2
++
++source_filename = "t.cpp"
++target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
++target triple = "x86_64-pc-windows-msvc19.33.0"
++
++@"?G@@3HC" = dso_local global i32 0, align 4, !dbg !0
++
++; Function Attrs: mustprogress noinline uwtable
++define dso_local noundef i32 @"?f@@YAHHH@Z"(i32 noundef %C, i32 noundef %X) local_unnamed_addr #0 !dbg !14 !prof !9001 {
++entry:
++    #dbg_value(i32 %X, !18, !DIExpression(), !24)
++    #dbg_value(i32 %C, !19, !DIExpression(), !24)
++  %atomic-load = load atomic volatile i32, ptr @"?G@@3HC" acquire, align 4, !dbg !25
++  %add = add i32 %atomic-load, %X, !dbg !25
++    #dbg_value(i32 %add, !20, !DIExpression(), !24)
++  %tobool.not = icmp eq i32 %C, 0, !dbg !26
++  br i1 %tobool.not, label %if.end, label %if.then, !dbg !26, !prof !27
++
++if.then:                                          ; preds = %entry
++    #dbg_value(i32 %add, !28, !DIExpression(), !34)
++  %mul.i = mul i32 %add, 3, !dbg !36
++    #dbg_value(i32 %mul.i, !33, !DIExpression(), !34)
++  store atomic volatile i32 %mul.i, ptr @"?G@@3HC" release, align 4, !dbg !37
++  %add.i = add i32 %mul.i, 1, !dbg !38
++    #dbg_value(i32 %add.i, !21, !DIExpression(), !39)
++  tail call void @"?use@@YAXH@Z"(i32 noundef %add.i), !dbg !40
++  %add1 = add i32 %add.i, %add, !dbg !41
++    #dbg_value(i32 %add1, !20, !DIExpression(), !24)
++  br label %if.end, !dbg !42
++
++if.end:                                           ; preds = %if.then, %entry
++  %R.0 = phi i32 [ %add1, %if.then ], [ %add, %entry ], !dbg !24
++    #dbg_value(i32 %R.0, !20, !DIExpression(), !24)
++    #dbg_value(i32 %X, !28, !DIExpression(), !43)
++  %mul.i9 = mul i32 %X, 3, !dbg !45
++    #dbg_value(i32 %mul.i9, !33, !DIExpression(), !43)
++  store atomic volatile i32 %mul.i9, ptr @"?G@@3HC" release, align 4, !dbg !46
++  %add.i10 = add i32 %mul.i9, 1, !dbg !47
++  %add3 = add i32 %add.i10, %R.0, !dbg !48
++    #dbg_value(i32 %add3, !20, !DIExpression(), !24)
++  ret i32 %add3, !dbg !49
++}
++
++declare dso_local void @"?use@@YAXH@Z"(i32 noundef) local_unnamed_addr #1
++
++attributes #0 = { mustprogress noinline uwtable "min-legal-vector-width"="0" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
++attributes #1 = { "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
++
++!llvm.dbg.cu = !{!2}
++!llvm.module.flags = !{!7, !8, !9, !10, !11, !12, !9000}
++!llvm.ident = !{!13}
++
++!0 = !DIGlobalVariableExpression(var: !1, expr: !DIExpression())
++!1 = distinct !DIGlobalVariable(name: "G", linkageName: "?G@@3HC", scope: !2, file: !3, line: 1, type: !5, isLocal: false, isDefinition: true)
++!2 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: !3, producer: "clang", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug, globals: !4, splitDebugInlining: false, nameTableKind: None)
++!3 = !DIFile(filename: "t.cpp", directory: ".", checksumkind: CSK_MD5, checksum: "6f0523deb94c59be83227a314d5a8cb6")
++!4 = !{!0}
++!5 = !DIDerivedType(tag: DW_TAG_volatile_type, baseType: !6)
++!6 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
++!7 = !{i32 2, !"CodeView", i32 1}
++!8 = !{i32 2, !"Debug Info Version", i32 3}
++!9 = !{i32 8, !"PIC Level", i32 2}
++!10 = !{i32 7, !"uwtable", i32 2}
++!11 = !{i32 1, !"MaxTLSAlign", i32 65536}
++!12 = !{i32 7, !"debug-info-assignment-tracking", i1 true}
++!13 = !{!"clang"}
++!14 = distinct !DISubprogram(name: "f", linkageName: "?f@@YAHHH@Z", scope: !3, file: !3, line: 8, type: !15, scopeLine: 8, flags: DIFlagPrototyped, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !2, retainedNodes: !17)
++!15 = !DISubroutineType(types: !16)
++!16 = !{!6, !6, !6}
++!17 = !{!18, !19, !20, !21}
++!18 = !DILocalVariable(name: "X", arg: 2, scope: !14, file: !3, line: 8, type: !6)
++!19 = !DILocalVariable(name: "C", arg: 1, scope: !14, file: !3, line: 8, type: !6)
++!20 = !DILocalVariable(name: "R", scope: !14, file: !3, line: 9, type: !6)
++!21 = !DILocalVariable(name: "L", scope: !22, file: !3, line: 11, type: !6)
++!22 = distinct !DILexicalBlock(scope: !23, file: !3, line: 10)
++!23 = distinct !DILexicalBlock(scope: !14, file: !3, line: 10)
++!24 = !DILocation(line: 0, scope: !14)
++!25 = !DILocation(line: 9, scope: !14)
++!26 = !DILocation(line: 10, scope: !14)
++!27 = !{!"branch_weights", !"expected", i32 2000, i32 1}
++!28 = !DILocalVariable(name: "X", arg: 1, scope: !29, file: !3, line: 3, type: !6)
++!29 = distinct !DISubprogram(name: "helper", linkageName: "?helper@@YAHH@Z", scope: !3, file: !3, line: 3, type: !30, scopeLine: 3, flags: DIFlagPrototyped, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition | DISPFlagOptimized, unit: !2, retainedNodes: !32)
++!30 = !DISubroutineType(types: !31)
++!31 = !{!6, !6}
++!32 = !{!28, !33}
++!33 = !DILocalVariable(name: "Y", scope: !29, file: !3, line: 4, type: !6)
++!34 = !DILocation(line: 0, scope: !29, inlinedAt: !35)
++!35 = distinct !DILocation(line: 11, scope: !22)
++!36 = !DILocation(line: 4, scope: !29, inlinedAt: !35)
++!37 = !DILocation(line: 5, scope: !29, inlinedAt: !35)
++!38 = !DILocation(line: 6, scope: !29, inlinedAt: !35)
++!39 = !DILocation(line: 0, scope: !22)
++!40 = !DILocation(line: 12, scope: !22)
++!41 = !DILocation(line: 13, scope: !22)
++!42 = !DILocation(line: 14, scope: !22)
++!43 = !DILocation(line: 0, scope: !29, inlinedAt: !44)
++!44 = distinct !DILocation(line: 15, scope: !14)
++!45 = !DILocation(line: 4, scope: !29, inlinedAt: !44)
++!46 = !DILocation(line: 5, scope: !29, inlinedAt: !44)
++!47 = !DILocation(line: 6, scope: !29, inlinedAt: !44)
++!48 = !DILocation(line: 15, scope: !14)
++!49 = !DILocation(line: 16, scope: !14)
++
++!9000 = !{i32 1, !"ProfileSummary", !9002}
++!9001 = !{!"function_entry_count", i64 1000}
++!9002 = !{!9003, !9004, !9005, !9006, !9007, !9008, !9009, !9010}
++!9003 = !{!"ProfileFormat", !"InstrProf"}
++!9004 = !{!"TotalCount", i64 1000000}
++!9005 = !{!"MaxCount", i64 1000}
++!9006 = !{!"MaxInternalCount", i64 1000}
++!9007 = !{!"MaxFunctionCount", i64 1000}
++!9008 = !{!"NumCounts", i64 100}
++!9009 = !{!"NumFunctions", i64 20}
++!9010 = !{!"DetailedSummary", !9011}
++!9011 = !{!9012, !9013, !9014}
++!9012 = !{i32 10000, i64 1000, i32 10}
++!9013 = !{i32 999900, i64 100, i32 50}
++!9014 = !{i32 999999, i64 1, i32 90}

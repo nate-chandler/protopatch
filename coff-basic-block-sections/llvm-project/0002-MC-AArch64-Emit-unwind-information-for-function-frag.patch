@@ -1,0 +1,145 @@
+From 43b1048818d6f4a5f5ba211c0551e88565d240f8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 20 Dec 2026 20:58:59 -0800
+Subject: [PATCH 02/19] [MC][AArch64] Emit unwind information for function
+ fragments
+
+An ARM64 function fragment (.seh_startfragment) has no prolog of its own;
+its unwind codes start with end_c and then the function's prolog codes, a
+phantom prolog that unwinds the frame the function set up, as documented
+for function fragments in the ARM64 exception handling ABI. The fragment's
+epilogs are matched against those codes as usual. Such unwind information
+cannot be packed, and the fragment's start is not checked for a prolog.
+---
+ llvm/lib/MC/MCWin64EH.cpp           | 14 +++---
+ llvm/test/MC/AArch64/seh-fragment.s | 75 +++++++++++++++++++++++++++++
+ 2 files changed, 83 insertions(+), 6 deletions(-)
+ create mode 100644 llvm/test/MC/AArch64/seh-fragment.s
+
+diff --git a/llvm/lib/MC/MCWin64EH.cpp b/llvm/lib/MC/MCWin64EH.cpp
+index 27451742053a..e7c3b4075a64 100644
+--- a/llvm/lib/MC/MCWin64EH.cpp
++++ b/llvm/lib/MC/MCWin64EH.cpp
+@@ -2080,7 +2080,9 @@ static void ARM64ProcessEpilogs(WinEH::FrameInfo *info,
+ static void ARM64FindSegmentsInFunction(MCStreamer &streamer,
+                                         WinEH::FrameInfo *info,
+                                         int64_t RawFuncLength) {
+-  if (info->PrologEnd)
++  // A fragment's prolog codes are the function's, for code outside the
++  // fragment.
++  if (info->PrologEnd && !info->Fragment)
+     checkARM64Instructions(streamer, info->Instructions, info->Begin,
+                            info->PrologEnd, info->Function->getName(),
+                            "prologue");
+@@ -2139,7 +2141,7 @@ static void ARM64FindSegmentsInFunction(MCStreamer &streamer,
+         SegLength = Epilogs[E].Offset - SegOffset;
+ 
+       auto Seg = WinEH::FrameInfo::Segment(
+-          SegOffset, SegLength, /* HasProlog */!SegOffset);
++          SegOffset, SegLength, /* HasProlog */ !SegOffset && !info->Fragment);
+       Seg.Epilogs = std::move(EpilogsInSegment);
+       info->Segments.push_back(Seg);
+ 
+@@ -2150,9 +2152,9 @@ static void ARM64FindSegmentsInFunction(MCStreamer &streamer,
+ 
+   // Add the last segment when RawFuncLength > 0xFFFFC,
+   // or the only segment otherwise.
+-  auto LastSeg =
+-      WinEH::FrameInfo::Segment(SegOffset, RawFuncLength - SegOffset,
+-                                /* HasProlog */!SegOffset);
++  auto LastSeg = WinEH::FrameInfo::Segment(
++      SegOffset, RawFuncLength - SegOffset,
++      /* HasProlog */ !SegOffset && !info->Fragment);
+   for (; E < Epilogs.size(); ++E)
+     LastSeg.Epilogs[Epilogs[E].Start] = Epilogs[E].Offset;
+   info->Segments.push_back(LastSeg);
+@@ -2185,7 +2187,7 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
+   // 1. Enable packed unwind info (.pdata only) for multi-segment functions.
+   // 2. Emit packed unwind info (.pdata only) for segments that have neithor
+   //    prolog nor epilog.
+-  if (info->Segments.size() == 1 && PackedEpilogOffset >= 0 &&
++  if (info->Segments.size() == 1 && HasProlog && PackedEpilogOffset >= 0 &&
+       uint32_t(PackedEpilogOffset) < PrologCodeBytes &&
+       !info->HandlesExceptions && SegLength <= 0x7ff && TryPacked) {
+     // Matching prolog/epilog and no exception handlers; check if the
+diff --git a/llvm/test/MC/AArch64/seh-fragment.s b/llvm/test/MC/AArch64/seh-fragment.s
+new file mode 100644
+index 000000000000..14a4fc30b032
+--- /dev/null
++++ b/llvm/test/MC/AArch64/seh-fragment.s
+@@ -0,0 +1,75 @@
++// RUN: llvm-mc -triple aarch64-pc-win32 -filetype=obj %s | llvm-readobj --unwind - | FileCheck %s
++
++// A function fragment in another section: unwind information of its own,
++// which starts with end_c and the function's prolog (a phantom prolog that
++// unwinds the frame the function set up), and is never packed.
++
++// CHECK:      Function: func (0x0)
++// CHECK-NEXT: Fragment: No
++// CHECK-NEXT: FunctionLength: 20
++
++// CHECK:      Function: func.cold (0x0)
++// CHECK:      ExceptionData {
++// CHECK-NEXT:   FunctionLength: 12
++// CHECK-NEXT:   Version: 0
++// CHECK-NEXT:   ExceptionData: No
++// CHECK-NEXT:   EpiloguePacked: Yes
++// CHECK-NEXT:   EpilogueOffset: 1
++// CHECK-NEXT:   ByteCodeLength: 4
++// CHECK-NEXT:   Prologue [
++// CHECK-NEXT:     0xe5 ; end_c
++// CHECK-NEXT:     0x22 ; stp x19, x20, [sp, #-16]!
++// CHECK-NEXT:     0xe4 ; end
++// CHECK-NEXT:   ]
++// CHECK-NEXT:   Epilogue [
++// CHECK-NEXT:     0x22 ; ldp x19, x20, [sp], #16
++// CHECK-NEXT:     0xe4 ; end
++// CHECK-NEXT:   ]
++// CHECK-NEXT: }
++
++// A fragment without an epilog.
++// CHECK:      Function: func.cold2 (0xC)
++// CHECK:      ExceptionData {
++// CHECK-NEXT:   FunctionLength: 8
++// CHECK:        EpiloguePacked: Yes
++// CHECK-NEXT:   EpilogueOffset: 0
++// CHECK-NEXT:   ByteCodeLength: 4
++// CHECK-NEXT:   Prologue [
++// CHECK-NEXT:     0xe5 ; end_c
++// CHECK-NEXT:     0x22 ; stp x19, x20, [sp, #-16]!
++// CHECK-NEXT:     0xe4 ; end
++// CHECK-NEXT:   ]
++// CHECK-NEXT: }
++
++    .text
++    .def func; .scl 2; .type 32; .endef
++    .seh_proc func
++func:
++    stp x19, x20, [sp, #-16]!
++    .seh_save_r19r20_x 16
++    .seh_endprologue
++    cbnz w0, func.cold
++    cbnz w1, func.cold2
++func$back:
++    .seh_startepilogue
++    ldp x19, x20, [sp], #16
++    .seh_save_r19r20_x 16
++    .seh_endepilogue
++    ret
++    .section .text$split,"xr"
++func.cold:
++    .seh_startfragment
++    mov w19, #1
++    .seh_startepilogue
++    ldp x19, x20, [sp], #16
++    .seh_save_r19r20_x 16
++    .seh_endepilogue
++    ret
++    .seh_endfragment
++func.cold2:
++    .seh_startfragment
++    mov w19, #2
++    b func$back
++    .seh_endfragment
++    .text
++    .seh_endproc

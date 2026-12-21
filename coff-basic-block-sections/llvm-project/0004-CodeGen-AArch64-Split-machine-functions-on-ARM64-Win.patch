@@ -1,0 +1,232 @@
+From 52369dea3788fa77885d20d8e5115b3a3ad31a3b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 20 Dec 2026 20:59:41 -0800
+Subject: [PATCH 04/19] [CodeGen][AArch64] Split machine functions on ARM64
+ Windows
+
+Let the machine function splitter separate cold blocks on ARM64 Windows
+too, with fragment unwind information for the cold part.
+
+A COFF ARM64 branch relocation (IMAGE_REL_ARM64_BRANCH26) cannot carry an
+offset, so a branch to a temporary label in another section cannot be
+represented: a block which is entered from another section gets a symbol
+of its own, <function>$bb<number>, which the relocation can refer to.
+Branch relaxation already handles branches to the cold section, and the
+linker adds range extension thunks where needed.
+---
+ llvm/lib/CodeGen/MachineBasicBlock.cpp        |  12 ++
+ llvm/lib/CodeGen/MachineFunctionSplitter.cpp  |  15 +-
+ .../AArch64/machine-function-splitter-coff.ll | 150 ++++++++++++++++++
+ 3 files changed, 170 insertions(+), 7 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll
+
+diff --git a/llvm/lib/CodeGen/MachineBasicBlock.cpp b/llvm/lib/CodeGen/MachineBasicBlock.cpp
+index 69838711b43b..44ee9acfef12 100644
+--- a/llvm/lib/CodeGen/MachineBasicBlock.cpp
++++ b/llvm/lib/CodeGen/MachineBasicBlock.cpp
+@@ -79,6 +79,18 @@ MCSymbol *MachineBasicBlock::getSymbol() const {
+         Suffix = (Suffix + Twine(".__part.") + Twine(SectionID.Number)).str();
+       }
+       CachedMCSymbol = Ctx.getOrCreateSymbol(MF->getName() + Suffix);
++    } else if (MF->hasBBSections() &&
++               MF->getTarget().getTargetTriple().isOSBinFormatCOFF() &&
++               MF->getTarget().getTargetTriple().isAArch64() &&
++               llvm::any_of(predecessors(),
++                            [this](const MachineBasicBlock *Pred) {
++                              return !Pred->sameSection(this);
++                            })) {
++      // A branch from another section needs a symbol at its target on ARM64
++      // COFF: linkers support no offset from a section's symbol in branch
++      // relocations.
++      CachedMCSymbol = Ctx.getOrCreateSymbol(MF->getName() + "$bb" +
++                                             Twine(getNumber()));
+     } else {
+       // If the block occurs as label in inline assembly, parsing the assembly
+       // needs an actual label name => set AlwaysEmit in these cases.
+diff --git a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+index b37072b0ea10..fd9fe58e5e8b 100644
+--- a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
++++ b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+@@ -131,18 +131,19 @@ static bool isColdBlock(const MachineBasicBlock &MBB,
+ 
+ /// On COFF the cold part of a function needs unwind information of its own,
+ /// a fragment of the function's (WinException). That is implemented for
+-/// x86-64 Windows, with unwind information version 1, for functions whose
+-/// prolog is in the entry block and which have no exception handling. The cold
+-/// part is not described in debug information: CodeView line tables cover a
+-/// function as one range of code, and DWARF for COFF does not handle a
+-/// function in more than one section. So functions with debug information are
+-/// not split either.
++/// x86-64 and ARM64 Windows, with unwind information version 1 on x86-64, for
++/// functions whose prolog is in the entry block and which have no exception
++/// handling. The cold part is not described in debug information: CodeView
++/// line tables cover a function as one range of code, and DWARF for COFF does
++/// not handle a function in more than one section. So functions with debug
++/// information are not split either.
+ static bool isCOFFFunctionSafeToSplit(const MachineFunction &MF) {
+   const TargetMachine &TM = MF.getTarget();
+   const Triple &TT = TM.getTargetTriple();
+   if (!TT.isOSBinFormatCOFF())
+     return true;
+-  if (!TT.isOSWindows() || TT.getArch() != Triple::x86_64 ||
++  if (!TT.isOSWindows() || TT.isWindowsArm64EC() ||
++      !(TT.getArch() == Triple::x86_64 || TT.getArch() == Triple::aarch64) ||
+       !TM.getMCAsmInfo().hasCOFFAssociativeComdats())
+     return false;
+ 
+diff --git a/llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll b/llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll
+new file mode 100644
+index 000000000000..c9028bc14876
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll
+@@ -0,0 +1,150 @@
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -enable-split-machine-functions -filetype=obj -o %t.obj
++; RUN: llvm-readobj --unwind --relocations %t.obj | FileCheck %s --check-prefix=OBJ
++
++; COM: Machine function splitting on Windows: the cold part of a function goes
++; COM: in a .text$split section associated with the function's COMDAT, and
++; COM: gets unwind information of its own, for a function fragment: end_c and
++; COM: then the function's prolog. Branches between the parts go to symbols,
++; COM: since a BRANCH26 relocation cannot have an offset.
++
++declare i32 @bar()
++declare i32 @baz()
++declare void @use(ptr)
++declare i32 @__CxxFrameHandler3(...)
++
++; CHECK-LABEL: split:
++; CHECK:         .seh_endprologue
++; CHECK:         tbnz w{{[0-9]+}}, #0, [[TRAMP:.LBB0_[0-9]+]]
++; CHECK:       split$bb2:
++; CHECK:         .seh_startepilogue
++; CHECK:         .seh_endepilogue
++; CHECK-NEXT:    ret
++; CHECK-NEXT:  [[TRAMP]]:
++; CHECK:         b split.cold
++; CHECK-NEXT:    .section .text$split,"xr",associative,split,unique,[[#]]
++; CHECK:       split.cold:
++; CHECK-NEXT:    .seh_startfragment
++; CHECK-NEXT:    bl baz
++; CHECK-NEXT:    mul
++; CHECK:         b split$bb2
++; CHECK-NEXT:    .seh_endfragment
++; CHECK-NEXT:    .section .text$hot,"xr",one_only,split,unique,[[#]]
++
++; OBJ:         Section ({{[0-9]+}}) .text$split {
++; OBJ-NEXT:      IMAGE_REL_ARM64_BRANCH26 baz
++; OBJ-NEXT:      IMAGE_REL_ARM64_BRANCH26 split$bb2
++; OBJ-NEXT:    }
++define i32 @split(i1 zeroext %c, i32 %x) !prof !14 {
++entry:
++  %buf = alloca [64 x i8]
++  call void @use(ptr %buf)
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar()
++  br label %exit
++cold:
++  %k = call i32 @baz()
++  %m = mul i32 %k, %x
++  br label %exit
++exit:
++  %r = phi i32 [%h, %hot], [%m, %cold]
++  %s = add i32 %r, %x
++  ret i32 %s
++}
++
++; COM: The cold part has an epilog of its own.
++; CHECK-LABEL: split_epilog2:
++; CHECK:       split_epilog2.cold:
++; CHECK-NEXT:    .seh_startfragment
++; CHECK:         .seh_startepilogue
++; CHECK:         .seh_endepilogue
++; CHECK-NEXT:    ret
++; CHECK-NEXT:    .seh_endfragment
++define i32 @split_epilog2(i1 zeroext %c, i32 %x) !prof !14 {
++entry:
++  %buf = alloca [64 x i8]
++  call void @use(ptr %buf)
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = tail call i32 @bar()
++  ret i32 %h
++cold:
++  %k = call i32 @baz()
++  %m = mul i32 %k, %x
++  ret i32 %m
++}
++
++; COM: A personality: not split.
++; CHECK-LABEL: no_split_personality:
++; CHECK-NOT:   .section
++; CHECK-NOT:   .seh_startfragment
++; CHECK:       .seh_endproc
++define i32 @no_split_personality(i1 zeroext %c) personality ptr @__CxxFrameHandler3 !prof !14 {
++entry:
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar()
++  ret i32 %h
++cold:
++  %k = call i32 @baz()
++  ret i32 %k
++}
++
++; OBJ-LABEL:   UnwindInformation [
++; OBJ:           Function: split.cold
++; OBJ:           ExceptionData {
++; OBJ-NEXT:        FunctionLength: 12
++; OBJ-NEXT:        Version: 0
++; OBJ-NEXT:        ExceptionData: No
++; OBJ-NEXT:        EpiloguePacked: Yes
++; OBJ-NEXT:        EpilogueOffset: 0
++; OBJ-NEXT:        ByteCodeLength: 8
++; OBJ-NEXT:        Prologue [
++; OBJ-NEXT:          0xe5 ; end_c
++; OBJ-NEXT:          0xd2ca ; str x30, [sp, #80]
++; OBJ-NEXT:          0xc808 ; stp x19, x20, [sp, #64]
++; OBJ-NEXT:          0x06 ; sub sp, #96
++; OBJ-NEXT:          0xe4 ; end
++; OBJ-NEXT:        ]
++; OBJ-NEXT:      }
++; OBJ:           Function: split_epilog2.cold
++; OBJ:           ExceptionData {
++; OBJ-NEXT:        FunctionLength: 24
++; OBJ-NEXT:        Version: 0
++; OBJ-NEXT:        ExceptionData: No
++; OBJ-NEXT:        EpiloguePacked: Yes
++; OBJ-NEXT:        EpilogueOffset: 1
++; OBJ-NEXT:        ByteCodeLength: 8
++; OBJ-NEXT:        Prologue [
++; OBJ-NEXT:          0xe5 ; end_c
++; OBJ-NEXT:          0xd2ca ; str x30, [sp, #80]
++; OBJ-NEXT:          0xc808 ; stp x19, x20, [sp, #64]
++; OBJ-NEXT:          0x06 ; sub sp, #96
++; OBJ-NEXT:          0xe4 ; end
++; OBJ-NEXT:        ]
++; OBJ-NEXT:        Epilogue [
++; OBJ-NEXT:          0xd2ca ; ldr x30, [sp, #80]
++; OBJ-NEXT:          0xc808 ; ldp x19, x20, [sp, #64]
++; OBJ-NEXT:          0x06 ; add sp, #96
++; OBJ-NEXT:          0xe4 ; end
++; OBJ-NEXT:        ]
++; OBJ-NEXT:      }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 10}
++!5 = !{!"MaxInternalCount", i64 1}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 5}
++!9 = !{!"DetailedSummary", !10}
++!10 = !{!11, !12, !13}
++!11 = !{i32 10000, i64 100, i32 1}
++!12 = !{i32 999900, i64 100, i32 1}
++!13 = !{i32 999999, i64 1, i32 2}
++!14 = !{!"function_entry_count", i64 7000}
++!17 = !{!"branch_weights", i32 0, i32 7000}

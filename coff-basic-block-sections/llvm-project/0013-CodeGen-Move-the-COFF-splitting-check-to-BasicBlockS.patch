@@ -1,0 +1,175 @@
+From 70702697b3972bdd6549639cc22e6683d7fe398d Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 13:32:41 -0800
+Subject: [PATCH 13/19] [CodeGen] Move the COFF splitting check to
+ BasicBlockSectionUtils
+
+Whether a function's blocks can be placed in several sections on COFF
+depends on its unwind information and exception handling, not on how
+the blocks are chosen. Move the check from the machine function splitter
+to BasicBlockSectionUtils as isFunctionSafeToSplitOnCOFF, so that basic
+block sections can use it too. NFC.
+---
+ .../llvm/CodeGen/BasicBlockSectionUtils.h     |  5 ++
+ llvm/lib/CodeGen/BasicBlockSections.cpp       | 47 +++++++++++++++++
+ llvm/lib/CodeGen/MachineFunctionSplitter.cpp  | 50 +------------------
+ 3 files changed, 53 insertions(+), 49 deletions(-)
+
+diff --git a/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h b/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h
+index 25eaf5c32d74..e389675ef4b8 100644
+--- a/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h
++++ b/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h
+@@ -37,6 +37,11 @@ LLVM_ABI void avoidZeroOffsetLandingPad(MachineFunction &MF);
+ /// practice.
+ LLVM_ABI bool hasInstrProfHashMismatch(MachineFunction &MF);
+ 
++/// Returns whether the blocks of a function can be placed in several sections:
++/// always on other formats than COFF, and on COFF where every section other
++/// than the entry block's can get unwind information of its own.
++LLVM_ABI bool isFunctionSafeToSplitOnCOFF(const MachineFunction &MF);
++
+ } // end namespace llvm
+ 
+ #endif // LLVM_CODEGEN_BASICBLOCKSECTIONUTILS_H
+diff --git a/llvm/lib/CodeGen/BasicBlockSections.cpp b/llvm/lib/CodeGen/BasicBlockSections.cpp
+index 9972d431aae8..09a9668719c8 100644
+--- a/llvm/lib/CodeGen/BasicBlockSections.cpp
++++ b/llvm/lib/CodeGen/BasicBlockSections.cpp
+@@ -79,7 +79,10 @@
+ #include "llvm/CodeGen/MachinePostDominators.h"
+ #include "llvm/CodeGen/Passes.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
++#include "llvm/IR/EHPersonalities.h"
++#include "llvm/IR/Module.h"
+ #include "llvm/InitializePasses.h"
++#include "llvm/MC/MCAsmInfo.h"
+ #include "llvm/Support/UniqueBBID.h"
+ #include "llvm/Target/TargetMachine.h"
+ #include "llvm/Transforms/Utils/CodeLayout.h"
+@@ -352,6 +355,50 @@ void llvm::avoidZeroOffsetLandingPad(MachineFunction &MF) {
+   }
+ }
+ 
++// On COFF every basic block section of a function but the first needs unwind
++// information of its own, a fragment of the function's (WinException). That is
++// implemented for x86-64 and ARM64 Windows, with unwind information version 1
++// on x86-64, for functions whose prolog is in the entry block. Of exception
++// handling, the MSVC C++ (__CxxFrameHandler3) and table-based SEH
++// (__C_specific_handler) personalities are handled: the EH tables cover the
++// other sections too, and the blocks of funclets stay in the entry block's
++// section. Debug information, CodeView or DWARF, describes every section.
++bool llvm::isFunctionSafeToSplitOnCOFF(const MachineFunction &MF) {
++  const TargetMachine &TM = MF.getTarget();
++  const Triple &TT = TM.getTargetTriple();
++  if (!TT.isOSBinFormatCOFF())
++    return true;
++  if (!TT.isOSWindows() || TT.isWindowsArm64EC() ||
++      !(TT.getArch() == Triple::x86_64 || TT.getArch() == Triple::aarch64) ||
++      !TM.getMCAsmInfo().hasCOFFAssociativeComdats())
++    return false;
++
++  const Function &F = MF.getFunction();
++  const Module &M = *F.getParent();
++  if (F.hasPersonalityFn()) {
++    EHPersonality Per =
++        classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
++    if (Per != EHPersonality::MSVC_CXX && Per != EHPersonality::MSVC_TableSEH)
++      return false;
++  } else if (MF.hasEHFunclets() || !MF.getLandingPads().empty()) {
++    return false;
++  }
++  if (TT.getArch() == Triple::x86_64 &&
++      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1)
++    return false;
++
++  // A block in another section may then run only after the whole prolog.
++  // (Funclets have prologs of their own.)
++  for (const MachineBasicBlock &MBB : MF) {
++    if (MBB.isEntryBlock() || MBB.isEHFuncletEntry())
++      continue;
++    for (const MachineInstr &MI : MBB)
++      if (MI.getFlag(MachineInstr::FrameSetup))
++        return false;
++  }
++  return true;
++}
++
+ bool llvm::hasInstrProfHashMismatch(MachineFunction &MF) {
+   if (!BBSectionsDetectSourceDrift)
+     return false;
+diff --git a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+index e4667d26f4ba..cfe25bb1c4e0 100644
+--- a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
++++ b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+@@ -37,11 +37,7 @@
+ #include "llvm/CodeGen/MachineModuleInfo.h"
+ #include "llvm/CodeGen/Passes.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
+-#include "llvm/IR/EHPersonalities.h"
+ #include "llvm/IR/Function.h"
+-#include "llvm/IR/Module.h"
+-#include "llvm/MC/MCAsmInfo.h"
+-#include "llvm/Target/TargetMachine.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Support/CommandLine.h"
+ #include <optional>
+@@ -131,50 +127,6 @@ static bool isColdBlock(const MachineBasicBlock &MBB,
+   return (*Count < ColdCountThreshold);
+ }
+ 
+-/// On COFF the cold part of a function needs unwind information of its own,
+-/// a fragment of the function's (WinException). That is implemented for
+-/// x86-64 and ARM64 Windows, with unwind information version 1 on x86-64, for
+-/// functions whose prolog is in the entry block. Of exception handling, the
+-/// MSVC C++ (__CxxFrameHandler3) and table-based SEH (__C_specific_handler)
+-/// personalities are handled: the EH tables cover the cold part too, and the
+-/// blocks of funclets stay with the function (see the splitting loop). Debug
+-/// information, CodeView or DWARF, describes both parts.
+-static bool isCOFFFunctionSafeToSplit(const MachineFunction &MF) {
+-  const TargetMachine &TM = MF.getTarget();
+-  const Triple &TT = TM.getTargetTriple();
+-  if (!TT.isOSBinFormatCOFF())
+-    return true;
+-  if (!TT.isOSWindows() || TT.isWindowsArm64EC() ||
+-      !(TT.getArch() == Triple::x86_64 || TT.getArch() == Triple::aarch64) ||
+-      !TM.getMCAsmInfo().hasCOFFAssociativeComdats())
+-    return false;
+-
+-  const Function &F = MF.getFunction();
+-  const Module &M = *F.getParent();
+-  if (F.hasPersonalityFn()) {
+-    EHPersonality Per =
+-        classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
+-    if (Per != EHPersonality::MSVC_CXX && Per != EHPersonality::MSVC_TableSEH)
+-      return false;
+-  } else if (MF.hasEHFunclets() || !MF.getLandingPads().empty()) {
+-    return false;
+-  }
+-  if (TT.getArch() == Triple::x86_64 &&
+-      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1)
+-    return false;
+-
+-  // A cold block may then run only after the whole prolog. (Funclets have
+-  // prologs of their own.)
+-  for (const MachineBasicBlock &MBB : MF) {
+-    if (MBB.isEntryBlock() || MBB.isEHFuncletEntry())
+-      continue;
+-    for (const MachineInstr &MI : MBB)
+-      if (MI.getFlag(MachineInstr::FrameSetup))
+-        return false;
+-  }
+-  return true;
+-}
+-
+ bool MachineFunctionSplitter::runOnMachineFunction(MachineFunction &MF) {
+   if (skipFunction(MF.getFunction()))
+     return false;
+@@ -190,7 +142,7 @@ bool MachineFunctionSplitter::runOnMachineFunction(MachineFunction &MF) {
+     return false;
+ 
+   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+-  if (!TII.isFunctionSafeToSplit(MF) || !isCOFFFunctionSafeToSplit(MF))
++  if (!TII.isFunctionSafeToSplit(MF) || !isFunctionSafeToSplitOnCOFF(MF))
+     return false;
+ 
+   // Do not split functions with BasicBlockSections profiles as they will

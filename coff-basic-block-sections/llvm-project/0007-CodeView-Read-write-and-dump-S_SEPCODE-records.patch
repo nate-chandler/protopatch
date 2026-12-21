@@ -1,0 +1,499 @@
+From e7d7a58a5648f591c413ef36e321fc171930dcff Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 20 Dec 2026 21:30:50 -0800
+Subject: [PATCH 07/19] [CodeView] Read, write and dump S_SEPCODE records
+
+S_SEPCODE describes code of a procedure that was separated from it, such
+as the cold part of a split function. It nests in the procedure's scope
+and gives the separated code's address and size along with the parent's
+address. LLVM only knew the record kind, so readers skipped the record and
+lld, which didn't know it carries no type indices, replaced it with
+S_SKIP while still treating it as a scope.
+
+Add a SepCodeSym record with its mapping, llvm-readobj and llvm-pdbutil
+dumpers and YAML support, handle it in the scope helpers, and list it among
+the symbols without type references so lld keeps it and fixes up its
+parent and end offsets.
+---
+ lld/test/COFF/pdb-sepcode.s                   | 67 ++++++++++++++
+ .../llvm/DebugInfo/CodeView/CodeView.h        |  8 ++
+ .../DebugInfo/CodeView/CodeViewSymbols.def    |  2 +-
+ .../llvm/DebugInfo/CodeView/EnumTables.h      |  1 +
+ .../llvm/DebugInfo/CodeView/SymbolRecord.h    | 30 ++++++
+ llvm/lib/DebugInfo/CodeView/EnumTables.cpp    | 10 ++
+ llvm/lib/DebugInfo/CodeView/SymbolDumper.cpp  | 21 +++++
+ .../CodeView/SymbolRecordHelpers.cpp          |  8 ++
+ .../CodeView/SymbolRecordMapping.cpp          | 15 +++
+ .../DebugInfo/CodeView/TypeIndexDiscovery.cpp |  1 +
+ llvm/lib/ObjectYAML/CodeViewYAMLSymbols.cpp   | 19 ++++
+ llvm/test/DebugInfo/COFF/sepcode-record.s     | 91 +++++++++++++++++++
+ .../llvm-pdbutil/MinimalSymbolDumper.cpp      | 24 +++++
+ 13 files changed, 296 insertions(+), 1 deletion(-)
+ create mode 100644 lld/test/COFF/pdb-sepcode.s
+ create mode 100644 llvm/test/DebugInfo/COFF/sepcode-record.s
+
+diff --git a/lld/test/COFF/pdb-sepcode.s b/lld/test/COFF/pdb-sepcode.s
+new file mode 100644
+index 000000000000..eafd0661ddff
+--- /dev/null
++++ b/lld/test/COFF/pdb-sepcode.s
+@@ -0,0 +1,67 @@
++# REQUIRES: x86
++# RUN: llvm-mc -filetype=obj -triple x86_64-windows-msvc %s -o %t.obj
++# RUN: lld-link -entry:main -nodefaultlib %t.obj -out:%t.exe -pdb:%t.pdb -debug
++# RUN: llvm-pdbutil dump -symbols %t.pdb | FileCheck %s
++
++# The S_SEPCODE record of main's separated code is kept, nested in main's
++# scope, and relocated.
++
++# CHECK:         4 | S_GPROC32 [size = 44] `main`
++# CHECK-NEXT:        parent = 0, end = 84, addr = 0001:0000, code size = 2
++# CHECK:        48 | S_SEPCODE [size = 32]
++# CHECK-NEXT:        parent = 4, end = 80
++# CHECK-NEXT:        code size = 3, addr = 0001:0002, parent addr = 0001:0000
++# CHECK-NEXT:        flags = lexical scope | returns to parent
++# CHECK-NEXT:   80 | S_END [size = 4]
++# CHECK-NEXT:   84 | S_END [size = 4]
++
++	.text
++	.globl	main
++main:
++	nop
++	retq
++
++	.section	.text$split,"xr"
++main.cold:
++	nop
++	nop
++	retq
++
++	.section	.debug$S,"dr"
++	.p2align	2
++	.long	4                       # CV_SIGNATURE_C13
++	.long	0xf1                    # DEBUG_S_SYMBOLS
++	.long	.Lsyms_end-.Lsyms_begin
++.Lsyms_begin:
++	.short	.Lproc_end-.Lproc_begin
++.Lproc_begin:
++	.short	0x1110                  # S_GPROC32
++	.long	0                       # PtrParent
++	.long	0                       # PtrEnd
++	.long	0                       # PtrNext
++	.long	2                       # CodeSize
++	.long	0                       # DbgStart
++	.long	0                       # DbgEnd
++	.long	0                       # FunctionType
++	.secrel32	main
++	.secidx	main
++	.byte	0                       # Flags
++	.asciz	"main"
++.Lproc_end:
++	.short	.Lsep_end-.Lsep_begin
++.Lsep_begin:
++	.short	0x1132                  # S_SEPCODE
++	.long	0                       # PtrParent
++	.long	0                       # PtrEnd
++	.long	3                       # CodeSize
++	.long	3                       # Flags
++	.secrel32	main.cold
++	.secrel32	main
++	.secidx	main.cold
++	.secidx	main
++.Lsep_end:
++	.short	2
++	.short	0x6                     # S_END
++	.short	2
++	.short	0x6                     # S_END
++.Lsyms_end:
+diff --git a/llvm/include/llvm/DebugInfo/CodeView/CodeView.h b/llvm/include/llvm/DebugInfo/CodeView/CodeView.h
+index 7a1008689296..aa450d09e614 100644
+--- a/llvm/include/llvm/DebugInfo/CodeView/CodeView.h
++++ b/llvm/include/llvm/DebugInfo/CodeView/CodeView.h
+@@ -425,6 +425,14 @@ enum class ProcSymFlags : uint8_t {
+ };
+ CV_DEFINE_ENUM_CLASS_FLAGS_OPERATORS(ProcSymFlags)
+ 
++/// Corresponds to the CV_SEPCODEFLAGS bitfield.
++enum class SepCodeFlags : uint32_t {
++  None = 0,
++  IsLexicalScope = 1 << 0,
++  ReturnsToParent = 1 << 1,
++};
++CV_DEFINE_ENUM_CLASS_FLAGS_OPERATORS(SepCodeFlags)
++
+ /// Corresponds to COMPILESYM2::Flags bitfield.
+ enum class CompileSym2Flags : uint32_t {
+   None = 0,
+diff --git a/llvm/include/llvm/DebugInfo/CodeView/CodeViewSymbols.def b/llvm/include/llvm/DebugInfo/CodeView/CodeViewSymbols.def
+index 9a3712f78fa5..96190456b1c7 100644
+--- a/llvm/include/llvm/DebugInfo/CodeView/CodeViewSymbols.def
++++ b/llvm/include/llvm/DebugInfo/CodeView/CodeViewSymbols.def
+@@ -152,7 +152,6 @@ CV_SYMBOL(S_ATTR_REGREL   , 0x1130)
+ CV_SYMBOL(S_ATTR_MANYREG  , 0x1131)
+ 
+ 
+-CV_SYMBOL(S_SEPCODE       , 0x1132)
+ CV_SYMBOL(S_LOCAL_2005    , 0x1133)
+ CV_SYMBOL(S_DEFRANGE_2005 , 0x1134)
+ CV_SYMBOL(S_DEFRANGE2_2005, 0x1135)
+@@ -239,6 +238,7 @@ SYMBOL_RECORD(S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE, 0x1144, DefRangeFramePoint
+ SYMBOL_RECORD(S_DEFRANGE_REGISTER_REL, 0x1145, DefRangeRegisterRelSym)
+ SYMBOL_RECORD(S_DEFRANGE_REGISTER_REL_INDIR, 0x1177, DefRangeRegisterRelIndirSym)
+ SYMBOL_RECORD(S_BLOCK32       , 0x1103, BlockSym)
++SYMBOL_RECORD(S_SEPCODE       , 0x1132, SepCodeSym)
+ SYMBOL_RECORD(S_LABEL32       , 0x1105, LabelSym)
+ SYMBOL_RECORD(S_OBJNAME       , 0x1101, ObjNameSym)
+ SYMBOL_RECORD(S_COMPILE2      , 0x1116, Compile2Sym)
+diff --git a/llvm/include/llvm/DebugInfo/CodeView/EnumTables.h b/llvm/include/llvm/DebugInfo/CodeView/EnumTables.h
+index 0dfa3d5b0942..3a9f00573d87 100644
+--- a/llvm/include/llvm/DebugInfo/CodeView/EnumTables.h
++++ b/llvm/include/llvm/DebugInfo/CodeView/EnumTables.h
+@@ -23,6 +23,7 @@ LLVM_ABI EnumStrings<TypeLeafKind, 1> getTypeLeafNames();
+ LLVM_ABI EnumStrings<uint16_t, 1> getRegisterNames(CPUType Cpu);
+ LLVM_ABI EnumStrings<uint32_t, 1> getPublicSymFlagNames();
+ LLVM_ABI EnumStrings<uint8_t, 1> getProcSymFlagNames();
++LLVM_ABI EnumStrings<uint32_t, 1> getSepCodeFlagNames();
+ LLVM_ABI EnumStrings<uint16_t, 1> getLocalFlagNames();
+ LLVM_ABI EnumStrings<uint8_t, 1> getFrameCookieKindNames();
+ LLVM_ABI EnumStrings<SourceLanguage, 1> getSourceLanguageNames();
+diff --git a/llvm/include/llvm/DebugInfo/CodeView/SymbolRecord.h b/llvm/include/llvm/DebugInfo/CodeView/SymbolRecord.h
+index 9652e71b19e6..985e82840067 100644
+--- a/llvm/include/llvm/DebugInfo/CodeView/SymbolRecord.h
++++ b/llvm/include/llvm/DebugInfo/CodeView/SymbolRecord.h
+@@ -695,6 +695,36 @@ public:
+   uint32_t RecordOffset = 0;
+ };
+ 
++// S_SEPCODE
++class SepCodeSym : public SymbolRecord {
++  static constexpr uint32_t RelocationOffset = 16;
++  static constexpr uint32_t ParentRelocationOffset = 20;
++
++public:
++  explicit SepCodeSym(SymbolRecordKind Kind) : SymbolRecord(Kind) {}
++  explicit SepCodeSym(uint32_t RecordOffset)
++      : SymbolRecord(SymbolRecordKind::SepCodeSym), RecordOffset(RecordOffset) {
++  }
++
++  uint32_t getRelocationOffset() const {
++    return RecordOffset + RelocationOffset;
++  }
++  uint32_t getParentRelocationOffset() const {
++    return RecordOffset + ParentRelocationOffset;
++  }
++
++  uint32_t Parent = 0;
++  uint32_t End = 0;
++  uint32_t CodeSize = 0;
++  SepCodeFlags Flags = SepCodeFlags::None;
++  uint32_t CodeOffset = 0;
++  uint32_t ParentCodeOffset = 0;
++  uint16_t Segment = 0;
++  uint16_t ParentSegment = 0;
++
++  uint32_t RecordOffset = 0;
++};
++
+ // S_LABEL32
+ class LabelSym : public SymbolRecord {
+   static constexpr uint32_t RelocationOffset = 4;
+diff --git a/llvm/lib/DebugInfo/CodeView/EnumTables.cpp b/llvm/lib/DebugInfo/CodeView/EnumTables.cpp
+index 383922d5c6ff..2793bb074929 100644
+--- a/llvm/lib/DebugInfo/CodeView/EnumTables.cpp
++++ b/llvm/lib/DebugInfo/CodeView/EnumTables.cpp
+@@ -109,6 +109,16 @@ EnumStrings<uint8_t> getProcSymFlagNames() {
+   return ProcSymFlagNames;
+ }
+ 
++EnumStrings<uint32_t> getSepCodeFlagNames() {
++  constexpr EnumStringDef<uint32_t> SepCodeFlagNameDefs[] = {
++      CV_ENUM_CLASS_ENT(SepCodeFlags, IsLexicalScope),
++      CV_ENUM_CLASS_ENT(SepCodeFlags, ReturnsToParent),
++  };
++  static constexpr auto SepCodeFlagNames =
++      BUILD_ENUM_STRINGS(SepCodeFlagNameDefs);
++  return SepCodeFlagNames;
++}
++
+ EnumStrings<uint16_t> getLocalFlagNames() {
+   constexpr EnumStringDef<uint16_t> LocalFlagDefs[] = {
+       CV_ENUM_CLASS_ENT(LocalSymFlags, IsParameter),
+diff --git a/llvm/lib/DebugInfo/CodeView/SymbolDumper.cpp b/llvm/lib/DebugInfo/CodeView/SymbolDumper.cpp
+index cb6e2089b8d1..31b2f6850a5a 100644
+--- a/llvm/lib/DebugInfo/CodeView/SymbolDumper.cpp
++++ b/llvm/lib/DebugInfo/CodeView/SymbolDumper.cpp
+@@ -130,6 +130,27 @@ Error CVSymbolDumperImpl::visitKnownRecord(CVSymbol &CVR, BlockSym &Block) {
+   return Error::success();
+ }
+ 
++Error CVSymbolDumperImpl::visitKnownRecord(CVSymbol &CVR, SepCodeSym &SepCode) {
++  StringRef LinkageName, ParentLinkageName;
++  W.printHex("PtrParent", SepCode.Parent);
++  W.printHex("PtrEnd", SepCode.End);
++  W.printHex("CodeSize", SepCode.CodeSize);
++  W.printFlags("Flags", uint32_t(SepCode.Flags), getSepCodeFlagNames());
++  if (ObjDelegate) {
++    ObjDelegate->printRelocatedField("CodeOffset",
++                                     SepCode.getRelocationOffset(),
++                                     SepCode.CodeOffset, &LinkageName);
++    ObjDelegate->printRelocatedField(
++        "ParentCodeOffset", SepCode.getParentRelocationOffset(),
++        SepCode.ParentCodeOffset, &ParentLinkageName);
++  }
++  W.printHex("Segment", SepCode.Segment);
++  W.printHex("ParentSegment", SepCode.ParentSegment);
++  W.printString("LinkageName", LinkageName);
++  W.printString("ParentLinkageName", ParentLinkageName);
++  return Error::success();
++}
++
+ Error CVSymbolDumperImpl::visitKnownRecord(CVSymbol &CVR, Thunk32Sym &Thunk) {
+   W.printString("Name", Thunk.Name);
+   W.printNumber("Parent", Thunk.Parent);
+diff --git a/llvm/lib/DebugInfo/CodeView/SymbolRecordHelpers.cpp b/llvm/lib/DebugInfo/CodeView/SymbolRecordHelpers.cpp
+index d8b350bf26ba..f327e95e4afe 100644
+--- a/llvm/lib/DebugInfo/CodeView/SymbolRecordHelpers.cpp
++++ b/llvm/lib/DebugInfo/CodeView/SymbolRecordHelpers.cpp
+@@ -36,6 +36,10 @@ uint32_t llvm::codeview::getScopeEndOffset(const CVSymbol &Sym) {
+     BlockSym Block = createRecord<BlockSym>(Sym);
+     return Block.End;
+   }
++  case SymbolKind::S_SEPCODE: {
++    SepCodeSym SepCode = createRecord<SepCodeSym>(Sym);
++    return SepCode.End;
++  }
+   case SymbolKind::S_THUNK32: {
+     Thunk32Sym Thunk = createRecord<Thunk32Sym>(Sym);
+     return Thunk.End;
+@@ -67,6 +71,10 @@ llvm::codeview::getScopeParentOffset(const llvm::codeview::CVSymbol &Sym) {
+     BlockSym Block = createRecord<BlockSym>(Sym);
+     return Block.Parent;
+   }
++  case SymbolKind::S_SEPCODE: {
++    SepCodeSym SepCode = createRecord<SepCodeSym>(Sym);
++    return SepCode.Parent;
++  }
+   case SymbolKind::S_THUNK32: {
+     Thunk32Sym Thunk = createRecord<Thunk32Sym>(Sym);
+     return Thunk.Parent;
+diff --git a/llvm/lib/DebugInfo/CodeView/SymbolRecordMapping.cpp b/llvm/lib/DebugInfo/CodeView/SymbolRecordMapping.cpp
+index ecb279b59fb3..fabd87afcab5 100644
+--- a/llvm/lib/DebugInfo/CodeView/SymbolRecordMapping.cpp
++++ b/llvm/lib/DebugInfo/CodeView/SymbolRecordMapping.cpp
+@@ -56,6 +56,21 @@ Error SymbolRecordMapping::visitKnownRecord(CVSymbol &CVR, BlockSym &Block) {
+   return Error::success();
+ }
+ 
++Error SymbolRecordMapping::visitKnownRecord(CVSymbol &CVR,
++                                            SepCodeSym &SepCode) {
++
++  error(IO.mapInteger(SepCode.Parent));
++  error(IO.mapInteger(SepCode.End));
++  error(IO.mapInteger(SepCode.CodeSize));
++  error(IO.mapEnum(SepCode.Flags));
++  error(IO.mapInteger(SepCode.CodeOffset));
++  error(IO.mapInteger(SepCode.ParentCodeOffset));
++  error(IO.mapInteger(SepCode.Segment));
++  error(IO.mapInteger(SepCode.ParentSegment));
++
++  return Error::success();
++}
++
+ Error SymbolRecordMapping::visitKnownRecord(CVSymbol &CVR, Thunk32Sym &Thunk) {
+ 
+   error(IO.mapInteger(Thunk.Parent));
+diff --git a/llvm/lib/DebugInfo/CodeView/TypeIndexDiscovery.cpp b/llvm/lib/DebugInfo/CodeView/TypeIndexDiscovery.cpp
+index c19e72187fc9..f5eeeea33d6f 100644
+--- a/llvm/lib/DebugInfo/CodeView/TypeIndexDiscovery.cpp
++++ b/llvm/lib/DebugInfo/CodeView/TypeIndexDiscovery.cpp
+@@ -440,6 +440,7 @@ static bool discoverTypeIndices(ArrayRef<uint8_t> Content, SymbolKind Kind,
+   case SymbolKind::S_COMPILE3:
+   case SymbolKind::S_ENVBLOCK:
+   case SymbolKind::S_BLOCK32:
++  case SymbolKind::S_SEPCODE:
+   case SymbolKind::S_FRAMEPROC:
+   case SymbolKind::S_THUNK32:
+   case SymbolKind::S_FRAMECOOKIE:
+diff --git a/llvm/lib/ObjectYAML/CodeViewYAMLSymbols.cpp b/llvm/lib/ObjectYAML/CodeViewYAMLSymbols.cpp
+index b985adaea9ce..f0fbb8053159 100644
+--- a/llvm/lib/ObjectYAML/CodeViewYAMLSymbols.cpp
++++ b/llvm/lib/ObjectYAML/CodeViewYAMLSymbols.cpp
+@@ -56,6 +56,7 @@ LLVM_YAML_DECLARE_BITSET_TRAITS(ExportFlags)
+ LLVM_YAML_DECLARE_BITSET_TRAITS(PublicSymFlags)
+ LLVM_YAML_DECLARE_BITSET_TRAITS(LocalSymFlags)
+ LLVM_YAML_DECLARE_BITSET_TRAITS(ProcSymFlags)
++LLVM_YAML_DECLARE_BITSET_TRAITS(SepCodeFlags)
+ LLVM_YAML_DECLARE_BITSET_TRAITS(FrameProcedureOptions)
+ LLVM_YAML_DECLARE_ENUM_TRAITS(CPUType)
+ LLVM_YAML_DECLARE_ENUM_TRAITS(RegisterId)
+@@ -128,6 +129,13 @@ void ScalarBitSetTraits<ProcSymFlags>::bitset(IO &io, ProcSymFlags &Flags) {
+   }
+ }
+ 
++void ScalarBitSetTraits<SepCodeFlags>::bitset(IO &io, SepCodeFlags &Flags) {
++  auto FlagNames = getSepCodeFlagNames();
++  for (const auto &E : FlagNames) {
++    io.bitSetCase(Flags, E.name(), static_cast<SepCodeFlags>(E.value()));
++  }
++}
++
+ void ScalarBitSetTraits<FrameProcedureOptions>::bitset(
+     IO &io, FrameProcedureOptions &Flags) {
+   auto FlagNames = getFrameProcSymFlagNames();
+@@ -460,6 +468,17 @@ template <> void SymbolRecordImpl<BlockSym>::map(IO &IO) {
+   IO.mapRequired("BlockName", Symbol.Name);
+ }
+ 
++template <> void SymbolRecordImpl<SepCodeSym>::map(IO &IO) {
++  IO.mapOptional("PtrParent", Symbol.Parent, 0U);
++  IO.mapOptional("PtrEnd", Symbol.End, 0U);
++  IO.mapRequired("CodeSize", Symbol.CodeSize);
++  IO.mapRequired("Flags", Symbol.Flags);
++  IO.mapOptional("Offset", Symbol.CodeOffset, 0U);
++  IO.mapOptional("ParentOffset", Symbol.ParentCodeOffset, 0U);
++  IO.mapOptional("Segment", Symbol.Segment, uint16_t(0));
++  IO.mapOptional("ParentSegment", Symbol.ParentSegment, uint16_t(0));
++}
++
+ template <> void SymbolRecordImpl<LabelSym>::map(IO &IO) {
+   IO.mapOptional("Offset", Symbol.CodeOffset, 0U);
+   IO.mapOptional("Segment", Symbol.Segment, uint16_t(0));
+diff --git a/llvm/test/DebugInfo/COFF/sepcode-record.s b/llvm/test/DebugInfo/COFF/sepcode-record.s
+new file mode 100644
+index 000000000000..3aa919f2c020
+--- /dev/null
++++ b/llvm/test/DebugInfo/COFF/sepcode-record.s
+@@ -0,0 +1,91 @@
++# Read, write and dump S_SEPCODE, the record of a function's separated code.
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-windows-msvc %s -o %t.obj
++# RUN: llvm-readobj --codeview %t.obj | FileCheck %s --check-prefix=READOBJ
++# RUN: obj2yaml %t.obj | FileCheck %s --check-prefix=YAML
++# RUN: obj2yaml %t.obj | yaml2obj -o %t2.obj
++# RUN: llvm-readobj --codeview %t2.obj | FileCheck %s --check-prefix=READOBJ
++# RUN: llvm-pdbutil dump -symbols %t.obj | FileCheck %s --check-prefix=PDBUTIL
++
++# READOBJ:      SepCodeSym {
++# READOBJ-NEXT:   Kind: S_SEPCODE (0x1132)
++# READOBJ-NEXT:   PtrParent: 0x0
++# READOBJ-NEXT:   PtrEnd: 0x0
++# READOBJ-NEXT:   CodeSize: 0x3
++# READOBJ-NEXT:   Flags [ (0x3)
++# READOBJ-NEXT:     IsLexicalScope (0x1)
++# READOBJ-NEXT:     ReturnsToParent (0x2)
++# READOBJ-NEXT:   ]
++# READOBJ-NEXT:   CodeOffset: main.cold+0x0
++# READOBJ-NEXT:   ParentCodeOffset: main+0x0
++# READOBJ-NEXT:   Segment: 0x0
++# READOBJ-NEXT:   ParentSegment: 0x0
++# READOBJ-NEXT:   LinkageName: main.cold
++# READOBJ-NEXT:   ParentLinkageName: main
++# READOBJ-NEXT: }
++# READOBJ-NEXT: ScopeEndSym {
++# READOBJ-NEXT:   Kind: S_END (0x6)
++# READOBJ-NEXT: }
++
++# YAML:      - Kind:            S_SEPCODE
++# YAML-NEXT:   SepCodeSym:
++# YAML-NEXT:     CodeSize:        3
++# YAML-NEXT:     Flags:           [ IsLexicalScope, ReturnsToParent ]
++# YAML-NEXT: - Kind:            S_END
++
++# PDBUTIL:      S_SEPCODE [size = 32]
++# PDBUTIL-NEXT:   parent = 0, end = 0
++# PDBUTIL-NEXT:   code size = 3, addr = 0000:0000, parent addr = 0000:0000
++# PDBUTIL-NEXT:   flags = lexical scope | returns to parent
++# PDBUTIL-NEXT: S_END [size = 4]
++
++	.text
++	.globl	main
++main:
++	nop
++	retq
++
++	.section	.text$split,"xr"
++main.cold:
++	nop
++	nop
++	retq
++
++	.section	.debug$S,"dr"
++	.p2align	2
++	.long	4                       # CV_SIGNATURE_C13
++	.long	0xf1                    # DEBUG_S_SYMBOLS
++	.long	.Lsyms_end-.Lsyms_begin
++.Lsyms_begin:
++	.short	.Lproc_end-.Lproc_begin
++.Lproc_begin:
++	.short	0x1110                  # S_GPROC32
++	.long	0                       # PtrParent
++	.long	0                       # PtrEnd
++	.long	0                       # PtrNext
++	.long	2                       # CodeSize
++	.long	0                       # DbgStart
++	.long	0                       # DbgEnd
++	.long	0                       # FunctionType
++	.secrel32	main
++	.secidx	main
++	.byte	0                       # Flags
++	.asciz	"main"
++.Lproc_end:
++	.short	.Lsep_end-.Lsep_begin
++.Lsep_begin:
++	.short	0x1132                  # S_SEPCODE
++	.long	0                       # PtrParent
++	.long	0                       # PtrEnd
++	.long	3                       # CodeSize
++	.long	3                       # Flags
++	.secrel32	main.cold
++	.secrel32	main
++	.secidx	main.cold
++	.secidx	main
++.Lsep_end:
++	.short	2
++	.short	0x6                     # S_END
++	.short	2
++	.short	0x6                     # S_END
++.Lsyms_end:
+diff --git a/llvm/tools/llvm-pdbutil/MinimalSymbolDumper.cpp b/llvm/tools/llvm-pdbutil/MinimalSymbolDumper.cpp
+index 291d117a7953..1ebf453ac1a8 100644
+--- a/llvm/tools/llvm-pdbutil/MinimalSymbolDumper.cpp
++++ b/llvm/tools/llvm-pdbutil/MinimalSymbolDumper.cpp
+@@ -48,6 +48,17 @@ static std::string formatLocalSymFlags(uint32_t IndentLevel,
+   return typesetItemList(Opts, 4, IndentLevel, " | ");
+ }
+ 
++static std::string formatSepCodeFlags(uint32_t IndentLevel,
++                                      SepCodeFlags Flags) {
++  std::vector<std::string> Opts;
++  if (Flags == SepCodeFlags::None)
++    return "none";
++
++  PUSH_FLAG(SepCodeFlags, IsLexicalScope, Flags, "lexical scope");
++  PUSH_FLAG(SepCodeFlags, ReturnsToParent, Flags, "returns to parent");
++  return typesetItemList(Opts, 4, IndentLevel, " | ");
++}
++
+ static std::string formatExportFlags(uint32_t IndentLevel, ExportFlags Flags) {
+   std::vector<std::string> Opts;
+   if (Flags == ExportFlags::None)
+@@ -443,6 +454,19 @@ Error MinimalSymbolDumper::visitKnownRecord(CVSymbol &CVR, BlockSym &Block) {
+   return Error::success();
+ }
+ 
++Error MinimalSymbolDumper::visitKnownRecord(CVSymbol &CVR,
++                                            SepCodeSym &SepCode) {
++  AutoIndent Indent(P, 7);
++  P.formatLine("parent = {0}, end = {1}", SepCode.Parent, SepCode.End);
++  P.formatLine(
++      "code size = {0}, addr = {1}, parent addr = {2}", SepCode.CodeSize,
++      formatSegmentOffset(SepCode.Segment, SepCode.CodeOffset),
++      formatSegmentOffset(SepCode.ParentSegment, SepCode.ParentCodeOffset));
++  P.formatLine("flags = {0}",
++               formatSepCodeFlags(P.getIndentLevel() + 9, SepCode.Flags));
++  return Error::success();
++}
++
+ Error MinimalSymbolDumper::visitKnownRecord(CVSymbol &CVR, Thunk32Sym &Thunk) {
+   P.format(" `{0}`", Thunk.Name);
+   AutoIndent Indent(P, 7);

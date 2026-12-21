@@ -1,0 +1,64 @@
+From 21f238aab7ff5b26360ac0f01e5e6ef74b71cc6b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 13:36:26 -0800
+Subject: [PATCH 17/19] [Clang][Driver] Allow -fbasic-block-sections on Windows
+ x86-64 and ARM64
+
+Basic block sections now support COFF for x86-64 and ARM64 Windows.
+Accept the same values as for ELF: all, list= and none on x86-64, and
+list= and none on ARM64, where all is not supported since branch
+relaxation creates new basic blocks for some branches between sections.
+---
+ clang/lib/Driver/ToolChains/Clang.cpp     | 8 ++++++--
+ clang/test/Driver/fbasic-block-sections.c | 7 +++++++
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index 667818a15fcf..9c248e98f0cb 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -6712,13 +6712,17 @@ void Clang::ConstructJob(Compilation &C, const JobAction &Job,
+           << A->getAsString(Args) << /*hasReplacement=*/true
+           << "-fbasic-block-address-map";
+       CmdArgs.push_back("-fbasic-block-address-map");
+-    } else if (Triple.isX86() && Triple.isOSBinFormatELF()) {
++    } else if ((Triple.isX86() && Triple.isOSBinFormatELF()) ||
++               (Triple.getArch() == llvm::Triple::x86_64 &&
++                Triple.isOSWindows() && Triple.isOSBinFormatCOFF())) {
+       if (Val != "all" && Val != "none" && !Val.starts_with("list="))
+         D.Diag(diag::err_drv_invalid_value)
+             << A->getAsString(Args) << A->getValue();
+       else
+         A->render(Args, CmdArgs);
+-    } else if (Triple.isAArch64() && Triple.isOSBinFormatELF()) {
++    } else if ((Triple.isAArch64() && Triple.isOSBinFormatELF()) ||
++               (Triple.isAArch64() && Triple.isOSWindows() &&
++                Triple.isOSBinFormatCOFF() && !Triple.isWindowsArm64EC())) {
+       // "all" is not supported on AArch64 since branch relaxation creates new
+       // basic blocks for some cross-section branches.
+       if (Val != "labels" && Val != "none" && !Val.starts_with("list="))
+diff --git a/clang/test/Driver/fbasic-block-sections.c b/clang/test/Driver/fbasic-block-sections.c
+index 6dfba5f404ce..f0598c62f089 100644
+--- a/clang/test/Driver/fbasic-block-sections.c
++++ b/clang/test/Driver/fbasic-block-sections.c
+@@ -7,6 +7,12 @@
+ // RUN: %clang -### --target=aarch64 -fbasic-block-sections=labels %s -S 2>&1 | FileCheck -check-prefix=CHECK-OPT-LABELS %s
+ // RUN: not %clang -### --target=aarch64 -fbasic-block-sections=all %s -S 2>&1 | FileCheck -check-prefix=CHECK-INVALID-VALUE %s
+ // RUN: not %clang -c --target=arm-unknown-linux -fbasic-block-sections=all %s -S 2>&1 | FileCheck -check-prefix=CHECK-TRIPLE %s
++// RUN: %clang -### --target=x86_64-pc-windows-msvc -fbasic-block-sections=all %s -S 2>&1 | FileCheck -check-prefix=CHECK-OPT-ALL %s
++// RUN: %clang -### --target=x86_64-pc-windows-msvc -fbasic-block-sections=list=%s %s -S 2>&1 | FileCheck -check-prefix=CHECK-OPT-LIST %s
++// RUN: %clang -### --target=aarch64-pc-windows-msvc -fbasic-block-sections=list=%s %s -S 2>&1 | FileCheck -check-prefix=CHECK-OPT-LIST %s
++// RUN: not %clang -### --target=aarch64-pc-windows-msvc -fbasic-block-sections=all %s -S 2>&1 | FileCheck -check-prefix=CHECK-INVALID-VALUE %s
++// RUN: not %clang -c --target=i686-pc-windows-msvc -fbasic-block-sections=all %s -S 2>&1 | FileCheck -check-prefix=CHECK-TRIPLE %s
++// RUN: not %clang -c --target=arm64ec-pc-windows-msvc -fbasic-block-sections=list=%s %s -S 2>&1 | FileCheck -check-prefix=CHECK-TRIPLE-LIST %s
+ // RUN: %clang -### --target=arm-unknown-linux -fbasic-block-sections=all -fbasic-block-sections=none %s -S 2>&1 \
+ // RUN:   | FileCheck -check-prefix=CHECK-NOOPT %s
+ // RUN: not %clang -c --target=x86_64-apple-darwin10 -fbasic-block-sections=all %s -S 2>&1 | FileCheck -check-prefix=CHECK-TRIPLE %s
+@@ -25,6 +31,7 @@
+ // CHECK-OPT-LABELS: warning: argument '-fbasic-block-sections=labels' is deprecated, use '-fbasic-block-address-map' instead
+ // CHECK-OPT-LABELS: "-fbasic-block-address-map"
+ // CHECK-TRIPLE:     error: unsupported option '-fbasic-block-sections=all' for target
++// CHECK-TRIPLE-LIST: error: unsupported option '-fbasic-block-sections=list={{.*}}' for target
+ // CHECK-INVALID-VALUE: error: invalid value {{[^ ]*}} in '-fbasic-block-sections={{.*}}'
+ // CHECK-OPT-NULL-LIST: "-fbasic-block-sections=list="
+ 
