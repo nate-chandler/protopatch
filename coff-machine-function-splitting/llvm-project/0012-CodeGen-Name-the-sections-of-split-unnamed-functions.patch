@@ -1,0 +1,202 @@
+From 4718a0c6846ec0f456fac057fdec6a291f3bc89c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 10:13:59 -0800
+Subject: [PATCH 12/12] [CodeGen] Name the sections of split unnamed functions
+ after their symbols
+
+The symbols of a function's basic block sections, such as the cold part
+of a split function ("<name>.cold") and on ARM64 COFF the targets of
+branches between sections ("<name>$bbN"), were named after the IR name of
+the function. An unnamed function has none, so every unnamed function's
+cold part was named ".cold", and a module with two of them, as Swift
+emits, failed with "symbol '.cold' is already defined". Name them after
+the symbol the mangler gives the function instead (__unnamed_N), without
+the private prefix.
+---
+ llvm/lib/CodeGen/MachineBasicBlock.cpp        | 19 +++++-
+ .../machine-function-splitter-coff-unnamed.ll | 64 +++++++++++++++++++
+ .../X86/machine-function-splitter-unnamed.ll  | 60 +++++++++++++++++
+ 3 files changed, 140 insertions(+), 3 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/machine-function-splitter-coff-unnamed.ll
+ create mode 100644 llvm/test/CodeGen/X86/machine-function-splitter-unnamed.ll
+
+diff --git a/llvm/lib/CodeGen/MachineBasicBlock.cpp b/llvm/lib/CodeGen/MachineBasicBlock.cpp
+index 1776c80f3a99..274a150e0e3c 100644
+--- a/llvm/lib/CodeGen/MachineBasicBlock.cpp
++++ b/llvm/lib/CodeGen/MachineBasicBlock.cpp
+@@ -57,6 +57,18 @@ MachineBasicBlock::MachineBasicBlock(MachineFunction &MF, const BasicBlock *B)
+ 
+ MachineBasicBlock::~MachineBasicBlock() = default;
+ 
++/// Return the name the symbols of the function's sections begin with: the
++/// function's name, or for an unnamed function the name the mangler gives its
++/// symbol (__unnamed_N), without the private prefix.
++static StringRef getSectionSymbolBaseName(const MachineFunction &MF) {
++  const Function &F = MF.getFunction();
++  if (F.hasName())
++    return MF.getName();
++  StringRef Name = MF.getTarget().getSymbol(&F)->getName();
++  Name.consume_front(MF.getContext().getAsmInfo().getInternalSymbolPrefix());
++  return Name;
++}
++
+ /// Return the MCSymbol for this basic block.
+ MCSymbol *MachineBasicBlock::getSymbol() const {
+   if (!CachedMCSymbol) {
+@@ -78,7 +90,8 @@ MCSymbol *MachineBasicBlock::getSymbol() const {
+         // the original function.
+         Suffix = (Suffix + Twine(".__part.") + Twine(SectionID.Number)).str();
+       }
+-      CachedMCSymbol = Ctx.getOrCreateSymbol(MF->getName() + Suffix);
++      CachedMCSymbol =
++          Ctx.getOrCreateSymbol(getSectionSymbolBaseName(*MF) + Suffix);
+     } else if (MF->hasBBSections() &&
+                MF->getTarget().getTargetTriple().isOSBinFormatCOFF() &&
+                MF->getTarget().getTargetTriple().isAArch64() && !isEHPad() &&
+@@ -89,8 +102,8 @@ MCSymbol *MachineBasicBlock::getSymbol() const {
+       // A branch from another section needs a symbol at its target on ARM64
+       // COFF: linkers support no offset from a section's symbol in branch
+       // relocations.
+-      CachedMCSymbol = Ctx.getOrCreateSymbol(MF->getName() + "$bb" +
+-                                             Twine(getNumber()));
++      CachedMCSymbol = Ctx.getOrCreateSymbol(getSectionSymbolBaseName(*MF) +
++                                             "$bb" + Twine(getNumber()));
+     } else {
+       // If the block occurs as label in inline assembly, parsing the assembly
+       // needs an actual label name => set AlwaysEmit in these cases.
+diff --git a/llvm/test/CodeGen/AArch64/machine-function-splitter-coff-unnamed.ll b/llvm/test/CodeGen/AArch64/machine-function-splitter-coff-unnamed.ll
+new file mode 100644
+index 000000000000..6077b68f3515
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/machine-function-splitter-coff-unnamed.ll
+@@ -0,0 +1,64 @@
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -enable-split-machine-functions -filetype=obj -o /dev/null
++
++; The cold parts of unnamed functions, and the blocks they branch back to, are
++; named after the functions' symbols: not all ".cold" and "$bbN".
++
++; CHECK:      __unnamed_1$bb2:
++; CHECK:        b __unnamed_1.cold
++; CHECK:      __unnamed_1.cold:
++; CHECK:        b __unnamed_1$bb2
++; CHECK:      __unnamed_2$bb2:
++; CHECK:        b __unnamed_2.cold
++; CHECK:      __unnamed_2.cold:
++; CHECK:        b __unnamed_2$bb2
++
++declare i32 @bar()
++declare i32 @baz()
++
++define private i32 @0(i1 zeroext %c) !prof !14 {
++entry:
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar()
++  ret i32 %h
++cold:
++  %k = call i32 @baz()
++  ret i32 %k
++}
++
++define internal i32 @1(i1 zeroext %c) !prof !14 {
++entry:
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar()
++  ret i32 %h
++cold:
++  %k = call i32 @baz()
++  ret i32 %k
++}
++
++define i32 @f(i1 zeroext %c) !prof !14 {
++  %a = call i32 @0(i1 %c)
++  %b = call i32 @1(i1 %c)
++  %s = add i32 %a, %b
++  ret i32 %s
++}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 10}
++!5 = !{!"MaxInternalCount", i64 1}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 5}
++!9 = !{!"DetailedSummary", !10}
++!10 = !{!11, !12, !13}
++!11 = !{i32 10000, i64 100, i32 1}
++!12 = !{i32 999900, i64 100, i32 1}
++!13 = !{i32 999999, i64 1, i32 2}
++!14 = !{!"function_entry_count", i64 7000}
++!17 = !{!"branch_weights", i32 0, i32 7000}
+diff --git a/llvm/test/CodeGen/X86/machine-function-splitter-unnamed.ll b/llvm/test/CodeGen/X86/machine-function-splitter-unnamed.ll
+new file mode 100644
+index 000000000000..22ae85742a9f
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-function-splitter-unnamed.ll
+@@ -0,0 +1,60 @@
++; RUN: llc < %s -mtriple=x86_64-unknown-linux-gnu -enable-split-machine-functions | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-unknown-linux-gnu -enable-split-machine-functions -filetype=obj -o /dev/null
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions -filetype=obj -o /dev/null
++
++; The cold parts of unnamed functions are named after the functions' symbols,
++; not all ".cold".
++
++; CHECK: __unnamed_1.cold:
++; CHECK: __unnamed_2.cold:
++
++declare i32 @bar()
++declare i32 @baz()
++
++define private i32 @0(i1 zeroext %c) !prof !14 {
++entry:
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar()
++  ret i32 %h
++cold:
++  %k = call i32 @baz()
++  ret i32 %k
++}
++
++define internal i32 @1(i1 zeroext %c) !prof !14 {
++entry:
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar()
++  ret i32 %h
++cold:
++  %k = call i32 @baz()
++  ret i32 %k
++}
++
++define i32 @f(i1 zeroext %c) !prof !14 {
++  %a = call i32 @0(i1 %c)
++  %b = call i32 @1(i1 %c)
++  %s = add i32 %a, %b
++  ret i32 %s
++}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 10}
++!5 = !{!"MaxInternalCount", i64 1}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 5}
++!9 = !{!"DetailedSummary", !10}
++!10 = !{!11, !12, !13}
++!11 = !{i32 10000, i64 100, i32 1}
++!12 = !{i32 999900, i64 100, i32 1}
++!13 = !{i32 999999, i64 1, i32 2}
++!14 = !{!"function_entry_count", i64 7000}
++!17 = !{!"branch_weights", i32 0, i32 7000}
