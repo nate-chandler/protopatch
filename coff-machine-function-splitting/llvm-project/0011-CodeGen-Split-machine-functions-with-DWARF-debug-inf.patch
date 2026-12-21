@@ -1,0 +1,252 @@
+From bb6621768a5a1bfde3d1933d882d07d123a63a4e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 20 Dec 2026 21:51:49 -0800
+Subject: [PATCH 11/11] [CodeGen] Split machine functions with DWARF debug
+ information on COFF
+
+DwarfDebug already describes functions in several sections, with address
+ranges and a line sequence for each section, as it does for ELF. On COFF
+it failed only because the end labels of the sections weren't defined,
+which they now are, so split functions with DWARF too.
+---
+ llvm/lib/CodeGen/MachineFunctionSplitter.cpp  |   6 +-
+ .../X86/machine-function-splitter-coff.ll     |  17 +-
+ .../machine-function-splitter-coff-dwarf.ll   | 171 ++++++++++++++++++
+ 3 files changed, 181 insertions(+), 13 deletions(-)
+ create mode 100644 llvm/test/DebugInfo/X86/machine-function-splitter-coff-dwarf.ll
+
+diff --git a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+index a6042be70f45..e4667d26f4ba 100644
+--- a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
++++ b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+@@ -137,8 +137,8 @@ static bool isColdBlock(const MachineBasicBlock &MBB,
+ /// functions whose prolog is in the entry block. Of exception handling, the
+ /// MSVC C++ (__CxxFrameHandler3) and table-based SEH (__C_specific_handler)
+ /// personalities are handled: the EH tables cover the cold part too, and the
+-/// blocks of funclets stay with the function (see the splitting loop). CodeView
+-/// debug information describes both parts; DWARF for COFF isn't handled.
++/// blocks of funclets stay with the function (see the splitting loop). Debug
++/// information, CodeView or DWARF, describes both parts.
+ static bool isCOFFFunctionSafeToSplit(const MachineFunction &MF) {
+   const TargetMachine &TM = MF.getTarget();
+   const Triple &TT = TM.getTargetTriple();
+@@ -159,8 +159,6 @@ static bool isCOFFFunctionSafeToSplit(const MachineFunction &MF) {
+   } else if (MF.hasEHFunclets() || !MF.getLandingPads().empty()) {
+     return false;
+   }
+-  if (F.getSubprogram() && (M.getDwarfVersion() || !M.getCodeViewFlag()))
+-    return false;
+   if (TT.getArch() == Triple::x86_64 &&
+       M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1)
+     return false;
+diff --git a/llvm/test/CodeGen/X86/machine-function-splitter-coff.ll b/llvm/test/CodeGen/X86/machine-function-splitter-coff.ll
+index fe85556c006c..d4673146a46c 100644
+--- a/llvm/test/CodeGen/X86/machine-function-splitter-coff.ll
++++ b/llvm/test/CodeGen/X86/machine-function-splitter-coff.ll
+@@ -1,6 +1,6 @@
+-; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s --check-prefixes=CHECK,CV
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s
+ ; RUN: sed -e 's/^!llvm.module.flags = !{!0, !20, !21}/!llvm.module.flags = !{!0, !21}/' %s | \
+-; RUN:   llc -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s --check-prefixes=CHECK,DWARF
++; RUN:   llc -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s
+ ; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions -filetype=obj -o %t.obj
+ ; RUN: llvm-readobj --unwind %t.obj | FileCheck %s --check-prefix=UNWIND
+ ; RUN: llvm-readobj --sections %t.obj | FileCheck %s --check-prefix=SECTIONS
+@@ -150,14 +150,13 @@ cold:
+   ret i32 %k
+ }
+ 
+-; COM: Functions with CodeView debug information are split too (see
+-; COM: DebugInfo/COFF/machine-function-splitter.ll), those with DWARF are not.
++; COM: Functions with debug information are split too (see
++; COM: DebugInfo/COFF/machine-function-splitter.ll and
++; COM: DebugInfo/X86/machine-function-splitter-coff-dwarf.ll).
+ ; CHECK-LABEL: split_codeview:
+-; CV:          .section .text$split
+-; CV:          split_codeview.cold:
+-; CV-NEXT:       .seh_startfragment
+-; DWARF-NOT:   .text$split
+-; DWARF:       .seh_endproc
++; CHECK:       .section .text$split
++; CHECK:       split_codeview.cold:
++; CHECK-NEXT:    .seh_startfragment
+ define i32 @split_codeview(i1 zeroext %c) !prof !14 !dbg !31 {
+ entry:
+   %buf = alloca [64 x i8]
+diff --git a/llvm/test/DebugInfo/X86/machine-function-splitter-coff-dwarf.ll b/llvm/test/DebugInfo/X86/machine-function-splitter-coff-dwarf.ll
+new file mode 100644
+index 000000000000..5bffec12036b
+--- /dev/null
++++ b/llvm/test/DebugInfo/X86/machine-function-splitter-coff-dwarf.ll
+@@ -0,0 +1,171 @@
++; DWARF for a function split by the machine function splitter on Windows: the
++; function and the compile unit cover both parts, and each part has a line
++; sequence of its own.
++;
++; RUN: llc -enable-split-machine-functions -filetype=obj %s -o %t.obj
++; RUN: llvm-dwarfdump --verify %t.obj | FileCheck %s --check-prefix=VERIFY
++; RUN: llvm-dwarfdump --debug-info --debug-line %t.obj | FileCheck %s
++; RUN: llvm-readobj --relocations %t.obj | FileCheck %s --check-prefix=RELOCS
++;
++; Generated with profile data from:
++;
++; volatile int G;
++; __declspec(noinline) void use(int);
++; static inline int helper(int X) {
++;   int Y = X * 3;
++;   G = Y;
++;   return Y + 1;
++; }
++; __declspec(noinline) int f(int C, int X) {
++;   int R = X + G;
++;   if (__builtin_expect(C, 0)) {
++;     int L = helper(R);
++;     use(L);
++;     R += L;
++;   }
++;   R += helper(X);
++;   return R;
++; }
++
++; VERIFY: No errors.
++
++; CHECK:      DW_TAG_subprogram
++; CHECK:        DW_AT_ranges (0x00000000
++; CHECK-NEXT:     [0x0000000000000000, 0x000000000000002c)
++; CHECK-NEXT:     [0x0000000000000000, 0x0000000000000022))
++; CHECK-NOT:    DW_AT_high_pc
++; CHECK:        DW_AT_name ("f")
++; CHECK:      end_sequence
++; CHECK:      end_sequence
++
++; RELOCS:      Section ({{[0-9]+}}) .debug_ranges {
++; RELOCS-NEXT:   IMAGE_REL_AMD64_ADDR64 .text$hot
++; RELOCS-NEXT:   IMAGE_REL_AMD64_ADDR64 .text$hot
++; RELOCS-NEXT:   IMAGE_REL_AMD64_ADDR64 ?f@@YAHHH@Z.cold
++; RELOCS-NEXT:   IMAGE_REL_AMD64_ADDR64 .text$split
++; RELOCS-NEXT: }
++; RELOCS-NEXT: Section ({{[0-9]+}}) .debug_line {
++; RELOCS-NEXT:   IMAGE_REL_AMD64_ADDR64 .text$hot
++; RELOCS-NEXT:   IMAGE_REL_AMD64_ADDR64 .text$split
++; RELOCS-NEXT: }
++
++; ModuleID = 't.cpp'
++source_filename = "t.cpp"
++target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
++target triple = "x86_64-pc-windows-msvc19.33.0"
++
++@"?G@@3HC" = dso_local global i32 0, align 4, !dbg !0
++
++; Function Attrs: mustprogress noinline uwtable
++define dso_local noundef i32 @"?f@@YAHHH@Z"(i32 noundef %C, i32 noundef %X) local_unnamed_addr #0 !dbg !14 !prof !9001 {
++entry:
++    #dbg_value(i32 %X, !18, !DIExpression(), !24)
++    #dbg_value(i32 %C, !19, !DIExpression(), !24)
++  %atomic-load = load atomic volatile i32, ptr @"?G@@3HC" acquire, align 4, !dbg !25
++  %add = add i32 %atomic-load, %X, !dbg !26
++    #dbg_value(i32 %add, !20, !DIExpression(), !24)
++  %tobool.not = icmp eq i32 %C, 0, !dbg !27
++  br i1 %tobool.not, label %if.end, label %if.then, !dbg !28, !prof !29
++
++if.then:                                          ; preds = %entry
++    #dbg_value(i32 %add, !30, !DIExpression(), !36)
++  %mul.i = mul i32 %add, 3, !dbg !38
++    #dbg_value(i32 %mul.i, !35, !DIExpression(), !36)
++  store atomic volatile i32 %mul.i, ptr @"?G@@3HC" release, align 4, !dbg !39
++  %add.i = add i32 %mul.i, 1, !dbg !40
++    #dbg_value(i32 %add.i, !21, !DIExpression(), !41)
++  tail call void @"?use@@YAXH@Z"(i32 noundef %add.i), !dbg !42
++  %add1 = add i32 %add.i, %add, !dbg !43
++    #dbg_value(i32 %add1, !20, !DIExpression(), !24)
++  br label %if.end, !dbg !44
++
++if.end:                                           ; preds = %if.then, %entry
++  %R.0 = phi i32 [ %add1, %if.then ], [ %add, %entry ], !dbg !24
++    #dbg_value(i32 %R.0, !20, !DIExpression(), !24)
++    #dbg_value(i32 %X, !30, !DIExpression(), !45)
++  %mul.i9 = mul i32 %X, 3, !dbg !47
++    #dbg_value(i32 %mul.i9, !35, !DIExpression(), !45)
++  store atomic volatile i32 %mul.i9, ptr @"?G@@3HC" release, align 4, !dbg !48
++  %add.i10 = add i32 %mul.i9, 1, !dbg !49
++  %add3 = add i32 %add.i10, %R.0, !dbg !50
++    #dbg_value(i32 %add3, !20, !DIExpression(), !24)
++  ret i32 %add3, !dbg !51
++}
++
++declare dso_local void @"?use@@YAXH@Z"(i32 noundef) local_unnamed_addr #1
++
++attributes #0 = { mustprogress noinline uwtable "min-legal-vector-width"="0" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
++attributes #1 = { "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
++
++!llvm.dbg.cu = !{!2}
++!llvm.module.flags = !{!7, !8, !9, !10, !11, !12, !9000}
++!llvm.ident = !{!13}
++
++!0 = !DIGlobalVariableExpression(var: !1, expr: !DIExpression())
++!1 = distinct !DIGlobalVariable(name: "G", linkageName: "?G@@3HC", scope: !2, file: !3, line: 1, type: !5, isLocal: false, isDefinition: true)
++!2 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: !3, producer: "clang", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug, globals: !4, splitDebugInlining: false, nameTableKind: None)
++!3 = !DIFile(filename: "t.cpp", directory: ".")
++!4 = !{!0}
++!5 = !DIDerivedType(tag: DW_TAG_volatile_type, baseType: !6)
++!6 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
++!7 = !{i32 7, !"Dwarf Version", i32 4}
++!8 = !{i32 2, !"Debug Info Version", i32 3}
++!9 = !{i32 8, !"PIC Level", i32 2}
++!10 = !{i32 7, !"uwtable", i32 2}
++!11 = !{i32 1, !"MaxTLSAlign", i32 65536}
++!12 = !{i32 7, !"debug-info-assignment-tracking", i1 true}
++!13 = !{!"clang"}
++!14 = distinct !DISubprogram(name: "f", linkageName: "?f@@YAHHH@Z", scope: !3, file: !3, line: 8, type: !15, scopeLine: 8, flags: DIFlagPrototyped, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !2, retainedNodes: !17, keyInstructions: true)
++!15 = !DISubroutineType(types: !16)
++!16 = !{!6, !6, !6}
++!17 = !{!18, !19, !20, !21}
++!18 = !DILocalVariable(name: "X", arg: 2, scope: !14, file: !3, line: 8, type: !6)
++!19 = !DILocalVariable(name: "C", arg: 1, scope: !14, file: !3, line: 8, type: !6)
++!20 = !DILocalVariable(name: "R", scope: !14, file: !3, line: 9, type: !6)
++!21 = !DILocalVariable(name: "L", scope: !22, file: !3, line: 11, type: !6)
++!22 = distinct !DILexicalBlock(scope: !23, file: !3, line: 10, column: 31)
++!23 = distinct !DILexicalBlock(scope: !14, file: !3, line: 10, column: 7)
++!24 = !DILocation(line: 0, scope: !14)
++!25 = !DILocation(line: 9, column: 15, scope: !14)
++!26 = !DILocation(line: 9, column: 13, scope: !14, atomGroup: 1, atomRank: 2)
++!27 = !DILocation(line: 10, column: 7, scope: !23, atomGroup: 2, atomRank: 2)
++!28 = !DILocation(line: 10, column: 7, scope: !23, atomGroup: 2, atomRank: 1)
++!29 = !{!"branch_weights", !"expected", i32 2000, i32 1}
++!30 = !DILocalVariable(name: "X", arg: 1, scope: !31, file: !3, line: 3, type: !6)
++!31 = distinct !DISubprogram(name: "helper", linkageName: "?helper@@YAHH@Z", scope: !3, file: !3, line: 3, type: !32, scopeLine: 3, flags: DIFlagPrototyped, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition | DISPFlagOptimized, unit: !2, retainedNodes: !34, keyInstructions: true)
++!32 = !DISubroutineType(types: !33)
++!33 = !{!6, !6}
++!34 = !{!30, !35}
++!35 = !DILocalVariable(name: "Y", scope: !31, file: !3, line: 4, type: !6)
++!36 = !DILocation(line: 0, scope: !31, inlinedAt: !37)
++!37 = distinct !DILocation(line: 11, column: 13, scope: !22)
++!38 = !DILocation(line: 4, column: 13, scope: !31, inlinedAt: !37, atomGroup: 1, atomRank: 2)
++!39 = !DILocation(line: 5, column: 5, scope: !31, inlinedAt: !37)
++!40 = !DILocation(line: 6, column: 12, scope: !31, inlinedAt: !37, atomGroup: 3, atomRank: 2)
++!41 = !DILocation(line: 0, scope: !22)
++!42 = !DILocation(line: 12, column: 5, scope: !22)
++!43 = !DILocation(line: 13, column: 7, scope: !22, atomGroup: 4, atomRank: 2)
++!44 = !DILocation(line: 14, column: 3, scope: !22)
++!45 = !DILocation(line: 0, scope: !31, inlinedAt: !46)
++!46 = distinct !DILocation(line: 15, column: 8, scope: !14)
++!47 = !DILocation(line: 4, column: 13, scope: !31, inlinedAt: !46, atomGroup: 1, atomRank: 2)
++!48 = !DILocation(line: 5, column: 5, scope: !31, inlinedAt: !46)
++!49 = !DILocation(line: 6, column: 12, scope: !31, inlinedAt: !46, atomGroup: 3, atomRank: 2)
++!50 = !DILocation(line: 15, column: 5, scope: !14, atomGroup: 5, atomRank: 2)
++!51 = !DILocation(line: 16, column: 3, scope: !14, atomGroup: 7, atomRank: 1)
++
++!9000 = !{i32 1, !"ProfileSummary", !9002}
++!9001 = !{!"function_entry_count", i64 1000}
++!9002 = !{!9003, !9004, !9005, !9006, !9007, !9008, !9009, !9010}
++!9003 = !{!"ProfileFormat", !"InstrProf"}
++!9004 = !{!"TotalCount", i64 1000000}
++!9005 = !{!"MaxCount", i64 1000}
++!9006 = !{!"MaxInternalCount", i64 1000}
++!9007 = !{!"MaxFunctionCount", i64 1000}
++!9008 = !{!"NumCounts", i64 100}
++!9009 = !{!"NumFunctions", i64 20}
++!9010 = !{!"DetailedSummary", !9011}
++!9011 = !{!9012, !9013, !9014}
++!9012 = !{i32 10000, i64 1000, i32 10}
++!9013 = !{i32 999900, i64 100, i32 50}
++!9014 = !{i32 999999, i64 1, i32 90}

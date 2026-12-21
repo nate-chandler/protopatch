@@ -1,0 +1,71 @@
+From cb31e7eefeb2d154c718f79751375315bdae7ecf Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 20 Dec 2026 21:50:19 -0800
+Subject: [PATCH 08/11] [MC] Accept quoted symbol names in .cv_def_range
+
+The directive's ranges only took identifier tokens, so a range beginning
+or ending at a symbol whose name needs quotes, such as the cold part of a
+split C++ function ("?f@@YAXXZ.cold"), failed to parse: the assembler
+reported a missing def range type. Accept string tokens too, as the
+symbol parser does.
+---
+ llvm/lib/MC/MCParser/AsmParser.cpp      |  3 ++-
+ llvm/test/MC/COFF/cv-def-range-quoted.s | 35 +++++++++++++++++++++++++
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/MC/COFF/cv-def-range-quoted.s
+
+diff --git a/llvm/lib/MC/MCParser/AsmParser.cpp b/llvm/lib/MC/MCParser/AsmParser.cpp
+index e0ad48f6e193..e32f25f883e9 100644
+--- a/llvm/lib/MC/MCParser/AsmParser.cpp
++++ b/llvm/lib/MC/MCParser/AsmParser.cpp
+@@ -4047,7 +4047,8 @@ void AsmParser::initializeCVDefRangeTypeMap() {
+ bool AsmParser::parseDirectiveCVDefRange() {
+   SMLoc Loc;
+   std::vector<std::pair<const MCSymbol *, const MCSymbol *>> Ranges;
+-  while (getLexer().is(AsmToken::Identifier)) {
++  while (getLexer().is(AsmToken::Identifier) ||
++         getLexer().is(AsmToken::String)) {
+     Loc = getLexer().getLoc();
+     MCSymbol *GapStartSym;
+     if (parseSymbol(GapStartSym))
+diff --git a/llvm/test/MC/COFF/cv-def-range-quoted.s b/llvm/test/MC/COFF/cv-def-range-quoted.s
+new file mode 100644
+index 000000000000..ebbc5ab53091
+--- /dev/null
++++ b/llvm/test/MC/COFF/cv-def-range-quoted.s
+@@ -0,0 +1,35 @@
++# RUN: llvm-mc -triple=x86_64-pc-win32 -filetype=obj %s -o %t.obj
++# RUN: llvm-readobj --codeview %t.obj | FileCheck %s
++
++# The ranges of .cv_def_range can begin and end at symbols whose names need
++# quotes, such as the mangled names of functions.
++
++# CHECK:      DefRangeRegisterSym {
++# CHECK:        LocalVariableAddrRange {
++# CHECK-NEXT:     OffsetStart: ?f@@YAXXZ+0x0
++# CHECK-NEXT:     ISectStart: 0x0
++# CHECK-NEXT:     Range: 0x4
++# CHECK-NEXT:   }
++# CHECK-NEXT:   LocalVariableAddrGap [
++# CHECK-NEXT:     GapStartOffset: 0x1
++# CHECK-NEXT:     Range: 0x1
++# CHECK-NEXT:   ]
++
++	.text
++"?f@@YAXXZ":
++	nop
++"?f@@YAXXZ.end":
++	nop
++"?f@@YAXXZ.second":
++	nop
++	nop
++"?f@@YAXXZ.second.end":
++	retq
++
++	.section	.debug$S,"dr"
++	.long	4                       # CV_SIGNATURE_C13
++	.long	241                     # DEBUG_S_SYMBOLS
++	.long	.Lsyms_end-.Lsyms_begin
++.Lsyms_begin:
++	.cv_def_range	"?f@@YAXXZ" "?f@@YAXXZ.end" "?f@@YAXXZ.second" "?f@@YAXXZ.second.end", reg, 17
++.Lsyms_end:

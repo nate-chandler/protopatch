@@ -1,0 +1,331 @@
+From 62e1e316e2108930f4ba8ab9498d4b20602febac Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 20 Dec 2026 21:16:40 -0800
+Subject: [PATCH 05/11] [MC] Allow fragments of ended frames and ARM64 fragment
+ handlers
+
+A function's funclets come after its own code, and its frame ends where
+the first funclet begins; cold blocks the machine function splitter
+separates come after the funclets. So that such blocks can be a fragment
+of the function, .seh_startfragment can name the function whose frame the
+fragment belongs to, which may have ended already. The fragment's unwind
+information is then emitted at .seh_endfragment, as the function's was at
+its .seh_endproc. ARM64 unwind information no longer drops a frame's prolog
+codes once it is emitted, since a later fragment repeats them.
+
+An ARM64 fragment's unwind information is not chained to the function's,
+so the unwinder does not find the function's handler for it: the fragment
+can have a handler of its own (.seh_handler) and handler data
+(.seh_handlerdata), and .seh_endfunclet marks the end of the fragment, not
+of the function. An x86-64 fragment's chained unwind information cannot
+have a handler; the unwinder uses the function's.
+---
+ llvm/include/llvm/MC/MCStreamer.h      | 11 +++--
+ llvm/lib/MC/MCAsmStreamer.cpp          | 11 +++--
+ llvm/lib/MC/MCParser/COFFAsmParser.cpp |  9 +++-
+ llvm/lib/MC/MCStreamer.cpp             | 61 +++++++++++++++++++++-----
+ llvm/lib/MC/MCWin64EH.cpp              |  4 +-
+ llvm/test/MC/AArch64/seh-fragment.s    | 50 +++++++++++++++++++++
+ llvm/test/MC/COFF/seh-fragment.s       | 42 ++++++++++++++++++
+ 7 files changed, 168 insertions(+), 20 deletions(-)
+
+diff --git a/llvm/include/llvm/MC/MCStreamer.h b/llvm/include/llvm/MC/MCStreamer.h
+index 80216bb00971..63874f82f383 100644
+--- a/llvm/include/llvm/MC/MCStreamer.h
++++ b/llvm/include/llvm/MC/MCStreamer.h
+@@ -1099,10 +1099,15 @@ public:
+   /// function's prolog. The fragment gets its own .pdata entry. On x86-64 its
+   /// unwind information is chained to the function's; on ARM64 it repeats the
+   /// function's prolog codes as a phantom prolog. Unwind codes of epilogs
+-  /// until emitWinCFIEndFragment belong to the fragment.
+-  virtual void emitWinCFIStartFragment(SMLoc Loc = SMLoc());
++  /// until emitWinCFIEndFragment belong to the fragment. With \p Function,
++  /// the fragment belongs to that function's frame, which may have ended
++  /// already (when the function's funclets come between it and the fragment);
++  /// no frame may be active then.
++  virtual void emitWinCFIStartFragment(const MCSymbol *Function = nullptr,
++                                       SMLoc Loc = SMLoc());
+   /// Ends the fragment started by emitWinCFIStartFragment; the function's
+-  /// frame is current again.
++  /// frame is current again if it has not ended, and otherwise the fragment's
++  /// unwind information is emitted.
+   virtual void emitWinCFIEndFragment(SMLoc Loc = SMLoc());
+   virtual void emitWinCFIPushReg(MCRegister Register, SMLoc Loc = SMLoc());
+   virtual void emitWinCFIPush2Regs(MCRegister Reg1, MCRegister Reg2,
+diff --git a/llvm/lib/MC/MCAsmStreamer.cpp b/llvm/lib/MC/MCAsmStreamer.cpp
+index 17d7f314c6da..13d568b9f0c2 100644
+--- a/llvm/lib/MC/MCAsmStreamer.cpp
++++ b/llvm/lib/MC/MCAsmStreamer.cpp
+@@ -522,7 +522,7 @@ public:
+   void emitWinCFIEndProc(SMLoc Loc) override;
+   void emitWinCFIFuncletOrFuncEnd(SMLoc Loc) override;
+   void emitWinCFISplitChained(SMLoc Loc) override;
+-  void emitWinCFIStartFragment(SMLoc Loc) override;
++  void emitWinCFIStartFragment(const MCSymbol *Function, SMLoc Loc) override;
+   void emitWinCFIEndFragment(SMLoc Loc) override;
+   void emitWinCFIPushReg(MCRegister Register, SMLoc Loc) override;
+   void emitWinCFIPush2Regs(MCRegister Reg1, MCRegister Reg2,
+@@ -2485,10 +2485,15 @@ void MCAsmStreamer::emitWinCFISplitChained(SMLoc Loc) {
+   EmitEOL();
+ }
+ 
+-void MCAsmStreamer::emitWinCFIStartFragment(SMLoc Loc) {
+-  MCStreamer::emitWinCFIStartFragment(Loc);
++void MCAsmStreamer::emitWinCFIStartFragment(const MCSymbol *Function,
++                                            SMLoc Loc) {
++  MCStreamer::emitWinCFIStartFragment(Function, Loc);
+ 
+   OS << "\t.seh_startfragment";
++  if (Function) {
++    OS << ' ';
++    Function->print(OS, MAI);
++  }
+   EmitEOL();
+ }
+ 
+diff --git a/llvm/lib/MC/MCParser/COFFAsmParser.cpp b/llvm/lib/MC/MCParser/COFFAsmParser.cpp
+index e8a50fba69fe..f804cf8550c2 100644
+--- a/llvm/lib/MC/MCParser/COFFAsmParser.cpp
++++ b/llvm/lib/MC/MCParser/COFFAsmParser.cpp
+@@ -694,8 +694,13 @@ bool COFFAsmParser::parseSEHDirectiveSplitChained(StringRef, SMLoc Loc) {
+ }
+ 
+ bool COFFAsmParser::parseSEHDirectiveStartFragment(StringRef, SMLoc Loc) {
+-  Lex();
+-  getStreamer().emitWinCFIStartFragment(Loc);
++  MCSymbol *Function = nullptr;
++  if (getLexer().isNot(AsmToken::EndOfStatement) &&
++      getParser().parseSymbol(Function))
++    return true;
++  if (parseEOL())
++    return true;
++  getStreamer().emitWinCFIStartFragment(Function, Loc);
+   return false;
+ }
+ 
+diff --git a/llvm/lib/MC/MCStreamer.cpp b/llvm/lib/MC/MCStreamer.cpp
+index 2d85a24def87..9204193acca7 100644
+--- a/llvm/lib/MC/MCStreamer.cpp
++++ b/llvm/lib/MC/MCStreamer.cpp
+@@ -871,8 +871,9 @@ void MCStreamer::emitWinCFIFuncletOrFuncEnd(SMLoc Loc) {
+ 
+   MCSymbol *Label = emitCFILabel();
+   const MCSymbol **FuncletOrFuncEndPtr =
+-      CurFrame->ChainedParent ? &CurFrame->ChainedParent->FuncletOrFuncEnd
+-                              : &CurFrame->FuncletOrFuncEnd;
++      CurFrame->ChainedParent && !CurFrame->Fragment
++          ? &CurFrame->ChainedParent->FuncletOrFuncEnd
++          : &CurFrame->FuncletOrFuncEnd;
+   *FuncletOrFuncEndPtr = Label;
+ }
+ 
+@@ -902,10 +903,33 @@ void MCStreamer::emitWinCFISplitChained(SMLoc Loc) {
+   CurrentWinFrameInfo->TextSection = getCurrentSectionOnly();
+ }
+ 
+-void MCStreamer::emitWinCFIStartFragment(SMLoc Loc) {
+-  WinEH::FrameInfo *CurFrame = EnsureValidWinFrameInfo(Loc);
+-  if (!CurFrame)
+-    return;
++void MCStreamer::emitWinCFIStartFragment(const MCSymbol *Function,
++                                         SMLoc Loc) {
++  WinEH::FrameInfo *CurFrame = nullptr;
++  if (!Function || (CurrentWinFrameInfo && !CurrentWinFrameInfo->End)) {
++    CurFrame = EnsureValidWinFrameInfo(Loc);
++    if (!CurFrame)
++      return;
++    if (Function && CurFrame->Function != Function)
++      return getContext().reportError(
++          Loc, "can't start a fragment (.seh_startfragment) of " +
++                   Function->getName() + " within the frame of " +
++                   CurFrame->Function->getName());
++  } else {
++    if (!Context.getAsmInfo().usesWindowsCFI())
++      return getContext().reportError(
++          Loc, ".seh_* directives are not supported on this target");
++    // The function's frame has ended: find it.
++    for (auto &Frame : reverse(WinFrameInfos))
++      if (Frame->Function == Function && !Frame->ChainedParent) {
++        CurFrame = Frame.get();
++        break;
++      }
++    if (!CurFrame)
++      return getContext().reportError(
++          Loc, "can't start a fragment (.seh_startfragment) of " +
++                   Function->getName() + ", which has no frame");
++  }
+ 
+   if (CurFrame->ChainedParent || CurFrame->Fragment)
+     return getContext().reportError(
+@@ -955,8 +979,17 @@ void MCStreamer::emitWinCFIEndFragment(SMLoc Loc) {
+ 
+   MCSymbol *Label = emitCFILabel();
+   CurFrame->End = Label;
+-  CurFrame->FuncletOrFuncEnd = Label;
+-  CurrentWinFrameInfo = CurFrame->ChainedParent;
++  if (!CurFrame->FuncletOrFuncEnd)
++    CurFrame->FuncletOrFuncEnd = Label;
++  WinEH::FrameInfo *Parent = CurFrame->ChainedParent;
++  if (!Parent->End) {
++    CurrentWinFrameInfo = Parent;
++    return;
++  }
++  // The function's unwind information has been emitted already.
++  CurrentWinFrameInfo = nullptr;
++  emitWindowsUnwindTables(CurFrame);
++  switchSection(CurFrame->TextSection);
+ }
+ 
+ void MCStreamer::emitWinEHHandler(const MCSymbol *Sym, bool Unwind, bool Except,
+@@ -965,8 +998,16 @@ void MCStreamer::emitWinEHHandler(const MCSymbol *Sym, bool Unwind, bool Except,
+   if (!CurFrame)
+     return;
+ 
+-  // Handlers are always associated with the parent frame.
+-  CurFrame = CurFrame->ChainedParent ? CurFrame->ChainedParent : CurFrame;
++  // Handlers are always associated with the parent frame, except that an
++  // ARM64 fragment, whose unwind information is not chained, has a handler of
++  // its own.
++  if (CurFrame->Fragment && !getContext().getTargetTriple().isAArch64())
++    return getContext().reportError(
++        Loc, "a fragment's unwind information is chained, it can't have a "
++             "handler (.seh_handler) in " +
++                 CurFrame->Function->getName());
++  if (CurFrame->ChainedParent && !CurFrame->Fragment)
++    CurFrame = CurFrame->ChainedParent;
+ 
+   CurFrame->ExceptionHandler = Sym;
+   if (!Except && !Unwind)
+diff --git a/llvm/lib/MC/MCWin64EH.cpp b/llvm/lib/MC/MCWin64EH.cpp
+index e7c3b4075a64..ab8fd1a33a5f 100644
+--- a/llvm/lib/MC/MCWin64EH.cpp
++++ b/llvm/lib/MC/MCWin64EH.cpp
+@@ -2381,8 +2381,8 @@ static void ARM64EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
+   for (auto &S : info->Segments)
+     ARM64EmitUnwindInfoForSegment(streamer, info, S, TryPacked);
+ 
+-  // Clear prolog instructions after unwind info is emitted for all segments.
+-  info->Instructions.clear();
++  // The prolog instructions are kept: a fragment of the function which starts
++  // after this (.seh_startfragment) repeats them.
+ }
+ 
+ static uint32_t ARMCountOfUnwindCodes(ArrayRef<WinEH::Instruction> Insns) {
+diff --git a/llvm/test/MC/AArch64/seh-fragment.s b/llvm/test/MC/AArch64/seh-fragment.s
+index 14a4fc30b032..ba859991d3d4 100644
+--- a/llvm/test/MC/AArch64/seh-fragment.s
++++ b/llvm/test/MC/AArch64/seh-fragment.s
+@@ -73,3 +73,53 @@ func.cold2:
+     .seh_endfragment
+     .text
+     .seh_endproc
++
++// A fragment of a function whose frame has ended already (its funclets come
++// between it and the fragment), with a handler of its own and the function's
++// handler data; the fragment still repeats the function's prolog.
++// CHECK:      Function: func2.cold
++// CHECK:      ExceptionData {
++// CHECK-NEXT:   FunctionLength: 8
++// CHECK-NEXT:   Version: 0
++// CHECK-NEXT:   ExceptionData: Yes
++// CHECK:        Prologue [
++// CHECK-NEXT:     0xe5 ; end_c
++// CHECK-NEXT:     0x22 ; stp x19, x20, [sp, #-16]!
++// CHECK-NEXT:     0xe4 ; end
++// CHECK-NEXT:   ]
++// CHECK-NEXT:   ExceptionHandler [
++// CHECK-NEXT:     Routine: __C_specific_handler
++// CHECK-NEXT:     Parameter: 0x2A
++// CHECK-NEXT:   ]
++
++    .text
++    .def func2; .scl 2; .type 32; .endef
++    .seh_proc func2
++func2:
++    .seh_handler __C_specific_handler, @except
++    stp x19, x20, [sp, #-16]!
++    .seh_save_r19r20_x 16
++    .seh_endprologue
++    cbnz w0, func2.cold
++func2$back:
++    .seh_startepilogue
++    ldp x19, x20, [sp], #16
++    .seh_save_r19r20_x 16
++    .seh_endepilogue
++    ret
++    .seh_endfunclet
++    .seh_handlerdata
++    .word 42
++    .text
++    .seh_endproc
++    .section .text$split,"xr"
++func2.cold:
++    .seh_startfragment func2
++    .seh_handler __C_specific_handler, @except
++    mov w19, #3
++    b func2$back
++    .seh_endfunclet
++    .seh_handlerdata
++    .word 42
++    .section .text$split,"xr"
++    .seh_endfragment
+diff --git a/llvm/test/MC/COFF/seh-fragment.s b/llvm/test/MC/COFF/seh-fragment.s
+index 52a334587e2a..6cbef64151ee 100644
+--- a/llvm/test/MC/COFF/seh-fragment.s
++++ b/llvm/test/MC/COFF/seh-fragment.s
+@@ -37,6 +37,38 @@ func.cold:
+     .text
+     .seh_endproc
+ 
++// A fragment of a function whose frame has ended already (its funclets come
++// between it and the fragment): .seh_startfragment names the function.
++// CHECK:      StartAddress: func2.cold
++// CHECK-NEXT: EndAddress: func2.cold +0x7
++// CHECK:        Flags [
++// CHECK-NEXT:     ChainInfo
++// CHECK-NEXT:   ]
++// CHECK-NEXT:   PrologSize: 0
++// CHECK:        Chained {
++// CHECK-NEXT:     StartAddress: func2
++// CHECK-NEXT:     EndAddress: func2 +0x
++
++    .text
++    .def func2; .scl 2; .type 32; .endef
++    .seh_proc func2
++func2:
++    pushq %rbx
++    .seh_pushreg %rbx
++    .seh_endprologue
++    testl %ecx, %ecx
++    jne func2.cold
++.Lback2:
++    popq %rbx
++    retq
++    .seh_endproc
++    .section .text$split,"xr"
++func2.cold:
++    .seh_startfragment func2
++    incl %ebx
++    jmp .Lback2
++    .seh_endfragment
++
+ .ifdef ERR
+     .seh_proc err
+ err:
+@@ -48,6 +80,16 @@ err:
+ // ERR: :[[@LINE+1]]:5: error: stray .seh_endfragment
+     .seh_endfragment
+     .seh_startfragment
++// ERR: :[[@LINE+1]]:5: error: a fragment's unwind information is chained, it can't have a handler (.seh_handler) in err
++    .seh_handler __C_specific_handler, @except
+ // ERR: :[[@LINE+1]]:5: error: Missing .seh_endfragment
+     .seh_endproc
++// ERR: :[[@LINE+1]]:5: error: can't start a fragment (.seh_startfragment) of nofunc, which has no frame
++    .seh_startfragment nofunc
++    .seh_proc err2
++err2:
++    .seh_endprologue
++// ERR: :[[@LINE+1]]:5: error: can't start a fragment (.seh_startfragment) of err within the frame of err2
++    .seh_startfragment err
++    .seh_endproc
+ .endif

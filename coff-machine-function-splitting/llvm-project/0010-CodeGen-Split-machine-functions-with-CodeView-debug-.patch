@@ -1,0 +1,722 @@
+From c0af54f05b4e9828f2f1dc101c58a8df317d70c9 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 20 Dec 2026 21:51:42 -0800
+Subject: [PATCH 10/11] [CodeGen] Split machine functions with CodeView debug
+ information
+
+CodeView described a function as one range of code in one section, so the
+splitter left functions with CodeView debug information alone on COFF.
+Describe both parts:
+
+- Each part has a line table. A function's .cv_loc directives may now be
+  in several sections; .cv_linetable keeps those in the section it starts
+  in, and the debug info emits a line table for the cold part as well.
+- The cold part has an S_SEPCODE record, which refers to the function by
+  address. It follows the function's procedure record: dbghelp names code
+  after the function then, though not when the record is nested in it.
+- Inline sites and lexical blocks are described relative to the function's
+  own section. Code in the cold part is attributed to the outermost call
+  site, and blocks with code there are folded into their parents.
+- Variable ranges spanning the parts are split at the sections'
+  boundaries, and def ranges in different sections go in separate
+  records instead of being joined by a gap.
+
+The variable ranges and S_SEPCODE need the end label of the cold part's
+section, which was only emitted for targets with .size directives, and
+the label debug info uses for the end of the last instruction of a section
+is its section's end label: define it for every section.
+
+DWARF for COFF still isn't handled.
+---
+ llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp    |   6 +-
+ llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp | 101 +++++++-
+ llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h   |  16 ++
+ llvm/lib/CodeGen/MachineFunctionSplitter.cpp  |   9 +-
+ llvm/lib/MC/MCCodeView.cpp                    |  20 +-
+ llvm/lib/MC/MCStreamer.cpp                    |  11 +-
+ .../AArch64/machine-function-splitter-coff.ll |   3 +
+ .../X86/machine-function-splitter-coff.ll     |  24 +-
+ .../COFF/machine-function-splitter.ll         | 218 ++++++++++++++++++
+ llvm/test/MC/COFF/cv-loc-cross-section.s      |   9 +-
+ 10 files changed, 384 insertions(+), 33 deletions(-)
+ create mode 100644 llvm/test/DebugInfo/COFF/machine-function-splitter.ll
+
+diff --git a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+index 2ecc15d2b69a..2e0c6d142513 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+@@ -2352,9 +2352,9 @@ void AsmPrinter::emitFunctionBody() {
+ 
+     // We must emit temporary symbol for the end of this basic block, if either
+     // we have BBLabels enabled or if this basic blocks marks the end of a
+-    // section.
+-    if (MF->getTarget().Options.BBAddrMap ||
+-        (MAI.hasDotTypeDotSizeDirective() && MBB.isEndSection()))
++    // section. Debug info refers to the end of a section too, also where there
++    // are no .size directives, as on COFF.
++    if (MF->getTarget().Options.BBAddrMap || MBB.isEndSection())
+       OutStreamer->emitLabel(MBB.getEndSymbol());
+ 
+     if (MBB.isEndSection()) {
+diff --git a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp
+index 193379d7170d..1f8a136faa17 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp
+@@ -507,8 +507,16 @@ static void addLocIfNotPresent(SmallVectorImpl<const DILocation *> &Locs,
+     Locs.push_back(Loc);
+ }
+ 
+-void CodeViewDebug::maybeRecordLocation(const DebugLoc &DL,
++void CodeViewDebug::maybeRecordLocation(const DebugLoc &InstLoc,
+                                         const MachineFunction *MF) {
++  // The code of inline sites is described relative to the start of the
++  // function, so code in other sections of the function can't be part of an
++  // inline site. Attribute it to the outermost call site instead.
++  DebugLoc DL = InstLoc;
++  if (InSeparatedCode && DL)
++    while (const DILocation *InlinedAt = DL->getInlinedAt())
++      DL = DebugLoc(InlinedAt);
++
+   // Skip this instruction if it has the same location as the previous one.
+   if (!DL || DL == PrevInstLoc)
+     return;
+@@ -1266,11 +1274,40 @@ void CodeViewDebug::emitDebugInfoForFunction(const Function *GV,
+ 
+     // We're done with this function.
+     emitEndSymbolRecord(SymbolKind::S_PROC_ID_END);
++
++    // Describe the code in the function's other sections, each in a scope of
++    // its own that refers to the function by address. (dbghelp names such code
++    // after the function only when the S_SEPCODE isn't nested in it.)
++    for (const auto &[Begin, End] : drop_begin(FI.Sections)) {
++      MCSymbol *SepCodeEnd = beginSymbolRecord(SymbolKind::S_SEPCODE);
++      OS.AddComment("PtrParent");
++      OS.emitInt32(0);
++      OS.AddComment("PtrEnd");
++      OS.emitInt32(0);
++      OS.AddComment("Code size");
++      OS.emitAbsoluteSymbolDiff(End, Begin, 4);
++      OS.AddComment("Flags");
++      OS.emitInt32(uint32_t(SepCodeFlags::IsLexicalScope |
++                            SepCodeFlags::ReturnsToParent));
++      OS.AddComment("Section relative address");
++      OS.emitCOFFSecRel32(Begin, /*Offset=*/0);
++      OS.AddComment("Parent section relative address");
++      OS.emitCOFFSecRel32(Fn, /*Offset=*/0);
++      OS.AddComment("Section index");
++      OS.emitCOFFSectionIndex(Begin);
++      OS.AddComment("Parent section index");
++      OS.emitCOFFSectionIndex(Fn);
++      endSymbolRecord(SepCodeEnd);
++      emitEndSymbolRecord(SymbolKind::S_END);
++    }
+   }
+   endCVSubsection(SymbolsEnd);
+ 
+-  // We have an assembler directive that takes care of the whole line table.
++  // We have an assembler directive that takes care of the whole line table,
++  // which covers one section: other sections of the function get their own.
+   OS.emitCVLinetableDirective(FI.FuncId, Fn, FI.End);
++  for (const auto &[Begin, End] : drop_begin(FI.Sections))
++    OS.emitCVLinetableDirective(FI.FuncId, Begin, End);
+ }
+ 
+ CodeViewDebug::LocalVarDef
+@@ -1356,6 +1393,7 @@ void CodeViewDebug::collectVariableInfoFromMFTable(
+       Var.DefRanges[DefRange].emplace_back(Begin, End);
+     }
+ 
++    splitDefRangesAtSections(Var);
+     recordLocalVariable(std::move(Var), Scope);
+   }
+ }
+@@ -1446,6 +1484,44 @@ void CodeViewDebug::calculateRanges(
+   }
+ }
+ 
++/// Return the index of the section of the current function holding Label.
++static unsigned getSectionIndex(
++    ArrayRef<std::pair<const MCSymbol *, const MCSymbol *>> Sections,
++    const MCSymbol *Label) {
++  for (auto [I, Section] : enumerate(Sections))
++    if (&Section.first->getSection() == &Label->getSection())
++      return I;
++  return 0;
++}
++
++void CodeViewDebug::splitDefRangesAtSections(LocalVariable &Var) {
++  ArrayRef<std::pair<const MCSymbol *, const MCSymbol *>> Sections =
++      CurFn->Sections;
++  if (Sections.size() < 2)
++    return;
++
++  // The sections are laid out one after another in program order, so a range
++  // covers the rest of the section it begins in, any sections in between and
++  // the start of the section it ends in. A range to the end of the function
++  // ends with the last section.
++  for (auto &[DefRange, Ranges] : Var.DefRanges) {
++    SmallVector<std::pair<const MCSymbol *, const MCSymbol *>, 1> Split;
++    for (auto [Begin, End] : Ranges) {
++      if (End == Asm->getFunctionEnd())
++        End = Sections.back().second;
++      unsigned First = getSectionIndex(Sections, Begin);
++      unsigned Last = std::max(First, getSectionIndex(Sections, End));
++      for (unsigned I = First; I <= Last; ++I) {
++        const MCSymbol *RangeBegin = I == First ? Begin : Sections[I].first;
++        const MCSymbol *RangeEnd = I == Last ? End : Sections[I].second;
++        if (RangeBegin != RangeEnd)
++          Split.emplace_back(RangeBegin, RangeEnd);
++      }
++    }
++    Ranges = std::move(Split);
++  }
++}
++
+ void CodeViewDebug::collectVariableInfo(const DISubprogram *SP) {
+   DenseSet<InlinedEntity> Processed;
+   // Grab the variable info that was squirreled away in the MMI side-table.
+@@ -1478,6 +1554,7 @@ void CodeViewDebug::collectVariableInfo(const DISubprogram *SP) {
+     Var.DIVar = DIVar;
+ 
+     calculateRanges(Var, Entries);
++    splitDefRangesAtSections(Var);
+     recordLocalVariable(std::move(Var), Scope);
+   }
+ }
+@@ -3034,6 +3111,14 @@ void CodeViewDebug::collectLexicalBlockInfo(
+   if (Ranges.size() != 1 || !getLabelAfterInsn(Ranges.front().second))
+     IgnoreScope = true;
+ 
++  // Ignore scopes with code in other sections of the function, such as its
++  // cold part: a block's address range is in the function's section.
++  const MachineBasicBlock &Entry = Asm->MF->front();
++  if (!IgnoreScope &&
++      (!Ranges.front().first->getParent()->sameSection(&Entry) ||
++       !Ranges.front().second->getParent()->sameSection(&Entry)))
++    IgnoreScope = true;
++
+   if (IgnoreScope) {
+     // This scope can be safely ignored and eliminating it will reduce the
+     // size of the debug information. Be sure to collect any variable and scope
+@@ -3083,6 +3168,11 @@ void CodeViewDebug::endFunctionImpl(const MachineFunction *MF) {
+   assert(FnDebugInfo.count(&GV));
+   assert(CurFn == FnDebugInfo[&GV].get());
+ 
++  // Remember the sections of the function, its own first and then those of
++  // its other parts, if it was split.
++  for (const auto &[SectionID, Range] : Asm->MBBSectionRanges)
++    CurFn->Sections.emplace_back(Range.BeginLabel, Range.EndLabel);
++
+   collectVariableInfo(GV.getSubprogram());
+ 
+   // Build the lexical block structure to emit for this routine.
+@@ -3177,6 +3267,13 @@ void CodeViewDebug::beginInstruction(const MachineInstr *MI) {
+   maybeRecordLocation(DL, Asm->MF);
+ }
+ 
++void CodeViewDebug::beginBasicBlockSection(const MachineBasicBlock &MBB) {
++  DebugHandlerBase::beginBasicBlockSection(MBB);
++  InSeparatedCode = !MBB.sameSection(&MBB.getParent()->front());
++  // Each section has a line table of its own: start it with a location.
++  PrevInstLoc = DebugLoc();
++}
++
+ MCSymbol *CodeViewDebug::beginCVSubsection(DebugSubsectionKind Kind) {
+   MCSymbol *BeginLabel = MMI->getContext().createTempSymbol(),
+            *EndLabel = MMI->getContext().createTempSymbol();
+diff --git a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h
+index e28e0ab6da36..b1c89301cdab 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h
++++ b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h
+@@ -200,6 +200,12 @@ private:
+ 
+     const MCSymbol *Begin = nullptr;
+     const MCSymbol *End = nullptr;
++
++    /// The begin and end labels of each section of the function, in program
++    /// order. The first is the function's own section, others hold parts split
++    /// from it, such as by the machine function splitter.
++    SmallVector<std::pair<const MCSymbol *, const MCSymbol *>, 0> Sections;
++
+     unsigned FuncId = 0;
+     unsigned LastFileId = 0;
+ 
+@@ -235,6 +241,10 @@ private:
+   };
+   FunctionInfo *CurFn = nullptr;
+ 
++  /// Whether the instructions being emitted are in a section of the function
++  /// other than its own, which inline sites and lexical blocks can't cover.
++  bool InSeparatedCode = false;
++
+   codeview::SourceLanguage CurrentSourceLanguage =
+       codeview::SourceLanguage::Masm;
+ 
+@@ -288,6 +298,10 @@ private:
+   void calculateRanges(LocalVariable &Var,
+                        const DbgValueHistoryMap::Entries &Entries);
+ 
++  /// Split the ranges of a variable that span sections of the current
++  /// function into a range for each section.
++  void splitDefRangesAtSections(LocalVariable &Var);
++
+   /// Remember some debug info about each function. Keep it in a stable order to
+   /// emit at the end of the TU.
+   MapVector<const Function *, std::unique_ptr<FunctionInfo>> FnDebugInfo;
+@@ -548,6 +562,8 @@ public:
+ 
+   /// Process beginning of an instruction.
+   void beginInstruction(const MachineInstr *MI) override;
++
++  void beginBasicBlockSection(const MachineBasicBlock &MBB) override;
+ };
+ 
+ template <> struct DenseMapInfo<CodeViewDebug::LocalVarDef> {
+diff --git a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+index 060715e4544f..a6042be70f45 100644
+--- a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
++++ b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+@@ -137,11 +137,8 @@ static bool isColdBlock(const MachineBasicBlock &MBB,
+ /// functions whose prolog is in the entry block. Of exception handling, the
+ /// MSVC C++ (__CxxFrameHandler3) and table-based SEH (__C_specific_handler)
+ /// personalities are handled: the EH tables cover the cold part too, and the
+-/// blocks of funclets stay with the function (see the splitting loop). The cold
+-/// part is not described in debug information: CodeView
+-/// line tables cover a function as one range of code, and DWARF for COFF does
+-/// not handle a function in more than one section. So functions with debug
+-/// information are not split either.
++/// blocks of funclets stay with the function (see the splitting loop). CodeView
++/// debug information describes both parts; DWARF for COFF isn't handled.
+ static bool isCOFFFunctionSafeToSplit(const MachineFunction &MF) {
+   const TargetMachine &TM = MF.getTarget();
+   const Triple &TT = TM.getTargetTriple();
+@@ -162,7 +159,7 @@ static bool isCOFFFunctionSafeToSplit(const MachineFunction &MF) {
+   } else if (MF.hasEHFunclets() || !MF.getLandingPads().empty()) {
+     return false;
+   }
+-  if (F.getSubprogram())
++  if (F.getSubprogram() && (M.getDwarfVersion() || !M.getCodeViewFlag()))
+     return false;
+   if (TT.getArch() == Triple::x86_64 &&
+       M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1)
+diff --git a/llvm/lib/MC/MCCodeView.cpp b/llvm/lib/MC/MCCodeView.cpp
+index 335934a7793e..8b67f97b9da8 100644
+--- a/llvm/lib/MC/MCCodeView.cpp
++++ b/llvm/lib/MC/MCCodeView.cpp
+@@ -349,8 +349,14 @@ void CodeViewContext::emitLineTableForFunction(MCObjectStreamer &OS,
+   OS.emitCOFFSecRel32(FuncBegin, /*Offset=*/0);
+   OS.emitCOFFSectionIndex(FuncBegin);
+ 
+-  // Actual line info.
++  // Actual line info. A function in several sections, such as one split into
++  // hot and cold parts, has a line table for each: keep this section's lines.
+   std::vector<MCCVLoc> Locs = getFunctionLineEntries(FuncId);
++  if (FuncBegin->isInSection())
++    llvm::erase_if(Locs, [&](const MCCVLoc &Loc) {
++      return Loc.getLabel()->isInSection() &&
++             &Loc.getLabel()->getSection() != &FuncBegin->getSection();
++    });
+   bool HaveColumns = any_of(Locs, [](const MCCVLoc &LineEntry) {
+     return LineEntry.getColumn() != 0;
+   });
+@@ -613,14 +619,20 @@ void CodeViewContext::encodeDefRange(const MCAssembler &Asm,
+   SmallVector<MCFixup, 0> Fixups;
+   raw_svector_ostream OS(Contents);
+ 
+-  // Compute all the sizes up front.
++  // Compute all the sizes up front. There is no gap between ranges in
++  // different sections, such as in the hot and cold parts of a split
++  // function: they go in separate records.
+   SmallVector<std::pair<unsigned, unsigned>, 4> GapAndRangeSizes;
++  SmallVector<bool, 4> StartsSection;
+   const MCSymbol *LastLabel = nullptr;
+   for (std::pair<const MCSymbol *, const MCSymbol *> Range : Frag.getRanges()) {
++    bool NewSection =
++        !LastLabel || &LastLabel->getSection() != &Range.first->getSection();
+     unsigned GapSize =
+-        LastLabel ? computeLabelDiff(Asm, LastLabel, Range.first) : 0;
++        NewSection ? 0 : computeLabelDiff(Asm, LastLabel, Range.first);
+     unsigned RangeSize = computeLabelDiff(Asm, Range.first, Range.second);
+     GapAndRangeSizes.push_back({GapSize, RangeSize});
++    StartsSection.push_back(NewSection);
+     LastLabel = Range.second;
+   }
+ 
+@@ -633,7 +645,7 @@ void CodeViewContext::encodeDefRange(const MCAssembler &Asm,
+     size_t J = I + 1;
+     for (; J != E; ++J) {
+       unsigned GapAndRangeSize = GapAndRangeSizes[J].first + GapAndRangeSizes[J].second;
+-      if (RangeSize + GapAndRangeSize > MaxDefRange)
++      if (StartsSection[J] || RangeSize + GapAndRangeSize > MaxDefRange)
+         break;
+       RangeSize += GapAndRangeSize;
+     }
+diff --git a/llvm/lib/MC/MCStreamer.cpp b/llvm/lib/MC/MCStreamer.cpp
+index 9204193acca7..f6b27ec710ea 100644
+--- a/llvm/lib/MC/MCStreamer.cpp
++++ b/llvm/lib/MC/MCStreamer.cpp
+@@ -309,13 +309,14 @@ bool MCStreamer::checkCVLocSection(unsigned FuncId, SMLoc Loc) {
+     return false;
+   }
+ 
+-  // Track the section
++  // Track the section. A function can be in several sections, such as the hot
++  // and cold parts of a split function, each with a line table of its own,
++  // but the line table of an inlined call site covers one range of code.
+   if (FI->Section == nullptr)
+     FI->Section = getCurrentSectionOnly();
+-  else if (FI->Section != getCurrentSectionOnly()) {
+-    getContext().reportError(
+-        Loc,
+-        "all .cv_loc directives for a function must be in the same section");
++  else if (FI->Section != getCurrentSectionOnly() && FI->isInlinedCallSite()) {
++    getContext().reportError(Loc, "all .cv_loc directives for an inlined call "
++                                  "site must be in the same section");
+     return false;
+   }
+   return true;
+diff --git a/llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll b/llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll
+index d6194c56a1eb..aeb4cc1994a0 100644
+--- a/llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll
++++ b/llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll
+@@ -24,6 +24,7 @@ declare i32 @__gxx_personality_seh0(...)
+ ; CHECK-NEXT:    ret
+ ; CHECK-NEXT:  [[TRAMP]]:
+ ; CHECK:         b split.cold
++; CHECK-NEXT:  {{\.LBB_END[0-9]+_[0-9]+}}:
+ ; CHECK-NEXT:    .section .text$split,"xr",associative,split,unique,[[#]]
+ ; CHECK:         .p2align 2
+ ; CHECK-NEXT:  split.cold:
+@@ -31,6 +32,7 @@ declare i32 @__gxx_personality_seh0(...)
+ ; CHECK-NEXT:    bl baz
+ ; CHECK-NEXT:    mul
+ ; CHECK:         b split$bb2
++; CHECK-NEXT:  {{\.LBB_END[0-9]+_[0-9]+}}:
+ ; CHECK-NEXT:    .seh_endfragment
+ ; CHECK-NEXT:    .section .text$hot,"xr",one_only,split,unique,[[#]]
+ 
+@@ -66,6 +68,7 @@ exit:
+ ; CHECK:         .seh_startepilogue
+ ; CHECK:         .seh_endepilogue
+ ; CHECK-NEXT:    ret
++; CHECK-NEXT:  {{\.LBB_END[0-9]+_[0-9]+}}:
+ ; CHECK-NEXT:    .seh_endfragment
+ define i32 @split_epilog2(i1 zeroext %c, i32 %x) !prof !14 {
+ entry:
+diff --git a/llvm/test/CodeGen/X86/machine-function-splitter-coff.ll b/llvm/test/CodeGen/X86/machine-function-splitter-coff.ll
+index dfb3bf437da3..fe85556c006c 100644
+--- a/llvm/test/CodeGen/X86/machine-function-splitter-coff.ll
++++ b/llvm/test/CodeGen/X86/machine-function-splitter-coff.ll
+@@ -1,6 +1,6 @@
+-; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s --check-prefixes=CHECK,CV
+ ; RUN: sed -e 's/^!llvm.module.flags = !{!0, !20, !21}/!llvm.module.flags = !{!0, !21}/' %s | \
+-; RUN:   llc -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s
++; RUN:   llc -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s --check-prefixes=CHECK,DWARF
+ ; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions -filetype=obj -o %t.obj
+ ; RUN: llvm-readobj --unwind %t.obj | FileCheck %s --check-prefix=UNWIND
+ ; RUN: llvm-readobj --sections %t.obj | FileCheck %s --check-prefix=SECTIONS
+@@ -21,12 +21,14 @@ declare i32 @__gxx_personality_seh0(...)
+ ; CHECK:         .seh_startepilogue
+ ; CHECK:         .seh_endepilogue
+ ; CHECK-NEXT:    retq
++; CHECK-NEXT:  {{\.LBB_END[0-9]+_[0-9]+}}:
+ ; CHECK-NEXT:    .section .text$split,"xr",associative,split,unique,[[#]]
+ ; CHECK:       split.cold:
+ ; CHECK-NEXT:    .seh_startfragment
+ ; CHECK-NEXT:    callq baz
+ ; CHECK-NEXT:    imull %esi, %eax
+ ; CHECK-NEXT:    jmp .LBB0_2
++; CHECK-NEXT:  {{\.LBB_END[0-9]+_[0-9]+}}:
+ ; CHECK-NEXT:    .seh_endfragment
+ ; CHECK-NEXT:    .section .text$hot,"xr",one_only,split,unique,[[#]]
+ ; CHECK:         .seh_endproc
+@@ -83,6 +85,7 @@ exit:
+ ; CHECK:         .seh_startepilogue
+ ; CHECK:         .seh_endepilogue
+ ; CHECK-NEXT:    retq
++; CHECK-NEXT:  {{\.LBB_END[0-9]+_[0-9]+}}:
+ ; CHECK-NEXT:    .seh_endfragment
+ ; CHECK-NEXT:    .section .text$hot,"xr",one_only,split_epilog2,unique,[[#]]
+ ; CHECK:         .seh_endproc
+@@ -147,12 +150,15 @@ cold:
+   ret i32 %k
+ }
+ 
+-; COM: Debug information, CodeView or DWARF: not split.
+-; CHECK-LABEL: no_split_codeview:
+-; CHECK-NOT:   .section .text$split
+-; CHECK-NOT:   .seh_startfragment
+-; CHECK:       .seh_endproc
+-define i32 @no_split_codeview(i1 zeroext %c) !prof !14 !dbg !31 {
++; COM: Functions with CodeView debug information are split too (see
++; COM: DebugInfo/COFF/machine-function-splitter.ll), those with DWARF are not.
++; CHECK-LABEL: split_codeview:
++; CV:          .section .text$split
++; CV:          split_codeview.cold:
++; CV-NEXT:       .seh_startfragment
++; DWARF-NOT:   .text$split
++; DWARF:       .seh_endproc
++define i32 @split_codeview(i1 zeroext %c) !prof !14 !dbg !31 {
+ entry:
+   %buf = alloca [64 x i8]
+   call void @use(ptr %buf)
+@@ -186,7 +192,7 @@ cold:
+ !20 = !{i32 2, !"CodeView", i32 1}
+ !21 = !{i32 2, !"Debug Info Version", i32 3}
+ !30 = distinct !DICompileUnit(language: DW_LANG_C99, file: !32, emissionKind: FullDebug)
+-!31 = distinct !DISubprogram(name: "no_split_codeview", scope: !32, file: !32, line: 1, type: !33, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !30)
++!31 = distinct !DISubprogram(name: "split_codeview", scope: !32, file: !32, line: 1, type: !33, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !30)
+ !32 = !DIFile(filename: "t.c", directory: "/")
+ !33 = !DISubroutineType(types: !{})
+ !34 = !DILocation(line: 2, scope: !31)
+diff --git a/llvm/test/DebugInfo/COFF/machine-function-splitter.ll b/llvm/test/DebugInfo/COFF/machine-function-splitter.ll
+new file mode 100644
+index 000000000000..a905fc4c5479
+--- /dev/null
++++ b/llvm/test/DebugInfo/COFF/machine-function-splitter.ll
+@@ -0,0 +1,218 @@
++; Functions split by the machine function splitter have a line table for each
++; part and an S_SEPCODE record for the cold part. Code in the cold part is not
++; in inline sites or lexical blocks, whose code is in the function's section,
++; and def ranges are split at the sections' boundaries.
++;
++; RUN: llc -enable-split-machine-functions -filetype=obj %s -o %t.obj
++; RUN: llvm-readobj --codeview %t.obj | FileCheck %s --check-prefix=OBJ
++; RUN: llc -enable-split-machine-functions %s -o %t.s
++; RUN: FileCheck %s --input-file=%t.s --check-prefix=ASM
++; RUN: llvm-mc -triple x86_64-pc-windows-msvc -filetype=obj %t.s -o %t2.obj
++; RUN: llvm-readobj --codeview %t2.obj | FileCheck %s --check-prefix=OBJ
++;
++; Generated with profile data from:
++;
++; volatile int G;
++; __declspec(noinline) void use(int);
++; static inline int helper(int X) {
++;   int Y = X * 3;
++;   G = Y;
++;   return Y + 1;
++; }
++; __declspec(noinline) int f(int C, int X) {
++;   int R = X + G;
++;   if (__builtin_expect(C, 0)) {
++;     int L = helper(R);
++;     use(L);
++;     R += L;
++;   }
++;   R += helper(X);
++;   return R;
++; }
++
++; ASM:      .def "?f@@YAHHH@Z.cold";
++; ASM:      "?f@@YAHHH@Z.cold":
++; ASM-NOT:  .cv_loc 2
++; ASM:      .LBB_END0_2:
++; ASM:      .cv_def_range .Lfunc_begin0 .Ltmp{{[0-9]+}} "?f@@YAHHH@Z.cold" .Ltmp{{[0-9]+}}, reg, 18
++; ASM:      .cv_linetable 0, "?f@@YAHHH@Z", .Lfunc_end0
++; ASM-NEXT: .cv_linetable 0, "?f@@YAHHH@Z.cold", .LBB_END0_2
++
++; OBJ:      GlobalProcIdSym {
++; OBJ:        CodeSize: 0x2C
++; OBJ:        DisplayName: f
++; OBJ:      LocalSym {
++; OBJ:        VarName: C
++; OBJ:      DefRangeRegisterSym {
++; OBJ:          OffsetStart: .text$hot+0x0
++; OBJ-NEXT:     ISectStart: 0x0
++; OBJ-NEXT:     Range: 0x17
++; OBJ:      DefRangeRegisterSym {
++; OBJ:          OffsetStart: ?f@@YAHHH@Z.cold+0x0
++; OBJ-NEXT:     ISectStart: 0x0
++; OBJ-NEXT:     Range: 0xC
++; OBJ:      LocalSym {
++; OBJ:        VarName: L
++; OBJ:      DefRangeRegisterSym {
++; OBJ:          OffsetStart: .text$split+0xE
++; OBJ:      InlineSiteSym {
++; OBJ-NOT:  InlineSiteSym {
++; OBJ:      ProcEnd {
++; OBJ-NEXT:   Kind: S_PROC_ID_END (0x114F)
++; OBJ-NEXT: }
++; OBJ-NEXT: SepCodeSym {
++; OBJ-NEXT:   Kind: S_SEPCODE (0x1132)
++; OBJ-NEXT:   PtrParent: 0x0
++; OBJ-NEXT:   PtrEnd: 0x0
++; OBJ-NEXT:   CodeSize: 0x22
++; OBJ-NEXT:   Flags [ (0x3)
++; OBJ-NEXT:     IsLexicalScope (0x1)
++; OBJ-NEXT:     ReturnsToParent (0x2)
++; OBJ-NEXT:   ]
++; OBJ-NEXT:   CodeOffset: ?f@@YAHHH@Z.cold+0x0
++; OBJ-NEXT:   ParentCodeOffset: ?f@@YAHHH@Z+0x0
++; OBJ-NEXT:   Segment: 0x0
++; OBJ-NEXT:   ParentSegment: 0x0
++; OBJ-NEXT:   LinkageName: ?f@@YAHHH@Z.cold
++; OBJ-NEXT:   ParentLinkageName: ?f@@YAHHH@Z
++; OBJ-NEXT: }
++; OBJ-NEXT: ScopeEndSym {
++; OBJ-NEXT:   Kind: S_END (0x6)
++; OBJ-NEXT: }
++; OBJ:      FunctionLineTable [
++; OBJ-NEXT:   LinkageName: ?f@@YAHHH@Z
++; OBJ-NEXT:   Flags: 0x0
++; OBJ-NEXT:   CodeSize: 0x2C
++; OBJ:          LineNumberStart: 8
++; OBJ:          LineNumberStart: 9
++; OBJ:          LineNumberStart: 10
++; OBJ:          LineNumberStart: 15
++; OBJ:          LineNumberStart: 15
++; OBJ:          LineNumberStart: 16
++; OBJ-NOT:      LineNumberStart
++; OBJ:      FunctionLineTable [
++; OBJ-NEXT:   LinkageName: ?f@@YAHHH@Z.cold
++; OBJ-NEXT:   Flags: 0x0
++; OBJ-NEXT:   CodeSize: 0x22
++; OBJ:          +0x0 [
++; OBJ-NEXT:       LineNumberStart: 11
++; OBJ:          LineNumberStart: 12
++; OBJ:          LineNumberStart: 13
++; ModuleID = 't.cpp'
++source_filename = "t.cpp"
++target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
++target triple = "x86_64-pc-windows-msvc19.33.0"
++
++@"?G@@3HC" = dso_local global i32 0, align 4, !dbg !0
++
++; Function Attrs: mustprogress noinline uwtable
++define dso_local noundef i32 @"?f@@YAHHH@Z"(i32 noundef %C, i32 noundef %X) local_unnamed_addr #0 !dbg !14 !prof !9001 {
++entry:
++    #dbg_value(i32 %X, !18, !DIExpression(), !24)
++    #dbg_value(i32 %C, !19, !DIExpression(), !24)
++  %atomic-load = load atomic volatile i32, ptr @"?G@@3HC" acquire, align 4, !dbg !25
++  %add = add i32 %atomic-load, %X, !dbg !25
++    #dbg_value(i32 %add, !20, !DIExpression(), !24)
++  %tobool.not = icmp eq i32 %C, 0, !dbg !26
++  br i1 %tobool.not, label %if.end, label %if.then, !dbg !26, !prof !27
++
++if.then:                                          ; preds = %entry
++    #dbg_value(i32 %add, !28, !DIExpression(), !34)
++  %mul.i = mul i32 %add, 3, !dbg !36
++    #dbg_value(i32 %mul.i, !33, !DIExpression(), !34)
++  store atomic volatile i32 %mul.i, ptr @"?G@@3HC" release, align 4, !dbg !37
++  %add.i = add i32 %mul.i, 1, !dbg !38
++    #dbg_value(i32 %add.i, !21, !DIExpression(), !39)
++  tail call void @"?use@@YAXH@Z"(i32 noundef %add.i), !dbg !40
++  %add1 = add i32 %add.i, %add, !dbg !41
++    #dbg_value(i32 %add1, !20, !DIExpression(), !24)
++  br label %if.end, !dbg !42
++
++if.end:                                           ; preds = %if.then, %entry
++  %R.0 = phi i32 [ %add1, %if.then ], [ %add, %entry ], !dbg !24
++    #dbg_value(i32 %R.0, !20, !DIExpression(), !24)
++    #dbg_value(i32 %X, !28, !DIExpression(), !43)
++  %mul.i9 = mul i32 %X, 3, !dbg !45
++    #dbg_value(i32 %mul.i9, !33, !DIExpression(), !43)
++  store atomic volatile i32 %mul.i9, ptr @"?G@@3HC" release, align 4, !dbg !46
++  %add.i10 = add i32 %mul.i9, 1, !dbg !47
++  %add3 = add i32 %add.i10, %R.0, !dbg !48
++    #dbg_value(i32 %add3, !20, !DIExpression(), !24)
++  ret i32 %add3, !dbg !49
++}
++
++declare dso_local void @"?use@@YAXH@Z"(i32 noundef) local_unnamed_addr #1
++
++attributes #0 = { mustprogress noinline uwtable "min-legal-vector-width"="0" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
++attributes #1 = { "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
++
++!llvm.dbg.cu = !{!2}
++!llvm.module.flags = !{!7, !8, !9, !10, !11, !12, !9000}
++!llvm.ident = !{!13}
++
++!0 = !DIGlobalVariableExpression(var: !1, expr: !DIExpression())
++!1 = distinct !DIGlobalVariable(name: "G", linkageName: "?G@@3HC", scope: !2, file: !3, line: 1, type: !5, isLocal: false, isDefinition: true)
++!2 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: !3, producer: "clang", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug, globals: !4, splitDebugInlining: false, nameTableKind: None)
++!3 = !DIFile(filename: "t.cpp", directory: ".", checksumkind: CSK_MD5, checksum: "6f0523deb94c59be83227a314d5a8cb6")
++!4 = !{!0}
++!5 = !DIDerivedType(tag: DW_TAG_volatile_type, baseType: !6)
++!6 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
++!7 = !{i32 2, !"CodeView", i32 1}
++!8 = !{i32 2, !"Debug Info Version", i32 3}
++!9 = !{i32 8, !"PIC Level", i32 2}
++!10 = !{i32 7, !"uwtable", i32 2}
++!11 = !{i32 1, !"MaxTLSAlign", i32 65536}
++!12 = !{i32 7, !"debug-info-assignment-tracking", i1 true}
++!13 = !{!"clang"}
++!14 = distinct !DISubprogram(name: "f", linkageName: "?f@@YAHHH@Z", scope: !3, file: !3, line: 8, type: !15, scopeLine: 8, flags: DIFlagPrototyped, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !2, retainedNodes: !17)
++!15 = !DISubroutineType(types: !16)
++!16 = !{!6, !6, !6}
++!17 = !{!18, !19, !20, !21}
++!18 = !DILocalVariable(name: "X", arg: 2, scope: !14, file: !3, line: 8, type: !6)
++!19 = !DILocalVariable(name: "C", arg: 1, scope: !14, file: !3, line: 8, type: !6)
++!20 = !DILocalVariable(name: "R", scope: !14, file: !3, line: 9, type: !6)
++!21 = !DILocalVariable(name: "L", scope: !22, file: !3, line: 11, type: !6)
++!22 = distinct !DILexicalBlock(scope: !23, file: !3, line: 10)
++!23 = distinct !DILexicalBlock(scope: !14, file: !3, line: 10)
++!24 = !DILocation(line: 0, scope: !14)
++!25 = !DILocation(line: 9, scope: !14)
++!26 = !DILocation(line: 10, scope: !14)
++!27 = !{!"branch_weights", !"expected", i32 2000, i32 1}
++!28 = !DILocalVariable(name: "X", arg: 1, scope: !29, file: !3, line: 3, type: !6)
++!29 = distinct !DISubprogram(name: "helper", linkageName: "?helper@@YAHH@Z", scope: !3, file: !3, line: 3, type: !30, scopeLine: 3, flags: DIFlagPrototyped, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition | DISPFlagOptimized, unit: !2, retainedNodes: !32)
++!30 = !DISubroutineType(types: !31)
++!31 = !{!6, !6}
++!32 = !{!28, !33}
++!33 = !DILocalVariable(name: "Y", scope: !29, file: !3, line: 4, type: !6)
++!34 = !DILocation(line: 0, scope: !29, inlinedAt: !35)
++!35 = distinct !DILocation(line: 11, scope: !22)
++!36 = !DILocation(line: 4, scope: !29, inlinedAt: !35)
++!37 = !DILocation(line: 5, scope: !29, inlinedAt: !35)
++!38 = !DILocation(line: 6, scope: !29, inlinedAt: !35)
++!39 = !DILocation(line: 0, scope: !22)
++!40 = !DILocation(line: 12, scope: !22)
++!41 = !DILocation(line: 13, scope: !22)
++!42 = !DILocation(line: 14, scope: !22)
++!43 = !DILocation(line: 0, scope: !29, inlinedAt: !44)
++!44 = distinct !DILocation(line: 15, scope: !14)
++!45 = !DILocation(line: 4, scope: !29, inlinedAt: !44)
++!46 = !DILocation(line: 5, scope: !29, inlinedAt: !44)
++!47 = !DILocation(line: 6, scope: !29, inlinedAt: !44)
++!48 = !DILocation(line: 15, scope: !14)
++!49 = !DILocation(line: 16, scope: !14)
++
++!9000 = !{i32 1, !"ProfileSummary", !9002}
++!9001 = !{!"function_entry_count", i64 1000}
++!9002 = !{!9003, !9004, !9005, !9006, !9007, !9008, !9009, !9010}
++!9003 = !{!"ProfileFormat", !"InstrProf"}
++!9004 = !{!"TotalCount", i64 1000000}
++!9005 = !{!"MaxCount", i64 1000}
++!9006 = !{!"MaxInternalCount", i64 1000}
++!9007 = !{!"MaxFunctionCount", i64 1000}
++!9008 = !{!"NumCounts", i64 100}
++!9009 = !{!"NumFunctions", i64 20}
++!9010 = !{!"DetailedSummary", !9011}
++!9011 = !{!9012, !9013, !9014}
++!9012 = !{i32 10000, i64 1000, i32 10}
++!9013 = !{i32 999900, i64 100, i32 50}
++!9014 = !{i32 999999, i64 1, i32 90}
+diff --git a/llvm/test/MC/COFF/cv-loc-cross-section.s b/llvm/test/MC/COFF/cv-loc-cross-section.s
+index 17603540054e..f0f0a84b73bb 100644
+--- a/llvm/test/MC/COFF/cv-loc-cross-section.s
++++ b/llvm/test/MC/COFF/cv-loc-cross-section.s
+@@ -6,16 +6,17 @@ baz:
+ .Lfunc_begin0:
+ 	.cv_file 1 "t.cpp"
+ 	.cv_func_id 0
++	.cv_inline_site_id 1 within 0 inlined_at 1 1 1
+ 	.cv_loc 0 1 1 1
+ 	pushq %rbp
+ 	movq %rsp, %rbp
+-	.cv_loc 0 1 2 1
++	.cv_loc 1 1 2 1
+ 
+-	.data # Switching sections raises an error.
++	.data # Switching sections raises an error for an inlined call site.
+ 
+ 	incl    x(%rip)
+-	.cv_loc 0 1 3 1
+-# CHECK: error: all .cv_loc directives for a function must be in the same section
++	.cv_loc 1 1 3 1
++# CHECK: error: all .cv_loc directives for an inlined call site must be in the same section
+ 	popq %rbp
+ 	retq
+ .Lfunc_end0:

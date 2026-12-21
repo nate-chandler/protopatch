@@ -1,0 +1,75 @@
+From 5cad4be3b06489251b552b825488107420b2b598 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 20 Dec 2026 21:51:23 -0800
+Subject: [PATCH 09/11] [CodeGen][AArch64] Align the cold parts of split
+ functions on Windows
+
+The section of a function's cold part got the alignment of its first
+block, often one byte, since the function's alignment is only emitted in
+its own section. On ARM64 the code then needn't be at a four-byte
+boundary in the image: link.exe rejects BRANCH26 relocations to and from
+it (LNK2008, "fixup target is not aligned"), and lld only lays it out
+right by chance.
+
+Align the section to the target's minimum function alignment when the
+part begins. It's one byte on x86-64, where nothing changes.
+---
+ llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp             |  4 ++++
+ .../CodeGen/AArch64/machine-function-splitter-coff.ll  | 10 ++++++++--
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+index d49e8bc5bdcb..2ecc15d2b69a 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+@@ -4836,6 +4836,10 @@ void AsmPrinter::emitBasicBlockStart(const MachineBasicBlock &MBB) {
+       OutStreamer->emitCOFFSymbolType(COFF::IMAGE_SYM_DTYPE_FUNCTION
+                                       << COFF::SCT_COMPLEX_TYPE_SHIFT);
+       OutStreamer->endCOFFSymbolDef();
++      // The section starts with code, which needs some alignment on some
++      // targets, such as four bytes on ARM64, whatever the block's own.
++      emitAlignment(
++          MF->getSubtarget().getTargetLowering()->getMinFunctionAlignment());
+     }
+   }
+ 
+diff --git a/llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll b/llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll
+index 373247d104fa..d6194c56a1eb 100644
+--- a/llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll
++++ b/llvm/test/CodeGen/AArch64/machine-function-splitter-coff.ll
+@@ -1,12 +1,14 @@
+ ; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s
+ ; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -enable-split-machine-functions -filetype=obj -o %t.obj
+ ; RUN: llvm-readobj --unwind --relocations %t.obj | FileCheck %s --check-prefix=OBJ
++; RUN: llvm-readobj --sections %t.obj | FileCheck %s --check-prefix=SEC
+ 
+ ; COM: Machine function splitting on Windows: the cold part of a function goes
+ ; COM: in a .text$split section associated with the function's COMDAT, and
+ ; COM: gets unwind information of its own, for a function fragment: end_c and
+ ; COM: then the function's prolog. Branches between the parts go to symbols,
+-; COM: since a BRANCH26 relocation cannot have an offset.
++; COM: since a BRANCH26 relocation cannot have an offset. The cold part's
++; COM: section is aligned for code even when its first block isn't.
+ 
+ declare i32 @bar()
+ declare i32 @baz()
+@@ -23,7 +25,8 @@ declare i32 @__gxx_personality_seh0(...)
+ ; CHECK-NEXT:  [[TRAMP]]:
+ ; CHECK:         b split.cold
+ ; CHECK-NEXT:    .section .text$split,"xr",associative,split,unique,[[#]]
+-; CHECK:       split.cold:
++; CHECK:         .p2align 2
++; CHECK-NEXT:  split.cold:
+ ; CHECK-NEXT:    .seh_startfragment
+ ; CHECK-NEXT:    bl baz
+ ; CHECK-NEXT:    mul
+@@ -31,6 +34,9 @@ declare i32 @__gxx_personality_seh0(...)
+ ; CHECK-NEXT:    .seh_endfragment
+ ; CHECK-NEXT:    .section .text$hot,"xr",one_only,split,unique,[[#]]
+ 
++; SEC:         Name: .text$split
++; SEC:           IMAGE_SCN_ALIGN_4BYTES
++
+ ; OBJ:         Section ({{[0-9]+}}) .text$split {
+ ; OBJ-NEXT:      IMAGE_REL_ARM64_BRANCH26 baz
+ ; OBJ-NEXT:      IMAGE_REL_ARM64_BRANCH26 split$bb2
