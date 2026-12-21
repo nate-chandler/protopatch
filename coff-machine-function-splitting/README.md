@@ -38,7 +38,7 @@ frame setup outside their entry block, mingw targets and Arm64EC.
 
 Repositories:
 
-- `llvm-project`: on swiftlang/llvm-project at `8827b53b4532`, 11 commits.
+- `llvm-project`: on swiftlang/llvm-project at `8827b53b4532`, 12 commits.
   Use with `-mllvm -enable-split-machine-functions` (clang) or
   `-Xllvm -enable-split-machine-functions` (swiftc) and a profile; without
   the option nothing changes.
