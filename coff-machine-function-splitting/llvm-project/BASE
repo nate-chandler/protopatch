@@ -1,6 +1,6 @@
 upstream: https://github.com/swiftlang/llvm-project.git
 base: 8827b53b453233b7a3ba735654585ec6cd704b81
 branch: coff_mfs_v3
-head: 3c9b74b9af47f86dea4fba77345a85610f35fe54
+head: e0c7caa4f8021bdf8eab2ae979f3c5b76795f70c
 commits: 16
-exported: 2026-12-22T08:56:56Z
+exported: 2026-12-22T13:17:43Z
