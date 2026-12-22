@@ -1,7 +1,7 @@
 From 52369dea3788fa77885d20d8e5115b3a3ad31a3b Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 20 Dec 2026 20:59:41 -0800
-Subject: [PATCH 04/15] [CodeGen][AArch64] Split machine functions on ARM64
+Subject: [PATCH 04/16] [CodeGen][AArch64] Split machine functions on ARM64
  Windows
 
 Let the machine function splitter separate cold blocks on ARM64 Windows

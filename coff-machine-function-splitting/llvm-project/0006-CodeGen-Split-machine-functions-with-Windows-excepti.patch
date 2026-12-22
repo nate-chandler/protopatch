@@ -1,7 +1,7 @@
 From 0aa0b095c7058cdf233cf1ca770371992f3f6b3d Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 20 Dec 2026 21:16:40 -0800
-Subject: [PATCH 06/15] [CodeGen] Split machine functions with Windows
+Subject: [PATCH 06/16] [CodeGen] Split machine functions with Windows
  exception handling
 
 Let the machine function splitter split functions with the MSVC C++

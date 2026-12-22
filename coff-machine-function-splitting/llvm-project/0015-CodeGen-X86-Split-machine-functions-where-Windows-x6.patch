@@ -1,7 +1,7 @@
 From 662ae2739e8b78ecc2d77981923d25240daef9e9 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 21:09:32 -0800
-Subject: [PATCH 15/15] [CodeGen][X86] Split machine functions where Windows
+Subject: [PATCH 15/16] [CodeGen][X86] Split machine functions where Windows
  x64 unwind v2 is optional
 
 The machine function splitter left functions alone on Windows x64 unless

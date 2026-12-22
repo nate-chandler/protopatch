@@ -1,7 +1,7 @@
 From e7d7a58a5648f591c413ef36e321fc171930dcff Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 20 Dec 2026 21:30:50 -0800
-Subject: [PATCH 07/15] [CodeView] Read, write and dump S_SEPCODE records
+Subject: [PATCH 07/16] [CodeView] Read, write and dump S_SEPCODE records
 
 S_SEPCODE describes code of a procedure that was separated from it, such
 as the cold part of a split function. It nests in the procedure's scope

@@ -1,7 +1,7 @@
 From bb6621768a5a1bfde3d1933d882d07d123a63a4e Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 20 Dec 2026 21:51:49 -0800
-Subject: [PATCH 11/15] [CodeGen] Split machine functions with DWARF debug
+Subject: [PATCH 11/16] [CodeGen] Split machine functions with DWARF debug
  information on COFF
 
 DwarfDebug already describes functions in several sections, with address
