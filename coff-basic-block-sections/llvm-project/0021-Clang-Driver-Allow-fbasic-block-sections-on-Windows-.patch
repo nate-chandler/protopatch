@@ -1,4 +1,4 @@
-From 6ffe2156802bf0b8458c88301b89fc4f46936a58 Mon Sep 17 00:00:00 2001
+From ed0738fb2612a4fe14793b3cbfaa90d7222418c7 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 13:36:26 -0800
 Subject: [PATCH 21/27] [Clang][Driver] Allow -fbasic-block-sections on Windows

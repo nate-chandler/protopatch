@@ -1,4 +1,4 @@
-From 39b8303064cd61490603b4dd24b41fd71f357974 Mon Sep 17 00:00:00 2001
+From c2b4e04ab7f5c43498e0d12863d1b07e8b7321b1 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 21:02:02 -0800
 Subject: [PATCH 26/27] [CodeGen] Keep the cold blocks of unlikely functions

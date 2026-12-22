@@ -1,4 +1,4 @@
-From d96edb5757a87173641715dd9c531c189c9d92c2 Mon Sep 17 00:00:00 2001
+From 8699757762fa37c67e1c63d32f396e6e94c49994 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 21:19:33 -0800
 Subject: [PATCH 27/27] [Clang][Driver] Allow -fbasic-block-sections=all on

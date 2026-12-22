@@ -1,4 +1,4 @@
-From f6498cb028f276c7fbfae291563f2db4dc504855 Mon Sep 17 00:00:00 2001
+From 9520e00bf72d48c24cfd961f85682796720c4f79 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 20:57:14 -0800
 Subject: [PATCH 25/27] [CodeGen] Split functions with the MSVC C++ personality

@@ -1,4 +1,4 @@
-From 4022b9d4ffeb307aa75ea3ae570f1b0a0d6422a7 Mon Sep 17 00:00:00 2001
+From f57c41b61fb1db14400f750122ae57d4ac34b1f2 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 13:33:41 -0800
 Subject: [PATCH 18/27] [CodeGen] Support basic block sections on COFF for

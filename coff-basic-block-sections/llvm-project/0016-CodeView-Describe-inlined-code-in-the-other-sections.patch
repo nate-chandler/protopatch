@@ -1,4 +1,4 @@
-From 3c9b74b9af47f86dea4fba77345a85610f35fe54 Mon Sep 17 00:00:00 2001
+From e0c7caa4f8021bdf8eab2ae979f3c5b76795f70c Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Tue, 22 Dec 2026 00:05:44 -0800
 Subject: [PATCH 16/27] [CodeView] Describe inlined code in the other sections
@@ -16,11 +16,18 @@ relative to the start of the section, and emit them in the section's
 S_SEPCODE record. The variables of an inline site go with their ranges in
 each section to that section's site, and a variable without ranges goes
 to the site in each section.
+
+The line table of a section then has an entry for the call site of code
+inlined at the start of the section even when the previous section ends
+with code inlined at the same call site: each section's table needs one.
 ---
  llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp | 95 +++++++++++++------
  llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h   | 40 ++++++--
+ llvm/lib/MC/MCCodeView.cpp                    | 13 ++-
  .../COFF/machine-function-splitter.ll         | 51 +++++++++-
- 3 files changed, 140 insertions(+), 46 deletions(-)
+ .../MC/COFF/cv-inline-linetable-sections.s    | 53 +++++++++++
+ 5 files changed, 202 insertions(+), 50 deletions(-)
+ create mode 100644 llvm/test/MC/COFF/cv-inline-linetable-sections.s
 
 diff --git a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp
 index 752947d24f5d..357869e104d3 100644
@@ -290,6 +297,34 @@ index 3a600ecad78a..fd8aa4ce71d2 100644
  
    void emitInlinees(const SmallSet<codeview::TypeIndex, 1> &Inlinees);
  
+diff --git a/llvm/lib/MC/MCCodeView.cpp b/llvm/lib/MC/MCCodeView.cpp
+index 8b67f97b9da8..90683aa0edc1 100644
+--- a/llvm/lib/MC/MCCodeView.cpp
++++ b/llvm/lib/MC/MCCodeView.cpp
+@@ -284,14 +284,19 @@ CodeViewContext::getFunctionLineEntries(unsigned FuncId) {
+         MCCVFunctionInfo::LineInfo &IA = I->second;
+         // Only add the location if it differs from the previous location.
+         // Large inlined calls will have many .cv_loc entries and we only need
+-        // one line table entry in the parent function.
++        // one line table entry in the parent function. Each section of a
++        // function has a line table of its own, which needs the entry too.
++        const MCSymbol *Label = MCCVLines[Idx].getLabel();
+         if (FilteredLines.empty() ||
++            (Label->isInSection() &&
++             FilteredLines.back().getLabel()->isInSection() &&
++             &Label->getSection() !=
++                 &FilteredLines.back().getLabel()->getSection()) ||
+             FilteredLines.back().getFileNum() != IA.File ||
+             FilteredLines.back().getLine() != IA.Line ||
+             FilteredLines.back().getColumn() != IA.Col) {
+-          FilteredLines.push_back(MCCVLoc(MCCVLines[Idx].getLabel(), FuncId,
+-                                          IA.File, IA.Line, IA.Col, false,
+-                                          false));
++          FilteredLines.push_back(
++              MCCVLoc(Label, FuncId, IA.File, IA.Line, IA.Col, false, false));
+         }
+       }
+     }
 diff --git a/llvm/test/DebugInfo/COFF/machine-function-splitter.ll b/llvm/test/DebugInfo/COFF/machine-function-splitter.ll
 index a905fc4c5479..58e3060e7886 100644
 --- a/llvm/test/DebugInfo/COFF/machine-function-splitter.ll
@@ -396,3 +431,62 @@ index a905fc4c5479..58e3060e7886 100644
  
  !9000 = !{i32 1, !"ProfileSummary", !9002}
  !9001 = !{!"function_entry_count", i64 1000}
+diff --git a/llvm/test/MC/COFF/cv-inline-linetable-sections.s b/llvm/test/MC/COFF/cv-inline-linetable-sections.s
+new file mode 100644
+index 000000000000..b48c8c26fd00
+--- /dev/null
++++ b/llvm/test/MC/COFF/cv-inline-linetable-sections.s
+@@ -0,0 +1,53 @@
++# A function in two sections, such as one split by the machine function
++# splitter, has a line table for each. Code inlined at the same call site at
++# the end of the first section and the start of the second gives each table
++# an entry for the call site: the second table starts with one.
++
++# RUN: llvm-mc -triple x86_64-pc-windows-msvc -filetype=obj %s -o %t.obj
++# RUN: llvm-readobj --codeview %t.obj | FileCheck %s
++
++# CHECK:      FunctionLineTable [
++# CHECK-NEXT:   LinkageName: f
++# CHECK:        +0x0 [
++# CHECK-NEXT:     LineNumberStart: 9
++# CHECK:        +0x1 [
++# CHECK-NEXT:     LineNumberStart: 10
++# CHECK:      FunctionLineTable [
++# CHECK-NEXT:   LinkageName: f.cold
++# CHECK-NEXT:   Flags: 0x0
++# CHECK-NEXT:   CodeSize: 0x2
++# CHECK-NEXT:   FilenameSegment [
++# CHECK-NEXT:     Filename: t.cpp
++# CHECK-NEXT:     +0x0 [
++# CHECK-NEXT:       LineNumberStart: 10
++# CHECK:          +0x1 [
++# CHECK-NEXT:       LineNumberStart: 11
++
++	.cv_file	1 "t.cpp"
++
++	.section	.text,"xr",one_only,f
++	.globl	f
++f:
++	.cv_func_id 0
++	.cv_loc	0 1 9 0
++	nop
++	.cv_inline_site_id 1 within 0 inlined_at 1 10 0
++	.cv_loc	1 1 3 0
++	nop
++.Lf_end:
++
++	.section	.text$split,"xr",associative,f
++f.cold:
++	.cv_inline_site_id 2 within 0 inlined_at 1 10 0
++	.cv_loc	2 1 4 0
++	nop
++	.cv_loc	0 1 11 0
++	nop
++.Lcold_end:
++
++	.section	.debug$S,"dr"
++	.long	4
++	.cv_linetable	0, f, .Lf_end
++	.cv_linetable	0, f.cold, .Lcold_end
++	.cv_filechecksums
++	.cv_stringtable

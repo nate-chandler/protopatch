@@ -1,4 +1,4 @@
-From 61814c7bb2b48ea6514ce9b3867ca2d1e3ed9d51 Mon Sep 17 00:00:00 2001
+From aab5db6cab1bf67686b1aaeb529ca1ff38a85eb3 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 13:35:33 -0800
 Subject: [PATCH 20/27] [Clang][Driver] Allow -fsplit-machine-functions on
