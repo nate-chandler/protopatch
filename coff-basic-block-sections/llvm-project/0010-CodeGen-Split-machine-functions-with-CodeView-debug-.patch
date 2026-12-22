@@ -1,7 +1,7 @@
 From c0af54f05b4e9828f2f1dc101c58a8df317d70c9 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 20 Dec 2026 21:51:42 -0800
-Subject: [PATCH 10/22] [CodeGen] Split machine functions with CodeView debug
+Subject: [PATCH 10/26] [CodeGen] Split machine functions with CodeView debug
  information
 
 CodeView described a function as one range of code in one section, so the

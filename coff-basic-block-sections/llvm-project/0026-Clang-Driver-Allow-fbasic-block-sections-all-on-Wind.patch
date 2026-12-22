@@ -1,0 +1,107 @@
+From f6a036f23f6c40ced322442352e4616a6b0cd7b7 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 21:19:33 -0800
+Subject: [PATCH 26/26] [Clang][Driver] Allow -fbasic-block-sections=all on
+ Windows ARM64
+
+-fbasic-block-sections=all is refused on AArch64 since branch relaxation
+creates new basic blocks for some branches between sections, which the
+basic block address map of ELF can't describe. COFF has no address map,
+and the new blocks, such as those that restore x16 after a branch that
+spilled it, go in the sections of the blocks they are for. Accept it on
+Windows ARM64, as on Windows x86-64.
+---
+ clang/lib/Driver/ToolChains/Clang.cpp         |  9 ++--
+ clang/test/Driver/fbasic-block-sections.c     |  2 +-
+ .../AArch64/basic-block-sections-coff-all.ll  | 49 +++++++++++++++++++
+ 3 files changed, 56 insertions(+), 4 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll
+
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index 9c248e98f0cb..65703b62d07b 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -6723,9 +6723,12 @@ void Clang::ConstructJob(Compilation &C, const JobAction &Job,
+     } else if ((Triple.isAArch64() && Triple.isOSBinFormatELF()) ||
+                (Triple.isAArch64() && Triple.isOSWindows() &&
+                 Triple.isOSBinFormatCOFF() && !Triple.isWindowsArm64EC())) {
+-      // "all" is not supported on AArch64 since branch relaxation creates new
+-      // basic blocks for some cross-section branches.
+-      if (Val != "labels" && Val != "none" && !Val.starts_with("list="))
++      // "all" is not supported on AArch64 ELF since branch relaxation creates
++      // new basic blocks for some cross-section branches, which the basic
++      // block address map can't describe. COFF has no address map, and those
++      // blocks go in the sections of their neighbours.
++      if (Val != "labels" && Val != "none" && !Val.starts_with("list=") &&
++          !(Val == "all" && Triple.isOSBinFormatCOFF()))
+         D.Diag(diag::err_drv_invalid_value)
+             << A->getAsString(Args) << A->getValue();
+       else
+diff --git a/clang/test/Driver/fbasic-block-sections.c b/clang/test/Driver/fbasic-block-sections.c
+index f0598c62f089..2ce128d48b64 100644
+--- a/clang/test/Driver/fbasic-block-sections.c
++++ b/clang/test/Driver/fbasic-block-sections.c
+@@ -10,7 +10,7 @@
+ // RUN: %clang -### --target=x86_64-pc-windows-msvc -fbasic-block-sections=all %s -S 2>&1 | FileCheck -check-prefix=CHECK-OPT-ALL %s
+ // RUN: %clang -### --target=x86_64-pc-windows-msvc -fbasic-block-sections=list=%s %s -S 2>&1 | FileCheck -check-prefix=CHECK-OPT-LIST %s
+ // RUN: %clang -### --target=aarch64-pc-windows-msvc -fbasic-block-sections=list=%s %s -S 2>&1 | FileCheck -check-prefix=CHECK-OPT-LIST %s
+-// RUN: not %clang -### --target=aarch64-pc-windows-msvc -fbasic-block-sections=all %s -S 2>&1 | FileCheck -check-prefix=CHECK-INVALID-VALUE %s
++// RUN: %clang -### --target=aarch64-pc-windows-msvc -fbasic-block-sections=all %s -S 2>&1 | FileCheck -check-prefix=CHECK-OPT-ALL %s
+ // RUN: not %clang -c --target=i686-pc-windows-msvc -fbasic-block-sections=all %s -S 2>&1 | FileCheck -check-prefix=CHECK-TRIPLE %s
+ // RUN: not %clang -c --target=arm64ec-pc-windows-msvc -fbasic-block-sections=list=%s %s -S 2>&1 | FileCheck -check-prefix=CHECK-TRIPLE-LIST %s
+ // RUN: %clang -### --target=arm-unknown-linux -fbasic-block-sections=all -fbasic-block-sections=none %s -S 2>&1 \
+diff --git a/llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll b/llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll
+new file mode 100644
+index 000000000000..cce733cdd577
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll
+@@ -0,0 +1,49 @@
++;; With -basic-block-sections=all on ARM64 Windows every branch between blocks
++;; crosses sections. Where x16, which a linker's range extension thunk may
++;; clobber, is live, branch relaxation spills it around the branch, and the
++;; blocks that restore it go in the section of the block they restore it for.
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -basic-block-sections=all | FileCheck %s
++
++; CHECK-LABEL: f:
++; CHECK:         mov x16, #1
++; CHECK:         str x16, [sp, #-16]!
++; CHECK:         b f.__part.2
++; CHECK:         str x16, [sp, #-16]!
++; CHECK:         b f.__part.1
++; CHECK:         .section .text,"xr",associative,f,unique,1
++; CHECK:       f.__part.1:
++; CHECK:         ldr x16, [sp], #16
++; CHECK:         nop
++; CHECK:         str x16, [sp, #-16]!
++; CHECK:         b f.__part.3
++; CHECK:         .section .text,"xr",associative,f,unique,2
++; CHECK:       f.__part.2:
++; CHECK:         ldr x16, [sp], #16
++; CHECK:         yield
++; CHECK:         str x16, [sp, #-16]!
++; CHECK:         b [[RESTORE:f\$bb[0-9]+]]
++; CHECK:         .section .text,"xr",associative,f,unique,3
++; CHECK:       f.__part.3:
++; CHECK:         ldr x16, [sp], #16
++; CHECK:         b [[JOIN:\.LBB0_[0-9]+]]
++; CHECK:       [[RESTORE]]:
++; CHECK:         ldr x16, [sp], #16
++; CHECK:       [[JOIN]]:
++; CHECK:         add x0, x16, #0
++; CHECK:         ret
++
++define i64 @f(i1 %c) uwtable {
++entry:
++  %v = call i64 asm sideeffect "mov $0, #1", "={x16}"()
++  br i1 %c, label %a, label %b
++a:
++  call void asm sideeffect "nop", ""()
++  br label %j
++b:
++  call void asm sideeffect "yield", ""()
++  br label %j
++j:
++  call void asm sideeffect "add x0, x16, #0", "{x16}"(i64 %v)
++  ret i64 0
++}
++@G = global i32 0

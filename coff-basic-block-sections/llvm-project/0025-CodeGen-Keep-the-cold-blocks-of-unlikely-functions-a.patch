@@ -1,0 +1,124 @@
+From 21600f84e397358b61125ed2e6e5740633449651 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 21:02:02 -0800
+Subject: [PATCH 25/26] [CodeGen] Keep the cold blocks of unlikely functions
+ after them on COFF
+
+The blocks -basic-block-sections=list leaves out of every cluster go in
+.text$split, which the linker places after the .text and .text$hot
+sections, but before .text$unlikely and .text$unknown, the sections of
+unlikely functions and those of unknown hotness: their cold blocks came
+before their entry. (The machine function splitter doesn't split those
+functions.) Give them a section named as the function's followed by
+$split instead, which the linker places right after it.
+---
+ .../CodeGen/TargetLoweringObjectFileImpl.cpp  | 33 +++++++------
+ .../X86/basic-block-sections-coff-unlikely.ll | 46 +++++++++++++++++++
+ 2 files changed, 66 insertions(+), 13 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-coff-unlikely.ll
+
+diff --git a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+index a3e5660a3616..924c8334480e 100644
+--- a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
++++ b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+@@ -1952,14 +1952,17 @@ MCSection *TargetLoweringObjectFileCOFF::getUniqueSectionForFunction(
+ /// The cold blocks of the machine function splitter, and those -basic-block-
+ /// sections=list leaves out of every cluster, go in .text$split, which the
+ /// linker places after the .text and .text$hot input sections of every object
+-/// file, and so after all hot code. Every other cluster goes in a section of
+-/// its own named as the function's, which the linker places among the
+-/// function sections of the same name. The hot and warm blocks of a function
+-/// split by temperature go in sections of their own named as hot and other
+-/// functions are, .text$hot and .text, among which the linker can order them
+-/// with other functions' code. If the function is in a COMDAT
+-/// section, its other sections are too, associative with it, so that they are
+-/// kept and discarded together with the function.
++/// file, and so after all hot code. The linker places sections in the order of
++/// their names, and the function's own section stays before them: for a
++/// function in a section that comes after .text$split, such as .text$unlikely,
++/// they go in a section named as the function's followed by $split. Every
++/// other cluster goes in a section of its own named as the function's, which
++/// the linker places among the function sections of the same name. The hot and
++/// warm blocks of a function split by temperature go in sections of their own
++/// named as hot and other functions are, .text$hot and .text, among which the
++/// linker can order them with other functions' code. If the function is in a
++/// COMDAT section, its other sections are too, associative with it, so that
++/// they are kept and discarded together with the function.
+ MCSection *TargetLoweringObjectFileCOFF::getSectionForMachineBasicBlock(
+     const Function &F, const MachineBasicBlock &MBB,
+     const TargetMachine &TM) const {
+@@ -1972,13 +1975,17 @@ MCSection *TargetLoweringObjectFileCOFF::getSectionForMachineBasicBlock(
+ 
+   const auto *FunctionSection =
+       static_cast<const MCSectionCOFF *>(MBB.getParent()->getSection());
+-  StringRef Name = FunctionSection->getName();
+-  if (MBB.getSectionID() == MBBSectionID::ColdSectionID)
+-    Name = ".text$split";
+-  else if (MBB.getSectionID() == MBBSectionID::HotSectionID)
++  SmallString<64> Name(FunctionSection->getName());
++  if (MBB.getSectionID() == MBBSectionID::ColdSectionID) {
++    if (Name.str() > ".text$split")
++      Name += "$split";
++    else
++      Name = ".text$split";
++  } else if (MBB.getSectionID() == MBBSectionID::HotSectionID) {
+     Name = ".text$hot";
+-  else if (MBB.getSectionID() == MBBSectionID::WarmSectionID)
++  } else if (MBB.getSectionID() == MBBSectionID::WarmSectionID) {
+     Name = ".text";
++  }
+   unsigned Characteristics = getCOFFSectionFlags(SectionKind::getText(), TM);
+   if (!(FunctionSection->getCharacteristics() & COFF::IMAGE_SCN_LNK_COMDAT)) {
+     if (MBB.getSectionID() == MBBSectionID::ColdSectionID)
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-coff-unlikely.ll b/llvm/test/CodeGen/X86/basic-block-sections-coff-unlikely.ll
+new file mode 100644
+index 000000000000..c0b56c302930
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-coff-unlikely.ll
+@@ -0,0 +1,46 @@
++;; The blocks -basic-block-sections=list leaves out of every cluster go in
++;; .text$split, after the function's own section. For a function in a section
++;; that the linker places after .text$split, such as .text$unlikely, they go in
++;; a section named as the function's followed by $split, so that they still
++;; come after it.
++; RUN: echo 'v1' > %t.prof
++; RUN: echo 'f unl' >> %t.prof
++; RUN: echo 'c 0' >> %t.prof
++; RUN: echo 'f plain' >> %t.prof
++; RUN: echo 'c 0' >> %t.prof
++; RUN: llc < %s -O0 -mtriple=x86_64-pc-windows-msvc -basic-block-sections=%t.prof | FileCheck %s
++; RUN: llc < %s -O0 -mtriple=aarch64-pc-windows-msvc -global-isel=0 -basic-block-sections=%t.prof | FileCheck %s
++; REQUIRES: aarch64-registered-target
++
++; CHECK:       .section .text$unlikely,"xr",one_only,unl,unique,[[#]]
++; CHECK-LABEL: unl:
++; CHECK:       .section .text$unlikely$split,"xr",associative,unl,unique,[[#]]
++; CHECK:       unl.cold:
++; CHECK:       .section .text,"xr",one_only,plain,unique,[[#]]
++; CHECK-LABEL: plain:
++; CHECK:       .section .text$split,"xr",associative,plain,unique,[[#]]
++; CHECK:       plain.cold:
++
++define void @unl(i1 zeroext %c) uwtable !section_prefix !0 {
++entry:
++  br i1 %c, label %a, label %b
++a:
++  call void @use()
++  br label %b
++b:
++  ret void
++}
++
++define void @plain(i1 zeroext %c) uwtable {
++entry:
++  br i1 %c, label %a, label %b
++a:
++  call void @use()
++  br label %b
++b:
++  ret void
++}
++
++declare void @use()
++
++!0 = !{!"function_section_prefix", !"unlikely"}

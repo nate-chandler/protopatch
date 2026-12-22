@@ -1,7 +1,7 @@
 From 43b1048818d6f4a5f5ba211c0551e88565d240f8 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 20 Dec 2026 20:58:59 -0800
-Subject: [PATCH 02/22] [MC][AArch64] Emit unwind information for function
+Subject: [PATCH 02/26] [MC][AArch64] Emit unwind information for function
  fragments
 
 An ARM64 function fragment (.seh_startfragment) has no prolog of its own;

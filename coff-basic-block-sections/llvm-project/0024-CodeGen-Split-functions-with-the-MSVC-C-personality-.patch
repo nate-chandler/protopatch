@@ -1,0 +1,325 @@
+From 260bb244f9c11eafd54abe28892ecee4ca988372 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 20:57:14 -0800
+Subject: [PATCH 24/26] [CodeGen] Split functions with the MSVC C++ personality
+ by temperature
+
+The IP-to-state table of __CxxFrameHandler3 must be sorted by address.
+It had the ranges of a function's other sections after those of its own
+section, which held while those sections were cold parts, which the
+linker places after it, but not for the warm part of a hot function,
+which it places before it, so functions with the personality were not
+split by temperature, and their parts had no call graph profile edges.
+
+The linker places a function's sections in the order of their names,
+keeping the order of sections with the same name, wherever it places
+other functions' code. Sort the ranges of the table by the names of
+their sections, and split these functions too. Their parts get call
+graph profile edges too, but for those in sections named as the
+function's own, such as its basic block clusters, or its warm part when
+the function is in .text, which the linker's ordering by the call graph
+profile could place before it.
+---
+ llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp    | 19 ++--
+ llvm/lib/CodeGen/AsmPrinter/WinException.cpp  | 29 +++++-
+ llvm/lib/CodeGen/MachineFunctionSplitter.cpp  |  9 +-
+ ...e-function-splitter-coff-temperature-eh.ll | 96 +++++++++++++++++++
+ ...hine-function-splitter-coff-temperature.ll | 33 +------
+ 5 files changed, 138 insertions(+), 48 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature-eh.ll
+
+diff --git a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+index d1782a5a7d55..f6ab39ecd6c3 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+@@ -2059,21 +2059,28 @@ void AsmPrinter::emitDanglingPrefetchTargets() {
+ // On COFF, where the linker orders sections by the call graph profile, a call
+ // from a section of a function other than its own, such as its hot or warm
+ // part, is a call from that section: the linker can then place it close to
+-// what it calls. The sections of functions with the MSVC C++ personality are
+-// left out: their EH tables need them after the function's own section, where
+-// the linker leaves sections it doesn't order.
++// what it calls. The EH tables of the MSVC C++ personality need a function's
++// sections in the order the compiler expects, that of their names, which the
++// linker's ordering keeps only for sections of different names: the sections
++// of such functions named as the function's own, such as its clusters, or its
++// warm part when the function's section is .text, are left out, and the linker
++// leaves them after it.
+ void AsmPrinter::collectSectionCallEdges(const MachineFunction &MF) {
+   const Function &F = MF.getFunction();
+   if (!TM.getTargetTriple().isOSBinFormatCOFF() || !MF.hasBBSections() ||
+-      !F.getEntryCount() || !F.getParent()->getModuleFlag("CG Profile") ||
+-      (F.hasPersonalityFn() &&
+-       classifyEHPersonality(F.getPersonalityFn()) == EHPersonality::MSVC_CXX))
++      !F.getEntryCount() || !F.getParent()->getModuleFlag("CG Profile"))
+     return;
++  bool KeepOrder =
++      F.hasPersonalityFn() &&
++      classifyEHPersonality(F.getPersonalityFn()) == EHPersonality::MSVC_CXX;
+   const MachineBlockFrequencyInfo *MBFI = nullptr;
+   for (const MachineBasicBlock &MBB : MF) {
+     if (MBB.sameSection(&MF.front()))
+       continue;
+     MCSymbol *SectionSym = MBBSectionRanges[MBB.getSectionID()].BeginLabel;
++    if (KeepOrder &&
++        SectionSym->getSection().getName() == MF.getSection()->getName())
++      continue;
+     for (const MachineInstr &MI : MBB) {
+       if (!MI.isCall())
+         continue;
+diff --git a/llvm/lib/CodeGen/AsmPrinter/WinException.cpp b/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
+index cfc52c8b7159..a6dd7c427ff5 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
+@@ -987,11 +987,13 @@ void WinException::computeIP2StateTable(
+     const MachineFunction *MF, const WinEHFuncInfo &FuncInfo,
+     SmallVectorImpl<std::pair<const MCExpr *, int>> &IPToStateTable) {
+ 
+-  // The function's other sections come after its funclets, and the linker
+-  // places them after the function's section in the same order, so the table
+-  // stays sorted by address. Each of them starts a range of the table, as a
+-  // funclet does.
++  // The function's other sections come after its funclets. Each of them starts
++  // a range of the table, as a funclet does. The linker places the sections
++  // in the order of their names, keeping the order of sections with the same
++  // name, and wherever it places other functions' code, the table must be
++  // sorted by address: the ranges are sorted by the names of their sections.
+   const MachineBasicBlock &EntryBB = MF->front();
++  SmallVector<std::pair<StringRef, size_t>, 4> Ranges;
+   for (MachineFunction::const_iterator FuncletStart = MF->begin(),
+                                        FuncletEnd = MF->begin(),
+                                        End = MF->end();
+@@ -1027,6 +1029,9 @@ void WinException::computeIP2StateTable(
+       StartLabel = getMCSymbolForMBB(Asm, &*FuncletStart);
+     }
+     assert(StartLabel && "need local function start label");
++    if (FuncletStart == MF->begin() || !FuncletStart->sameSection(&EntryBB))
++      Ranges.emplace_back(StartLabel->getSection().getName(),
++                          IPToStateTable.size());
+     IPToStateTable.push_back(
+         std::make_pair(create32bitRef(StartLabel), BaseState));
+ 
+@@ -1046,6 +1051,22 @@ void WinException::computeIP2StateTable(
+       // FIXME: assert that NewState is between CatchLow and CatchHigh.
+     }
+   }
++
++  if (Ranges.size() < 2)
++    return;
++  SmallVector<std::pair<const MCExpr *, int>, 4> Unsorted(
++      IPToStateTable.begin(), IPToStateTable.end());
++  Ranges.emplace_back(StringRef(), Unsorted.size());
++  SmallVector<std::tuple<StringRef, size_t, size_t>, 4> Sorted;
++  for (size_t I = 0; I + 1 != Ranges.size(); ++I)
++    Sorted.emplace_back(Ranges[I].first, Ranges[I].second,
++                        Ranges[I + 1].second);
++  llvm::stable_sort(Sorted, [](const auto &A, const auto &B) {
++    return std::get<0>(A) < std::get<0>(B);
++  });
++  IPToStateTable.clear();
++  for (const auto &[Name, Begin, End] : Sorted)
++    IPToStateTable.append(Unsorted.begin() + Begin, Unsorted.begin() + End);
+ }
+ 
+ void WinException::emitEHRegistrationOffsetLabel(const WinEHFuncInfo &FuncInfo,
+diff --git a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+index df5ec016ae20..1f0e3c578f6e 100644
+--- a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
++++ b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+@@ -37,7 +37,6 @@
+ #include "llvm/CodeGen/MachineModuleInfo.h"
+ #include "llvm/CodeGen/Passes.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
+-#include "llvm/IR/EHPersonalities.h"
+ #include "llvm/IR/Function.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Support/CommandLine.h"
+@@ -121,17 +120,13 @@ static bool isHotBlock(const MachineBasicBlock &MBB,
+ /// section is not, or warm when it is hot, in the hot or warm section. The
+ /// section is hot when the function's section prefix is "hot", as for the hot
+ /// functions of the profile, which are those with any hot block; without a
+-/// prefix, it is hot when the entry block is. The C++ EH tables of Windows need
+-/// a function's sections in the order of their addresses, which the linker's
+-/// layout of hot code wouldn't keep, so functions with them are left alone.
++/// prefix, it is hot when the entry block is.
+ static void splitByTemperature(
+     MachineFunction &MF, const MachineBlockFrequencyInfo *MBFI,
+     ProfileSummaryInfo *PSI, const TargetInstrInfo &TII,
+     function_ref<bool(const MachineBasicBlock &)> StaysWithEntry) {
+   const Function &F = MF.getFunction();
+-  if (!MF.getTarget().getTargetTriple().isOSBinFormatCOFF() ||
+-      (F.hasPersonalityFn() &&
+-       classifyEHPersonality(F.getPersonalityFn()) == EHPersonality::MSVC_CXX))
++  if (!MF.getTarget().getTargetTriple().isOSBinFormatCOFF())
+     return;
+   std::optional<StringRef> Prefix = F.getSectionPrefix();
+   bool EntryIsHot =
+diff --git a/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature-eh.ll b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature-eh.ll
+new file mode 100644
+index 000000000000..f78e7538a4ec
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature-eh.ll
+@@ -0,0 +1,96 @@
++; REQUIRES: aarch64-registered-target
++;; With -mfs-split-by-temperature, functions with the MSVC C++ personality are
++;; split too. Their IP-to-state table has the ranges of a function's sections
++;; in the order the linker places them, that of their names, whatever it places
++;; between them: here the warm part (.text) comes first, then the function's
++;; own section (.text$hot) with its catch funclet, then the cold part
++;; (.text$split). Calls from the parts are calls from them in the call graph
++;; profile, but for parts in sections named as the function's own, such as the
++;; warm part when the function's section is .text, without section prefixes:
++;; the linker's ordering could place those before the function.
++
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions -mfs-split-by-temperature | FileCheck %s
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -enable-split-machine-functions -mfs-split-by-temperature | FileCheck %s --check-prefix=A64
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions -mfs-split-by-temperature \
++; RUN:   -profile-guided-section-prefix=false | FileCheck %s --check-prefix=NOPREFIX
++
++; CHECK:       .section .text$hot,"xr",one_only,hot_cxx,unique,[[#]]
++; CHECK-LABEL: hot_cxx:
++; CHECK:       .section .text$split,"xr",associative,hot_cxx,unique,[[#]]
++; CHECK:       hot_cxx.cold:
++; CHECK:       .section .text,"xr",associative,hot_cxx,unique,[[#]]
++; CHECK:       hot_cxx.warm:
++; CHECK-LABEL: $ip2state$hot_cxx:
++; CHECK-NEXT:    .long hot_cxx.warm@IMGREL
++; CHECK-NEXT:    .long -1
++; CHECK-NEXT:    .long .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .long 0
++; CHECK-NEXT:    .long .Ltmp{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .long -1
++; CHECK-NEXT:    .long .Lfunc_begin{{[0-9]+}}@IMGREL
++; CHECK-NEXT:    .long -1
++; CHECK-NEXT:    .long "?catch${{[0-9]+}}@?0?hot_cxx@4HA"@IMGREL
++; CHECK-NEXT:    .long 1
++; CHECK-NEXT:    .long hot_cxx.cold@IMGREL
++; CHECK-NEXT:    .long -1
++; CHECK-DAG:   .cg_profile hot_cxx.warm, work, 1000
++; CHECK-DAG:   .cg_profile hot_cxx, work, 198000
++
++; NOPREFIX:       .section .text,"xr",one_only,hot_cxx,unique,[[#]]
++; NOPREFIX:       .section .text,"xr",associative,hot_cxx,unique,[[#]]
++; NOPREFIX:       hot_cxx.warm:
++; NOPREFIX-NOT:   .cg_profile hot_cxx.warm
++; NOPREFIX:       .cg_profile hot_cxx, work, 199000
++; NOPREFIX-NOT:   .cg_profile hot_cxx.warm
++
++; A64-LABEL: $ip2state$hot_cxx:
++; A64-NEXT:    .word hot_cxx.warm@IMGREL
++; A64:         .word .Lfunc_begin{{[0-9]+}}@IMGREL
++; A64:         .word hot_cxx.cold@IMGREL
++; A64-DAG:   .cg_profile hot_cxx.warm, work, 1000
++
++define void @hot_cxx(i32 %x) uwtable personality ptr @__CxxFrameHandler3 !prof !23 {
++entry:
++  %a = icmp eq i32 %x, 0
++  br i1 %a, label %warm, label %next, !prof !24
++next:
++  %b = icmp eq i32 %x, 1
++  br i1 %b, label %cold, label %common, !prof !25
++warm:
++  invoke void @work(i32 1) to label %common unwind label %cs
++cold:
++  invoke void @work(i32 2) to label %common unwind label %cs
++common:
++  call void @work(i32 3)
++  ret void
++cs:
++  %s = catchswitch within none [label %catch] unwind to caller
++catch:
++  %p = catchpad within %s [ptr null, i32 64, ptr null]
++  catchret from %p to label %common
++}
++
++declare void @work(i32)
++declare i32 @__CxxFrameHandler3(...)
++
++!llvm.module.flags = !{!0, !30}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 1000000}
++!4 = !{!"MaxCount", i64 100000}
++!5 = !{!"MaxInternalCount", i64 100000}
++!6 = !{!"MaxFunctionCount", i64 100000}
++!7 = !{!"NumCounts", i64 10}
++!8 = !{!"NumFunctions", i64 2}
++!9 = !{!"DetailedSummary", !10}
++!10 = !{!11, !12, !13}
++!11 = !{i32 990000, i64 5000, i32 4}
++!12 = !{i32 999950, i64 100, i32 6}
++!13 = !{i32 999999, i64 1, i32 8}
++!23 = !{!"function_entry_count", i64 100000}
++!24 = !{!"branch_weights", i32 1000, i32 99000}
++!25 = !{!"branch_weights", i32 0, i32 99000}
++!30 = !{i32 5, !"CG Profile", !31}
++!31 = !{!32}
++!32 = !{ptr @hot_cxx, ptr @work, i64 199000}
+diff --git a/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
+index 30c339047a31..21670e41d847 100644
+--- a/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
++++ b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
+@@ -10,8 +10,7 @@
+ ;; section of their own, .text, and its cold blocks in .text$split, so that the
+ ;; linker can lay out the hot code of several functions together. Calls from
+ ;; those sections are calls from them in the call graph profile, and no longer
+-;; from the function. Functions with the MSVC C++ personality keep their warm
+-;; blocks, since their EH tables need their sections in order.
++;; from the function.
+ ;;
+ ;; Every function with a hot block has the hot section prefix. Without the
+ ;; prefixes, the function's section is hot when its entry block is, and the hot
+@@ -31,16 +30,8 @@
+ ; CHECK:         callq work
+ ; CHECK:         .seh_endproc
+ 
+-; CHECK-LABEL: hot_cxx:
+-; CHECK-NOT:   hot_cxx.warm
+-; CHECK:       hot_cxx.cold:
+-; CHECK-NOT:   hot_cxx.warm
+-; CHECK:         .seh_endproc
+-
+ ; CHECK-DAG:   .cg_profile hot.warm, work, 1000
+ ; CHECK-DAG:   .cg_profile hot, work, 198000
+-; CHECK-DAG:   .cg_profile hot_cxx, work, 199000
+-; CHECK-NOT:   .cg_profile hot_cxx.
+ 
+ ; NOPREFIX:       .section .text,"xr",one_only,loop,unique,[[#]]
+ ; NOPREFIX-LABEL: loop:
+@@ -91,26 +82,7 @@ common:
+   ret void
+ }
+ 
+-define void @hot_cxx(i32 %x) uwtable personality ptr @__CxxFrameHandler3 !prof !23 {
+-entry:
+-  %a = icmp eq i32 %x, 0
+-  br i1 %a, label %warm, label %next, !prof !24
+-next:
+-  %b = icmp eq i32 %x, 1
+-  br i1 %b, label %cold, label %common, !prof !25
+-warm:
+-  call void @work(i32 1)
+-  br label %common
+-cold:
+-  call void @work(i32 2)
+-  br label %common
+-common:
+-  call void @work(i32 3)
+-  ret void
+-}
+-
+ declare void @work(i32)
+-declare i32 @__CxxFrameHandler3(...)
+ 
+ !llvm.module.flags = !{!0, !30}
+ !0 = !{i32 1, !"ProfileSummary", !1}
+@@ -134,7 +106,6 @@ declare i32 @__CxxFrameHandler3(...)
+ !24 = !{!"branch_weights", i32 1000, i32 99000}
+ !25 = !{!"branch_weights", i32 0, i32 99000}
+ !30 = !{i32 5, !"CG Profile", !31}
+-!31 = !{!32, !33, !34}
++!31 = !{!32, !33}
+ !32 = !{ptr @hot, ptr @work, i64 199000}
+ !33 = !{ptr @loop, ptr @work, i64 100100}
+-!34 = !{ptr @hot_cxx, ptr @work, i64 199000}

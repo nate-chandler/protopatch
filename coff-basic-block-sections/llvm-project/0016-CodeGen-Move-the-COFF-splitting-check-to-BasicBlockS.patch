@@ -1,7 +1,7 @@
-From 6f9d370ab5533dee36356160e382839aa47cdfd9 Mon Sep 17 00:00:00 2001
+From 98476a850665381e9bf2d334dce8fb924cae3d7a Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 13:32:41 -0800
-Subject: [PATCH 15/22] [CodeGen] Move the COFF splitting check to
+Subject: [PATCH 16/26] [CodeGen] Move the COFF splitting check to
  BasicBlockSectionUtils
 
 Whether a function's blocks can be placed in several sections on COFF
@@ -11,9 +11,9 @@ to BasicBlockSectionUtils as isFunctionSafeToSplitOnCOFF, so that basic
 block sections can use it too. NFC.
 ---
  .../llvm/CodeGen/BasicBlockSectionUtils.h     |  5 ++
- llvm/lib/CodeGen/BasicBlockSections.cpp       | 47 +++++++++++++++++
- llvm/lib/CodeGen/MachineFunctionSplitter.cpp  | 50 +------------------
- 3 files changed, 53 insertions(+), 49 deletions(-)
+ llvm/lib/CodeGen/BasicBlockSections.cpp       | 49 +++++++++++++++++
+ llvm/lib/CodeGen/MachineFunctionSplitter.cpp  | 52 +------------------
+ 3 files changed, 55 insertions(+), 51 deletions(-)
 
 diff --git a/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h b/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h
 index 25eaf5c32d74..e389675ef4b8 100644
@@ -32,7 +32,7 @@ index 25eaf5c32d74..e389675ef4b8 100644
  
  #endif // LLVM_CODEGEN_BASICBLOCKSECTIONUTILS_H
 diff --git a/llvm/lib/CodeGen/BasicBlockSections.cpp b/llvm/lib/CodeGen/BasicBlockSections.cpp
-index 9972d431aae8..09a9668719c8 100644
+index 9972d431aae8..a57bda6d5789 100644
 --- a/llvm/lib/CodeGen/BasicBlockSections.cpp
 +++ b/llvm/lib/CodeGen/BasicBlockSections.cpp
 @@ -79,7 +79,10 @@
@@ -46,18 +46,19 @@ index 9972d431aae8..09a9668719c8 100644
  #include "llvm/Support/UniqueBBID.h"
  #include "llvm/Target/TargetMachine.h"
  #include "llvm/Transforms/Utils/CodeLayout.h"
-@@ -352,6 +355,50 @@ void llvm::avoidZeroOffsetLandingPad(MachineFunction &MF) {
+@@ -352,6 +355,52 @@ void llvm::avoidZeroOffsetLandingPad(MachineFunction &MF) {
    }
  }
  
 +// On COFF every basic block section of a function but the first needs unwind
 +// information of its own, a fragment of the function's (WinException). That is
 +// implemented for x86-64 and ARM64 Windows, with unwind information version 1
-+// on x86-64, for functions whose prolog is in the entry block. Of exception
-+// handling, the MSVC C++ (__CxxFrameHandler3) and table-based SEH
-+// (__C_specific_handler) personalities are handled: the EH tables cover the
-+// other sections too, and the blocks of funclets stay in the entry block's
-+// section. Debug information, CodeView or DWARF, describes every section.
++// on x86-64 (a split function keeps it where version 2 is used where possible),
++// for functions whose prolog is in the entry block. Of exception handling, the
++// MSVC C++ (__CxxFrameHandler3) and table-based SEH (__C_specific_handler)
++// personalities are handled: the EH tables cover the other sections too, and
++// the blocks of funclets stay in the entry block's section. Debug information,
++// CodeView or DWARF, describes every section.
 +bool llvm::isFunctionSafeToSplitOnCOFF(const MachineFunction &MF) {
 +  const TargetMachine &TM = MF.getTarget();
 +  const Triple &TT = TM.getTargetTriple();
@@ -79,7 +80,8 @@ index 9972d431aae8..09a9668719c8 100644
 +    return false;
 +  }
 +  if (TT.getArch() == Triple::x86_64 &&
-+      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1)
++      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1 &&
++      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V2BestEffort)
 +    return false;
 +
 +  // A block in another section may then run only after the whole prolog.
@@ -98,7 +100,7 @@ index 9972d431aae8..09a9668719c8 100644
    if (!BBSectionsDetectSourceDrift)
      return false;
 diff --git a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
-index e4667d26f4ba..cfe25bb1c4e0 100644
+index 42fc92d6c96b..cfe25bb1c4e0 100644
 --- a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
 +++ b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
 @@ -37,11 +37,7 @@
@@ -113,13 +115,14 @@ index e4667d26f4ba..cfe25bb1c4e0 100644
  #include "llvm/InitializePasses.h"
  #include "llvm/Support/CommandLine.h"
  #include <optional>
-@@ -131,50 +127,6 @@ static bool isColdBlock(const MachineBasicBlock &MBB,
+@@ -131,52 +127,6 @@ static bool isColdBlock(const MachineBasicBlock &MBB,
    return (*Count < ColdCountThreshold);
  }
  
 -/// On COFF the cold part of a function needs unwind information of its own,
 -/// a fragment of the function's (WinException). That is implemented for
--/// x86-64 and ARM64 Windows, with unwind information version 1 on x86-64, for
+-/// x86-64 and ARM64 Windows, with unwind information version 1 on x86-64 (a
+-/// split function keeps it where version 2 is used where possible), for
 -/// functions whose prolog is in the entry block. Of exception handling, the
 -/// MSVC C++ (__CxxFrameHandler3) and table-based SEH (__C_specific_handler)
 -/// personalities are handled: the EH tables cover the cold part too, and the
@@ -146,7 +149,8 @@ index e4667d26f4ba..cfe25bb1c4e0 100644
 -    return false;
 -  }
 -  if (TT.getArch() == Triple::x86_64 &&
--      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1)
+-      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1 &&
+-      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V2BestEffort)
 -    return false;
 -
 -  // A cold block may then run only after the whole prolog. (Funclets have
@@ -164,7 +168,7 @@ index e4667d26f4ba..cfe25bb1c4e0 100644
  bool MachineFunctionSplitter::runOnMachineFunction(MachineFunction &MF) {
    if (skipFunction(MF.getFunction()))
      return false;
-@@ -190,7 +142,7 @@ bool MachineFunctionSplitter::runOnMachineFunction(MachineFunction &MF) {
+@@ -192,7 +142,7 @@ bool MachineFunctionSplitter::runOnMachineFunction(MachineFunction &MF) {
      return false;
  
    const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
