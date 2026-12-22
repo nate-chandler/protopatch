@@ -1,0 +1,132 @@
+From 4888fe2f33b97ce76f0a6720ca52f91dec4f150f Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 20:23:23 -0800
+Subject: [PATCH 14/14] [CodeView] Start each section's line table with a
+ location
+
+The line table of a section of a function other than its own, such as
+the cold part of a split function, starts at the section's first
+location. When the first block of the section had none that CodeView
+can record, such as a call merged from several places (line 0), the
+start of the section had no line, while in one section it would have
+had the line of the code before it. Give it that line.
+---
+ llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp |  7 ++
+ llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h   |  4 ++
+ .../machine-function-splitter-line-zero.ll    | 67 +++++++++++++++++++
+ 3 files changed, 78 insertions(+)
+ create mode 100644 llvm/test/DebugInfo/COFF/machine-function-splitter-line-zero.ll
+
+diff --git a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp
+index 1f8a136faa17..752947d24f5d 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp
+@@ -3258,6 +3258,12 @@ void CodeViewDebug::beginInstruction(const MachineInstr *MI) {
+     // FIXME: Handle the case where the BB has no valid locations. This would
+     // probably require doing a real dataflow analysis.
+   }
++  // Code at the start of another section of the function than its own,
++  // without a location of its own, has the location of the code before the
++  // section, as it would in the same section: each section's line table must
++  // start with a location.
++  if (!isUsableDebugLoc(DL) && InSeparatedCode && !PrevInstLoc)
++    DL = SectionEntryLoc;
+   PrevInstBB = MI->getParent();
+ 
+   // If we still don't have a debug location, don't record a location.
+@@ -3271,6 +3277,7 @@ void CodeViewDebug::beginBasicBlockSection(const MachineBasicBlock &MBB) {
+   DebugHandlerBase::beginBasicBlockSection(MBB);
+   InSeparatedCode = !MBB.sameSection(&MBB.getParent()->front());
+   // Each section has a line table of its own: start it with a location.
++  SectionEntryLoc = InSeparatedCode ? PrevInstLoc : DebugLoc();
+   PrevInstLoc = DebugLoc();
+ }
+ 
+diff --git a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h
+index b1c89301cdab..3a600ecad78a 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h
++++ b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h
+@@ -245,6 +245,10 @@ private:
+   /// other than its own, which inline sites and lexical blocks can't cover.
+   bool InSeparatedCode = false;
+ 
++  /// The location of the code before a section of the function other than its
++  /// own, for the instructions at the start of the section that have none.
++  DebugLoc SectionEntryLoc;
++
+   codeview::SourceLanguage CurrentSourceLanguage =
+       codeview::SourceLanguage::Masm;
+ 
+diff --git a/llvm/test/DebugInfo/COFF/machine-function-splitter-line-zero.ll b/llvm/test/DebugInfo/COFF/machine-function-splitter-line-zero.ll
+new file mode 100644
+index 000000000000..7cf267392474
+--- /dev/null
++++ b/llvm/test/DebugInfo/COFF/machine-function-splitter-line-zero.ll
+@@ -0,0 +1,67 @@
++; The cold part of a split function whose first block has no location, such as
++; a call merged from several places (line 0), starts with the location of the
++; code before it, so that its line table covers its start.
++;
++; RUN: llc -enable-split-machine-functions %s -o - | FileCheck %s --check-prefix=ASM
++; RUN: llc -enable-split-machine-functions -filetype=obj %s -o %t.obj
++; RUN: llvm-readobj --codeview %t.obj | FileCheck %s --check-prefix=OBJ
++
++; ASM:      .cv_loc 0 1 5 0
++; ASM-NEXT: callq g
++; ASM:      f.cold:
++; ASM:        .cv_loc 0 1 5 0
++; ASM-NEXT:   callq h
++; ASM:        .cv_linetable 0, f.cold,
++
++; OBJ:      FunctionLineTable [
++; OBJ:        LinkageName: f.cold
++; OBJ:        +0x0 [
++; OBJ-NEXT:     LineNumberStart: 5
++
++target triple = "x86_64-pc-windows-msvc"
++
++define void @f(i1 %c) uwtable !dbg !8 !prof !20 {
++entry:
++  call void @g(), !dbg !11
++  br i1 %c, label %cold, label %hot, !dbg !11, !prof !21
++hot:
++  call void @g(), !dbg !14
++  ret void, !dbg !14
++cold:
++  call void @h(), !dbg !13
++  br label %hot, !dbg !13
++}
++
++declare void @g()
++declare void @h()
++
++!llvm.dbg.cu = !{!0}
++!llvm.module.flags = !{!3, !4, !30}
++
++!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "clang", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
++!1 = !DIFile(filename: "t.c", directory: "C:\\src")
++!3 = !{i32 2, !"CodeView", i32 1}
++!4 = !{i32 2, !"Debug Info Version", i32 3}
++!8 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, type: !9, scopeLine: 1, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !0)
++!9 = !DISubroutineType(types: !10)
++!10 = !{null}
++!11 = !DILocation(line: 2, scope: !8)
++!12 = !DILocation(line: 3, scope: !8)
++!13 = !DILocation(line: 0, scope: !8)
++!14 = !DILocation(line: 5, scope: !8)
++!20 = !{!"function_entry_count", i64 7000}
++!21 = !{!"branch_weights", i32 0, i32 7000}
++!30 = !{i32 1, !"ProfileSummary", !31}
++!31 = !{!32, !33, !34, !35, !36, !37, !38, !39}
++!32 = !{!"ProfileFormat", !"InstrProf"}
++!33 = !{!"TotalCount", i64 10000}
++!34 = !{!"MaxCount", i64 10}
++!35 = !{!"MaxInternalCount", i64 1}
++!36 = !{!"MaxFunctionCount", i64 1000}
++!37 = !{!"NumCounts", i64 3}
++!38 = !{!"NumFunctions", i64 5}
++!39 = !{!"DetailedSummary", !40}
++!40 = !{!41, !42, !43}
++!41 = !{i32 10000, i64 100, i32 1}
++!42 = !{i32 999900, i64 100, i32 1}
++!43 = !{i32 999999, i64 1, i32 2}

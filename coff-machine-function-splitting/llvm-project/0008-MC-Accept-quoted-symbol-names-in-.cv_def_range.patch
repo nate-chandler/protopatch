@@ -1,7 +1,7 @@
 From cb31e7eefeb2d154c718f79751375315bdae7ecf Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 20 Dec 2026 21:50:19 -0800
-Subject: [PATCH 08/12] [MC] Accept quoted symbol names in .cv_def_range
+Subject: [PATCH 08/14] [MC] Accept quoted symbol names in .cv_def_range
 
 The directive's ranges only took identifier tokens, so a range beginning
 or ending at a symbol whose name needs quotes, such as the cold part of a
