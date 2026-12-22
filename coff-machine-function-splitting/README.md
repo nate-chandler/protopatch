@@ -30,15 +30,30 @@ What it does:
 - Functions with MSVC C++ exception handling or SEH are split too: their
   ip2state and scope tables cover the cold part.
 - CodeView: a line table for each section, an `S_SEPCODE` record for each
-  cold part, and variable ranges split at the sections' boundaries. DWARF
+  cold part, variable ranges split at the sections' boundaries, and inline
+  sites of their own for the code inlined into each cold part, under its
+  `S_SEPCODE`, with the variables of the inlined functions.
+  Lexical blocks that reach into a cold part are left out, and their
+  variables are described in the enclosing scope. dbghelp shows no inline
+  frames for addresses in a cold part, though the PDB has them. DWARF
   on COFF works as well.
+- On x86-64, a call ending a section is followed by an instruction in that
+  section, so its return address is covered by the section's unwind
+  information (an exception thrown from a noreturn call there could
+  otherwise terminate the program).
+- CodeView: each section's line table starts with a location, also when
+  the section's first instructions have line 0.
+- On x86-64, functions are split where unwind information version 2 is
+  used only where possible; a split function keeps version 1.
 
-Still skipped: x86-64 unwind information version 2 and 3, functions with
-frame setup outside their entry block, mingw targets and Arm64EC.
+Still skipped: x86-64 modules that require unwind information version 2,
+functions that may use the extended general purpose registers (which get
+version 3), mingw targets and Arm64EC. Functions with frame setup outside
+their entry block are skipped too, which on Windows doesn't happen.
 
 Repositories:
 
-- `llvm-project`: on swiftlang/llvm-project at `8827b53b4532`, 12 commits.
+- `llvm-project`: on swiftlang/llvm-project at `8827b53b4532`, 16 commits.
   Use with `-mllvm -enable-split-machine-functions` (clang) or
   `-Xllvm -enable-split-machine-functions` (swiftc) and a profile; without
   the option nothing changes.
