@@ -1,7 +1,7 @@
-From 05111f6d6f6f3ccea5ece63913750a90f2ecb28a Mon Sep 17 00:00:00 2001
+From 4022b9d4ffeb307aa75ea3ae570f1b0a0d6422a7 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 13:33:41 -0800
-Subject: [PATCH 17/26] [CodeGen] Support basic block sections on COFF for
+Subject: [PATCH 18/27] [CodeGen] Support basic block sections on COFF for
  x86-64 and ARM64
 
 Only the cold section of the machine function splitter was supported on

@@ -1,0 +1,398 @@
+From 3c9b74b9af47f86dea4fba77345a85610f35fe54 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 22 Dec 2026 00:05:44 -0800
+Subject: [PATCH 16/27] [CodeView] Describe inlined code in the other sections
+ of split functions
+
+The code of an inline site is described relative to the start of the
+function, so code in another section of the function, such as the cold
+part of one split by the machine function splitter, was attributed to
+its outermost call site instead. That lost the inline frames of that
+code, and the variables of inlined functions whose code is all in the
+other section: their inline sites were never emitted.
+
+Give the code in each section inline sites of its own, described
+relative to the start of the section, and emit them in the section's
+S_SEPCODE record. The variables of an inline site go with their ranges in
+each section to that section's site, and a variable without ranges goes
+to the site in each section.
+---
+ llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp | 95 +++++++++++++------
+ llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h   | 40 ++++++--
+ .../COFF/machine-function-splitter.ll         | 51 +++++++++-
+ 3 files changed, 140 insertions(+), 46 deletions(-)
+
+diff --git a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp
+index 752947d24f5d..357869e104d3 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp
+@@ -235,15 +235,18 @@ unsigned CodeViewDebug::maybeRecordFile(const DIFile *F) {
+ 
+ CodeViewDebug::InlineSite &
+ CodeViewDebug::getInlineSite(const DILocation *InlinedAt,
+-                             const DISubprogram *Inlinee) {
+-  auto SiteInsertion = CurFn->InlineSites.try_emplace(InlinedAt);
++                             const DISubprogram *Inlinee,
++                             const MCSection *Section) {
++  auto SiteInsertion =
++      CurFn->InlineSites[Section].Sites.try_emplace(InlinedAt);
+   InlineSite *Site = &SiteInsertion.first->second;
+   if (SiteInsertion.second) {
+     unsigned ParentFuncId = CurFn->FuncId;
+     if (const DILocation *OuterIA = InlinedAt->getInlinedAt())
+-      ParentFuncId =
+-          getInlineSite(OuterIA, InlinedAt->getScope()->getSubprogram())
+-              .SiteFuncId;
++      ParentFuncId = getInlineSite(OuterIA,
++                                   InlinedAt->getScope()->getSubprogram(),
++                                   Section)
++                         .SiteFuncId;
+ 
+     Site->SiteFuncId = NextFuncId++;
+     OS.emitCVInlineSiteIdDirective(
+@@ -493,8 +496,31 @@ void CodeViewDebug::recordLocalVariable(LocalVariable &&Var,
+   if (const DILocation *InlinedAt = LS->getInlinedAt()) {
+     // This variable was inlined. Associate it with the InlineSite.
+     const DISubprogram *Inlinee = Var.DIVar->getScope()->getSubprogram();
+-    InlineSite &Site = getInlineSite(InlinedAt, Inlinee);
+-    Site.InlinedLocals.emplace_back(std::move(Var));
++    // The function's other sections have inline sites of their own: give the
++    // site in each section the ranges of the variable in that section.
++    MapVector<const MCSection *, LocalVariable> Parts;
++    for (const auto &[DefRange, Ranges] : Var.DefRanges) {
++      for (const auto &Range : Ranges) {
++        auto [It, Inserted] = Parts.try_emplace(&Range.first->getSection());
++        if (Inserted) {
++          It->second.DIVar = Var.DIVar;
++          It->second.ConstantValue = Var.ConstantValue;
++        }
++        It->second.DefRanges[DefRange].push_back(Range);
++      }
++    }
++    // A variable without ranges, such as one optimized out, goes to the site
++    // in each section that has one.
++    if (Parts.empty()) {
++      for (const auto &[Section, Sites] : CurFn->InlineSites)
++        if (Sites.Sites.count(InlinedAt))
++          Parts.try_emplace(Section, Var);
++      if (Parts.empty())
++        Parts.try_emplace(&CurFn->Begin->getSection(), std::move(Var));
++    }
++    for (auto &[Section, Part] : Parts)
++      getInlineSite(InlinedAt, Inlinee, Section)
++          .InlinedLocals.emplace_back(std::move(Part));
+   } else {
+     // This variable goes into the corresponding lexical scope.
+     ScopeVariables[LS].emplace_back(std::move(Var));
+@@ -507,16 +533,8 @@ static void addLocIfNotPresent(SmallVectorImpl<const DILocation *> &Locs,
+     Locs.push_back(Loc);
+ }
+ 
+-void CodeViewDebug::maybeRecordLocation(const DebugLoc &InstLoc,
++void CodeViewDebug::maybeRecordLocation(const DebugLoc &DL,
+                                         const MachineFunction *MF) {
+-  // The code of inline sites is described relative to the start of the
+-  // function, so code in other sections of the function can't be part of an
+-  // inline site. Attribute it to the outermost call site instead.
+-  DebugLoc DL = InstLoc;
+-  if (InSeparatedCode && DL)
+-    while (const DILocation *InlinedAt = DL->getInlinedAt())
+-      DL = DebugLoc(InlinedAt);
+-
+   // Skip this instruction if it has the same location as the previous one.
+   if (!DL || DL == PrevInstLoc)
+     return;
+@@ -547,23 +565,25 @@ void CodeViewDebug::maybeRecordLocation(const DebugLoc &InstLoc,
+   unsigned FuncId = CurFn->FuncId;
+   if (const DILocation *SiteLoc = DL->getInlinedAt()) {
+     const DILocation *Loc = DL.get();
++    // The code in each section of the function has inline sites of its own.
++    const MCSection *Section = OS.getCurrentSectionOnly();
+ 
+     // If this location was actually inlined from somewhere else, give it the ID
+     // of the inline call site.
+-    FuncId =
+-        getInlineSite(SiteLoc, Loc->getScope()->getSubprogram()).SiteFuncId;
++    FuncId = getInlineSite(SiteLoc, Loc->getScope()->getSubprogram(), Section)
++                 .SiteFuncId;
+ 
+     // Ensure we have links in the tree of inline call sites.
+     bool FirstLoc = true;
+     while ((SiteLoc = Loc->getInlinedAt())) {
+       InlineSite &Site =
+-          getInlineSite(SiteLoc, Loc->getScope()->getSubprogram());
++          getInlineSite(SiteLoc, Loc->getScope()->getSubprogram(), Section);
+       if (!FirstLoc)
+         addLocIfNotPresent(Site.ChildSites, Loc);
+       FirstLoc = false;
+       Loc = SiteLoc;
+     }
+-    addLocIfNotPresent(CurFn->ChildSites, Loc);
++    addLocIfNotPresent(CurFn->InlineSites[Section].ChildSites, Loc);
+   }
+ 
+   OS.emitCVLocDirective(FuncId, FileId, DL.getLine(), DL.getCol(),
+@@ -1024,8 +1044,11 @@ void CodeViewDebug::emitInlineeLinesSubsection() {
+ }
+ 
+ void CodeViewDebug::emitInlinedCallSite(const FunctionInfo &FI,
++                                        const InlineSiteTree &Sites,
+                                         const DILocation *InlinedAt,
+-                                        const InlineSite &Site) {
++                                        const InlineSite &Site,
++                                        const MCSymbol *Begin,
++                                        const MCSymbol *End) {
+   assert(TypeIndices.count({Site.Inlinee, nullptr}));
+   TypeIndex InlineeIdx = TypeIndices[{Site.Inlinee, nullptr}];
+ 
+@@ -1043,7 +1066,7 @@ void CodeViewDebug::emitInlinedCallSite(const FunctionInfo &FI,
+   unsigned StartLineNum = Site.Inlinee->getLine();
+ 
+   OS.emitCVInlineLinetableDirective(Site.SiteFuncId, FileId, StartLineNum,
+-                                    FI.Begin, FI.End);
++                                    Begin, End);
+ 
+   endSymbolRecord(InlineEnd);
+ 
+@@ -1051,16 +1074,30 @@ void CodeViewDebug::emitInlinedCallSite(const FunctionInfo &FI,
+ 
+   // Recurse on child inlined call sites before closing the scope.
+   for (const DILocation *ChildSite : Site.ChildSites) {
+-    auto I = FI.InlineSites.find(ChildSite);
+-    assert(I != FI.InlineSites.end() &&
++    auto I = Sites.Sites.find(ChildSite);
++    assert(I != Sites.Sites.end() &&
+            "child site not in function inline site map");
+-    emitInlinedCallSite(FI, ChildSite, I->second);
++    emitInlinedCallSite(FI, Sites, ChildSite, I->second, Begin, End);
+   }
+ 
+   // Close the scope.
+   emitEndSymbolRecord(SymbolKind::S_INLINESITE_END);
+ }
+ 
++void CodeViewDebug::emitInlinedCallSites(const FunctionInfo &FI,
++                                         const MCSymbol *Begin,
++                                         const MCSymbol *End) {
++  auto Sites = FI.InlineSites.find(&Begin->getSection());
++  if (Sites == FI.InlineSites.end())
++    return;
++  for (const DILocation *InlinedAt : Sites->second.ChildSites) {
++    auto I = Sites->second.Sites.find(InlinedAt);
++    assert(I != Sites->second.Sites.end() &&
++           "child site not in function inline site map");
++    emitInlinedCallSite(FI, Sites->second, InlinedAt, I->second, Begin, End);
++  }
++}
++
+ void CodeViewDebug::switchToDebugSectionForSymbol(const MCSymbol *GVSym) {
+   // If we have a symbol, it may be in a section that is COMDAT. If so, find the
+   // comdat key. A section may be comdat because of -ffunction-sections or
+@@ -1226,12 +1263,7 @@ void CodeViewDebug::emitDebugInfoForFunction(const Function *GV,
+     // Emit inlined call site information. Only emit functions inlined directly
+     // into the parent function. We'll emit the other sites recursively as part
+     // of their parent inline site.
+-    for (const DILocation *InlinedAt : FI.ChildSites) {
+-      auto I = FI.InlineSites.find(InlinedAt);
+-      assert(I != FI.InlineSites.end() &&
+-             "child site not in function inline site map");
+-      emitInlinedCallSite(FI, InlinedAt, I->second);
+-    }
++    emitInlinedCallSites(FI, FI.Begin, FI.End);
+ 
+     for (auto Annot : FI.Annotations) {
+       MCSymbol *Label = Annot.first;
+@@ -1298,6 +1330,7 @@ void CodeViewDebug::emitDebugInfoForFunction(const Function *GV,
+       OS.AddComment("Parent section index");
+       OS.emitCOFFSectionIndex(Fn);
+       endSymbolRecord(SepCodeEnd);
++      emitInlinedCallSites(FI, Begin, End);
+       emitEndSymbolRecord(SymbolKind::S_END);
+     }
+   }
+diff --git a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h
+index 3a600ecad78a..fd8aa4ce71d2 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h
++++ b/llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.h
+@@ -146,6 +146,16 @@ private:
+     unsigned SiteFuncId = 0;
+   };
+ 
++  /// The inlined call sites of the code in a section of a function.
++  struct InlineSiteTree {
++    /// Map from inlined call site to inlined instructions and child inlined
++    /// call sites. Listed in program order.
++    std::unordered_map<const DILocation *, InlineSite> Sites;
++
++    /// Ordered list of top-level inlined call sites.
++    SmallVector<const DILocation *, 1> ChildSites;
++  };
++
+   // Combines information from DILexicalBlock and LexicalScope.
+   struct LexicalBlock {
+     SmallVector<LocalVariable, 1> Locals;
+@@ -174,12 +184,11 @@ private:
+     // Uncopyable.
+     FunctionInfo(const FunctionInfo &FI) = delete;
+ 
+-    /// Map from inlined call site to inlined instructions and child inlined
+-    /// call sites. Listed in program order.
+-    std::unordered_map<const DILocation *, InlineSite> InlineSites;
+-
+-    /// Ordered list of top-level inlined call sites.
+-    SmallVector<const DILocation *, 1> ChildSites;
++    /// The inlined call sites of the code in each section of the function.
++    /// The code of an inline site is described relative to the start of its
++    /// section, so the code in each section, such as the cold part of a split
++    /// function, has inline sites of its own.
++    std::map<const MCSection *, InlineSiteTree> InlineSites;
+ 
+     /// Set of all functions directly inlined into this one.
+     SmallSet<codeview::TypeIndex, 1> Inlinees;
+@@ -242,7 +251,7 @@ private:
+   FunctionInfo *CurFn = nullptr;
+ 
+   /// Whether the instructions being emitted are in a section of the function
+-  /// other than its own, which inline sites and lexical blocks can't cover.
++  /// other than its own, which lexical blocks can't cover.
+   bool InSeparatedCode = false;
+ 
+   /// The location of the code before a section of the function other than its
+@@ -294,8 +303,11 @@ private:
+   /// to be confused with type indices for LF_FUNC_ID records.
+   unsigned NextFuncId = 0;
+ 
++  /// Return the inline site of InlinedAt in the code of the current function
++  /// in Section.
+   InlineSite &getInlineSite(const DILocation *InlinedAt,
+-                            const DISubprogram *Inlinee);
++                            const DISubprogram *Inlinee,
++                            const MCSection *Section);
+ 
+   codeview::TypeIndex getFuncIdForSubprogram(const DISubprogram *SP);
+ 
+@@ -416,8 +428,16 @@ private:
+   /// involve labels.
+   void emitEndSymbolRecord(codeview::SymbolKind EndKind);
+ 
+-  void emitInlinedCallSite(const FunctionInfo &FI, const DILocation *InlinedAt,
+-                           const InlineSite &Site);
++  /// Emit an inline site of the code in a section of the function FI: Sites
++  /// are the inline sites of that code, which goes from Begin to End.
++  void emitInlinedCallSite(const FunctionInfo &FI, const InlineSiteTree &Sites,
++                           const DILocation *InlinedAt, const InlineSite &Site,
++                           const MCSymbol *Begin, const MCSymbol *End);
++
++  /// Emit the top-level inline sites of the code in the section of the
++  /// function FI that goes from Begin to End.
++  void emitInlinedCallSites(const FunctionInfo &FI, const MCSymbol *Begin,
++                            const MCSymbol *End);
+ 
+   void emitInlinees(const SmallSet<codeview::TypeIndex, 1> &Inlinees);
+ 
+diff --git a/llvm/test/DebugInfo/COFF/machine-function-splitter.ll b/llvm/test/DebugInfo/COFF/machine-function-splitter.ll
+index a905fc4c5479..58e3060e7886 100644
+--- a/llvm/test/DebugInfo/COFF/machine-function-splitter.ll
++++ b/llvm/test/DebugInfo/COFF/machine-function-splitter.ll
+@@ -1,7 +1,9 @@
+ ; Functions split by the machine function splitter have a line table for each
+-; part and an S_SEPCODE record for the cold part. Code in the cold part is not
+-; in inline sites or lexical blocks, whose code is in the function's section,
+-; and def ranges are split at the sections' boundaries.
++; part and an S_SEPCODE record for the cold part. Code in the cold part is in
++; inline sites of its own, in the S_SEPCODE record, which have the inlined
++; variables of that code (Z, optimized out, is only in the cold part's), but not
++; in lexical blocks, whose code is in the function's section, and def ranges
++; are split at the sections' boundaries.
+ ;
+ ; RUN: llc -enable-split-machine-functions -filetype=obj %s -o %t.obj
+ ; RUN: llvm-readobj --codeview %t.obj | FileCheck %s --check-prefix=OBJ
+@@ -30,11 +32,15 @@
+ ;   return R;
+ ; }
+ 
++; ASM:      .cv_inline_site_id 1 within 0 inlined_at 1 15 0
+ ; ASM:      .def "?f@@YAHHH@Z.cold";
+ ; ASM:      "?f@@YAHHH@Z.cold":
+-; ASM-NOT:  .cv_loc 2
++; ASM:      .cv_inline_site_id 2 within 0 inlined_at 1 11 0
++; ASM-NEXT: .cv_loc 2 1 4 0
+ ; ASM:      .LBB_END0_2:
+ ; ASM:      .cv_def_range .Lfunc_begin0 .Ltmp{{[0-9]+}} "?f@@YAHHH@Z.cold" .Ltmp{{[0-9]+}}, reg, 18
++; ASM:      .cv_inline_linetable 1 1 3 .Lfunc_begin0 .Lfunc_end0
++; ASM:      .cv_inline_linetable 2 1 3 "?f@@YAHHH@Z.cold" .LBB_END0_2
+ ; ASM:      .cv_linetable 0, "?f@@YAHHH@Z", .Lfunc_end0
+ ; ASM-NEXT: .cv_linetable 0, "?f@@YAHHH@Z.cold", .LBB_END0_2
+ 
+@@ -56,6 +62,13 @@
+ ; OBJ:      DefRangeRegisterSym {
+ ; OBJ:          OffsetStart: .text$split+0xE
+ ; OBJ:      InlineSiteSym {
++; OBJ:          ChangeCodeOffset: 0x17
++; OBJ:      LocalSym {
++; OBJ:        VarName: X
++; OBJ:      DefRangeRegisterSym {
++; OBJ:          OffsetStart: .text$hot+0x17
++; OBJ-NOT:    VarName: Z
++; OBJ:      InlineSiteEnd {
+ ; OBJ-NOT:  InlineSiteSym {
+ ; OBJ:      ProcEnd {
+ ; OBJ-NEXT:   Kind: S_PROC_ID_END (0x114F)
+@@ -76,6 +89,32 @@
+ ; OBJ-NEXT:   LinkageName: ?f@@YAHHH@Z.cold
+ ; OBJ-NEXT:   ParentLinkageName: ?f@@YAHHH@Z
+ ; OBJ-NEXT: }
++; OBJ-NEXT: InlineSiteSym {
++; OBJ-NEXT:   Kind: S_INLINESITE (0x114D)
++; OBJ-NEXT:   PtrParent: 0x0
++; OBJ-NEXT:   PtrEnd: 0x0
++; OBJ-NEXT:   Inlinee: helper (0x1002)
++; OBJ-NEXT:   BinaryAnnotations [
++; OBJ-NEXT:     ChangeCodeOffsetAndLineOffset: {CodeOffset: 0x0, LineOffset: 1}
++; OBJ-NEXT:     ChangeCodeOffsetAndLineOffset: {CodeOffset: 0x3, LineOffset: 1}
++; OBJ-NEXT:     ChangeCodeOffsetAndLineOffset: {CodeOffset: 0x6, LineOffset: 1}
++; OBJ-NEXT:     ChangeCodeLength: 0x8
++; OBJ-NEXT:   ]
++; OBJ-NEXT: }
++; OBJ-NEXT: LocalSym {
++; OBJ:        VarName: X
++; OBJ:      DefRangeRegisterSym {
++; OBJ:          OffsetStart: ?f@@YAHHH@Z.cold+0x0
++; OBJ:      LocalSym {
++; OBJ:        VarName: Z
++; OBJ-NEXT: }
++; OBJ-NEXT: LocalSym {
++; OBJ:        VarName: Y
++; OBJ:      DefRangeRegisterSym {
++; OBJ:          OffsetStart: .text$split+0x3
++; OBJ:      InlineSiteEnd {
++; OBJ-NEXT:   Kind: S_INLINESITE_END (0x114E)
++; OBJ-NEXT: }
+ ; OBJ-NEXT: ScopeEndSym {
+ ; OBJ-NEXT:   Kind: S_END (0x6)
+ ; OBJ-NEXT: }
+@@ -117,6 +156,7 @@ entry:
+   br i1 %tobool.not, label %if.end, label %if.then, !dbg !26, !prof !27
+ 
+ if.then:                                          ; preds = %entry
++    #dbg_value(i32 poison, !50, !DIExpression(), !34)
+     #dbg_value(i32 %add, !28, !DIExpression(), !34)
+   %mul.i = mul i32 %add, 3, !dbg !36
+     #dbg_value(i32 %mul.i, !33, !DIExpression(), !34)
+@@ -182,7 +222,7 @@ attributes #1 = { "no-trapping-math"="true" "stack-protector-buffer-size"="8" "t
+ !29 = distinct !DISubprogram(name: "helper", linkageName: "?helper@@YAHH@Z", scope: !3, file: !3, line: 3, type: !30, scopeLine: 3, flags: DIFlagPrototyped, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition | DISPFlagOptimized, unit: !2, retainedNodes: !32)
+ !30 = !DISubroutineType(types: !31)
+ !31 = !{!6, !6}
+-!32 = !{!28, !33}
++!32 = !{!28, !33, !50}
+ !33 = !DILocalVariable(name: "Y", scope: !29, file: !3, line: 4, type: !6)
+ !34 = !DILocation(line: 0, scope: !29, inlinedAt: !35)
+ !35 = distinct !DILocation(line: 11, scope: !22)
+@@ -200,6 +240,7 @@ attributes #1 = { "no-trapping-math"="true" "stack-protector-buffer-size"="8" "t
+ !47 = !DILocation(line: 6, scope: !29, inlinedAt: !44)
+ !48 = !DILocation(line: 15, scope: !14)
+ !49 = !DILocation(line: 16, scope: !14)
++!50 = !DILocalVariable(name: "Z", scope: !29, file: !3, line: 4, type: !6)
+ 
+ !9000 = !{i32 1, !"ProfileSummary", !9002}
+ !9001 = !{!"function_entry_count", i64 1000}

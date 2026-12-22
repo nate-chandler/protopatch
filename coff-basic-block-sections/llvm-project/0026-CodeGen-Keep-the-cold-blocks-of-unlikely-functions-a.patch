@@ -1,7 +1,7 @@
-From 21600f84e397358b61125ed2e6e5740633449651 Mon Sep 17 00:00:00 2001
+From 39b8303064cd61490603b4dd24b41fd71f357974 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 21:02:02 -0800
-Subject: [PATCH 25/26] [CodeGen] Keep the cold blocks of unlikely functions
+Subject: [PATCH 26/27] [CodeGen] Keep the cold blocks of unlikely functions
  after them on COFF
 
 The blocks -basic-block-sections=list leaves out of every cluster go in

@@ -1,7 +1,7 @@
-From c4f06143787bcb1afcd721ff06c10f024a48cbcc Mon Sep 17 00:00:00 2001
+From 26f3fa45ddddae48b47c4ce21685aea6247586e9 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 14:49:54 -0800
-Subject: [PATCH 22/26] [AsmPrinter] Emit call graph profile edges from basic
+Subject: [PATCH 23/27] [AsmPrinter] Emit call graph profile edges from basic
  block sections on COFF
 
 The call graph profile counts every call of a function as a call from

@@ -1,7 +1,7 @@
-From cab3eb8c37f4c85f578a99e073a9a6704e684973 Mon Sep 17 00:00:00 2001
+From 6ffe2156802bf0b8458c88301b89fc4f46936a58 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 13:36:26 -0800
-Subject: [PATCH 20/26] [Clang][Driver] Allow -fbasic-block-sections on Windows
+Subject: [PATCH 21/27] [Clang][Driver] Allow -fbasic-block-sections on Windows
  x86-64 and ARM64
 
 Basic block sections now support COFF for x86-64 and ARM64 Windows.

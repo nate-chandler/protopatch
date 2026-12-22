@@ -1,7 +1,7 @@
-From f6a036f23f6c40ced322442352e4616a6b0cd7b7 Mon Sep 17 00:00:00 2001
+From d96edb5757a87173641715dd9c531c189c9d92c2 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 21:19:33 -0800
-Subject: [PATCH 26/26] [Clang][Driver] Allow -fbasic-block-sections=all on
+Subject: [PATCH 27/27] [Clang][Driver] Allow -fbasic-block-sections=all on
  Windows ARM64
 
 -fbasic-block-sections=all is refused on AArch64 since branch relaxation

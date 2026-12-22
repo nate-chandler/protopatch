@@ -1,7 +1,7 @@
 From 4888fe2f33b97ce76f0a6720ca52f91dec4f150f Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 20:23:23 -0800
-Subject: [PATCH 14/26] [CodeView] Start each section's line table with a
+Subject: [PATCH 14/27] [CodeView] Start each section's line table with a
  location
 
 The line table of a section of a function other than its own, such as
