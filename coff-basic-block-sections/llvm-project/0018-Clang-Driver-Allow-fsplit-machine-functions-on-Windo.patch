@@ -1,7 +1,7 @@
-From 866261ccaf08bba417d58ac05364954c6662dd23 Mon Sep 17 00:00:00 2001
+From 66efeda7386d037276febbd5c978f1dbaa6d1f84 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 13:35:33 -0800
-Subject: [PATCH 16/22] [Clang][Driver] Allow -fsplit-machine-functions on
+Subject: [PATCH 18/22] [Clang][Driver] Allow -fsplit-machine-functions on
  Windows x86-64 and ARM64
 
 The machine function splitter now supports COFF for x86-64 and ARM64

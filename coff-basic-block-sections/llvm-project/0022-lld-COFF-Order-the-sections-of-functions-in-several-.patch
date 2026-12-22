@@ -1,4 +1,4 @@
-From 67cb41175c46c6bec7979e2c001bb99af6176621 Mon Sep 17 00:00:00 2001
+From 783772f84938c502a319ddc975ee4c928bdd5914 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 14:51:42 -0800
 Subject: [PATCH 22/22] [lld][COFF] Order the sections of functions in several

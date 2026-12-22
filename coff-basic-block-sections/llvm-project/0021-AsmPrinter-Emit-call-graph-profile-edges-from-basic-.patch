@@ -1,4 +1,4 @@
-From 88f53111a7a68289d6f564fb3ed747c1d2a79bb1 Mon Sep 17 00:00:00 2001
+From 32610af618c8966ba62ad7d6ced5ad4421608ff3 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 14:49:54 -0800
 Subject: [PATCH 21/22] [AsmPrinter] Emit call graph profile edges from basic

@@ -1,7 +1,7 @@
-From 70702697b3972bdd6549639cc22e6683d7fe398d Mon Sep 17 00:00:00 2001
+From 6f9d370ab5533dee36356160e382839aa47cdfd9 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 13:32:41 -0800
-Subject: [PATCH 13/22] [CodeGen] Move the COFF splitting check to
+Subject: [PATCH 15/22] [CodeGen] Move the COFF splitting check to
  BasicBlockSectionUtils
 
 Whether a function's blocks can be placed in several sections on COFF
