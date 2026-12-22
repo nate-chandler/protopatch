@@ -1,0 +1,213 @@
+From 662ae2739e8b78ecc2d77981923d25240daef9e9 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 21 Dec 2026 21:09:32 -0800
+Subject: [PATCH 15/15] [CodeGen][X86] Split machine functions where Windows
+ x64 unwind v2 is optional
+
+The machine function splitter left functions alone on Windows x64 unless
+the module used unwind information version 1. Where version 2 is used
+where possible (V2BestEffort), a function the unwind v2 pass can't
+handle keeps version 1: let the splitter split functions there too, and
+have the pass leave a function in several sections on version 1, as the
+fragments of the other sections chain to its unwind information and
+their epilogs would need version 2 records of their own.
+
+Functions that may use the extended general purpose registers get
+version 3 unwind information even in a version 1 module, and the
+fragments of split functions have no version 3 form: don't split them.
+---
+ llvm/lib/CodeGen/MachineFunctionSplitter.cpp  |  6 +-
+ llvm/lib/Target/X86/X86InstrInfo.cpp          | 11 +++
+ llvm/lib/Target/X86/X86InstrInfo.h            |  2 +
+ llvm/lib/Target/X86/X86WinEHUnwindV2.cpp      | 12 +++
+ ...machine-function-splitter-coff-unwindv2.ll | 99 +++++++++++++++++++
+ 5 files changed, 128 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/machine-function-splitter-coff-unwindv2.ll
+
+diff --git a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+index e4667d26f4ba..42fc92d6c96b 100644
+--- a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
++++ b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+@@ -133,7 +133,8 @@ static bool isColdBlock(const MachineBasicBlock &MBB,
+ 
+ /// On COFF the cold part of a function needs unwind information of its own,
+ /// a fragment of the function's (WinException). That is implemented for
+-/// x86-64 and ARM64 Windows, with unwind information version 1 on x86-64, for
++/// x86-64 and ARM64 Windows, with unwind information version 1 on x86-64 (a
++/// split function keeps it where version 2 is used where possible), for
+ /// functions whose prolog is in the entry block. Of exception handling, the
+ /// MSVC C++ (__CxxFrameHandler3) and table-based SEH (__C_specific_handler)
+ /// personalities are handled: the EH tables cover the cold part too, and the
+@@ -160,7 +161,8 @@ static bool isCOFFFunctionSafeToSplit(const MachineFunction &MF) {
+     return false;
+   }
+   if (TT.getArch() == Triple::x86_64 &&
+-      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1)
++      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1 &&
++      M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V2BestEffort)
+     return false;
+ 
+   // A cold block may then run only after the whole prolog. (Funclets have
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.cpp b/llvm/lib/Target/X86/X86InstrInfo.cpp
+index 64c60c8b36f7..75cc8feb985b 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.cpp
++++ b/llvm/lib/Target/X86/X86InstrInfo.cpp
+@@ -10649,6 +10649,17 @@ X86InstrInfo::getOutliningCandidateInfo(
+       RepeatedSequenceLocs, SequenceSize, 1, MachineOutlinerDefault);
+ }
+ 
++bool X86InstrInfo::isFunctionSafeToSplit(const MachineFunction &MF) const {
++  // On Windows the parts of a split function need unwind information of their
++  // own, fragments of the function's, which version 3 unwind information, that
++  // of functions which may use the extended general purpose registers, doesn't
++  // have.
++  if (MF.getTarget().getTargetTriple().isOSWindows() &&
++      requireWinX64UnwindV3(MF))
++    return false;
++  return TargetInstrInfo::isFunctionSafeToSplit(MF);
++}
++
+ bool X86InstrInfo::isFunctionSafeToOutlineFrom(
+     MachineFunction &MF, bool OutlineFromLinkOnceODRs) const {
+   const Function &F = MF.getFunction();
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.h b/llvm/lib/Target/X86/X86InstrInfo.h
+index 2db0731da3c5..54dea19023e4 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.h
++++ b/llvm/lib/Target/X86/X86InstrInfo.h
+@@ -638,6 +638,8 @@ public:
+   bool isFunctionSafeToOutlineFrom(MachineFunction &MF,
+                                    bool OutlineFromLinkOnceODRs) const override;
+ 
++  bool isFunctionSafeToSplit(const MachineFunction &MF) const override;
++
+   outliner::InstrType getOutliningTypeImpl(const MachineModuleInfo &MMI,
+                                            MachineBasicBlock::iterator &MIT,
+                                            unsigned Flags) const override;
+diff --git a/llvm/lib/Target/X86/X86WinEHUnwindV2.cpp b/llvm/lib/Target/X86/X86WinEHUnwindV2.cpp
+index bfab37f4871c..ad0e586e158f 100644
+--- a/llvm/lib/Target/X86/X86WinEHUnwindV2.cpp
++++ b/llvm/lib/Target/X86/X86WinEHUnwindV2.cpp
+@@ -389,6 +389,18 @@ bool runX86WinEHUnwindV2(MachineFunction &MF) {
+   if (requireWinX64UnwindV3(MF))
+     return false;
+ 
++  // The unwind information of a function in several sections, such as one the
++  // machine function splitter split, has a fragment for each of the others,
++  // chained to the function's, whose epilogs would need version 2 records of
++  // their own: such a function keeps version 1.
++  if (any_of(MF, [&](const MachineBasicBlock &MBB) {
++        return !MBB.sameSection(&MF.front());
++      })) {
++    rejectCurrentFunctionInternalError(MF, Mode,
++                                       "the function is in several sections");
++    return false;
++  }
++
+   // Requested changes.
+   SmallVector<FrameInfo> FrameInfos;
+   MachineFunction::iterator Iter = MF.begin();
+diff --git a/llvm/test/CodeGen/X86/machine-function-splitter-coff-unwindv2.ll b/llvm/test/CodeGen/X86/machine-function-splitter-coff-unwindv2.ll
+new file mode 100644
+index 000000000000..6296d1ce1ea9
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-function-splitter-coff-unwindv2.ll
+@@ -0,0 +1,99 @@
++;; Machine function splitting with Windows x64 unwind information versions 2
++;; and 3. Where version 2 is used where possible, a split function keeps
++;; version 1, whose fragments chain to the function's unwind information,
++;; while the others get version 2. Where version 2 is required, or version 3 is
++;; used, functions aren't split; nor are functions that may use the extended
++;; general purpose registers, which get version 3.
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s --check-prefix=BEST
++; RUN: sed -e 's/"winx64-eh-unwind", i32 1/"winx64-eh-unwind", i32 2/' %s | \
++; RUN:   llc -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s --check-prefix=NOSPLIT
++; RUN: sed -e 's/"winx64-eh-unwind", i32 1/"winx64-eh-unwind", i32 3/' %s | \
++; RUN:   llc -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s --check-prefix=NOSPLIT
++; RUN: sed -e 's/"winx64-eh-unwind", i32 1/"winx64-eh-unwind", i32 0/' %s | \
++; RUN:   llc -mtriple=x86_64-pc-windows-msvc -enable-split-machine-functions | FileCheck %s --check-prefix=EGPR
++
++; BEST-LABEL: split:
++; BEST-NOT:     .seh_unwindversion
++; BEST:       split.cold:
++; BEST-NEXT:    .seh_startfragment split
++; BEST:         .seh_endproc
++; BEST-LABEL: plain:
++; BEST:         .seh_unwindversion 2
++; BEST:         .seh_unwindv2start
++; BEST:         .seh_endproc
++
++; NOSPLIT-LABEL: split:
++; NOSPLIT-NOT:   split.cold
++; NOSPLIT:       .seh_endproc
++
++; EGPR-LABEL: split:
++; EGPR:       split.cold:
++; EGPR-LABEL: split_egpr:
++; EGPR-NOT:   split_egpr.cold
++; EGPR:       .seh_endproc
++
++define i32 @split(i1 zeroext %c, i32 %x) uwtable !prof !14 {
++entry:
++  %buf = alloca [64 x i8]
++  call void @use(ptr %buf)
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar()
++  br label %exit
++cold:
++  %k = call i32 @baz()
++  %m = mul i32 %k, %x
++  br label %exit
++exit:
++  %r = phi i32 [%h, %hot], [%m, %cold]
++  %s = add i32 %r, %x
++  ret i32 %s
++}
++
++define i32 @split_egpr(i1 zeroext %c, i32 %x) uwtable "target-features"="+egpr" !prof !14 {
++entry:
++  %buf = alloca [64 x i8]
++  call void @use(ptr %buf)
++  br i1 %c, label %cold, label %hot, !prof !17
++hot:
++  %h = call i32 @bar()
++  br label %exit
++cold:
++  %k = call i32 @baz()
++  %m = mul i32 %k, %x
++  br label %exit
++exit:
++  %r = phi i32 [%h, %hot], [%m, %cold]
++  %s = add i32 %r, %x
++  ret i32 %s
++}
++
++define i32 @plain(i32 %x) uwtable {
++entry:
++  %buf = alloca [64 x i8]
++  call void @use(ptr %buf)
++  ret i32 %x
++}
++
++declare i32 @bar()
++declare i32 @baz()
++declare void @use(ptr)
++
++!llvm.module.flags = !{!0, !18}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 10}
++!5 = !{!"MaxInternalCount", i64 1}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 5}
++!9 = !{!"DetailedSummary", !10}
++!10 = !{!11, !12, !13}
++!11 = !{i32 10000, i64 100, i32 1}
++!12 = !{i32 999900, i64 100, i32 1}
++!13 = !{i32 999999, i64 1, i32 2}
++!14 = !{!"function_entry_count", i64 7000}
++!17 = !{!"branch_weights", i32 0, i32 7000}
++!18 = !{i32 7, !"winx64-eh-unwind", i32 1}

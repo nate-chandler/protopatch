@@ -1,7 +1,7 @@
 From 4718a0c6846ec0f456fac057fdec6a291f3bc89c Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 21 Dec 2026 10:13:59 -0800
-Subject: [PATCH 12/14] [CodeGen] Name the sections of split unnamed functions
+Subject: [PATCH 12/15] [CodeGen] Name the sections of split unnamed functions
  after their symbols
 
 The symbols of a function's basic block sections, such as the cold part
