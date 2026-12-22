@@ -14,8 +14,8 @@ x64, linked with lld-link and link.exe, splitting with the machine function
 splitter, with `=all` and with a list: stack walks, C++ exceptions, SEH and
 dbghelp symbolization through every section.
 
-It builds on `coff-machine-function-splitting`: the series' first 12
-commits are that prototype's v2, and the 10 after them add:
+It builds on `coff-machine-function-splitting`: the series' first 16
+commits are that prototype's v6, and the 11 after them add:
 
 - Basic block sections on COFF: each cluster goes in a section of its own
   named after the function's section, associative with it if that is a
@@ -25,14 +25,11 @@ commits are that prototype's v2, and the 10 after them add:
   section, and the ip2state and SEH scope tables get ranges for each
   section.
 - clang accepts `-fsplit-machine-functions` and `-fbasic-block-sections`
-  for Windows x86-64 and ARM64 (`=all` on x86-64 only, as on ELF).
-- Two fixes which apply to machine function splitting as well:
-  - on x86-64, a call ending a section is followed by an instruction in
-    that section, so its return address is covered by the section's
-    unwind information (an exception thrown from a noreturn call there
-    could otherwise terminate the program);
-  - CodeView: each section's line table starts with a location, also when
-    the section's first instructions have line 0.
+  (`=all` included) for Windows x86-64 and ARM64.
+- The blocks of unlikely functions, and of those of unknown hotness, that a
+  list leaves out of every cluster go in a section named after the
+  function's followed by `$split`, which the linker places right after
+  it, instead of `.text$split`, which it places before those functions.
 - Splitting by temperature (`-mfs-split-by-temperature`, with
   `-mfs-hot-psi-cutoff`): besides the cold blocks, a function's hot blocks
   go in `.text$hot` and its warm ones in `.text`, as parts of their own.
@@ -47,18 +44,23 @@ With LLVM's default options, a function with any hot block is hot as a
 whole and goes in `.text$hot`, so its warm parts are what get split out;
 separate hot parts form with `-profile-guided-section-prefix=false`. Which
 layout is faster isn't measured. Functions with C++ exception handling are
-split into hot and cold only, and their parts get no call edges of their
-own.
+split by temperature as well: their ip2state table is sorted by the names
+of the parts' sections, the order the linker places them in. Their parts
+in a section with the name of the function's own (a cluster, or the warm
+part when the function is in `.text`) get no call edges of their own, so
+the linker's call graph sort can't place them before the function's entry.
 
-Still skipped: the same as `coff-machine-function-splitting`, and the
-`=all` mode on ARM64. lld-link orders each of `.text`, `.text$hot` and
-`.text$split` separately. The ip2state table of a function with C++ exception
-handling relies on the linker keeping the function's sections in object
-order, as lld-link and link.exe do today.
+Still skipped: the same as `coff-machine-function-splitting`. With `=all`
+on ARM64, a branch between sections that spills x16 moves the stack
+pointer without unwind codes for it. lld-link orders each of `.text`,
+`.text$hot` and `.text$split` separately. The ip2state table of a function
+with C++ exception handling relies on the linker placing a function's
+sections in the order of their names, and those with the same name in
+object order, as lld-link and link.exe do today.
 
 Repositories:
 
-- `llvm-project`: on swiftlang/llvm-project at `8827b53b4532`, 22 commits.
+- `llvm-project`: on swiftlang/llvm-project at `8827b53b4532`, 27 commits.
   Use with `-fbasic-block-sections=list=<file>` or `=all` (clang), or with
   `-enable-split-machine-functions -mfs-split-by-temperature` and a profile;
   without the options nothing changes.
