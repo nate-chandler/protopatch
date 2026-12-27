@@ -1,0 +1,344 @@
+From 93693cc1a23ed11c23d3bd417d09f1891a8a4298 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 24 Dec 2026 09:34:43 -0800
+Subject: [PATCH 1/2] Serialization: Hash a name once to look it up in all SIL
+ sections.
+
+SerializedSILLoader asks every loaded SIL section in turn for a function,
+vtable, witness table, move-only deinit or differentiability witness, and each
+SILDeserializer hashed the same mangled name again to search its own table. In
+an optimized compile that imports a few hundred modules, hashing the names of
+the functions in the vtables of imported classes over and over is a noticeable
+part of the work.
+
+All these tables use the same hash function. Compute the hash in the loader and
+pass it along with the name.
+
+NFC.
+---
+ lib/Serialization/DeserializeSIL.cpp      | 58 ++++++++++++++---------
+ lib/Serialization/DeserializeSIL.h        | 32 ++++++++++---
+ lib/Serialization/SerializedSILLoader.cpp | 21 +++++---
+ 3 files changed, 75 insertions(+), 36 deletions(-)
+
+diff --git a/lib/Serialization/DeserializeSIL.cpp b/lib/Serialization/DeserializeSIL.cpp
+index 55ab4b9d742..e5c9044df92 100644
+--- a/lib/Serialization/DeserializeSIL.cpp
++++ b/lib/Serialization/DeserializeSIL.cpp
+@@ -114,6 +114,14 @@ fromStableDifferentiabilityKind(uint8_t diffKind) {
+   }
+ }
+ 
++/// The hash function of all the name tables in a SIL section.
++static uint32_t hashTableName(StringRef name) {
++  return llvm::djbHash(name, SWIFTMODULE_HASH_SEED);
++}
++
++SILDeserializer::HashedName::HashedName(StringRef name)
++    : name(name), hash(hashTableName(name)) {}
++
+ /// Used to deserialize entries in the on-disk func hash table.
+ class SILDeserializer::FuncTableInfo {
+   ModuleFile &MF;
+@@ -132,7 +140,7 @@ public:
+   external_key_type GetExternalKey(internal_key_type ID) { return ID; }
+ 
+   hash_value_type ComputeHash(internal_key_type key) {
+-    return llvm::djbHash(key, SWIFTMODULE_HASH_SEED);
++    return hashTableName(key);
+   }
+ 
+   static bool EqualKey(internal_key_type lhs, internal_key_type rhs) {
+@@ -171,7 +179,7 @@ public:
+   external_key_type GetExternalKey(internal_key_type ID) { return ID; }
+ 
+   hash_value_type ComputeHash(internal_key_type key) {
+-    return llvm::djbHash(key, SWIFTMODULE_HASH_SEED);
++    return hashTableName(key);
+   }
+ 
+   static bool EqualKey(internal_key_type lhs, internal_key_type rhs) {
+@@ -4557,16 +4565,17 @@ llvm::Error SILDeserializer::readSILInstruction(
+ }
+ 
+ SILFunction *SILDeserializer::lookupSILFunction(SILFunction *InFunc,
++                                                HashedName Name,
+                                                 bool onlyUpdateLinkage) {
+-  StringRef name = InFunc->getName();
++  assert(InFunc->getName() == Name.getName());
+   if (!FuncTable)
+     return nullptr;
+-  auto iter = FuncTable->find(name);
++  auto iter = FuncTable->find_hashed(Name.getName(), Name.getHash());
+   if (iter == FuncTable->end())
+     return nullptr;
+ 
+   // Re-reading the function as declaration will update the linkage.
+-  auto maybeFunc = readSILFunctionChecked(*iter, InFunc, name,
++  auto maybeFunc = readSILFunctionChecked(*iter, InFunc, Name.getName(),
+                                         /*declarationOnly*/ onlyUpdateLinkage);
+   if (!maybeFunc) {
+     // Ignore the error; treat it as if we didn't have a definition.
+@@ -4587,11 +4596,11 @@ SILFunction *SILDeserializer::lookupSILFunction(SILFunction *InFunc,
+ /// Check for existence of a function with a given name and required linkage.
+ /// This function is modeled after readSILFunction. But it does not
+ /// create a SILFunction object.
+-bool SILDeserializer::hasSILFunction(StringRef Name,
++bool SILDeserializer::hasSILFunction(HashedName Name,
+                                      std::optional<SILLinkage> Linkage) {
+   if (!FuncTable)
+     return false;
+-  auto iter = FuncTable->find(Name);
++  auto iter = FuncTable->find_hashed(Name.getName(), Name.getHash());
+   if (iter == FuncTable->end())
+     return false;
+ 
+@@ -4664,7 +4673,7 @@ bool SILDeserializer::hasSILFunction(StringRef Name,
+   auto linkage = fromStableSILLinkage(rawLinkage);
+   if (!linkage) {
+     LLVM_DEBUG(llvm::dbgs() << "invalid linkage code " << rawLinkage
+-                            << " for SIL function " << Name << "\n");
++                            << " for SIL function " << Name.getName() << "\n");
+     return false;
+   }
+ 
+@@ -4675,11 +4684,11 @@ bool SILDeserializer::hasSILFunction(StringRef Name,
+   if (Linkage && linkage.value() != *Linkage)
+     return false;
+ 
+-  LLVM_DEBUG(llvm::dbgs() << "Found SIL Function: " << Name << "\n");
++  LLVM_DEBUG(llvm::dbgs() << "Found SIL Function: " << Name.getName() << "\n");
+   return true;
+ }
+ 
+-SILFunction *SILDeserializer::lookupSILFunction(StringRef name,
++SILFunction *SILDeserializer::lookupSILFunction(HashedName Name,
+                                                 bool declarationOnly,
+                                                 bool byAsmName) {
+   // If we're looking up the function by its AsmName, check that table.
+@@ -4687,21 +4696,21 @@ SILFunction *SILDeserializer::lookupSILFunction(StringRef name,
+     if (!AsmNameTable)
+       return nullptr;
+ 
+-    auto iter = AsmNameTable->find(name);
++    auto iter = AsmNameTable->find_hashed(Name.getName(), Name.getHash());
+     if (iter == AsmNameTable->end())
+       return nullptr;
+ 
+     // Now look for this name in the function table.
+-    name = *iter;
++    Name = HashedName(*iter);
+   }
+ 
+   if (!FuncTable)
+     return nullptr;
+-  auto iter = FuncTable->find(name);
++  auto iter = FuncTable->find_hashed(Name.getName(), Name.getHash());
+   if (iter == FuncTable->end())
+     return nullptr;
+ 
+-  auto maybeFunc = readSILFunctionChecked(*iter, nullptr, name,
++  auto maybeFunc = readSILFunctionChecked(*iter, nullptr, Name.getName(),
+                                           declarationOnly);
+ 
+   if (!maybeFunc) {
+@@ -5135,10 +5144,11 @@ SILVTable *SILDeserializer::readVTable(DeclID VId) {
+   return vT;
+ }
+ 
+-SILVTable *SILDeserializer::lookupVTable(StringRef MangledClassName) {
++SILVTable *SILDeserializer::lookupVTable(HashedName MangledClassName) {
+   if (!VTableList)
+     return nullptr;
+-  auto iter = VTableList->find(MangledClassName);
++  auto iter = VTableList->find_hashed(MangledClassName.getName(),
++                                      MangledClassName.getHash());
+   if (iter == VTableList->end())
+     return nullptr;
+ 
+@@ -5217,10 +5227,11 @@ SILMoveOnlyDeinit *SILDeserializer::readMoveOnlyDeinit(DeclID tableID) {
+ }
+ 
+ SILMoveOnlyDeinit *
+-SILDeserializer::lookupMoveOnlyDeinit(StringRef MangledClassName) {
++SILDeserializer::lookupMoveOnlyDeinit(HashedName MangledClassName) {
+   if (!MoveOnlyDeinitList)
+     return nullptr;
+-  auto iter = MoveOnlyDeinitList->find(MangledClassName);
++  auto iter = MoveOnlyDeinitList->find_hashed(MangledClassName.getName(),
++                                              MangledClassName.getHash());
+   if (iter == MoveOnlyDeinitList->end())
+     return nullptr;
+ 
+@@ -5534,10 +5545,12 @@ void SILDeserializer::getAllWitnessTables() {
+ }
+ 
+ SILWitnessTable *
+-SILDeserializer::lookupWitnessTable(SILWitnessTable *existingWt) {
++SILDeserializer::lookupWitnessTable(SILWitnessTable *existingWt,
++                                    HashedName Name) {
+   assert(existingWt && "Cannot deserialize a null witness table declaration.");
+   assert(existingWt->isDeclaration() && "Cannot deserialize a witness table "
+                                         "definition.");
++  assert(existingWt->getName() == Name.getName());
+ 
+   // If we don't have a witness table list, we can't look anything up.
+   if (!WitnessTableList)
+@@ -5545,7 +5558,7 @@ SILDeserializer::lookupWitnessTable(SILWitnessTable *existingWt) {
+ 
+   // Use the name of the given witness table to lookup the partially
+   // deserialized value from the witness table list.
+-  auto iter = WitnessTableList->find(existingWt->getName());
++  auto iter = WitnessTableList->find_hashed(Name.getName(), Name.getHash());
+   if (iter == WitnessTableList->end())
+     return nullptr;
+ 
+@@ -5982,10 +5995,11 @@ SILDeserializer::readDifferentiabilityWitness(DeclID DId) {
+ }
+ 
+ SILDifferentiabilityWitness *SILDeserializer::lookupDifferentiabilityWitness(
+-    StringRef mangledDiffWitnessKey) {
++    HashedName mangledDiffWitnessKey) {
+   if (!DifferentiabilityWitnessList)
+     return nullptr;
+-  auto iter = DifferentiabilityWitnessList->find(mangledDiffWitnessKey);
++  auto iter = DifferentiabilityWitnessList->find_hashed(
++      mangledDiffWitnessKey.getName(), mangledDiffWitnessKey.getHash());
+   if (iter == DifferentiabilityWitnessList->end())
+     return nullptr;
+   return readDifferentiabilityWitness(*iter);
+diff --git a/lib/Serialization/DeserializeSIL.h b/lib/Serialization/DeserializeSIL.h
+index aa0db1b666d..1be6bdd2680 100644
+--- a/lib/Serialization/DeserializeSIL.h
++++ b/lib/Serialization/DeserializeSIL.h
+@@ -263,23 +263,41 @@ namespace swift {
+         return std::nullopt;
+       return SerializedStageFloor;
+     }
+-    SILFunction *lookupSILFunction(SILFunction *InFunc, bool onlyUpdateLinkage);
+-    SILFunction *lookupSILFunction(StringRef Name,
++
++    /// A name to look up in the tables of a SIL section, together with its
++    /// hash. The tables of all sections use the same hash function, so looking
++    /// up a name in many sections only requires hashing it once.
++    class HashedName {
++      StringRef name;
++      uint32_t hash;
++
++    public:
++      explicit HashedName(StringRef name);
++
++      StringRef getName() const { return name; }
++      uint32_t getHash() const { return hash; }
++    };
++
++    /// Look up \p InFunc, whose name is \p Name.
++    SILFunction *lookupSILFunction(SILFunction *InFunc, HashedName Name,
++                                   bool onlyUpdateLinkage);
++    SILFunction *lookupSILFunction(HashedName Name,
+                                    bool declarationOnly = false,
+                                    bool byAsmName = false);
+     SILGlobalVariable *lookupSILGlobalVariable(StringRef Name,
+                                                bool byAsmName = false);
+-    bool hasSILFunction(StringRef Name,
++    bool hasSILFunction(HashedName Name,
+                         std::optional<SILLinkage> Linkage = std::nullopt);
+-    SILVTable *lookupVTable(StringRef MangledClassName);
+-    SILMoveOnlyDeinit *lookupMoveOnlyDeinit(StringRef mangledNominalTypeName);
+-    SILWitnessTable *lookupWitnessTable(SILWitnessTable *wt);
++    SILVTable *lookupVTable(HashedName MangledClassName);
++    SILMoveOnlyDeinit *lookupMoveOnlyDeinit(HashedName mangledNominalTypeName);
++    /// Look up \p wt, whose name is \p Name.
++    SILWitnessTable *lookupWitnessTable(SILWitnessTable *wt, HashedName Name);
+     SILDefaultWitnessTable *
+     lookupDefaultWitnessTable(SILDefaultWitnessTable *wt);
+     SILDefaultOverrideTable *
+     lookupDefaultOverrideTable(SILDefaultOverrideTable *ot);
+     SILDifferentiabilityWitness *
+-    lookupDifferentiabilityWitness(StringRef mangledDiffWitnessKey);
++    lookupDifferentiabilityWitness(HashedName mangledDiffWitnessKey);
+ 
+     /// Invalidate all cached SILFunctions.
+     void invalidateFunctionCache();
+diff --git a/lib/Serialization/SerializedSILLoader.cpp b/lib/Serialization/SerializedSILLoader.cpp
+index 9bc18d68c71..90785da792e 100644
+--- a/lib/Serialization/SerializedSILLoader.cpp
++++ b/lib/Serialization/SerializedSILLoader.cpp
+@@ -47,8 +47,9 @@ SILFunction *SerializedSILLoader::lookupSILFunction(SILFunction *Callee,
+   // It is possible that one module has a declaration of a SILFunction, while
+   // another has the full definition.
+   SILFunction *retVal = nullptr;
++  SILDeserializer::HashedName Key(Callee->getName());
+   for (auto &Des : LoadedSILSections) {
+-    if (auto Func = Des->lookupSILFunction(Callee,
++    if (auto Func = Des->lookupSILFunction(Callee, Key,
+                                       /*declarationOnly*/ onlyUpdateLinkage)) {
+       LLVM_DEBUG(llvm::dbgs() << "Deserialized " << Func->getName() << " from "
+                  << Des->getModuleIdentifier().str() << "\n");
+@@ -64,8 +65,9 @@ SILFunction *
+ SerializedSILLoader::lookupSILFunction(StringRef Name,
+                                        std::optional<SILLinkage> Linkage,
+                                        bool byAsmName) {
++  SILDeserializer::HashedName Key(Name);
+   for (auto &Des : LoadedSILSections) {
+-    if (auto *Func = Des->lookupSILFunction(Name, /*declarationOnly*/ true,
++    if (auto *Func = Des->lookupSILFunction(Key, /*declarationOnly*/ true,
+                                             byAsmName)) {
+       LLVM_DEBUG(llvm::dbgs() << "Deserialized " << Func->getName() << " from "
+                  << Des->getModuleIdentifier().str() << "\n");
+@@ -102,8 +104,9 @@ bool SerializedSILLoader::hasSILFunction(StringRef Name,
+   // It is possible that one module has a declaration of a SILFunction, while
+   // another has the full definition.
+   SILFunction *retVal = nullptr;
++  SILDeserializer::HashedName Key(Name);
+   for (auto &Des : LoadedSILSections) {
+-    if (Des->hasSILFunction(Name, Linkage))
++    if (Des->hasSILFunction(Key, Linkage))
+       return true;
+   }
+   return retVal;
+@@ -113,8 +116,9 @@ SILVTable *SerializedSILLoader::lookupVTable(const ClassDecl *C) {
+   Mangle::ASTMangler mangler(C->getASTContext());
+   std::string mangledClassName = mangler.mangleNominalType(C);
+ 
++  SILDeserializer::HashedName Key(mangledClassName);
+   for (auto &Des : LoadedSILSections) {
+-    if (auto VT = Des->lookupVTable(mangledClassName))
++    if (auto VT = Des->lookupVTable(Key))
+       return VT;
+   }
+   return nullptr;
+@@ -125,16 +129,18 @@ SerializedSILLoader::lookupMoveOnlyDeinit(const NominalTypeDecl *nomDecl) {
+   Mangle::ASTMangler mangler(nomDecl->getASTContext());
+   std::string mangledClassName = mangler.mangleNominalType(nomDecl);
+ 
++  SILDeserializer::HashedName Key(mangledClassName);
+   for (auto &des : LoadedSILSections) {
+-    if (auto *tbl = des->lookupMoveOnlyDeinit(mangledClassName))
++    if (auto *tbl = des->lookupMoveOnlyDeinit(Key))
+       return tbl;
+   }
+   return nullptr;
+ }
+ 
+ SILWitnessTable *SerializedSILLoader::lookupWitnessTable(SILWitnessTable *WT) {
++  SILDeserializer::HashedName Key(WT->getName());
+   for (auto &Des : LoadedSILSections)
+-    if (auto wT = Des->lookupWitnessTable(WT))
++    if (auto wT = Des->lookupWitnessTable(WT, Key))
+       return wT;
+   return nullptr;
+ }
+@@ -164,8 +170,9 @@ SerializedSILLoader::lookupDifferentiabilityWitness(
+   // It is possible that one module has a declaration of a
+   // SILDifferentiabilityWitness, while another has the full definition.
+   SILDifferentiabilityWitness *dw = nullptr;
++  SILDeserializer::HashedName Key(mangledKey);
+   for (auto &Des : LoadedSILSections) {
+-    dw = Des->lookupDifferentiabilityWitness(mangledKey);
++    dw = Des->lookupDifferentiabilityWitness(Key);
+     if (dw && dw->isDefinition())
+       return dw;
+   }
+
+base-commit: 6228f6664b2322eb531f7f50b416650618600585
