@@ -1,0 +1,478 @@
+From 8be34a4f2d5da977e89bd80c4434ae40d27c0ad6 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 22:17:41 -0800
+Subject: [PATCH 1/6] [llvm-profdata] Order functions by their indirect calls
+ too
+
+The order of block-profile --order is that of the direct calls between
+functions, as only these are in the descriptions of the counters. A program
+that calls much through vtables, witness tables and function pointers has
+callers and callees apart: in one C++ and Swift compiler this is 6% of the
+calls that run, though indirect call promotion made the most frequent ones
+direct.
+
+The counts of blocks already tell how many calls each function gets that no
+direct call accounts for. Add --ir-profile, which takes the callers from the
+value profiles in the IR profile that the program was compiled with. For
+that compiler it has targets for 93% of these calls, and callers that are
+functions of their own, not inlined, for 75%. It needs no new counters and
+no new recording, and changes only the order.
+---
+ llvm/docs/CommandGuide/llvm-profdata.rst      |   8 +
+ .../llvm-profdata/machine-blocks-indirect.s   | 141 ++++++++++
+ llvm/tools/llvm-profdata/MachineBlocks.cpp    | 243 +++++++++++++-----
+ 3 files changed, 331 insertions(+), 61 deletions(-)
+ create mode 100644 llvm/test/tools/llvm-profdata/machine-blocks-indirect.s
+
+diff --git a/llvm/docs/CommandGuide/llvm-profdata.rst b/llvm/docs/CommandGuide/llvm-profdata.rst
+index 160ed54659cd..98b4b19557a7 100644
+--- a/llvm/docs/CommandGuide/llvm-profdata.rst
++++ b/llvm/docs/CommandGuide/llvm-profdata.rst
+@@ -572,6 +572,14 @@ OPTIONS
+  Also write the names of the functions that ran, in an order that puts those
+  that call each other near each other, for ``/order:@<output>`` of the linker.
+ 
++.. option:: --ir-profile=<input>
++
++ With ``--order``, also place functions near those that call them through
++ pointers. The counts of blocks tell how many such calls there are to each
++ function: those that direct calls don't account for. *input* tells where they
++ are from. It is an indexed profile of ``-fprofile-generate``, such as the one
++ the programs were compiled with, that has value profiles of indirect calls.
++
+ EXIT STATUS
+ -----------
+ 
+diff --git a/llvm/test/tools/llvm-profdata/machine-blocks-indirect.s b/llvm/test/tools/llvm-profdata/machine-blocks-indirect.s
+new file mode 100644
+index 000000000000..39ecae519533
+--- /dev/null
++++ b/llvm/test/tools/llvm-profdata/machine-blocks-indirect.s
+@@ -0,0 +1,141 @@
++# REQUIRES: x86-registered-target
++
++## The order file puts the targets of indirect calls next to their callers when
++## there is a profile with value profiles to find these in.
++
++# RUN: rm -rf %t && split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-windows-msvc %t/a.s -o %t/a.obj
++# RUN: %python %S/Inputs/machine-block-counts.py %t/a.exe.bbcounts \
++# RUN:   a1:10,1000 a2:10,1000 b1:900 b2:140 b3:1000 b4:5000
++# RUN: llvm-profdata merge -o %t/ir.profdata %t/ir.proftext
++
++# RUN: llvm-profdata block-profile --info=%t/a.obj -o %t/prof --order=%t/order \
++# RUN:   %t/a.exe.bbcounts | FileCheck %s --check-prefix=DIRECT
++# RUN: FileCheck %s --input-file=%t/order --check-prefix=DIRECT-ORDER --match-full-lines
++# RUN: llvm-profdata block-profile --info=%t/a.obj -o %t/prof2 --order=%t/order2 \
++# RUN:   --ir-profile=%t/ir.profdata %t/a.exe.bbcounts | FileCheck %s --check-prefix=INDIRECT
++# RUN: FileCheck %s --input-file=%t/order2 --check-prefix=INDIRECT-ORDER --match-full-lines
++
++## It changes the order only.
++# RUN: cmp %t/prof %t/prof2
++
++# DIRECT-NOT: calls:
++# DIRECT: 6 functions in order, 2 calls between them
++
++## Of 7060 calls, 20 are direct, all to third. The value profile has callers for
++## the other 120 calls to third, for those to the local function second, and for
++## those to first, but one tenth of these are from a function that was inlined.
++## Of the 5000 to elsewhere, some must be from another image: no block of the
++## caller ran more than 1000 times.
++# INDIRECT: calls: 0.3% direct, 41.5% indirect with a known caller
++# INDIRECT: 6 functions in order, 5 calls between them
++
++# DIRECT-ORDER:      elsewhere
++# DIRECT-ORDER-NEXT: second
++# DIRECT-ORDER-NEXT: first
++# DIRECT-ORDER-NEXT: third
++# DIRECT-ORDER-NEXT: caller_a
++# DIRECT-ORDER-NEXT: caller_b
++
++# INDIRECT-ORDER:      first
++# INDIRECT-ORDER-NEXT: caller_a
++# INDIRECT-ORDER-NEXT: third
++# INDIRECT-ORDER-NEXT: elsewhere
++# INDIRECT-ORDER-NEXT: caller_b
++# INDIRECT-ORDER-NEXT: second
++
++# RUN: not llvm-profdata block-profile --info=%t/a.obj -o %t/prof3 --order=%t/order3 \
++# RUN:   --ir-profile=%t/a.s %t/a.exe.bbcounts 2>&1 | FileCheck %s --check-prefix=BAD
++# BAD: error: {{.*}}a.s: {{.+}}
++
++#--- a.s
++.macro function id, flags, name, file, blocks
++  .quad \id
++  .byte \flags
++  .uleb128 1002f - 1001f
++1001:
++  .ascii "\name"
++1002:
++  .uleb128 1004f - 1003f
++1003:
++  .ascii "\file"
++1004:
++  .uleb128 \blocks
++.endm
++
++.macro block id, hash, callee
++  .uleb128 \id
++  .quad \hash
++  .ifb \callee
++    .uleb128 0
++  .else
++    .uleb128 1
++    .quad \callee
++  .endif
++.endm
++
++## The first half of the MD5 hash of the name.
++.set THIRD_GUID, 0xcbff5815f58b5cdd
++
++.section .llvm_bb_info,"yn"
++
++function 0xa1, 0, "\001caller_a", "", 2
++block 0, 0xa1, THIRD_GUID
++block 1, 0xa2
++.uleb128 64, 64
++
++function 0xa2, 0, "caller_b", "", 2
++block 0, 0xa1, THIRD_GUID
++block 1, 0xa2
++.uleb128 64, 64
++
++function 0xb1, 0, "\001first", "", 1
++block 0, 0xb1
++.uleb128 64
++
++function 0xb2, 0, "third", "", 1
++block 0, 0xb1
++.uleb128 64
++
++function 0xb3, 1, "second", "b.c", 1
++block 0, 0xb1
++.uleb128 64
++
++function 0xb4, 0, "elsewhere", "", 1
++block 0, 0xb1
++.uleb128 64
++
++#--- ir.proftext
++:ir
++caller_a
++1
++1
++100
++1
++0
++1
++1
++first:90
++
++caller_b
++1
++1
++100
++1
++0
++2
++2
++b.c;second:50
++third:5
++1
++elsewhere:7
++
++inlined
++1
++1
++100
++1
++0
++1
++1
++first:10
+diff --git a/llvm/tools/llvm-profdata/MachineBlocks.cpp b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+index 6a9b7446e692..248e666d17fe 100644
+--- a/llvm/tools/llvm-profdata/MachineBlocks.cpp
++++ b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+@@ -20,8 +20,10 @@
+ #include "llvm/ADT/StringMap.h"
+ #include "llvm/ADT/StringSet.h"
+ #include "llvm/BinaryFormat/Magic.h"
++#include "llvm/IR/GlobalValue.h"
+ #include "llvm/Object/Archive.h"
+ #include "llvm/Object/COFF.h"
++#include "llvm/ProfileData/InstrProfReader.h"
+ #include "llvm/ProfileData/MachineBlockProf.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/DataExtractor.h"
+@@ -32,6 +34,7 @@
+ #include "llvm/Support/MemoryBuffer.h"
+ #include "llvm/Support/Parallel.h"
+ #include "llvm/Support/Path.h"
++#include "llvm/Support/VirtualFileSystem.h"
+ #include "llvm/Support/WithColor.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include "llvm/Transforms/Utils/CodeLayout.h"
+@@ -84,7 +87,13 @@ cl::alias BlockProfileOutputA("o", cl::desc("Alias for --output"),
+ cl::opt<std::string> BlockProfileOrder(
+     "order", cl::value_desc("output"),
+     cl::desc("Write the functions that ran here, in Cache-Directed Sort order "
+-             "of the direct calls between them, for the linker's /order"),
++             "of the calls between them, for the linker's /order"),
++    cl::sub(BlockProfileSubcommand));
++cl::opt<std::string> BlockProfileIRProfile(
++    "ir-profile", cl::value_desc("input"),
++    cl::desc("With --order, take the callers of functions called through "
++             "pointers from the value profiles in this indexed profile, of "
++             "-fprofile-generate; without it, only direct calls count"),
+     cl::sub(BlockProfileSubcommand));
+ 
+ [[noreturn]] void fail(const Twine &Message) {
+@@ -374,6 +383,176 @@ bool isProfileWord(StringRef S) {
+   return !S.empty() && S.find_first_of(" \t\r\n") == StringRef::npos;
+ }
+ 
++/// A function in the call graph, with all of its copies.
++struct CallGraphNode {
++  StringRef Name;
++  /// The size of the blocks that ran, in the first copy.
++  uint64_t Size = 0;
++  uint64_t EntryCount = 0;
++  /// How many of these are direct calls.
++  uint64_t DirectCount = 0;
++  /// The count of the block that ran the most.
++  uint64_t MaxCount = 0;
++};
++
++/// The number of calls from one function to another.
++using CallCounts = std::map<std::pair<uint64_t, uint64_t>, uint64_t>;
++
++/// Adds the calls that aren't direct to \p Calls. The counts of blocks say how
++/// many there are to each function: those that no direct call accounts for. The
++/// value profiles of the indirect calls in \p IRProfile say where they are
++/// from: they are shared out among the callers there in proportion to the
++/// counts there, which can be those of another run. The share of a caller that
++/// didn't run as a function of its own, as it was inlined, is left out.
++void addIndirectCalls(StringRef IRProfile, ArrayRef<CallGraphNode> Nodes,
++                      const DenseMap<uint64_t, uint64_t> &NodeOfIRName,
++                      CallCounts &Calls) {
++  auto FS = vfs::getRealFileSystem();
++  Expected<std::unique_ptr<IndexedInstrProfReader>> ReaderOrErr =
++      IndexedInstrProfReader::create(IRProfile, *FS);
++  if (!ReaderOrErr)
++    fail(IRProfile + ": " + toString(ReaderOrErr.takeError()));
++  struct ProfiledCall {
++    uint64_t Caller;
++    uint64_t Callee;
++    uint64_t Count;
++  };
++  std::vector<ProfiledCall> Profiled;
++  std::vector<uint64_t> ProfiledTotal(Nodes.size(), 0);
++  for (const NamedInstrProfRecord &Record : **ReaderOrErr) {
++    uint32_t NumSites = Record.getNumValueSites(IPVK_IndirectCallTarget);
++    if (!NumSites)
++      continue;
++    auto CallerIt = NodeOfIRName.find(MD5Hash(Record.Name));
++    for (uint32_t Site = 0; Site < NumSites; ++Site)
++      for (const InstrProfValueData &Target :
++           Record.getValueArrayForSite(IPVK_IndirectCallTarget, Site)) {
++        auto CalleeIt = NodeOfIRName.find(Target.Value);
++        if (CalleeIt == NodeOfIRName.end() || !Target.Count)
++          continue;
++        uint64_t &Total = ProfiledTotal[CalleeIt->second];
++        Total = SaturatingAdd(Total, Target.Count);
++        if (CallerIt != NodeOfIRName.end())
++          Profiled.push_back(
++              {CallerIt->second, CalleeIt->second, Target.Count});
++      }
++  }
++  if ((*ReaderOrErr)->hasError())
++    fail(IRProfile + ": " + toString((*ReaderOrErr)->getError()));
++
++  uint64_t NumCalls = 0, NumDirect = 0, NumIndirect = 0;
++  for (const CallGraphNode &Node : Nodes) {
++    NumCalls = SaturatingAdd(NumCalls, Node.EntryCount);
++    NumDirect =
++        SaturatingAdd(NumDirect, std::min(Node.DirectCount, Node.EntryCount));
++  }
++  for (const ProfiledCall &Call : Profiled) {
++    const CallGraphNode &Callee = Nodes[Call.Callee];
++    if (Callee.EntryCount <= Callee.DirectCount)
++      continue;
++    double Scale = double(Callee.EntryCount - Callee.DirectCount) /
++                   ProfiledTotal[Call.Callee];
++    // Calls from other images aren't direct either. No call runs more often
++    // than the block it is in.
++    uint64_t N =
++        std::min<double>(Scale * Call.Count, Nodes[Call.Caller].MaxCount);
++    if (!N)
++      continue;
++    NumIndirect = SaturatingAdd(NumIndirect, N);
++    uint64_t &Total = Calls[{Call.Caller, Call.Callee}];
++    Total = SaturatingAdd(Total, N);
++  }
++  auto Percent = [&](uint64_t N) {
++    return format("%.1f%%", 100.0 * N / std::max<uint64_t>(NumCalls, 1));
++  };
++  outs() << "calls: " << Percent(NumDirect) << " direct, "
++         << Percent(NumIndirect) << " indirect with a known caller\n";
++}
++
++/// Writes the names of \p Functions, which ran, in an order that puts callers
++/// and callees near each other.
++void writeOrder(ArrayRef<Function> Functions) {
++  std::map<FunctionKey, uint64_t> NodeOf;
++  // By the GUID that calls have, and by the hash of the name that the function
++  // has in IR profiles.
++  DenseMap<uint64_t, uint64_t> NodeOfGUID, NodeOfIRName;
++  std::vector<CallGraphNode> Nodes;
++  std::vector<uint64_t> FunctionNodes;
++  for (const Function &F : Functions) {
++    auto [It, New] = NodeOf.try_emplace({F.Name, F.File}, Nodes.size());
++    if (New) {
++      CallGraphNode Node;
++      Node.Name = F.Name;
++      Node.Size = std::max<uint64_t>(F.HotSize, 1);
++      Nodes.push_back(Node);
++      bool IsLocal = F.Flags & LocalLinkage;
++      NodeOfGUID.try_emplace(getFunctionGUID(F.Name, IsLocal ? F.File : ""),
++                             It->second);
++      NodeOfIRName.try_emplace(MD5Hash(GlobalValue::getGlobalIdentifier(
++                                   F.Name,
++                                   IsLocal ? GlobalValue::InternalLinkage
++                                           : GlobalValue::ExternalLinkage,
++                                   F.File)),
++                               It->second);
++    }
++    CallGraphNode &Node = Nodes[It->second];
++    Node.EntryCount = SaturatingAdd(Node.EntryCount, F.EntryCount);
++    uint64_t MaxCount = 0;
++    for (const Block &B : F.Blocks)
++      MaxCount = std::max(MaxCount, B.Count);
++    Node.MaxCount = SaturatingAdd(Node.MaxCount, MaxCount);
++    FunctionNodes.push_back(It->second);
++  }
++  CallCounts Calls;
++  for (auto [F, Node] : zip_equal(Functions, FunctionNodes))
++    for (const Block &B : F.Blocks) {
++      if (!B.Count)
++        continue;
++      for (uint64_t Callee : B.Callees) {
++        auto It = NodeOfGUID.find(Callee);
++        if (It == NodeOfGUID.end())
++          continue;
++        uint64_t &Count = Calls[{Node, It->second}];
++        Count = SaturatingAdd(Count, B.Count);
++        uint64_t &DirectCount = Nodes[It->second].DirectCount;
++        DirectCount = SaturatingAdd(DirectCount, B.Count);
++      }
++    }
++  if (!BlockProfileIRProfile.empty())
++    addIndirectCalls(BlockProfileIRProfile, Nodes, NodeOfIRName, Calls);
++
++  std::vector<uint64_t> Sizes, EntryCounts;
++  for (const CallGraphNode &Node : Nodes) {
++    Sizes.push_back(Node.Size);
++    EntryCounts.push_back(Node.EntryCount);
++  }
++  std::vector<codelayout::EdgeCount> Edges;
++  for (const auto &[Edge, Count] : Calls)
++    Edges.push_back({Edge.first, Edge.second, Count});
++  // The offsets of the calls in the callers would be those of another layout.
++  std::vector<uint64_t> Offsets(Edges.size(), 0);
++  std::vector<uint64_t> Order = codelayout::computeCacheDirectedLayout(
++      Sizes, EntryCounts, Edges, Offsets);
++
++  std::error_code EC;
++  raw_fd_ostream OS(BlockProfileOrder, EC, sys::fs::OF_None);
++  if (EC)
++    fail(BlockProfileOrder + ": " + EC.message());
++  // The linker takes functions by the name of their symbol alone.
++  StringSet<> Written;
++  for (uint64_t I : Order) {
++    StringRef Name = Nodes[I].Name;
++    Name.consume_front("\1");
++    if (!Name.empty() && Written.insert(Name).second)
++      OS << Name << "\n";
++  }
++  OS.close();
++  if (OS.has_error())
++    fail(BlockProfileOrder + ": " + OS.error().message());
++  outs() << Written.size() << " functions in order, " << Edges.size()
++         << " calls between them\n";
++}
++
+ int blockProfileMain() {
+   FunctionCounts Counts;
+   std::vector<std::string> Files = findFiles(BlockProfileInputs, {".bbcounts"});
+@@ -506,66 +685,8 @@ int blockProfileMain() {
+     WithColor::warning(errs(), "llvm-profdata")
+         << NumMissing << " functions that ran have no description\n";
+ 
+-  if (BlockProfileOrder.empty())
+-    return 0;
+-
+-  // The call graph has a node for each function, with all of its copies.
+-  std::map<FunctionKey, uint64_t> NodeOf;
+-  DenseMap<uint64_t, uint64_t> NodeOfGUID;
+-  std::vector<uint64_t> Sizes, EntryCounts;
+-  std::vector<StringRef> Names;
+-  std::vector<uint64_t> FunctionNodes;
+-  for (const Function &F : Functions) {
+-    auto [It, New] = NodeOf.try_emplace({F.Name, F.File}, Names.size());
+-    if (New) {
+-      Names.push_back(F.Name);
+-      Sizes.push_back(std::max<uint64_t>(F.HotSize, 1));
+-      EntryCounts.push_back(0);
+-      NodeOfGUID.try_emplace(
+-          getFunctionGUID(F.Name, F.Flags & LocalLinkage ? F.File : ""),
+-          It->second);
+-    }
+-    EntryCounts[It->second] =
+-        SaturatingAdd(EntryCounts[It->second], F.EntryCount);
+-    FunctionNodes.push_back(It->second);
+-  }
+-  std::map<std::pair<uint64_t, uint64_t>, uint64_t> Calls;
+-  for (auto [F, Node] : zip_equal(Functions, FunctionNodes))
+-    for (const Block &B : F.Blocks) {
+-      if (!B.Count)
+-        continue;
+-      for (uint64_t Callee : B.Callees) {
+-        auto It = NodeOfGUID.find(Callee);
+-        if (It == NodeOfGUID.end())
+-          continue;
+-        uint64_t &Count = Calls[{Node, It->second}];
+-        Count = SaturatingAdd(Count, B.Count);
+-      }
+-    }
+-  std::vector<codelayout::EdgeCount> Edges;
+-  for (const auto &[Edge, Count] : Calls)
+-    Edges.push_back({Edge.first, Edge.second, Count});
+-  // The offsets of the calls in the callers would be those of another layout.
+-  std::vector<uint64_t> Offsets(Edges.size(), 0);
+-  std::vector<uint64_t> Order = codelayout::computeCacheDirectedLayout(
+-      Sizes, EntryCounts, Edges, Offsets);
+-
+-  raw_fd_ostream OrderOS(BlockProfileOrder, EC, sys::fs::OF_None);
+-  if (EC)
+-    fail(BlockProfileOrder + ": " + EC.message());
+-  // The linker takes functions by the name of their symbol alone.
+-  StringSet<> Written;
+-  for (uint64_t Node : Order) {
+-    StringRef Name = Names[Node];
+-    Name.consume_front("\1");
+-    if (!Name.empty() && Written.insert(Name).second)
+-      OrderOS << Name << "\n";
+-  }
+-  OrderOS.close();
+-  if (OrderOS.has_error())
+-    fail(BlockProfileOrder + ": " + OrderOS.error().message());
+-  outs() << Written.size() << " functions in order, " << Edges.size()
+-         << " calls between them\n";
++  if (!BlockProfileOrder.empty())
++    writeOrder(Functions);
+   return 0;
+ }
+ 
+
+base-commit: 726747448a3685a5267200e8376f34dfc809a662

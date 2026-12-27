@@ -1,0 +1,108 @@
+From cca841f85b0e4d522ccadadf8dc23bcf2d4ab2b8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 22:30:26 -0800
+Subject: [PATCH 4/6] [CodeGen] Keep restore blocks out of the way of hot
+ fallthroughs
+
+A long branch that has to spill x16 restores it in a block that is placed
+right before the destination, so that a block that falls through to the
+destination needs a jump over it. For jumps from the cold section the restore
+block goes at the end of the destination's section instead. Do the same for
+jumps between any two sections that aren't cold if there is such a fallthrough:
+with several clusters of hot blocks in a function, it is hot too.
+---
+ llvm/lib/CodeGen/BranchRelaxation.cpp         | 10 ++++-
+ .../AArch64/basic-block-sections-coff-all.ll  |  8 ++--
+ .../CodeGen/AArch64/branch-relax-sections.mir | 40 +++++++++++++++++++
+ 3 files changed, 52 insertions(+), 6 deletions(-)
+
+diff --git a/llvm/lib/CodeGen/BranchRelaxation.cpp b/llvm/lib/CodeGen/BranchRelaxation.cpp
+index 9cb11b7f2a86..a897122598a6 100644
+--- a/llvm/lib/CodeGen/BranchRelaxation.cpp
++++ b/llvm/lib/CodeGen/BranchRelaxation.cpp
+@@ -662,8 +662,14 @@ bool BranchRelaxation::fixupUnconditionalBranch(MachineInstr &MI) {
+   if (!RestoreBB->empty()) {
+     // If the jump is Cold -> Hot, don't place the restore block (which is
+     // cold) in the middle of the function. Place it at the end of the section.
+-    if (MBB->getSectionID() == MBBSectionID::ColdSectionID &&
+-        DestBB->getSectionID() != MBBSectionID::ColdSectionID) {
++    // Do the same for a jump between two hot sections if the block before
++    // DestBB falls through to it, as it would need a jump over the restore
++    // block.
++    if (MBB->getSectionID() != DestBB->getSectionID() &&
++        DestBB->getSectionID() != MBBSectionID::ColdSectionID &&
++        (MBB->getSectionID() == MBBSectionID::ColdSectionID ||
++         (!DestBB->isBeginSection() &&
++          std::prev(DestBB->getIterator())->getLogicalFallThrough()))) {
+       MachineBasicBlock *&SectionEnd = getSectionEnd(*DestBB);
+       MachineBasicBlock *NewBB = createNewBlockAfter(*SectionEnd);
+       TII->insertUnconditionalBranch(*NewBB, DestBB, DebugLoc());
+diff --git a/llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll b/llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll
+index cce733cdd577..b6a83ddac9a6 100644
+--- a/llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll
++++ b/llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll
+@@ -25,12 +25,12 @@
+ ; CHECK:         .section .text,"xr",associative,f,unique,3
+ ; CHECK:       f.__part.3:
+ ; CHECK:         ldr x16, [sp], #16
+-; CHECK:         b [[JOIN:\.LBB0_[0-9]+]]
+-; CHECK:       [[RESTORE]]:
+-; CHECK:         ldr x16, [sp], #16
+-; CHECK:       [[JOIN]]:
++; CHECK:       [[JOIN:\.LBB0_[0-9]+]]:
+ ; CHECK:         add x0, x16, #0
+ ; CHECK:         ret
++; CHECK:       [[RESTORE]]:
++; CHECK:         ldr x16, [sp], #16
++; CHECK:         b [[JOIN]]
+ 
+ define i64 @f(i1 %c) uwtable {
+ entry:
+diff --git a/llvm/test/CodeGen/AArch64/branch-relax-sections.mir b/llvm/test/CodeGen/AArch64/branch-relax-sections.mir
+index f7c4b4126bc1..12cce339ce40 100644
+--- a/llvm/test/CodeGen/AArch64/branch-relax-sections.mir
++++ b/llvm/test/CodeGen/AArch64/branch-relax-sections.mir
+@@ -126,3 +126,43 @@ body:             |
+   bb.3 (bbsections Cold):
+     RET undef $lr
+ ...
++---
++# A branch between clusters that has to restore x16 does so at the end of the
++# destination's section, not before the destination, where bb.0 falls through.
++# CHECK-LABEL: name: restore_in_first
++# CHECK:       bb.0:
++# CHECK:         CBZX killed renamable $x0, %bb.[[#]]
++# CHECK-NOT:     B %bb
++# CHECK:       bb.1:
++# CHECK:         RET undef $lr
++# CHECK:         early-clobber $sp = STRXpre $x16, $sp, -16
++# CHECK-NEXT:    B %bb.[[#RESTORE_IN_SECOND:]]
++# CHECK:       bb.[[#RESTORE_IN_FIRST:]]:
++# CHECK:         early-clobber $sp, $x16 = LDRXpost $sp, 16
++# CHECK:         B %bb.1
++# CHECK:       bb.[[#RESTORE_IN_SECOND]] (bbsections 1):
++# CHECK:         early-clobber $sp, $x16 = LDRXpost $sp, 16
++# CHECK:       bb.2 (bbsections 1):
++# CHECK:         early-clobber $sp = STRXpre $x16, $sp, -16
++# CHECK-NEXT:    B %bb.[[#RESTORE_IN_FIRST]]
++name:            restore_in_first
++tracksRegLiveness: true
++machineFunctionInfo:
++  hasRedZone:      false
++body:             |
++  bb.0:
++    successors: %bb.2(0x08000000), %bb.1(0x78000000)
++    liveins: $x0, $x16
++    CBZX killed renamable $x0, %bb.2
++
++  bb.1:
++    liveins: $x16
++    $x0 = COPY killed $x16
++    RET undef $lr, implicit $x0
++
++  bb.2 (bbsections 1):
++    successors: %bb.1(0x80000000)
++    liveins: $x16
++    renamable $x16 = nuw ADDXri killed renamable $x16, 1, 0
++    B %bb.1
++...
