@@ -1,0 +1,631 @@
+From 8cf056359a4db5dee3c728d3a549a0e055351fad Mon Sep 17 00:00:00 2001
+From: Daniel Paoliello <danpao@microsoft.com>
+Date: Thu, 10 Dec 2026 09:27:01 -0800
+Subject: [PATCH 5/5] [aarch64][win] Prevent tail merging for blocks with
+ different Windows EH unwind states (#250376)
+
+After support for Shrink Wrapping was added for Arm64 Windows, a
+[regression was
+discovered](https://github.com/llvm/llvm-project/pull/247273#issuecomment-7532501321)
+where LLVM would complain about inconsistent Windows unwind states at a
+CFG join.
+
+The root cause was that branch folding decided to tail merge the trap
+instruction from a shrink-wrapped and normal path, meaning that the same
+trap instruction could be reached from both framed and frameless code,
+thus it was ambiguous whether it should be within the unwind info range
+or not.
+
+The fix for this is to enlighten branch folding to be aware of which
+blocks are framed and frameless, and then only fold where they are
+compatible.
+
+(cherry picked from commit ab4fdcc6bf41cf791dbea1c069f67ad33c1064fa)
+---
+ llvm/include/llvm/CodeGen/TargetInstrInfo.h   |   8 +
+ llvm/lib/CodeGen/BranchFolding.cpp            |  16 +-
+ llvm/lib/CodeGen/BranchFolding.h              |   1 +
+ llvm/lib/Target/AArch64/AArch64InstrInfo.h    |   4 +
+ llvm/lib/Target/AArch64/AArch64WinCFI.cpp     | 128 +++++++++---
+ .../win-shrink-wrap-tail-merge-frames.mir     | 189 ++++++++++++++++++
+ .../win-shrink-wrap-trap-tail-merge.ll        | 105 ++++++++++
+ 7 files changed, 418 insertions(+), 33 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/win-shrink-wrap-tail-merge-frames.mir
+ create mode 100644 llvm/test/CodeGen/AArch64/win-shrink-wrap-trap-tail-merge.ll
+
+diff --git a/llvm/include/llvm/CodeGen/TargetInstrInfo.h b/llvm/include/llvm/CodeGen/TargetInstrInfo.h
+index 8f381c5efe2e..002c6000e792 100644
+--- a/llvm/include/llvm/CodeGen/TargetInstrInfo.h
++++ b/llvm/include/llvm/CodeGen/TargetInstrInfo.h
+@@ -2354,6 +2354,14 @@ public:
+     return 3;
+   }
+ 
++  /// Partition blocks into groups whose tails may be shared. Unlisted blocks
++  /// belong to group zero and may share tails with other blocks in group zero.
++  /// Group assignments must remain valid as tails are shared, including when a
++  /// block is split and both pieces inherit its group.
++  virtual void getTailMergeBlockGroups(
++      const MachineFunction &MF,
++      DenseMap<const MachineBasicBlock *, unsigned> &Groups) const {}
++
+   /// Returns the callee operand from the given \p MI.
+   virtual const MachineOperand &getCalleeOperand(const MachineInstr &MI) const {
+     assert(MI.isCall());
+diff --git a/llvm/lib/CodeGen/BranchFolding.cpp b/llvm/lib/CodeGen/BranchFolding.cpp
+index 79fd1e833a4c..e667e07d7468 100644
+--- a/llvm/lib/CodeGen/BranchFolding.cpp
++++ b/llvm/lib/CodeGen/BranchFolding.cpp
+@@ -231,6 +231,7 @@ void BranchFolder::RemoveDeadBlock(MachineBasicBlock *MBB) {
+     MLI->removeBlock(MBB);
+   MF->erase(MBB);
+   EHScopeMembership.erase(MBB);
++  TailMergeBlockGroups.erase(MBB);
+ }
+ 
+ bool BranchFolder::OptimizeFunction(MachineFunction &MF,
+@@ -728,13 +729,13 @@ unsigned BranchFolder::ComputeSameTails(unsigned CurHash,
+   for (MPIterator CurMPIter = std::prev(MergePotentials.end()),
+                   B = MergePotentials.begin();
+        CurMPIter != B && CurMPIter->getHash() == CurHash; --CurMPIter) {
++    unsigned Group = TailMergeBlockGroups.lookup(CurMPIter->getBlock());
+     for (MPIterator I = std::prev(CurMPIter); I->getHash() == CurHash; --I) {
+       unsigned CommonTailLen;
+-      if (ProfitableToMerge(CurMPIter->getBlock(), I->getBlock(),
+-                            MinCommonTailLength,
+-                            CommonTailLen, TrialBBI1, TrialBBI2,
+-                            SuccBB, PredBB,
+-                            EHScopeMembership,
++      if (Group == TailMergeBlockGroups.lookup(I->getBlock()) &&
++          ProfitableToMerge(CurMPIter->getBlock(), I->getBlock(),
++                            MinCommonTailLength, CommonTailLen, TrialBBI1,
++                            TrialBBI2, SuccBB, PredBB, EHScopeMembership,
+                             AfterBlockPlacement, MBBFreqInfo, PSI)) {
+         if (CommonTailLen > maxCommonTailLength) {
+           SameTails.clear();
+@@ -813,6 +814,8 @@ bool BranchFolder::CreateCommonTailOnlyBlock(MachineBasicBlock *&PredBB,
+     return false;
+   }
+ 
++  if (unsigned Group = TailMergeBlockGroups.lookup(MBB))
++    TailMergeBlockGroups[newMBB] = Group;
+   SameTails[commonTailIndex].setBlock(newMBB);
+   SameTails[commonTailIndex].setTailStartPos(newMBB->begin());
+ 
+@@ -1088,6 +1091,9 @@ bool BranchFolder::TailMergeBlocks(MachineFunction &MF) {
+   if (!EnableTailMerge)
+     return MadeChange;
+ 
++  TailMergeBlockGroups.clear();
++  TII->getTailMergeBlockGroups(MF, TailMergeBlockGroups);
++
+   // First find blocks with no successors.
+   // Block placement may create new tail merging opportunities for these blocks.
+   MergePotentials.clear();
+diff --git a/llvm/lib/CodeGen/BranchFolding.h b/llvm/lib/CodeGen/BranchFolding.h
+index f57211a34b0b..faa15172d3d1 100644
+--- a/llvm/lib/CodeGen/BranchFolding.h
++++ b/llvm/lib/CodeGen/BranchFolding.h
+@@ -80,6 +80,7 @@ class TargetRegisterInfo;
+     std::vector<MergePotentialsElt> MergePotentials;
+     SmallPtrSet<const MachineBasicBlock*, 2> TriedMerging;
+     DenseMap<const MachineBasicBlock *, int> EHScopeMembership;
++    DenseMap<const MachineBasicBlock *, unsigned> TailMergeBlockGroups;
+ 
+     class SameTailElt {
+       MPIterator MPIter;
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.h b/llvm/lib/Target/AArch64/AArch64InstrInfo.h
+index d9e34365479f..dc9c4d9edda1 100644
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.h
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.h
+@@ -544,6 +544,10 @@ public:
+   /// on Windows.
+   static bool isSEHInstruction(const MachineInstr &MI);
+ 
++  void getTailMergeBlockGroups(
++      const MachineFunction &MF,
++      DenseMap<const MachineBasicBlock *, unsigned> &Groups) const override;
++
+   std::optional<RegImmPair> isAddImmediate(const MachineInstr &MI,
+                                            Register Reg) const override;
+ 
+diff --git a/llvm/lib/Target/AArch64/AArch64WinCFI.cpp b/llvm/lib/Target/AArch64/AArch64WinCFI.cpp
+index 1194eaed5f48..2f864a31792e 100644
+--- a/llvm/lib/Target/AArch64/AArch64WinCFI.cpp
++++ b/llvm/lib/Target/AArch64/AArch64WinCFI.cpp
+@@ -53,6 +53,92 @@ char AArch64WinCFILegacy::ID = 0;
+ INITIALIZE_PASS(AArch64WinCFILegacy, DEBUG_TYPE,
+                 "AArch64 Windows unwind range insertion", false, false)
+ 
++static bool isRealInstruction(const MachineInstr &MI) {
++  return !MI.isMetaInstruction() && !MI.isBundle() &&
++         !AArch64InstrInfo::isSEHInstruction(MI);
++}
++
++static bool hasFramelessEpilogueSuffix(const MachineInstr &EpilogueEnd,
++                                       const AArch64InstrInfo &TII) {
++  auto End = EpilogueEnd.getParent()->instr_end();
++  auto First = llvm::find_if(
++      make_range(std::next(EpilogueEnd.getIterator()), End), isRealInstruction);
++  // Only a lone four-byte terminator fits the epilogue's implicit final
++  // instruction. Terminator pseudos may expand to multiple instructions.
++  return First != End &&
++         (!First->isTerminator() || TII.getInstSizeInBytes(*First) != 4 ||
++          llvm::any_of(make_range(std::next(First), End), isRealInstruction));
++}
++
++static bool hasFramelessEpilogueContinuation(const MachineInstr &EpilogueEnd,
++                                             const AArch64InstrInfo &TII) {
++  const MachineBasicBlock &MBB = *EpilogueEnd.getParent();
++  // A catchret can resume a framed parent scope, not a frameless continuation.
++  return (!MBB.succ_empty() && !MBB.isEHScopeReturnBlock()) ||
++         hasFramelessEpilogueSuffix(EpilogueEnd, TII);
++}
++
++static SmallPtrSet<const MachineBasicBlock *, 16>
++getFramedBlocks(const MachineBasicBlock &Prologue,
++                const SmallPtrSetImpl<const MachineBasicBlock *> &Epilogues) {
++  SmallPtrSet<const MachineBasicBlock *, 16> FramedBlocks;
++  SmallVector<const MachineBasicBlock *, 16> PendingBlocks{&Prologue};
++  while (!PendingBlocks.empty()) {
++    const MachineBasicBlock *Block = PendingBlocks.pop_back_val();
++    if (!FramedBlocks.insert(Block).second || Epilogues.contains(Block))
++      continue;
++    append_range(PendingBlocks, Block->successors());
++  }
++  return FramedBlocks;
++}
++
++void AArch64InstrInfo::getTailMergeBlockGroups(
++    const MachineFunction &MF,
++    DenseMap<const MachineBasicBlock *, unsigned> &Groups) const {
++  if (!Subtarget.isTargetWindows() || !MF.hasWinCFI())
++    return;
++
++  SmallVector<const MachineBasicBlock *, 4> Prologues;
++  SmallPtrSet<const MachineBasicBlock *, 4> Epilogues;
++  bool HasFramelessCode = false;
++  for (const MachineBasicBlock &MBB : MF) {
++    for (const MachineInstr &MI : MBB.instrs()) {
++      if (MI.getOpcode() == AArch64::SEH_PrologEnd) {
++        Prologues.push_back(&MBB);
++        HasFramelessCode |= &MBB != &MF.front() && !MBB.isEHFuncletEntry();
++      } else if (MI.getOpcode() == AArch64::SEH_EpilogEnd) {
++        Epilogues.insert(&MBB);
++        HasFramelessCode =
++            HasFramelessCode || hasFramelessEpilogueContinuation(MI, *this);
++      }
++    }
++  }
++  // Preserve ordinary tail merging unless a prologue is delayed to another
++  // block or code continues past an epilogue.
++  if (Prologues.empty() || !HasFramelessCode)
++    return;
++
++  // A PC can have only one unwind recipe. Keep frames from different
++  // prologues separate, even if their instructions happen to match.
++  const unsigned Mixed = Prologues.size() + 1;
++  unsigned Group = 1;
++  for (const MachineBasicBlock *Prologue : Prologues) {
++    for (const MachineBasicBlock *MBB : getFramedBlocks(*Prologue, Epilogues)) {
++      auto [It, Inserted] = Groups.try_emplace(MBB, Group);
++      if (!Inserted)
++        It->second = Mixed;
++    }
++    ++Group;
++  }
++
++  // Don't share ambiguous tails or separate an epilogue from its implicit
++  // terminator.
++  unsigned UniqueGroup = Mixed + 1;
++  for (const MachineBasicBlock &MBB : MF)
++    if (Epilogues.contains(&MBB) || Groups.lookup(&MBB) == Mixed)
++      Groups[&MBB] = UniqueGroup++;
++}
++
+ static void endWinCFIRange(MachineBasicBlock &MBB, const AArch64InstrInfo &TII,
+                            MachineBasicBlock::iterator InsertPt) {
+   MachineInstr *End =
+@@ -86,9 +172,11 @@ static bool insertWinCFIRanges(MachineFunction &MF) {
+   if (MF.empty())
+     return false;
+ 
++  const AArch64InstrInfo &TII = *ST.getInstrInfo();
+   // Find the physical prologue's SEH marker.
+   MachineBasicBlock *PrologueBlock = nullptr;
+   SmallPtrSet<const MachineBasicBlock *, 4> EpilogueBlocks;
++  bool HasEpilogueContinuation = false;
+   for (MachineBasicBlock &MBB : MF) {
+     bool HasSEHPrologueInstruction = false;
+     for (const MachineInstr &MI : MBB) {
+@@ -102,8 +190,11 @@ static bool insertWinCFIRanges(MachineFunction &MF) {
+               "not support multiple prologues");
+         PrologueBlock = &MBB;
+       }
+-      if (MI.getOpcode() == AArch64::SEH_EpilogEnd)
++      if (MI.getOpcode() == AArch64::SEH_EpilogEnd) {
+         EpilogueBlocks.insert(&MBB);
++        HasEpilogueContinuation = HasEpilogueContinuation ||
++                                  hasFramelessEpilogueContinuation(MI, TII);
++      }
+       if (MI.getFlag(MachineInstr::FrameSetup) &&
+           AArch64InstrInfo::isSEHInstruction(MI))
+         HasSEHPrologueInstruction = true;
+@@ -116,15 +207,12 @@ static bool insertWinCFIRanges(MachineFunction &MF) {
+   if (!PrologueBlock)
+     return false;
+ 
+-  auto IsRealInstruction = [](const MachineInstr &MI) {
+-    return !MI.isMetaInstruction() && !AArch64InstrInfo::isSEHInstruction(MI);
+-  };
+-
+   // Branch folding can merge a shrink-wrapped prologue into the entry block
+   // after ordinary instructions creating a prefix that must not be included in
+-  // the frame. If that happens, then we will need to create an explicit range
+-  // to include those instructions instead of relying on an implicit range.
+-  bool NeedsExplicitRange = PrologueBlock != &MF.front();
++  // the frame. A continuation after an epilogue can also require explicit
++  // ranges, even when the prologue starts at function entry.
++  bool NeedsExplicitRange =
++      PrologueBlock != &MF.front() || HasEpilogueContinuation;
+ 
+   // Collect the real prologue's SEH unwind pseudos to copy into phantom
+   // prologues later; do not collect the instructions that establish the frame.
+@@ -136,7 +224,7 @@ static bool insertWinCFIRanges(MachineFunction &MF) {
+     if (MI.getOpcode() == AArch64::SEH_PrologEnd)
+       break;
+     if (!MI.getFlag(MachineInstr::FrameSetup)) {
+-      if (!NeedsExplicitRange && IsRealInstruction(MI))
++      if (!NeedsExplicitRange && isRealInstruction(MI))
+         NeedsExplicitRange = true;
+       continue;
+     }
+@@ -154,14 +242,7 @@ static bool insertWinCFIRanges(MachineFunction &MF) {
+ 
+   // The framed region starts at the prologue and includes epilogue blocks,
+   // but not their successors.
+-  SmallPtrSet<const MachineBasicBlock *, 16> FramedBlocks;
+-  SmallVector<const MachineBasicBlock *, 16> PendingBlocks{PrologueBlock};
+-  while (!PendingBlocks.empty()) {
+-    const MachineBasicBlock *Block = PendingBlocks.pop_back_val();
+-    if (!FramedBlocks.insert(Block).second || EpilogueBlocks.contains(Block))
+-      continue;
+-    append_range(PendingBlocks, Block->successors());
+-  }
++  auto FramedBlocks = getFramedBlocks(*PrologueBlock, EpilogueBlocks);
+ 
+   // Region membership must agree with the frame state on every reachable edge,
+   // including joins with frameless paths and loop backedges.
+@@ -186,7 +267,6 @@ static bool insertWinCFIRanges(MachineFunction &MF) {
+ 
+   // Group framed blocks into contiguous records in final layout. Other gaps
+   // retain leaf-style unwinding.
+-  const AArch64InstrInfo &TII = *ST.getInstrInfo();
+   MachineBasicBlock *PreviousLayoutBlock = nullptr;
+   bool RangeStarted = false;
+   for (MachineBasicBlock &MBB : MF) {
+@@ -225,16 +305,8 @@ static bool insertWinCFIRanges(MachineFunction &MF) {
+       auto EpilogueEnd = llvm::find_if(MBB, [](const MachineInstr &MI) {
+         return MI.getOpcode() == AArch64::SEH_EpilogEnd;
+       });
+-      auto Suffix = make_range(std::next(EpilogueEnd), MBB.end());
+-      auto FirstInstrAfterEpilog = llvm::find_if(Suffix, IsRealInstruction);
+-      // Only a lone four-byte terminator fits the epilogue's implicit final
+-      // instruction. Terminator pseudos may expand to multiple instructions.
+-      if (FirstInstrAfterEpilog != MBB.end() &&
+-          (!FirstInstrAfterEpilog->isTerminator() ||
+-           TII.getInstSizeInBytes(*FirstInstrAfterEpilog) != 4 ||
+-           llvm::any_of(make_range(std::next(FirstInstrAfterEpilog), MBB.end()),
+-                        IsRealInstruction))) {
+-        endWinCFIRange(MBB, TII, Suffix.begin());
++      if (hasFramelessEpilogueSuffix(*EpilogueEnd, TII)) {
++        endWinCFIRange(MBB, TII, std::next(EpilogueEnd));
+         RangeStarted = false;
+       }
+     }
+diff --git a/llvm/test/CodeGen/AArch64/win-shrink-wrap-tail-merge-frames.mir b/llvm/test/CodeGen/AArch64/win-shrink-wrap-tail-merge-frames.mir
+new file mode 100644
+index 000000000000..96be7a15fdeb
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/win-shrink-wrap-tail-merge-frames.mir
+@@ -0,0 +1,189 @@
++# RUN: llc -mtriple=aarch64-pc-windows-msvc -run-pass=branch-folder \
++# RUN:   -tail-merge-size=1 -verify-machineinstrs %s -o - | FileCheck %s
++# RUN: llc -mtriple=aarch64-pc-windows-msvc -run-pass=aarch64-win-cfi \
++# RUN:   -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=RANGES
++
++# These are hand-written MIR corner cases, not examples of codegen from LLVM
++# IR. The IR bodies below are placeholders. The real-world trap reproducer is
++# covered by win-shrink-wrap-trap-tail-merge.ll.
++
++# Theoretical: frame lowering does not yet shrink-wrap functions with a
++# personality. Test branch folding directly with two different prologues and
++# a frameless path, each reaching an identical trap that cannot share a PC.
++# CHECK-LABEL: name: multiple_frames
++# CHECK: CBNZW undef $w0, %[[FRAME16:bb\.[0-9]+]]
++# CHECK: CBZW undef $w1, %[[FRAME32:bb\.[0-9]+]]
++# CHECK-NEXT: {{^ +$}}
++# CHECK-NEXT: bb.{{[0-9]+}}:
++# CHECK-NEXT: successors:{{$}}
++# CHECK-NEXT: {{^ +$}}
++# CHECK-NEXT: BRK 1
++# CHECK: [[FRAME16]]:
++# CHECK: $sp = frame-setup SUBXri $sp, 16, 0
++# CHECK-NEXT: frame-setup SEH_StackAlloc 16
++# CHECK-NEXT: frame-setup SEH_PrologEnd
++# CHECK-NEXT: BRK 1
++# CHECK: [[FRAME32]]:
++# CHECK-NEXT: $sp = frame-setup SUBXri $sp, 32, 0
++# CHECK-NEXT: frame-setup SEH_StackAlloc 32
++# CHECK-NEXT: frame-setup SEH_PrologEnd
++# CHECK-NEXT: BRK 1
++# CHECK-NOT: BRK 1
++
++--- |
++  declare i32 @__CxxFrameHandler3(...)
++  define void @multiple_frames() uwtable personality ptr @__CxxFrameHandler3 {
++    unreachable
++  }
++  define void @entry_prologue_suffix() uwtable {
++    unreachable
++  }
++  define void @entry_prologue_continuation() uwtable {
++    unreachable
++  }
++...
++---
++name: multiple_frames
++hasWinCFI: true
++body: |
++  bb.0:
++    successors: %bb.1, %bb.2
++    CBNZW undef $w0, %bb.2
++
++  bb.1:
++    successors: %bb.3, %bb.4
++    CBNZW undef $w1, %bb.4
++    B %bb.3
++
++  bb.2:
++    successors:
++    $sp = frame-setup SUBXri $sp, 16, 0
++    frame-setup SEH_StackAlloc 16
++    frame-setup SEH_PrologEnd
++    BRK 1
++
++  bb.3:
++    successors:
++    $sp = frame-setup SUBXri $sp, 32, 0
++    frame-setup SEH_StackAlloc 32
++    frame-setup SEH_PrologEnd
++    BRK 1
++
++  bb.4:
++    successors:
++    BRK 1
++...
++---
++# Synthetic late-layout case: one block contains both an epilogue and a
++# frameless suffix, even though the prologue is at entry. The two traps must
++# remain distinct, and the suffix must be outside the unwind range.
++# CHECK-LABEL: name: entry_prologue_suffix
++# CHECK: CBNZW undef $w0, %[[FRAMED_SUFFIX:bb\.[0-9]+]]
++# CHECK: SEH_EpilogEnd
++# CHECK-NEXT: HINT 0
++# CHECK-NEXT: BRK 1
++# CHECK-NEXT: {{^ +$}}
++# CHECK-NEXT: [[FRAMED_SUFFIX]]:
++# CHECK-NEXT: BRK 1
++# CHECK-NOT: BRK 1
++# RANGES-LABEL: name: entry_prologue_suffix
++# RANGES: hasExplicitWinCFIRanges: true
++# RANGES: bb.0:
++# RANGES: SEH_StartProc
++# RANGES-NEXT: $sp = frame-setup SUBXri $sp, 16, 0
++# RANGES-NEXT: frame-setup SEH_StackAlloc 16
++# RANGES-NEXT: frame-setup SEH_PrologEnd
++# RANGES: bb.1:
++# RANGES: SEH_EpilogEnd
++# RANGES-NEXT: SEH_EndProc
++# RANGES-NEXT: HINT 0
++# RANGES-NEXT: BRK 1
++# RANGES-NEXT: {{^ +$}}
++# RANGES-NEXT: bb.2:
++# RANGES-NEXT: SEH_StartProc
++# RANGES-NEXT: frame-setup SEH_StackAlloc 16
++# RANGES-NEXT: SEH_EndC
++# RANGES-NEXT: SEH_PrologEnd
++# RANGES-NEXT: BRK 1
++# RANGES-NEXT: SEH_EndProc
++name: entry_prologue_suffix
++hasWinCFI: true
++body: |
++  bb.0:
++    successors: %bb.1, %bb.2
++    $sp = frame-setup SUBXri $sp, 16, 0
++    frame-setup SEH_StackAlloc 16
++    frame-setup SEH_PrologEnd
++    CBNZW undef $w0, %bb.2
++
++  bb.1:
++    successors:
++    frame-destroy SEH_EpilogStart
++    $sp = frame-destroy ADDXri $sp, 16, 0
++    frame-destroy SEH_StackAlloc 16
++    frame-destroy SEH_EpilogEnd
++    HINT 0
++    BRK 1
++
++  bb.2:
++    successors:
++    BRK 1
++...
++---
++# Synthetic CFG case: an epilogue branches to a separate frameless block.
++# The branch itself is covered as the epilogue's final instruction, but its
++# target is not. Its trap must not merge with a trap that still has a frame.
++# CHECK-LABEL: name: entry_prologue_continuation
++# CHECK: CBNZW undef $w0, %[[FRAMED_CONT:bb\.[0-9]+]]
++# CHECK: SEH_EpilogEnd
++# CHECK-NEXT: BRK 1
++# CHECK-NEXT: {{^ +$}}
++# CHECK-NEXT: [[FRAMED_CONT]]:
++# CHECK-NEXT: BRK 1
++# CHECK-NOT: BRK 1
++# RANGES-LABEL: name: entry_prologue_continuation
++# RANGES: hasExplicitWinCFIRanges: true
++# RANGES: bb.1:
++# RANGES: SEH_EpilogEnd
++# RANGES-NEXT: B %bb.2 {
++# RANGES-NEXT: SEH_EndProc
++# RANGES-NEXT: }
++# RANGES-NEXT: {{^ +$}}
++# RANGES-NEXT: bb.2:
++# RANGES-NEXT: successors:{{$}}
++# RANGES-NEXT: {{^ +$}}
++# RANGES-NEXT: BRK 1
++# RANGES-NEXT: {{^ +$}}
++# RANGES-NEXT: bb.3:
++# RANGES-NEXT: SEH_StartProc
++# RANGES-NEXT: frame-setup SEH_StackAlloc 16
++# RANGES-NEXT: SEH_EndC
++# RANGES-NEXT: SEH_PrologEnd
++# RANGES-NEXT: BRK 1
++# RANGES-NEXT: SEH_EndProc
++name: entry_prologue_continuation
++hasWinCFI: true
++body: |
++  bb.0:
++    successors: %bb.1, %bb.3
++    $sp = frame-setup SUBXri $sp, 16, 0
++    frame-setup SEH_StackAlloc 16
++    frame-setup SEH_PrologEnd
++    CBNZW undef $w0, %bb.3
++
++  bb.1:
++    successors: %bb.2
++    frame-destroy SEH_EpilogStart
++    $sp = frame-destroy ADDXri $sp, 16, 0
++    frame-destroy SEH_StackAlloc 16
++    frame-destroy SEH_EpilogEnd
++    B %bb.2
++
++  bb.2:
++    successors:
++    BRK 1
++
++  bb.3:
++    successors:
++    BRK 1
++...
+diff --git a/llvm/test/CodeGen/AArch64/win-shrink-wrap-trap-tail-merge.ll b/llvm/test/CodeGen/AArch64/win-shrink-wrap-trap-tail-merge.ll
+new file mode 100644
+index 000000000000..908127468252
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/win-shrink-wrap-trap-tail-merge.ll
+@@ -0,0 +1,105 @@
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -O2 -verify-machineinstrs \
++; RUN:   %s -o - | FileCheck %s
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -O2 -verify-machineinstrs \
++; RUN:   -filetype=obj %s -o %t.obj
++
++; The two traps have identical instructions but different unwind states.
++; The trap after the call must be inside the unwind range that restores LR
++; and SP. The other trap must remain outside that range.
++define i32 @trap_with_or_without_frame(i32 %a, i32 %b) nounwind uwtable {
++; CHECK-LABEL: trap_with_or_without_frame:
++; CHECK-NOT: .seh_proc
++; CHECK: cbnz w0, [[FRAMED:\.LBB[0-9_]+]]
++; CHECK: cbnz w1, [[FRAMELESS:\.LBB[0-9_]+]]
++; CHECK: mov w0, wzr
++; CHECK-NEXT: ret
++; CHECK-NEXT: [[FRAMED]]:
++; CHECK-NEXT: .seh_proc trap_with_or_without_frame
++; CHECK-NEXT: str x30, [sp, #-16]!
++; CHECK-NEXT: .seh_save_reg_x x30, 16
++; CHECK-NEXT: .seh_endprologue
++; CHECK-NEXT: bl bar
++; CHECK-NEXT: brk #0x1
++; CHECK-NEXT: .seh_endfunclet
++; CHECK-NEXT: .seh_endproc
++; CHECK-NEXT: [[FRAMELESS]]:
++; CHECK-NEXT: brk #0x1
++entry:
++  %has_call = icmp ne i32 %a, 0
++  br i1 %has_call, label %call_and_trap, label %no_call
++
++call_and_trap:
++  call void @bar()
++  call void @llvm.trap()
++  unreachable
++
++no_call:
++  %has_trap = icmp ne i32 %b, 0
++  br i1 %has_trap, label %trap, label %exit
++
++trap:
++  call void @llvm.trap()
++  unreachable
++
++exit:
++  ret i32 0
++}
++
++; Tail merging remains enabled within one unwind state: the two frameless
++; paths share a BRK, even though one executes a NOP first.
++define i32 @merge_frameless_traps(i32 %a, i32 %b, i32 %c) nounwind uwtable {
++; CHECK-LABEL: merge_frameless_traps:
++; CHECK-NOT: .seh_proc
++; CHECK: cbnz w0, [[CALL_AND_TRAP:\.LBB[0-9_]+]]
++; CHECK: cbnz w1, [[FRAMELESS_WITH_NOP:\.LBB[0-9_]+]]
++; CHECK: cbnz w2, [[SHARED_TRAP:\.LBB[0-9_]+]]
++; CHECK: mov w0, wzr
++; CHECK-NEXT: ret
++; CHECK-NEXT: [[CALL_AND_TRAP]]:
++; CHECK-NEXT: .seh_proc merge_frameless_traps
++; CHECK-NEXT: str x30, [sp, #-16]!
++; CHECK-NEXT: .seh_save_reg_x x30, 16
++; CHECK-NEXT: .seh_endprologue
++; CHECK-NEXT: bl bar
++; CHECK-NEXT: brk #0x1
++; CHECK-NEXT: .seh_endfunclet
++; CHECK-NEXT: .seh_endproc
++; CHECK-NEXT: [[FRAMELESS_WITH_NOP]]:
++; CHECK-NEXT: //APP
++; CHECK-NEXT: nop
++; CHECK-NEXT: //NO_APP
++; CHECK-NEXT: [[SHARED_TRAP]]:
++; CHECK-NEXT: brk #0x1
++; CHECK-NOT: brk
++entry:
++  %has_call = icmp ne i32 %a, 0
++  br i1 %has_call, label %call_and_trap, label %no_call
++
++call_and_trap:
++  call void @bar()
++  call void @llvm.trap()
++  unreachable
++
++no_call:
++  %first = icmp ne i32 %b, 0
++  br i1 %first, label %trap_with_nop, label %check_second
++
++check_second:
++  %second = icmp ne i32 %c, 0
++  br i1 %second, label %trap, label %exit
++
++trap_with_nop:
++  call void asm sideeffect "nop", ""()
++  call void @llvm.trap()
++  unreachable
++
++trap:
++  call void @llvm.trap()
++  unreachable
++
++exit:
++  ret i32 0
++}
++
++declare void @bar()
++declare void @llvm.trap()
