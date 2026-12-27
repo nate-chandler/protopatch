@@ -1,0 +1,139 @@
+From 4088f93839ed453cc8d109aee29d3786cc1a91b6 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 24 Dec 2026 09:55:48 -0800
+Subject: [PATCH 2/2] [CodeGen] Don't put a restore block at the start of a
+ section
+
+An indirect branch that was relaxed before may refer to the symbol of the
+section already. That symbol stays with the block it was made for, and the
+restore block, now the first of the section, got the same name.
+---
+ llvm/lib/CodeGen/BranchRelaxation.cpp         |  8 +++-
+ .../AArch64/basic-block-sections-coff-all.ll  | 27 ++++++-----
+ .../CodeGen/AArch64/branch-relax-sections.mir | 46 +++++++++++++++++++
+ 3 files changed, 68 insertions(+), 13 deletions(-)
+
+diff --git a/llvm/lib/CodeGen/BranchRelaxation.cpp b/llvm/lib/CodeGen/BranchRelaxation.cpp
+index a56e24d815b6..5e9d492c9901 100644
+--- a/llvm/lib/CodeGen/BranchRelaxation.cpp
++++ b/llvm/lib/CodeGen/BranchRelaxation.cpp
+@@ -662,8 +662,12 @@ bool BranchRelaxation::fixupUnconditionalBranch(MachineInstr &MI) {
+   if (!RestoreBB->empty()) {
+     // If the jump is Cold -> Hot, don't place the restore block (which is
+     // cold) in the middle of the function. Place it at the end of the section.
+-    if (MBB->getSectionID() == MBBSectionID::ColdSectionID &&
+-        DestBB->getSectionID() != MBBSectionID::ColdSectionID) {
++    // Do the same if DestBB begins its section: an indirect branch may refer to
++    // the symbol of the section already, which stays with DestBB.
++    if (MBB->getSectionID() != DestBB->getSectionID() &&
++        DestBB->getSectionID() != MBBSectionID::ColdSectionID &&
++        (MBB->getSectionID() == MBBSectionID::ColdSectionID ||
++         DestBB->isBeginSection())) {
+       MachineBasicBlock *&SectionEnd = getSectionEnd(*DestBB);
+       MachineBasicBlock *NewBB = createNewBlockAfter(*SectionEnd);
+       TII->insertUnconditionalBranch(*NewBB, DestBB, DebugLoc());
+diff --git a/llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll b/llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll
+index cce733cdd577..3faec6443e0f 100644
+--- a/llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll
++++ b/llvm/test/CodeGen/AArch64/basic-block-sections-coff-all.ll
+@@ -7,30 +7,35 @@
+ ; CHECK-LABEL: f:
+ ; CHECK:         mov x16, #1
+ ; CHECK:         str x16, [sp, #-16]!
+-; CHECK:         b f.__part.2
++; CHECK:         b [[TO_B:f\$bb[0-9]+]]
+ ; CHECK:         str x16, [sp, #-16]!
+-; CHECK:         b f.__part.1
++; CHECK:         b [[TO_A:f\$bb[0-9]+]]
+ ; CHECK:         .section .text,"xr",associative,f,unique,1
+ ; CHECK:       f.__part.1:
+-; CHECK:         ldr x16, [sp], #16
+ ; CHECK:         nop
+ ; CHECK:         str x16, [sp, #-16]!
+-; CHECK:         b f.__part.3
++; CHECK:         b [[A_TO_J:f\$bb[0-9]+]]
++; CHECK:       [[TO_A]]:
++; CHECK:         ldr x16, [sp], #16
++; CHECK:         b f.__part.1
+ ; CHECK:         .section .text,"xr",associative,f,unique,2
+ ; CHECK:       f.__part.2:
+-; CHECK:         ldr x16, [sp], #16
+ ; CHECK:         yield
+ ; CHECK:         str x16, [sp, #-16]!
+-; CHECK:         b [[RESTORE:f\$bb[0-9]+]]
++; CHECK:         b [[B_TO_J:f\$bb[0-9]+]]
++; CHECK:       [[TO_B]]:
++; CHECK:         ldr x16, [sp], #16
++; CHECK:         b f.__part.2
+ ; CHECK:         .section .text,"xr",associative,f,unique,3
+ ; CHECK:       f.__part.3:
+-; CHECK:         ldr x16, [sp], #16
+-; CHECK:         b [[JOIN:\.LBB0_[0-9]+]]
+-; CHECK:       [[RESTORE]]:
+-; CHECK:         ldr x16, [sp], #16
+-; CHECK:       [[JOIN]]:
+ ; CHECK:         add x0, x16, #0
+ ; CHECK:         ret
++; CHECK:       [[A_TO_J]]:
++; CHECK:         ldr x16, [sp], #16
++; CHECK:         b f.__part.3
++; CHECK:       [[B_TO_J]]:
++; CHECK:         ldr x16, [sp], #16
++; CHECK:         b f.__part.3
+ 
+ define i64 @f(i1 %c) uwtable {
+ entry:
+diff --git a/llvm/test/CodeGen/AArch64/branch-relax-sections.mir b/llvm/test/CodeGen/AArch64/branch-relax-sections.mir
+index 1e61d11d969c..091fa6d4b24f 100644
+--- a/llvm/test/CodeGen/AArch64/branch-relax-sections.mir
++++ b/llvm/test/CodeGen/AArch64/branch-relax-sections.mir
+@@ -153,3 +153,49 @@ body:             |
+   bb.3 (bbsections Cold):
+     RET undef $lr
+ ...
++---
++# The cold section jumps to the start of the second cluster through a register,
++# by the symbol of the cluster. The branch of bb.0, relaxed after that, has to
++# restore x16. That mustn't be before bb.3, which has the symbol already.
++# CHECK-LABEL: name: restore_at_begin
++# CHECK:       bb.0:
++# CHECK:         CBNZX killed renamable $x0, %bb.1
++# CHECK:         early-clobber $sp = STRXpre $x16, $sp, -16
++# CHECK-NEXT:    B %bb.[[#RESTORE:]]
++# CHECK:       bb.3 (bbsections 1):
++# CHECK:       bb.[[#RESTORE]] (bbsections 1):
++# CHECK:         early-clobber $sp, $x16 = LDRXpost $sp, 16
++# CHECK:         B %bb.3
++# CHECK:       bb.4 (bbsections Cold):
++# CHECK:         ADRP target-flags(aarch64-page) <mcsymbol restore_at_begin.__part.1>
++name:            restore_at_begin
++tracksRegLiveness: true
++machineFunctionInfo:
++  hasRedZone:      false
++body:             |
++  bb.0:
++    successors: %bb.3(0x60000000), %bb.1(0x20000000)
++    liveins: $x0, $x1, $x16
++    CBZX killed renamable $x0, %bb.3
++
++  bb.1:
++    successors: %bb.4(0x00000001), %bb.2(0x7fffffff)
++    liveins: $x1, $x16
++    CBZX killed renamable $x1, %bb.4
++
++  bb.2:
++    liveins: $x16
++    $x0 = COPY killed $x16
++    RET undef $lr, implicit $x0
++
++  bb.3 (bbsections 1):
++    liveins: $x16
++    $x0 = COPY killed $x16
++    RET undef $lr, implicit $x0
++
++  bb.4 (bbsections Cold):
++    successors: %bb.3(0x80000000)
++    liveins: $x16
++    renamable $x16 = nuw ADDXri killed renamable $x16, 1, 0
++    B %bb.3
++...

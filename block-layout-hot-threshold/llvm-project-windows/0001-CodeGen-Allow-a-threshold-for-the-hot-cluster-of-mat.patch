@@ -1,0 +1,291 @@
+From ae5e730da0034a976450ef04c64f0eeebcd8f853 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 09:03:28 -0800
+Subject: [PATCH 1/2] [CodeGen] Allow a threshold for the hot cluster of
+ matched block profiles
+
+With -basic-block-section-match-infer every block that ran at all goes in the
+hot cluster. In a large program most of these blocks hardly ever run: in one
+C++ and Swift compiler 99.9% of the instructions run are in 43% of the bytes
+that ran. They dilute the hot code.
+
+Add -bbsections-hot-count=<count>. Blocks that ran, but fewer times, go in a
+second cluster, whose symbol (<function>.__part.1) lets the linker order it
+behind all hot functions. They do not go in the cold section, where they would
+be among code that never runs: with the counts of builds of that compiler, one
+compilation would then touch 44% more pages of code, against 1% with a second
+cluster.
+
+An edge runs no more often than the less frequent of its blocks, so no edge
+between the clusters reaches the threshold. The entry block stays in the first
+cluster, as do blocks that could not go in the cold section, and a function
+without any block at the threshold stays in one cluster.
+---
+ llvm/lib/CodeGen/BasicBlockSections.cpp       |  43 +++++--
+ .../AArch64/basic-block-sections-hot-count.ll |  70 ++++++++++++
+ .../X86/basic-block-sections-hot-count.ll     | 108 ++++++++++++++++++
+ 3 files changed, 213 insertions(+), 8 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/basic-block-sections-hot-count.ll
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-hot-count.ll
+
+diff --git a/llvm/lib/CodeGen/BasicBlockSections.cpp b/llvm/lib/CodeGen/BasicBlockSections.cpp
+index 5c089439f1ab..a10d385618dc 100644
+--- a/llvm/lib/CodeGen/BasicBlockSections.cpp
++++ b/llvm/lib/CodeGen/BasicBlockSections.cpp
+@@ -87,6 +87,7 @@
+ #include "llvm/Support/UniqueBBID.h"
+ #include "llvm/Target/TargetMachine.h"
+ #include "llvm/Transforms/Utils/CodeLayout.h"
++#include <algorithm>
+ #include <optional>
+ 
+ using namespace llvm;
+@@ -106,6 +107,13 @@ static cl::opt<bool> BBSectionsDetectSourceDrift(
+              "mismatch for this function"),
+     cl::init(true), cl::Hidden);
+ 
++static cl::opt<uint64_t> BBSectionsHotCount(
++    "bbsections-hot-count",
++    cl::desc("With -basic-block-section-match-infer, put the blocks that ran, "
++             "but fewer times than this, in a second cluster (0: keep every "
++             "block that ran in the hot cluster)"),
++    cl::init(0), cl::Hidden);
++
+ namespace {
+ 
+ class BasicBlockSections : public MachineFunctionPass {
+@@ -238,15 +246,34 @@ createBBClusterInfoForFunction(MachineFunction &MF,
+     }
+   }
+ 
+-  // Generate the "hot" basic block cluster.
+-  if (!HotMBBs.empty()) {
+-    unsigned CurrentPosition = 0;
+-    for (auto &MBB : HotMBBs) {
+-      if (MBB->getBBID()) {
+-        BBClusterInfos.push_back({*(MBB->getBBID()), 0, CurrentPosition++});
+-      }
+-    }
++  // With -bbsections-hot-count, the blocks that rarely ran leave the hot
++  // cluster for a second one, which the linker can place behind all hot code.
++  // The cold section is not the place for them: spread over code that never
++  // runs, they would touch more pages. A function that has only such blocks
++  // stays in one cluster.
++  auto RareMBBs = HotMBBs.end();
++  if (any_of(HotMBBs, [&](const MachineBasicBlock *MBB) {
++        return BlockWeights.lookup(MBB) >= BBSectionsHotCount;
++      })) {
++    const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
++    RareMBBs = std::stable_partition(
++        HotMBBs.begin(), HotMBBs.end(), [&](const MachineBasicBlock *MBB) {
++          return MBB->isEntryBlock() ||
++                 BlockWeights.lookup(MBB) >= BBSectionsHotCount ||
++                 !TII.isMBBSafeToSplitToCold(*MBB);
++        });
+   }
++
++  // Generate the clusters, the hot one first.
++  auto AddCluster = [&](unsigned ClusterID, auto MBBs) {
++    unsigned CurrentPosition = 0;
++    for (const MachineBasicBlock *MBB : MBBs)
++      if (MBB->getBBID())
++        BBClusterInfos.push_back(
++            {*MBB->getBBID(), ClusterID, CurrentPosition++});
++  };
++  AddCluster(0, make_range(HotMBBs.begin(), RareMBBs));
++  AddCluster(1, make_range(RareMBBs, HotMBBs.end()));
+   return BBClusterInfos;
+ }
+ 
+diff --git a/llvm/test/CodeGen/AArch64/basic-block-sections-hot-count.ll b/llvm/test/CodeGen/AArch64/basic-block-sections-hot-count.ll
+new file mode 100644
+index 000000000000..35f3cd219075
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/basic-block-sections-hot-count.ll
+@@ -0,0 +1,70 @@
++; The blocks that -bbsections-hot-count moves to a second cluster are those that
++; could be in the cold section: not the targets of a jump table, whose entries
++; are offsets in the section of the dispatch.
++
++; RUN: llc %s -mtriple=aarch64-unknown-linux-gnu -aarch64-min-jump-table-entries=4 -function-sections -filetype=obj -basic-block-address-map -emit-bb-hash -o %t.o
++
++; One case of the switch, 4, runs often. The others and what is outside the
++; switch, 1 and 2, do not.
++; RUN: llvm-readobj %t.o --bb-addr-map | \
++; RUN: awk 'BEGIN {print "v1"; print "f jump_table"; hashes = "h"; \
++; RUN:             print "g 0:1000 1:10 2:10 3:990 4:960 5:10 6:10 7:10 8:990"} \
++; RUN:     /ID: [0-9]+/ {id = $2} \
++; RUN:     /Hash: 0x[0-9A-Fa-f]+/ {gsub(/^0x/, "", $2); hashes = hashes " " id ":" $2} \
++; RUN:     END {print hashes}' > %t.prof
++
++; RUN: llc < %s -mtriple=aarch64-unknown-linux-gnu -aarch64-min-jump-table-entries=4 -function-sections -basic-block-sections=%t.prof -basic-block-section-match-infer -bbsections-hot-count=100 | \
++; RUN: FileCheck %s
++
++declare void @f0()
++declare void @f1()
++declare void @f2()
++declare void @f3()
++declare void @apart()
++
++; CHECK-LABEL: jump_table:
++; CHECK:         br x
++; CHECK-NOT:     .section
++; CHECK:         bl f0
++; CHECK-NOT:     .section
++; CHECK-DAG:     bl f1
++; CHECK-DAG:     bl f2
++; CHECK-DAG:     bl f3
++; CHECK:         .section .text.jump_table,"ax",@progbits,unique,1
++; CHECK-NEXT:  jump_table.__part.1:
++; CHECK:         bl apart
++define void @jump_table(i32 %in, i1 %skip) nounwind {
++entry:
++  br i1 %skip, label %other, label %dispatch
++
++other:
++  call void @apart()
++  ret void
++
++dispatch:
++  switch i32 %in, label %exit [
++    i32 0, label %case0
++    i32 1, label %case1
++    i32 2, label %case2
++    i32 3, label %case3
++  ]
++
++case0:
++  call void @f0()
++  ret void
++
++case1:
++  call void @f1()
++  ret void
++
++case2:
++  call void @f2()
++  ret void
++
++case3:
++  call void @f3()
++  ret void
++
++exit:
++  ret void
++}
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-hot-count.ll b/llvm/test/CodeGen/X86/basic-block-sections-hot-count.ll
+new file mode 100644
+index 000000000000..3db5b4103422
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-hot-count.ll
+@@ -0,0 +1,108 @@
++; With -bbsections-hot-count, the blocks that ran but fewer times than that go
++; in a second cluster, between the hot one and the cold section.
++
++; RUN: llc %s -O0 -mtriple=x86_64-pc-linux -function-sections -filetype=obj -basic-block-address-map -emit-bb-hash -o %t.o
++
++; A profile with these counts of blocks, and the hashes to match them by.
++; RUN: llvm-readobj %t.o --bb-addr-map | \
++; RUN: awk 'BEGIN {counts["mixed"] = "0:1000 1:990 2:10 3:0 4:10 5:1000"; \
++; RUN:             counts["rare"] = "0:20 1:15 2:5 3:20"; \
++; RUN:             counts["loop"] = "0:2 1:5000 2:2"; \
++; RUN:             print "v1"} \
++; RUN:     /Name: / {if (hashes) print hashes; \
++; RUN:               print "f " $2; print "g " counts[$2]; hashes = "h"} \
++; RUN:     /ID: [0-9]+/ {id = $2} \
++; RUN:     /Hash: 0x[0-9A-Fa-f]+/ {gsub(/^0x/, "", $2); hashes = hashes " " id ":" $2} \
++; RUN:     END {print hashes}' > %t.prof
++
++; RUN: llc < %s -O0 -mtriple=x86_64-pc-linux -function-sections -basic-block-sections=%t.prof -basic-block-section-match-infer | \
++; RUN: FileCheck %s --check-prefixes=CHECK,DEFAULT
++; RUN: llc < %s -O0 -mtriple=x86_64-pc-linux -function-sections -basic-block-sections=%t.prof -basic-block-section-match-infer -bbsections-hot-count=100 | \
++; RUN: FileCheck %s --check-prefixes=CHECK,COUNT
++;; Every block that ran is at or above a count of 1.
++; RUN: llc < %s -O0 -mtriple=x86_64-pc-linux -function-sections -basic-block-sections=%t.prof -basic-block-section-match-infer -bbsections-hot-count=1 | \
++; RUN: FileCheck %s --check-prefixes=CHECK,DEFAULT
++
++declare void @often()
++declare void @seldom()
++declare void @never()
++declare i1 @again()
++
++; CHECK:         .section .text.mixed,"ax",@progbits
++; CHECK-LABEL: mixed:
++; CHECK:         callq often
++; DEFAULT-NOT:   .section
++; DEFAULT:       callq seldom
++; COUNT:         .section .text.mixed,"ax",@progbits,unique,1
++; COUNT-NEXT:  mixed.__part.1:
++; COUNT:         callq seldom
++; CHECK:         .section .text.split.mixed,"ax",@progbits
++; CHECK-NEXT:  mixed.cold:
++; CHECK:         callq never
++define void @mixed(i1 %a, i1 %b) nounwind {
++entry:
++  br i1 %a, label %common, label %rare
++
++common:
++  call void @often()
++  br label %exit
++
++rare:
++  br i1 %b, label %unused, label %used
++
++unused:
++  call void @never()
++  br label %exit
++
++used:
++  call void @seldom()
++  br label %exit
++
++exit:
++  ret void
++}
++
++; A function without a block that runs often stays in one cluster.
++; CHECK:         .section .text.rare,"ax",@progbits
++; CHECK-LABEL: rare:
++; CHECK-NOT:     .section
++; CHECK:         callq often
++; CHECK-NOT:     .section
++; CHECK:         callq seldom
++; CHECK-NOT:   rare.{{.*}}:
++define void @rare(i1 %a) nounwind {
++entry:
++  br i1 %a, label %left, label %right
++
++left:
++  call void @often()
++  br label %exit
++
++right:
++  call void @seldom()
++  br label %exit
++
++exit:
++  ret void
++}
++
++; The entry block leads the first cluster, however rarely it runs.
++; CHECK:         .section .text.loop,"ax",@progbits
++; CHECK-LABEL: loop:
++; CHECK:         callq again
++; DEFAULT-NOT:   .section
++; COUNT:         .section .text.loop,"ax",@progbits,unique,2
++; COUNT-NEXT:  loop.__part.1:
++; CHECK:         callq seldom
++define void @loop() nounwind {
++entry:
++  br label %body
++
++body:
++  %more = call i1 @again()
++  br i1 %more, label %body, label %exit
++
++exit:
++  call void @seldom()
++  ret void
++}
+
+base-commit: a9ceb775fc12bd206e04a8d89ce2c54f30c309f4
