@@ -1,0 +1,116 @@
+From 5a3abf9fd92c023b5d6f81b37b868d51d65a5fd2 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 24 Dec 2026 19:36:30 -0800
+Subject: [PATCH 7/9] [CodeGen] Keep the hashes of blocks independent of new
+ pseudos
+
+The hash of a machine block, by which block counts recorded from an earlier
+build are matched, contains the opcodes' numbers. The SEH pseudos of shrink
+wrapping on Windows renumber the opcodes after them, so no recorded count
+matched anymore. Let the target map opcodes for the hash, and leave these
+pseudos out of the numbering.
+---
+ llvm/include/llvm/CodeGen/TargetInstrInfo.h       |  7 +++++++
+ llvm/lib/CodeGen/MachineBlockHashInfo.cpp         |  6 +++++-
+ llvm/lib/Target/AArch64/AArch64InstrInfo.cpp      |  6 ++++++
+ llvm/lib/Target/AArch64/AArch64InstrInfo.h        |  2 ++
+ .../AArch64/machine-block-hash-opcodes.mir        | 15 +++++++++++++++
+ 5 files changed, 35 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/machine-block-hash-opcodes.mir
+
+diff --git a/llvm/include/llvm/CodeGen/TargetInstrInfo.h b/llvm/include/llvm/CodeGen/TargetInstrInfo.h
+index 3169ca3d2990..5536b5d494f2 100644
+--- a/llvm/include/llvm/CodeGen/TargetInstrInfo.h
++++ b/llvm/include/llvm/CodeGen/TargetInstrInfo.h
+@@ -2374,6 +2374,13 @@ public:
+       const MachineFunction &MF,
+       DenseMap<const MachineBasicBlock *, unsigned> &Groups) const {}
+ 
++  /// Returns the number that stands for \p Opcode in the hashes of machine basic
++  /// blocks, which block profiles hold. New instructions renumber the opcodes;
++  /// a target can undo that here, to keep the profiles recorded without them.
++  virtual unsigned getOpcodeForBlockHash(unsigned Opcode) const {
++    return Opcode;
++  }
++
+   /// Returns the callee operand from the given \p MI.
+   virtual const MachineOperand &getCalleeOperand(const MachineInstr &MI) const {
+     assert(MI.isCall());
+diff --git a/llvm/lib/CodeGen/MachineBlockHashInfo.cpp b/llvm/lib/CodeGen/MachineBlockHashInfo.cpp
+index cf284ada5b71..c7883ef13c5d 100644
+--- a/llvm/lib/CodeGen/MachineBlockHashInfo.cpp
++++ b/llvm/lib/CodeGen/MachineBlockHashInfo.cpp
+@@ -14,6 +14,8 @@
+ #include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/CodeGen/MachineStableHash.h"
+ #include "llvm/CodeGen/Passes.h"
++#include "llvm/CodeGen/TargetInstrInfo.h"
++#include "llvm/CodeGen/TargetSubtargetInfo.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include "llvm/Target/TargetMachine.h"
+@@ -35,10 +37,12 @@ static constexpr uint64_t hash_16_bytes(uint64_t low, uint64_t high) {
+ 
+ static uint64_t hashBlock(const MachineBasicBlock &MBB, bool HashOperands) {
+   uint64_t Hash = 0;
++  const TargetInstrInfo &TII =
++      *MBB.getParent()->getSubtarget().getInstrInfo();
+   for (const MachineInstr &MI : MBB) {
+     if (MI.isMetaInstruction() || MI.isTerminator())
+       continue;
+-    Hash = hash_16_bytes(Hash, MI.getOpcode());
++    Hash = hash_16_bytes(Hash, TII.getOpcodeForBlockHash(MI.getOpcode()));
+     if (HashOperands) {
+       for (unsigned i = 0; i < MI.getNumOperands(); i++) {
+         Hash = hash_16_bytes(Hash, stableHashValue(MI.getOperand(i)));
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+index d6dfebe2fbfd..2bea4d54ec50 100644
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+@@ -1495,6 +1495,12 @@ bool AArch64InstrInfo::isFalkorShiftExtFast(const MachineInstr &MI) {
+   }
+ }
+ 
++unsigned AArch64InstrInfo::getOpcodeForBlockHash(unsigned Opcode) const {
++  // The opcodes for the unwind ranges of shrink-wrapped functions.
++  return Opcode - (Opcode > AArch64::SEH_EndC) -
++         (Opcode > AArch64::SEH_EndProc) - (Opcode > AArch64::SEH_StartProc);
++}
++
+ bool AArch64InstrInfo::isSEHInstruction(const MachineInstr &MI) {
+   unsigned Opc = MI.getOpcode();
+   switch (Opc) {
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.h b/llvm/lib/Target/AArch64/AArch64InstrInfo.h
+index 5dfb230e66eb..96fe8f239d89 100644
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.h
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.h
+@@ -552,6 +552,8 @@ public:
+       const MachineFunction &MF,
+       DenseMap<const MachineBasicBlock *, unsigned> &Groups) const override;
+ 
++  unsigned getOpcodeForBlockHash(unsigned Opcode) const override;
++
+   std::optional<RegImmPair> isAddImmediate(const MachineInstr &MI,
+                                            Register Reg) const override;
+ 
+diff --git a/llvm/test/CodeGen/AArch64/machine-block-hash-opcodes.mir b/llvm/test/CodeGen/AArch64/machine-block-hash-opcodes.mir
+new file mode 100644
+index 000000000000..6dd3d7fbd0c2
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/machine-block-hash-opcodes.mir
+@@ -0,0 +1,15 @@
++# RUN: llc -mtriple=aarch64-unknown-linux-gnu -passes="print<machine-block-hash>" -filetype=null %s 2>&1 | FileCheck %s
++
++# Block profiles hold these hashes. If this fails since there are new opcodes,
++# profiles recorded before don't match any more: see
++# TargetInstrInfo::getOpcodeForBlockHash.
++
++name:            foo
++body:             |
++  ; CHECK-LABEL: Machine Block Hash Info for function: foo
++  ; CHECK-NEXT:    BB#0: 0x68fc366c68fc0000
++  bb.0:
++    $w0 = MOVZWi 1, 0
++    $w0 = ADDWrr $w0, $w1
++    RET undef $lr
++...

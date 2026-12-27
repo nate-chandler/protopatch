@@ -1,0 +1,91 @@
+From 9b3d8730ff263256214f1fed071d0f1066415baf Mon Sep 17 00:00:00 2001
+From: Daniel Paoliello <danpao@microsoft.com>
+Date: Tue, 1 Dec 2026 14:52:53 -0800
+Subject: [PATCH 3/9] [aarch64][win] Fix large-model stack probe unwind info
+ (#247376)
+
+Account for every instruction emitted by `MOVaddrEXT` when describing a
+large-code-model `__chkstk` call. Set the page and page-offset
+relocation modifiers so the generated assembly also assembles. Cover
+direct object emission and the assembly round trip.
+
+Assisted-by: GPT-6.2 Sol
+(cherry picked from commit 47865dd7173da5501ddb84b4391316265b79567d)
+---
+ .../AArch64/AArch64PrologueEpilogue.cpp       | 20 +++++++++++--------
+ llvm/test/CodeGen/AArch64/chkstk.ll           | 15 +++++++++-----
+ 2 files changed, 22 insertions(+), 13 deletions(-)
+
+diff --git a/llvm/lib/Target/AArch64/AArch64PrologueEpilogue.cpp b/llvm/lib/Target/AArch64/AArch64PrologueEpilogue.cpp
+index d6a83f24daf9..dafc176cffb6 100644
+--- a/llvm/lib/Target/AArch64/AArch64PrologueEpilogue.cpp
++++ b/llvm/lib/Target/AArch64/AArch64PrologueEpilogue.cpp
+@@ -1221,16 +1221,19 @@ void AArch64PrologueEmitter::emitWindowsStackProbe(
+           .setMIFlag(MachineInstr::FrameSetup);
+     }
+     break;
+-  case CodeModel::Large:
+-    BuildMI(MBB, MBBI, DL, TII->get(AArch64::MOVaddrEXT))
+-        .addReg(AArch64::X16, RegState::Define)
+-        .addExternalSymbol(ChkStk)
+-        .addExternalSymbol(ChkStk)
+-        .setMIFlags(MachineInstr::FrameSetup);
++  case CodeModel::Large: {
++    MachineInstr *MaterializeAddress =
++        BuildMI(MBB, MBBI, DL, TII->get(AArch64::MOVaddrEXT))
++            .addReg(AArch64::X16, RegState::Define)
++            .addExternalSymbol(ChkStk, AArch64II::MO_PAGE)
++            .addExternalSymbol(ChkStk, AArch64II::MO_PAGEOFF)
++            .setMIFlags(MachineInstr::FrameSetup);
+     if (NeedsWinCFI) {
+       HasWinCFI = true;
+-      BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
+-          .setMIFlag(MachineInstr::FrameSetup);
++      for (unsigned I = 0, E = TII->getInstSizeInBytes(*MaterializeAddress) / 4;
++           I != E; ++I)
++        BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
++            .setMIFlag(MachineInstr::FrameSetup);
+     }
+ 
+     BuildMI(MBB, MBBI, DL, TII->get(getBLRCallOpcode(MF)))
+@@ -1250,6 +1253,7 @@ void AArch64PrologueEmitter::emitWindowsStackProbe(
+     }
+     break;
+   }
++  }
+ 
+   BuildMI(MBB, MBBI, DL, TII->get(AArch64::SUBXrx64), AArch64::SP)
+       .addReg(AArch64::SP, RegState::Kill)
+diff --git a/llvm/test/CodeGen/AArch64/chkstk.ll b/llvm/test/CodeGen/AArch64/chkstk.ll
+index 8a3dea9807a7..b3268a3d5df4 100644
+--- a/llvm/test/CodeGen/AArch64/chkstk.ll
++++ b/llvm/test/CodeGen/AArch64/chkstk.ll
+@@ -5,8 +5,11 @@
+ ; RUN: llc < %s -mtriple=aarch64-windows -stop-after=prolog-epilog \
+ ; RUN:  | FileCheck -check-prefix CHECK-REGSTATE %s
+ 
+-; RUN: llc -mtriple=aarch64-windows -verify-machineinstrs -code-model=large %s -o - \
+-; RUN:  | FileCheck -check-prefix CHECK-LARGE-CODE-MODEL %s
++; RUN: llc -mtriple=aarch64-windows -verify-machineinstrs -code-model=large %s -o %t.s
++; RUN: FileCheck %s --check-prefix=CHECK-LARGE-CODE-MODEL --input-file=%t.s
++; RUN: llvm-mc -triple=aarch64-windows -filetype=obj %t.s -o %t.asm.obj
++; RUN: llc -mtriple=aarch64-windows -verify-machineinstrs -code-model=large \
++; RUN:   -filetype=obj %s -o %t.obj
+ ; RUN: llc < %s -mtriple=aarch64-windows -stop-after=prolog-epilog -code-model=large \
+ ; RUN:  | FileCheck -check-prefix CHECK-REGSTATE-LARGE %s
+ 
+@@ -27,9 +30,11 @@ entry:
+ ; CHECK-LARGE-CODE-MODEL: check_watermark:
+ ; CHECK-LARGE-CODE-MODEL-DAG: stp x29, x30, [sp
+ ; CHECK-LARGE-CODE-MODEL-DAG: mov x15, #256
+-; CHECK-LARGE-CODE-MODEL-DAG: adrp x16, __chkstk
+-; CHECK-LARGE-CODE-MODEL-DAG: add x16, x16, __chkstk
+-; CHECK-LARGE-CODE-MODEL:     blr x16
++; CHECK-LARGE-CODE-MODEL:     adrp x16, __chkstk
++; CHECK-LARGE-CODE-MODEL-NEXT: add x16, x16, :lo12:__chkstk
++; CHECK-LARGE-CODE-MODEL-NEXT: .seh_nop
++; CHECK-LARGE-CODE-MODEL-NEXT: .seh_nop
++; CHECK-LARGE-CODE-MODEL-NEXT: blr x16
+ ; CHECK-LARGE-CODE-MODEL:     sub sp, sp, x15, lsl #4
+ 
+ ; CHECK-REGSTATE-LARGE: frame-setup BLR killed $x16, implicit-def $lr, implicit $sp, implicit-def $x15, implicit-def dead $x16, implicit-def dead $x17, implicit-def dead $nzcv

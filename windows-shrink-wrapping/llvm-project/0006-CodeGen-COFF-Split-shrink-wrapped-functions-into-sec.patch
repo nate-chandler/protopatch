@@ -1,0 +1,181 @@
+From 5e17900151ed77063f07ec24f1e82503837cb4eb Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 24 Dec 2026 16:45:30 -0800
+Subject: [PATCH 6/9] [CodeGen][COFF] Split shrink-wrapped functions into
+ sections
+
+Functions split into several sections get a fragment of unwind information
+for each section after the first. Shrink-wrapped functions have explicit
+ranges, which the range insertion pass ends and starts at the boundaries of
+sections, so such fragments would nest with them or start within a frame
+which isn't there: leave these functions to the ranges. Functions whose
+prologue isn't in the entry block can then be split too.
+---
+ llvm/lib/CodeGen/AsmPrinter/WinException.cpp  |  7 +-
+ llvm/lib/CodeGen/BasicBlockSections.cpp       | 10 +-
+ .../AArch64/win-shrink-wrap-sections.ll       | 95 +++++++++++++++++++
+ 3 files changed, 108 insertions(+), 4 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/win-shrink-wrap-sections.ll
+
+diff --git a/llvm/lib/CodeGen/AsmPrinter/WinException.cpp b/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
+index 1bbbee3079e9..097c17a65a25 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/WinException.cpp
+@@ -257,9 +257,10 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB,
+ // the function's, and the unwinder uses the function's handler for it. On
+ // ARM64 the fragment has a handler of its own, the function's, with the same
+ // handler data. The EH tables cover the other sections too
+-// (emitCSpecificHandlerTable, computeIP2StateTable).
++// (emitCSpecificHandlerTable, computeIP2StateTable). Functions with explicit
++// ranges have them end and start at the sections' ends and starts.
+ void WinException::beginBasicBlockSection(const MachineBasicBlock &MBB) {
+-  if (MBB.sameSection(&Asm->MF->front()) ||
++  if (HasExplicitWinCFIRanges || MBB.sameSection(&Asm->MF->front()) ||
+       !(shouldEmitMoves || shouldEmitPersonality))
+     return;
+   if (CurrentFuncletEntry && CurrentFuncletEntry != &Asm->MF->front()) {
+@@ -278,7 +279,7 @@ void WinException::beginBasicBlockSection(const MachineBasicBlock &MBB) {
+ }
+ 
+ void WinException::endBasicBlockSection(const MachineBasicBlock &MBB) {
+-  if (MBB.sameSection(&Asm->MF->front()) ||
++  if (HasExplicitWinCFIRanges || MBB.sameSection(&Asm->MF->front()) ||
+       !(shouldEmitMoves || shouldEmitPersonality))
+     return;
+   if (isAArch64 && shouldEmitPersonality) {
+diff --git a/llvm/lib/CodeGen/BasicBlockSections.cpp b/llvm/lib/CodeGen/BasicBlockSections.cpp
+index 5c089439f1ab..bcb1c5583f1d 100644
+--- a/llvm/lib/CodeGen/BasicBlockSections.cpp
++++ b/llvm/lib/CodeGen/BasicBlockSections.cpp
+@@ -79,6 +79,7 @@
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachinePostDominators.h"
+ #include "llvm/CodeGen/Passes.h"
++#include "llvm/CodeGen/TargetFrameLowering.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
+ #include "llvm/IR/EHPersonalities.h"
+ #include "llvm/IR/Module.h"
+@@ -376,7 +377,8 @@ void llvm::avoidZeroOffsetLandingPad(MachineFunction &MF) {
+ // information of its own, a fragment of the function's (WinException). That is
+ // implemented for x86-64 and ARM64 Windows, with unwind information version 1
+ // on x86-64 (a split function keeps it where version 2 is used where possible),
+-// for functions whose prolog is in the entry block. Of exception handling, the
++// for functions whose prolog is in the entry block or which the target
++// describes with explicit ranges (shrink wrapping). Of exception handling, the
+ // MSVC C++ (__CxxFrameHandler3) and table-based SEH (__C_specific_handler)
+ // personalities are handled: the EH tables cover the other sections too, and
+ // the blocks of funclets stay in the entry block's section. Debug information,
+@@ -406,6 +408,12 @@ bool llvm::isFunctionSafeToSplitOnCOFF(const MachineFunction &MF) {
+       M.getWinX64EHUnwindMode() != WinX64EHUnwindMode::V2BestEffort)
+     return false;
+ 
++  // Shrink-wrapped functions get ranges of unwind information which end and
++  // start at the boundaries of sections.
++  const TargetFrameLowering *TFL = MF.getSubtarget().getFrameLowering();
++  if (TFL->enableWindowsCFIShrinkWrapping(MF))
++    return true;
++
+   // A block in another section may then run only after the whole prolog.
+   // (Funclets have prologs of their own.)
+   for (const MachineBasicBlock &MBB : MF) {
+diff --git a/llvm/test/CodeGen/AArch64/win-shrink-wrap-sections.ll b/llvm/test/CodeGen/AArch64/win-shrink-wrap-sections.ll
+new file mode 100644
+index 000000000000..0aede978ca20
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/win-shrink-wrap-sections.ll
+@@ -0,0 +1,95 @@
++;; Shrink wrapping of a function in several sections: the parts of each section
++;; which run with the frame get unwind information of their own.
++; RUN: echo 'v1' > %t.prof
++; RUN: echo 'f foo' >> %t.prof
++; RUN: echo 'c 0 1 4' >> %t.prof
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -verify-machineinstrs -basic-block-sections=%t.prof -asm-verbose=false -o %t.s
++; RUN: FileCheck %s --input-file=%t.s
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -basic-block-sections=%t.prof -filetype=obj -o %t.obj
++; RUN: llvm-readobj --unwind %t.obj | FileCheck %s --check-prefix=UNWIND
++; RUN: llvm-mc -triple=aarch64-pc-windows-msvc -filetype=obj %t.s -o %t-asm.obj
++; RUN: llvm-readobj --unwind %t-asm.obj | FileCheck %s --check-prefix=UNWIND
++
++; CHECK-LABEL: foo:
++; CHECK-NEXT:    cbz w1, .LBB0_[[DONE:[0-9]+]]
++; CHECK-NEXT:  .seh_proc foo
++; CHECK-NEXT:    sub sp, sp, #16
++; CHECK:         .seh_endprologue
++; CHECK-NOT:     .seh_end_c
++; CHECK:         bl bar
++; CHECK:         .seh_endproc
++; CHECK-NEXT:  .LBB0_[[DONE]]:
++; CHECK-NEXT:    b foo.cold
++; CHECK-NEXT:  .LBB0_{{[0-9]+}}:
++; CHECK-NEXT:  .seh_proc foo
++; CHECK-NEXT:    .seh_stackalloc 16
++; CHECK-NEXT:    .seh_save_lrpair x19, 0
++; CHECK-NEXT:    .seh_end_c
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    b foo$bb4
++; CHECK-NEXT:    .seh_endfunclet
++; CHECK-NEXT:    .seh_endproc
++; CHECK:         .section .text$split,"xr",associative,foo
++; CHECK-NOT:     .seh_proc
++; CHECK:       foo.cold:
++; CHECK-NEXT:    mov w0, wzr
++; CHECK-NEXT:    ret
++; CHECK-NEXT:  foo$bb3:
++; CHECK-NEXT:  .seh_proc foo
++; CHECK-NEXT:    .seh_stackalloc 16
++; CHECK-NEXT:    .seh_save_lrpair x19, 0
++; CHECK-NEXT:    .seh_end_c
++; CHECK-NEXT:    .seh_endprologue
++; CHECK:         .seh_startepilogue
++; CHECK:         .seh_endepilogue
++; CHECK-NEXT:    ret
++; CHECK-NEXT:  foo$bb4:
++; CHECK-NEXT:    bl baz
++; CHECK-NEXT:    b foo$bb3
++; CHECK-NEXT:    .seh_endfunclet
++; CHECK-NEXT:    .seh_endproc
++
++; UNWIND:      Function: foo +0x4 (0x4)
++; UNWIND:      FunctionLength: 28
++; UNWIND:      Prologue [
++; UNWIND-NEXT:   0xd600 ; stp x19, lr, [sp, #0]
++; UNWIND:      Function: foo +0x24 (0x24)
++; UNWIND:      FunctionLength: 4
++; UNWIND:      Prologue [
++; UNWIND-NEXT:   0xe5 ; end_c
++; UNWIND:      Function: foo$bb3 (0x8)
++; UNWIND:      FunctionLength: 24
++; UNWIND:      Prologue [
++; UNWIND-NEXT:   0xe5 ; end_c
++; UNWIND:      EpilogueScope {
++; UNWIND-NEXT:   StartOffset: 1
++
++define i32 @foo(ptr %p, i32 %n) uwtable {
++entry:
++  %fast = icmp eq i32 %n, 0
++  br i1 %fast, label %done, label %slow, !prof !0
++
++slow:
++  %v = call i32 @bar(i32 %n)
++  %odd = icmp slt i32 %v, 0
++  br i1 %odd, label %rare, label %store, !prof !1
++
++rare:
++  %w = call i32 @baz(i32 %v)
++  br label %store
++
++store:
++  %x = phi i32 [ %v, %slow ], [ %w, %rare ]
++  store i32 %x, ptr %p
++  br label %done
++
++done:
++  %r = phi i32 [ 0, %entry ], [ %x, %store ]
++  ret i32 %r
++}
++
++declare i32 @bar(i32)
++declare i32 @baz(i32)
++
++!0 = !{!"branch_weights", i32 1, i32 1}
++!1 = !{!"branch_weights", i32 1, i32 1000}

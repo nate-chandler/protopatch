@@ -1,0 +1,80 @@
+From 1605b53e24c12239080ff54e7c589ab62c081c67 Mon Sep 17 00:00:00 2001
+From: Daniel Paoliello <danpao@microsoft.com>
+Date: Tue, 1 Dec 2026 14:52:09 -0800
+Subject: [PATCH 4/9] [aarch64][win] Describe x15 preservation around stack
+ probes (#247378)
+
+Preserving a live x15 around `__chkstk` emits two instructions that do
+not change the unwind state. Add a `.seh_nop` for each so the prologue
+length matches its unwind recipe.
+
+Assisted-by: GPT-6.2 Sol
+(cherry picked from commit da52104cca55723332b2fc68d74bb8fb38090bdb)
+---
+ llvm/lib/Target/AArch64/AArch64PrologueEpilogue.cpp | 10 ++++++++--
+ llvm/test/CodeGen/AArch64/trampoline.ll             |  3 +++
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/llvm/lib/Target/AArch64/AArch64PrologueEpilogue.cpp b/llvm/lib/Target/AArch64/AArch64PrologueEpilogue.cpp
+index dafc176cffb6..4e2d2a92d83d 100644
+--- a/llvm/lib/Target/AArch64/AArch64PrologueEpilogue.cpp
++++ b/llvm/lib/Target/AArch64/AArch64PrologueEpilogue.cpp
+@@ -1138,8 +1138,8 @@ void AArch64PrologueEmitter::emitWindowsStackProbe(
+   if (AFI->getSVECalleeSavedStackSize())
+     report_fatal_error("SVE callee saves not yet supported with stack probing");
+ 
+-  // Find an available register to spill the value of X15 to, if X15 is being
+-  // used already for nest.
++  // Preserve X15 if it is live at the prologue, for example as a nest
++  // parameter or after shrink-wrapping.
+   unsigned X15Scratch = AArch64::NoRegister;
+   if (llvm::any_of(MBB.liveins(),
+                    [this](const MachineBasicBlock::RegisterMaskPair &LiveIn) {
+@@ -1158,6 +1158,9 @@ void AArch64PrologueEmitter::emitWindowsStackProbe(
+         .addReg(AArch64::X15, RegState::Undef)
+         .addReg(AArch64::X15, RegState::Implicit)
+         .setMIFlag(MachineInstr::FrameSetup);
++    if (NeedsWinCFI)
++      BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
++          .setMIFlag(MachineInstr::FrameSetup);
+   }
+ 
+   uint64_t NumWords = (NumBytes + RealignmentPadding) >> 4;
+@@ -1303,6 +1306,9 @@ void AArch64PrologueEmitter::emitWindowsStackProbe(
+         .addReg(X15Scratch, RegState::Undef)
+         .addReg(X15Scratch, RegState::Implicit)
+         .setMIFlag(MachineInstr::FrameSetup);
++    if (NeedsWinCFI)
++      BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
++          .setMIFlag(MachineInstr::FrameSetup);
+   }
+ }
+ 
+diff --git a/llvm/test/CodeGen/AArch64/trampoline.ll b/llvm/test/CodeGen/AArch64/trampoline.ll
+index 12e3738b13c5..590ea248d67a 100644
+--- a/llvm/test/CodeGen/AArch64/trampoline.ll
++++ b/llvm/test/CodeGen/AArch64/trampoline.ll
+@@ -2,6 +2,7 @@
+ ; RUN: llc -mtriple=aarch64-linux-gnu < %s | FileCheck %s --check-prefixes=CHECK-LINUX
+ ; RUN: llc -mtriple=aarch64-none-eabi < %s | FileCheck %s --check-prefixes=CHECK-LINUX
+ ; RUN: llc -mtriple=aarch64-pc-windows-msvc < %s | FileCheck %s --check-prefix=CHECK-PC
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -filetype=obj %s -o %t.obj
+ ; RUN: llc -mtriple=aarch64-apple-darwin < %s | FileCheck %s --check-prefixes=CHECK-APPLE
+ 
+ @trampg = internal global [36 x i8] zeroinitializer, align 8
+@@ -29,6 +30,7 @@ define ptr @f(ptr nest %x, i64 %y) {
+ ; CHECK-PC-NEXT:    stp x29, x30, [sp, #-16]! // 16-byte Folded Spill
+ ; CHECK-PC-NEXT:    .seh_save_fplr_x 16
+ ; CHECK-PC-NEXT:    mov x9, x15
++; CHECK-PC-NEXT:    .seh_nop
+ ; CHECK-PC-NEXT:    mov x15, #60876 // =0xedcc
+ ; CHECK-PC-NEXT:    .seh_nop
+ ; CHECK-PC-NEXT:    bl __chkstk
+@@ -36,6 +38,7 @@ define ptr @f(ptr nest %x, i64 %y) {
+ ; CHECK-PC-NEXT:    sub sp, sp, x15, lsl #4
+ ; CHECK-PC-NEXT:    .seh_stackalloc 974016
+ ; CHECK-PC-NEXT:    mov x15, x9
++; CHECK-PC-NEXT:    .seh_nop
+ ; CHECK-PC-NEXT:    .seh_endprologue
+ ; CHECK-PC-NEXT:    add x0, x15, x0
+ ; CHECK-PC-NEXT:    .seh_startepilogue

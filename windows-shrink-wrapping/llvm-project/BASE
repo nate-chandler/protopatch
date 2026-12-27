@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/llvm-project.git
+base: 726747448a3685a5267200e8376f34dfc809a662
+branch: win_x64_shrink_wrapping
+head: 9750ebdaeae7210cb416ad958146673ec5882871
+commits: 9
+exported: 2026-12-27T06:17:31Z

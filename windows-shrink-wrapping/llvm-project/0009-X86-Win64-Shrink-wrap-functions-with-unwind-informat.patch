@@ -1,0 +1,2055 @@
+From 9750ebdaeae7210cb416ad958146673ec5882871 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Fri, 25 Dec 2026 13:26:48 -0800
+Subject: [PATCH 9/9] [X86][Win64] Shrink-wrap functions with unwind
+ information
+
+Shrink wrapping is of little use on Windows x64, as an epilogue has to be in
+an exit block: version 1 of the unwind information doesn't describe epilogues,
+and the unwinder recognizes one by its instructions, which have to end with a
+return or a jump out of the function.
+
+To the unwinder, a function is what one RUNTIME_FUNCTION describes. So give
+each part of the function which runs with the frame a RUNTIME_FUNCTION of its
+own, and none to the rest, which looks like a leaf function. An epilogue can
+then be anywhere if it ends with a jump to code without the frame. Copy or move
+short code between the epilogue and a return instead where possible.
+
+Functions with a personality, funclets or inline assembly, those which pop
+their arguments, and versions 2 and 3 of the unwind information are left out.
+Off by default; -x86-win64-shrink-wrap turns it on.
+---
+ llvm/lib/Target/X86/CMakeLists.txt            |   1 +
+ llvm/lib/Target/X86/X86.h                     |  10 +
+ llvm/lib/Target/X86/X86AsmPrinter.cpp         |  16 +
+ llvm/lib/Target/X86/X86AsmPrinter.h           |   6 +
+ llvm/lib/Target/X86/X86CodeGenPassBuilder.cpp |   5 +
+ llvm/lib/Target/X86/X86FrameLowering.cpp      |  67 ++-
+ llvm/lib/Target/X86/X86FrameLowering.h        |   4 +
+ llvm/lib/Target/X86/X86InstrCompiler.td       |  22 +
+ llvm/lib/Target/X86/X86InstrInfo.h            |   6 +
+ llvm/lib/Target/X86/X86MCInstLower.cpp        |  36 ++
+ .../lib/Target/X86/X86MachineFunctionInfo.cpp |   4 +-
+ llvm/lib/Target/X86/X86MachineFunctionInfo.h  |  10 +
+ llvm/lib/Target/X86/X86PassRegistry.def       |   1 +
+ llvm/lib/Target/X86/X86TargetMachine.cpp      |   6 +
+ llvm/lib/Target/X86/X86WinCFI.cpp             | 551 ++++++++++++++++++
+ llvm/test/CodeGen/X86/llc-pipeline-npm.ll     |   2 +
+ .../X86/machine-block-hash-opcodes.mir        |  15 +
+ .../CodeGen/X86/win64-cfi-ranges-invalid.mir  |  61 ++
+ llvm/test/CodeGen/X86/win64-cfi-ranges.mir    | 328 +++++++++++
+ .../X86/win64-shrink-wrap-restrictions.ll     |  92 +++
+ .../CodeGen/X86/win64-shrink-wrap-sections.ll |  68 +++
+ .../X86/win64-shrink-wrap-tail-merge.mir      |  87 +++
+ llvm/test/CodeGen/X86/win64-shrink-wrap.ll    | 302 ++++++++++
+ 23 files changed, 1698 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/lib/Target/X86/X86WinCFI.cpp
+ create mode 100644 llvm/test/CodeGen/X86/machine-block-hash-opcodes.mir
+ create mode 100644 llvm/test/CodeGen/X86/win64-cfi-ranges-invalid.mir
+ create mode 100644 llvm/test/CodeGen/X86/win64-cfi-ranges.mir
+ create mode 100644 llvm/test/CodeGen/X86/win64-shrink-wrap-restrictions.ll
+ create mode 100644 llvm/test/CodeGen/X86/win64-shrink-wrap-sections.ll
+ create mode 100644 llvm/test/CodeGen/X86/win64-shrink-wrap-tail-merge.mir
+ create mode 100644 llvm/test/CodeGen/X86/win64-shrink-wrap.ll
+
+diff --git a/llvm/lib/Target/X86/CMakeLists.txt b/llvm/lib/Target/X86/CMakeLists.txt
+index 62987bdbd1c2..d4c771b12e13 100644
+--- a/llvm/lib/Target/X86/CMakeLists.txt
++++ b/llvm/lib/Target/X86/CMakeLists.txt
+@@ -89,6 +89,7 @@ set(sources
+   X86TargetObjectFile.cpp
+   X86TargetTransformInfo.cpp
+   X86WinEHState.cpp
++  X86WinCFI.cpp
+   X86WinEHUnwindV2.cpp
+   X86WinEHUnwindV3.cpp
+   GISel/X86CallLowering.cpp
+diff --git a/llvm/lib/Target/X86/X86.h b/llvm/lib/Target/X86/X86.h
+index eef4de389a7d..25b1f7a84cf2 100644
+--- a/llvm/lib/Target/X86/X86.h
++++ b/llvm/lib/Target/X86/X86.h
+@@ -358,6 +358,15 @@ public:
+ 
+ FunctionPass *createX86PartialReductionLegacyPass();
+ 
++/// Describes shrink-wrapped functions to the Windows x64 unwinder.
++class X86WinCFIPass : public RequiredPassInfoMixin<X86WinCFIPass> {
++public:
++  PreservedAnalyses run(MachineFunction &MF,
++                        MachineFunctionAnalysisManager &MFAM);
++};
++
++FunctionPass *createX86WinCFILegacyPass();
++
+ /// // Analyzes and emits pseudos to support Win x64 Unwind V2.
+ class X86WinEHUnwindV2Pass
+     : public OptionalPassInfoMixin<X86WinEHUnwindV2Pass> {
+@@ -520,6 +529,7 @@ void initializeX86SpeculativeExecutionSideEffectSuppressionLegacyPass(
+ void initializeX86SpeculativeLoadHardeningLegacyPass(PassRegistry &);
+ void initializeX86SuppressAPXForRelocationLegacyPass(PassRegistry &);
+ void initializeX86TileConfigLegacyPass(PassRegistry &);
++void initializeX86WinCFILegacyPass(PassRegistry &);
+ void initializeX86WinEHUnwindV2LegacyPass(PassRegistry &);
+ void initializeX86PreLegalizerCombinerLegacyPass(PassRegistry &);
+ void initializeX86PostLegalizerCombinerLegacyPass(PassRegistry &);
+diff --git a/llvm/lib/Target/X86/X86AsmPrinter.cpp b/llvm/lib/Target/X86/X86AsmPrinter.cpp
+index f22b89b9b6e9..abf1bd966383 100644
+--- a/llvm/lib/Target/X86/X86AsmPrinter.cpp
++++ b/llvm/lib/Target/X86/X86AsmPrinter.cpp
+@@ -514,10 +514,26 @@ void X86AsmPrinter::emitBasicBlockEnd(const MachineBasicBlock &MBB) {
+     OutStreamer->emitWinCFIEndProlog();
+     SplitChainedAtEndOfBlock = false;
+   }
++  if (EndWinCFIRangeAtEndOfBlock) {
++    emitWinCFIRangeEnd();
++    EndWinCFIRangeAtEndOfBlock = false;
++  }
+   AsmPrinter::emitBasicBlockEnd(MBB);
+   SMShadowTracker.emitShadowPadding(*OutStreamer, getSubtargetInfo());
+ }
+ 
++bool X86AsmPrinter::hasExplicitWinCFIRanges() const {
++  return MF->getInfo<X86MachineFunctionInfo>()->hasExplicitWinCFIRanges();
++}
++
++void X86AsmPrinter::emitWinCFIRangeEnd() {
++  if (InWinCFIFragment)
++    OutStreamer->emitWinCFIEndFragment();
++  else
++    OutStreamer->emitWinCFIEndProc();
++  InWinCFIFragment = false;
++}
++
+ void X86AsmPrinter::PrintMemReference(const MachineInstr *MI, unsigned OpNo,
+                                       raw_ostream &O, StringRef Modifier) {
+   assert(isMem(*MI, OpNo) && "Invalid memory reference!");
+diff --git a/llvm/lib/Target/X86/X86AsmPrinter.h b/llvm/lib/Target/X86/X86AsmPrinter.h
+index 2f06ed9ed11a..e7a0f575787d 100644
+--- a/llvm/lib/Target/X86/X86AsmPrinter.h
++++ b/llvm/lib/Target/X86/X86AsmPrinter.h
+@@ -38,6 +38,9 @@ private:
+   bool IndCSPrefix = false;
+   bool EnableImportCallOptimization = false;
+   bool SplitChainedAtEndOfBlock = false;
++  bool EndWinCFIRangeAtEndOfBlock = false;
++  /// Whether the current explicit unwind range is chained to the function's.
++  bool InWinCFIFragment = false;
+ 
+   enum ImportCallKind : unsigned {
+     IMAGE_RETPOLINE_AMD64_IMPORT_BR = 0x02,
+@@ -134,6 +137,7 @@ private:
+ 
+   // Choose between emitting .seh_ directives and .cv_fpo_ directives.
+   void EmitSEHInstruction(const MachineInstr *MI);
++  void emitWinCFIRangeEnd();
+ 
+   void PrintSymbolOperand(const MachineOperand &MO, raw_ostream &O) override;
+   void PrintOperand(const MachineInstr *MI, unsigned OpNo, raw_ostream &O);
+@@ -180,6 +184,8 @@ public:
+ 
+   void emitBasicBlockEnd(const MachineBasicBlock &MBB) override;
+ 
++  bool hasExplicitWinCFIRanges() const override;
++
+   bool PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
+                        const char *ExtraCode, raw_ostream &O) override;
+   bool PrintAsmMemoryOperand(const MachineInstr *MI, unsigned OpNo,
+diff --git a/llvm/lib/Target/X86/X86CodeGenPassBuilder.cpp b/llvm/lib/Target/X86/X86CodeGenPassBuilder.cpp
+index e1762de76467..3f6b58d36514 100644
+--- a/llvm/lib/Target/X86/X86CodeGenPassBuilder.cpp
++++ b/llvm/lib/Target/X86/X86CodeGenPassBuilder.cpp
+@@ -254,6 +254,11 @@ void X86CodeGenPassBuilder::addPreEmitPass2(PassManagerWrapper &PMW) const {
+   // TODO(boomanaiden154): Add UnpackMachineBundlesPass here once it has been
+   // ported.
+ 
++  // Give each part of a shrink-wrapped function which runs with the frame an
++  // unwind range. All real instructions must have been added.
++  if (TT.isOSWindows() && TT.isX86_64())
++    addMachineFunctionPass(X86WinCFIPass(), PMW);
++
+   // Analyzes and emits pseudos to support Win x64 Unwind V2. This pass must run
+   // after all real instructions have been added to the epilog.
+   if (TT.isOSWindows() && TT.isX86_64()) {
+diff --git a/llvm/lib/Target/X86/X86FrameLowering.cpp b/llvm/lib/Target/X86/X86FrameLowering.cpp
+index 04367f5e8d7e..0489f8e67344 100644
+--- a/llvm/lib/Target/X86/X86FrameLowering.cpp
++++ b/llvm/lib/Target/X86/X86FrameLowering.cpp
+@@ -47,6 +47,11 @@ STATISTIC(NumFunctionUsingPush2Pop2, "Number of functions using push2/pop2");
+ 
+ using namespace llvm;
+ 
++static cl::opt<bool> EnableWin64ShrinkWrapping(
++    "x86-win64-shrink-wrap", cl::Hidden, cl::init(false),
++    cl::desc("Shrink-wrap Windows x64 functions, and describe the parts which "
++             "run with the frame to the unwinder"));
++
+ bool llvm::requireWinX64UnwindV3(const MachineFunction &MF) {
+   const Function &Fn = MF.getFunction();
+ 
+@@ -4079,6 +4084,24 @@ MachineBasicBlock::iterator X86FrameLowering::eliminateCallFramePseudoInstr(
+ bool X86FrameLowering::canUseAsPrologue(const MachineBasicBlock &MBB) const {
+   assert(MBB.getParent() && "Block is not attached to a function!");
+   const MachineFunction &MF = *MBB.getParent();
++
++  // The unwind information can't describe the push of RAX around a call to the
++  // stack probe, which may also change R10 and R11.
++  if (enableWindowsCFIShrinkWrapping(MF) &&
++      any_of(MBB.liveins(), [&](const MachineBasicBlock::RegisterMaskPair &P) {
++        return TRI->regsOverlap(P.PhysReg, X86::RAX) ||
++               TRI->regsOverlap(P.PhysReg, X86::R10) ||
++               TRI->regsOverlap(P.PhysReg, X86::R11);
++      })) {
++    // The frame's size isn't final: leave room for all callee-saved registers
++    // and their alignment.
++    const MachineFrameInfo &MFI = MF.getFrameInfo();
++    const uint64_t CalleeSaves = 8 * 8 + 10 * 16 + 64;
++    if (MFI.estimateStackSize(MF) + MFI.getMaxCallFrameSize() + CalleeSaves >=
++        STI.getTargetLowering()->getStackProbeSize(MF))
++      return false;
++  }
++
+   if (!MBB.isLiveIn(X86::EFLAGS))
+     return true;
+ 
+@@ -4100,7 +4123,9 @@ bool X86FrameLowering::canUseAsEpilogue(const MachineBasicBlock &MBB) const {
+   // not taking a chance at messing with them.
+   // I.e., unless this block is already an exit block, we can't use
+   // it as an epilogue.
+-  if (STI.isTargetWin64() && !MBB.succ_empty() && !MBB.isReturnBlock())
++  // X86WinCFI ends the unwind range behind such an epilogue.
++  if (STI.isTargetWin64() && !MBB.succ_empty() && !MBB.isReturnBlock() &&
++      !enableWindowsCFIShrinkWrapping(*MBB.getParent()))
+     return false;
+ 
+   // Swift async context epilogue has a BTR instruction that clobbers parts of
+@@ -4143,6 +4168,46 @@ bool X86FrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
+          !MF.shouldSplitStack();
+ }
+ 
++bool X86FrameLowering::enableWindowsCFIShrinkWrapping(
++    const MachineFunction &MF) const {
++  const Function &F = MF.getFunction();
++  if (!EnableWin64ShrinkWrapping || !STI.isTargetWin64() ||
++      !F.needsUnwindTableEntry() || F.hasFnAttribute(Attribute::Naked))
++    return false;
++
++  // The handler data belong to the function's one range, and funclets have
++  // frames of their own.
++  if (F.hasPersonalityFn() || MF.hasEHFunclets())
++    return false;
++
++  // Versions 2 and 3 of the unwind information describe the epilogues, too.
++  if (F.getParent()->getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1 ||
++      requireWinX64UnwindV3(MF))
++    return false;
++
++  // The stack probe of CoreCLR is a loop in the prologue, which has to be in
++  // one block.
++  if (STI.isTargetWindowsCoreCLR())
++    return false;
++
++  // Code which runs without the frame can't call or change the stack pointer,
++  // which inline assembly might do unnoticed.
++  if (MF.hasInlineAsm() || F.hasFnAttribute("fentry-call") ||
++      F.hasFnAttribute("patchable-function"))
++    return false;
++
++  // A function which pops its arguments changes the stack pointer after the
++  // epilogue, and returns which bypass the frame have to pop them, too.
++  const X86MachineFunctionInfo *X86FI = MF.getInfo<X86MachineFunctionInfo>();
++  CallingConv::ID CC = F.getCallingConv();
++  if (CC == CallingConv::SwiftTail || CC == CallingConv::Tail ||
++      X86FI->getBytesToPopOnReturn() || X86FI->getTCReturnAddrDelta() ||
++      MF.getTarget().Options.GuaranteedTailCallOpt)
++    return false;
++
++  return !X86FI->hasSwiftAsyncContext();
++}
++
+ MachineBasicBlock::iterator X86FrameLowering::restoreWin32EHStackPointers(
+     MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI,
+     const DebugLoc &DL, bool RestoreSP) const {
+diff --git a/llvm/lib/Target/X86/X86FrameLowering.h b/llvm/lib/Target/X86/X86FrameLowering.h
+index f1e3796f5fdd..ad2643a4ffde 100644
+--- a/llvm/lib/Target/X86/X86FrameLowering.h
++++ b/llvm/lib/Target/X86/X86FrameLowering.h
+@@ -207,6 +207,10 @@ public:
+   /// Returns true if the target will correctly handle shrink wrapping.
+   bool enableShrinkWrapping(const MachineFunction &MF) const override;
+ 
++  /// Returns true if X86WinCFI can describe \p MF to the Windows x64 unwinder
++  /// when it is shrink-wrapped, and shrink wrapping for it is on.
++  bool enableWindowsCFIShrinkWrapping(const MachineFunction &MF) const override;
++
+   /// Order the symbols in the local stack.
+   /// We want to place the local stack objects in some sort of sensible order.
+   /// The heuristic we use is to try and pack them according to static number
+diff --git a/llvm/lib/Target/X86/X86InstrCompiler.td b/llvm/lib/Target/X86/X86InstrCompiler.td
+index d3e8fdbdcd53..a121fab65e9e 100644
+--- a/llvm/lib/Target/X86/X86InstrCompiler.td
++++ b/llvm/lib/Target/X86/X86InstrCompiler.td
+@@ -283,6 +283,28 @@ let isPseudo = 1, isMeta = 1, SchedRW = [WriteSystem] in {
+                             "#SEH_SplitChained", []>;
+ }
+ 
++// The unwind ranges of a function with explicit ones, see X86WinCFI.cpp.
++let isPseudo = 1, isMeta = 1, isNotDuplicable = 1, SchedRW = [WriteSystem] in {
++  // Starts a range with unwind codes. If $anonymous is set, the function's
++  // other ranges are not chained to this one.
++  def SEH_StartProc : I<0, Pseudo, (outs), (ins i32imm:$anonymous),
++                            "#SEH_StartProc $anonymous", []>;
++  def SEH_EndProc : I<0, Pseudo, (outs), (ins),
++                            "#SEH_EndProc", []>;
++  // Starts a range which is chained to the function's primary one.
++  def SEH_StartFragment : I<0, Pseudo, (outs), (ins),
++                            "#SEH_StartFragment", []>;
++  // Ends the current range behind the block's terminators.
++  def SEH_EndRangeAtEndOfBlock : I<0, Pseudo, (outs), (ins),
++                            "#SEH_EndRangeAtEndOfBlock", []>;
++}
++
++// Jumps to the next instruction, and ends the current unwind range in between.
++let isPseudo = 1, isNotDuplicable = 1, hasSideEffects = 1, mayLoad = 0,
++    mayStore = 0, Size = 2, SchedRW = [WriteJump] in
++  def SEH_EndRangeWithJump : I<0, Pseudo, (outs), (ins),
++                            "#SEH_EndRangeWithJump", []>;
++
+ //===----------------------------------------------------------------------===//
+ // Pseudo instructions used by KCFI.
+ //===----------------------------------------------------------------------===//
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.h b/llvm/lib/Target/X86/X86InstrInfo.h
+index 602c705a7bb6..def63d3b1826 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.h
++++ b/llvm/lib/Target/X86/X86InstrInfo.h
+@@ -644,6 +644,12 @@ public:
+ 
+   bool isFunctionSafeToSplit(const MachineFunction &MF) const override;
+ 
++  void getTailMergeBlockGroups(
++      const MachineFunction &MF,
++      DenseMap<const MachineBasicBlock *, unsigned> &Groups) const override;
++
++  unsigned getOpcodeForBlockHash(unsigned Opcode) const override;
++
+   outliner::InstrType getOutliningTypeImpl(const MachineModuleInfo &MMI,
+                                            MachineBasicBlock::iterator &MIT,
+                                            unsigned Flags) const override;
+diff --git a/llvm/lib/Target/X86/X86MCInstLower.cpp b/llvm/lib/Target/X86/X86MCInstLower.cpp
+index 990d1eb29c73..ad7541b53001 100644
+--- a/llvm/lib/Target/X86/X86MCInstLower.cpp
++++ b/llvm/lib/Target/X86/X86MCInstLower.cpp
+@@ -2590,6 +2590,42 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
+     EmitSEHInstruction(MI);
+     return;
+   }
++
++  case X86::SEH_StartProc: {
++    const MCSymbol *Function = CurrentFnSym;
++    if (MI->getOperand(0).getImm()) {
++      MCSymbol *Label = OutContext.createTempSymbol();
++      OutStreamer->emitLabel(Label);
++      Function = Label;
++    }
++    OutStreamer->emitWinCFIStartProc(Function);
++    return;
++  }
++
++  case X86::SEH_EndProc:
++    assert(!InWinCFIFragment && "Expected .seh_endfragment");
++    emitWinCFIRangeEnd();
++    return;
++
++  case X86::SEH_StartFragment:
++    OutStreamer->emitWinCFIStartFragment(CurrentFnSym);
++    InWinCFIFragment = true;
++    return;
++
++  case X86::SEH_EndRangeAtEndOfBlock:
++    EndWinCFIRangeAtEndOfBlock = true;
++    return;
++
++  case X86::SEH_EndRangeWithJump: {
++    MCSymbol *Next = OutContext.createTempSymbol();
++    EmitAndCountInstruction(
++        MCInstBuilder(X86::JMP_1)
++            .addExpr(MCSymbolRefExpr::create(Next, OutContext)));
++    emitWinCFIRangeEnd();
++    OutStreamer->emitLabel(Next);
++    return;
++  }
++
+   case X86::UBSAN_UD1:
+     EmitAndCountInstruction(MCInstBuilder(X86::UD1Lm)
+                                 .addReg(X86::EAX)
+diff --git a/llvm/lib/Target/X86/X86MachineFunctionInfo.cpp b/llvm/lib/Target/X86/X86MachineFunctionInfo.cpp
+index 7b57f7c23bf4..9da1feb3725a 100644
+--- a/llvm/lib/Target/X86/X86MachineFunctionInfo.cpp
++++ b/llvm/lib/Target/X86/X86MachineFunctionInfo.cpp
+@@ -15,7 +15,8 @@ using namespace llvm;
+ 
+ yaml::X86MachineFunctionInfo::X86MachineFunctionInfo(
+     const llvm::X86MachineFunctionInfo &MFI)
+-    : AMXProgModel(MFI.getAMXProgModel()) {}
++    : AMXProgModel(MFI.getAMXProgModel()),
++      HasExplicitWinCFIRanges(MFI.hasExplicitWinCFIRanges()) {}
+ 
+ void yaml::X86MachineFunctionInfo::mappingImpl(yaml::IO &YamlIO) {
+   MappingTraits<X86MachineFunctionInfo>::mapping(YamlIO, *this);
+@@ -31,6 +32,7 @@ MachineFunctionInfo *X86MachineFunctionInfo::clone(
+ void X86MachineFunctionInfo::initializeBaseYamlFields(
+     const yaml::X86MachineFunctionInfo &YamlMFI) {
+   AMXProgModel = YamlMFI.AMXProgModel;
++  HasExplicitWinCFIRanges = YamlMFI.HasExplicitWinCFIRanges;
+ }
+ 
+ void X86MachineFunctionInfo::anchor() { }
+diff --git a/llvm/lib/Target/X86/X86MachineFunctionInfo.h b/llvm/lib/Target/X86/X86MachineFunctionInfo.h
+index 1cfe86d57071..195601022e55 100644
+--- a/llvm/lib/Target/X86/X86MachineFunctionInfo.h
++++ b/llvm/lib/Target/X86/X86MachineFunctionInfo.h
+@@ -38,6 +38,7 @@ template <> struct ScalarEnumerationTraits<AMXProgModelEnum> {
+ 
+ struct X86MachineFunctionInfo final : public yaml::MachineFunctionInfo {
+   AMXProgModelEnum AMXProgModel;
++  bool HasExplicitWinCFIRanges = false;
+ 
+   X86MachineFunctionInfo() = default;
+   X86MachineFunctionInfo(const llvm::X86MachineFunctionInfo &MFI);
+@@ -49,6 +50,8 @@ struct X86MachineFunctionInfo final : public yaml::MachineFunctionInfo {
+ template <> struct MappingTraits<X86MachineFunctionInfo> {
+   static void mapping(IO &YamlIO, X86MachineFunctionInfo &MFI) {
+     YamlIO.mapOptional("amxProgModel", MFI.AMXProgModel);
++    YamlIO.mapOptional("hasExplicitWinCFIRanges", MFI.HasExplicitWinCFIRanges,
++                       false);
+   }
+ };
+ } // end namespace yaml
+@@ -149,6 +152,10 @@ class X86MachineFunctionInfo : public MachineFunctionInfo {
+   /// other tools to detect the extended record.
+   bool HasSwiftAsyncContext = false;
+ 
++  /// Whether SEH_StartProc and the like start and end the function's unwind
++  /// ranges.
++  bool HasExplicitWinCFIRanges = false;
++
+   /// Candidate registers for push2/pop2
+   std::set<Register> CandidatesForPush2Pop2;
+ 
+@@ -279,6 +286,9 @@ public:
+   bool hasSwiftAsyncContext() const { return HasSwiftAsyncContext; }
+   void setHasSwiftAsyncContext(bool v) { HasSwiftAsyncContext = v; }
+ 
++  bool hasExplicitWinCFIRanges() const { return HasExplicitWinCFIRanges; }
++  void setHasExplicitWinCFIRanges(bool v) { HasExplicitWinCFIRanges = v; }
++
+   bool isCandidateForPush2Pop2(Register Reg) const {
+     return CandidatesForPush2Pop2.find(Reg) != CandidatesForPush2Pop2.end();
+   }
+diff --git a/llvm/lib/Target/X86/X86PassRegistry.def b/llvm/lib/Target/X86/X86PassRegistry.def
+index 45e7d0ebdbf7..f2678682906e 100644
+--- a/llvm/lib/Target/X86/X86PassRegistry.def
++++ b/llvm/lib/Target/X86/X86PassRegistry.def
+@@ -65,6 +65,7 @@ MACHINE_FUNCTION_PASS("x86-seses", X86SpeculativeExecutionSideEffectSuppressionP
+ MACHINE_FUNCTION_PASS("x86-slh", X86SpeculativeLoadHardeningPass())
+ MACHINE_FUNCTION_PASS("x86-suppress-apx-for-relocation", X86SuppressAPXForRelocationPass())
+ MACHINE_FUNCTION_PASS("x86-tile-config", X86TileConfigPass())
++MACHINE_FUNCTION_PASS("x86-win-cfi", X86WinCFIPass())
+ MACHINE_FUNCTION_PASS("x86-wineh-unwindv2", X86WinEHUnwindV2Pass())
+ #undef MACHINE_FUNCTION_PASS
+ 
+diff --git a/llvm/lib/Target/X86/X86TargetMachine.cpp b/llvm/lib/Target/X86/X86TargetMachine.cpp
+index 932669b5cbac..4bbacbfd818d 100644
+--- a/llvm/lib/Target/X86/X86TargetMachine.cpp
++++ b/llvm/lib/Target/X86/X86TargetMachine.cpp
+@@ -106,6 +106,7 @@ extern "C" LLVM_C_ABI void LLVMInitializeX86Target() {
+   initializeX86FixupVectorConstantsLegacyPass(PR);
+   initializeX86DynAllocaExpanderLegacyPass(PR);
+   initializeX86SuppressAPXForRelocationLegacyPass(PR);
++  initializeX86WinCFILegacyPass(PR);
+   initializeX86WinEHUnwindV2LegacyPass(PR);
+   initializeX86PreLegalizerCombinerLegacyPass(PR);
+   initializeX86PostLegalizerCombinerLegacyPass(PR);
+@@ -629,6 +630,11 @@ void X86PassConfig::addPreEmitPass2() {
+              M->getFunction("objc_unsafeClaimAutoreleasedReturnValue")));
+   }));
+ 
++  // Give each part of a shrink-wrapped function which runs with the frame an
++  // unwind range. All real instructions must have been added.
++  if (TT.isOSWindows() && TT.isX86_64())
++    addPass(createX86WinCFILegacyPass());
++
+   // Analyzes and emits pseudos to support Win x64 Unwind V2. This pass must run
+   // after all real instructions have been added to the epilog.
+   if (TT.isOSWindows() && TT.isX86_64()) {
+diff --git a/llvm/lib/Target/X86/X86WinCFI.cpp b/llvm/lib/Target/X86/X86WinCFI.cpp
+new file mode 100644
+index 000000000000..b1bccee6261c
+--- /dev/null
++++ b/llvm/lib/Target/X86/X86WinCFI.cpp
+@@ -0,0 +1,551 @@
++//===- X86WinCFI.cpp - Windows x64 unwind range insertion -----------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++///
++/// \file
++/// Describes shrink-wrapped functions to the Windows x64 unwinder.
++///
++/// A function whose prologue is delayed, or which goes on after an epilogue,
++/// has code that runs without the frame. That code has no unwind information,
++/// as a leaf function has none: the unwinder finds the return address at the
++/// top of the stack. Each contiguous part of the function which runs with the
++/// frame gets a RUNTIME_FUNCTION of its own. The one which starts with the
++/// prologue has the unwind codes, and the others are chained to it.
++///
++/// Version 1 unwind information doesn't describe epilogues: the unwinder
++/// decodes the instructions from the current one on, and takes them for the
++/// rest of an epilogue if they deallocate the stack, pop registers and then
++/// return or jump out of the function. Whether a jump leaves the function
++/// depends on the RUNTIME_FUNCTIONs: its target has to be outside of the
++/// current one, and mustn't be in one with the same primary RUNTIME_FUNCTION,
++/// unless it is the start of the primary one, which makes it a recursive call.
++/// Code without unwind information is outside, just as a leaf function which
++/// is the target of a tail call is. So an epilogue followed by code without the
++/// frame has to end with a jump to that code, even if the code comes next.
++///
++/// This runs after all passes which place or change code.
++///
++//===----------------------------------------------------------------------===//
++
++#include "X86.h"
++#include "X86InstrInfo.h"
++#include "X86MachineFunctionInfo.h"
++#include "X86Subtarget.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/Statistic.h"
++#include "llvm/CodeGen/LivePhysRegs.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/ErrorHandling.h"
++
++using namespace llvm;
++
++#define DEBUG_TYPE "x86-win-cfi"
++
++STATISTIC(NumFunctions, "Number of functions with explicit unwind ranges");
++STATISTIC(NumRanges, "Number of explicit unwind ranges");
++STATISTIC(NumJumps, "Number of jumps added to end epilogues");
++STATISTIC(NumReturns, "Number of epilogues ended by a copy of a return");
++STATISTIC(NumMoved, "Number of epilogues moved behind the code after them");
++
++static cl::opt<unsigned> TailDupSize(
++    "x86-win-cfi-tail-dup-size", cl::Hidden, cl::init(2),
++    cl::desc("Copy the code between an epilogue and a return in another block "
++             "if it has at most this many instructions besides the return"));
++
++namespace {
++class X86WinCFILegacy : public MachineFunctionPass {
++public:
++  static char ID;
++  X86WinCFILegacy() : MachineFunctionPass(ID) {}
++
++  StringRef getPassName() const override {
++    return "X86 Windows unwind range insertion";
++  }
++
++  bool runOnMachineFunction(MachineFunction &MF) override;
++};
++} // end anonymous namespace
++
++char X86WinCFILegacy::ID = 0;
++
++INITIALIZE_PASS(X86WinCFILegacy, DEBUG_TYPE,
++                "X86 Windows unwind range insertion", false, false)
++
++static bool isRealInstruction(const MachineInstr &MI) {
++  return !MI.isMetaInstruction() && !MI.isBundle();
++}
++
++static MachineBasicBlock::iterator
++findRealInstruction(MachineBasicBlock::iterator I,
++                    MachineBasicBlock::iterator E) {
++  while (I != E && !isRealInstruction(*I))
++    ++I;
++  return I;
++}
++
++/// Whether \p MI is part of the prologue, or describes it to the unwinder.
++static bool isPrologueInstruction(const MachineInstr &MI) {
++  return MI.getFlag(MachineInstr::FrameSetup) && !MI.isCFIInstruction();
++}
++
++/// Returns the end marker of the epilogue in \p MBB, if there is one.
++static MachineInstr *findEpilogueEnd(MachineBasicBlock &MBB) {
++  for (MachineInstr &MI : reverse(MBB))
++    if (MI.getOpcode() == X86::SEH_EndEpilogue)
++      return &MI;
++  return nullptr;
++}
++
++/// Whether the code after the epilogue which ends at \p EpilogueEnd is only a
++/// return, a tail call or a jump, which the unwinder takes for the epilogue's
++/// end.
++static bool hasLegalEnd(MachineInstr &EpilogueEnd) {
++  MachineBasicBlock &MBB = *EpilogueEnd.getParent();
++  auto I = findRealInstruction(std::next(EpilogueEnd.getIterator()), MBB.end());
++  return I != MBB.end() && (I->isReturn() || I->getOpcode() == X86::JMP_1) &&
++         findRealInstruction(std::next(I), MBB.end()) == MBB.end();
++}
++
++/// Whether the function goes on without the frame after the epilogue which
++/// ends at \p EpilogueEnd.
++static bool hasContinuation(MachineInstr &EpilogueEnd) {
++  return !EpilogueEnd.getParent()->succ_empty() || !hasLegalEnd(EpilogueEnd);
++}
++
++/// The blocks which run with the frame of the prologue in \p Prologue: those
++/// reached from it, up to and including the epilogues' blocks.
++static SmallPtrSet<const MachineBasicBlock *, 16>
++getFramedBlocks(const MachineBasicBlock &Prologue,
++                const SmallPtrSetImpl<const MachineBasicBlock *> &Epilogues) {
++  SmallPtrSet<const MachineBasicBlock *, 16> Framed;
++  SmallVector<const MachineBasicBlock *, 16> Worklist{&Prologue};
++  while (!Worklist.empty()) {
++    const MachineBasicBlock *MBB = Worklist.pop_back_val();
++    if (Framed.insert(MBB).second && !Epilogues.contains(MBB))
++      append_range(Worklist, MBB->successors());
++  }
++  return Framed;
++}
++
++void X86InstrInfo::getTailMergeBlockGroups(
++    const MachineFunction &MF,
++    DenseMap<const MachineBasicBlock *, unsigned> &Groups) const {
++  if (!MF.hasWinCFI() ||
++      !Subtarget.getFrameLowering()->enableWindowsCFIShrinkWrapping(MF))
++    return;
++
++  SmallVector<const MachineBasicBlock *, 4> Prologues;
++  SmallPtrSet<const MachineBasicBlock *, 4> Epilogues;
++  bool HasFramelessCode = false;
++  for (const MachineBasicBlock &MBB : MF)
++    for (const MachineInstr &MI : MBB) {
++      if (MI.getOpcode() == X86::SEH_EndPrologue) {
++        Prologues.push_back(&MBB);
++        HasFramelessCode |= &MBB != &MF.front() && !MBB.isEHFuncletEntry();
++      } else if (MI.getOpcode() == X86::SEH_EndEpilogue) {
++        Epilogues.insert(&MBB);
++        // A catchret continues in the parent's frame.
++        HasFramelessCode |= !MBB.isEHScopeReturnBlock() &&
++                            hasContinuation(const_cast<MachineInstr &>(MI));
++      }
++    }
++  if (Prologues.empty() || !HasFramelessCode)
++    return;
++
++  // An instruction has one unwind recipe, so code which runs with the frame
++  // and code which runs without it can't be shared, nor can that of frames of
++  // different prologues.
++  const unsigned Mixed = Prologues.size() + 1;
++  unsigned Group = 1;
++  for (const MachineBasicBlock *Prologue : Prologues) {
++    for (const MachineBasicBlock *MBB : getFramedBlocks(*Prologue, Epilogues)) {
++      auto [It, Inserted] = Groups.try_emplace(MBB, Group);
++      if (!Inserted)
++        It->second = Mixed;
++    }
++    ++Group;
++  }
++  // The code after an epilogue in its block has no frame.
++  unsigned Unique = Mixed + 1;
++  for (const MachineBasicBlock &MBB : MF)
++    if (Epilogues.contains(&MBB) || Groups.lookup(&MBB) == Mixed)
++      Groups[&MBB] = Unique++;
++}
++
++unsigned X86InstrInfo::getOpcodeForBlockHash(unsigned Opcode) const {
++  // The opcodes for the unwind ranges of shrink-wrapped functions.
++  unsigned NumBefore = 0;
++  for (unsigned Added :
++       {X86::SEH_StartProc, X86::SEH_EndProc, X86::SEH_StartFragment,
++        X86::SEH_EndRangeAtEndOfBlock, X86::SEH_EndRangeWithJump})
++    NumBefore += Opcode > Added;
++  return Opcode - NumBefore;
++}
++
++namespace {
++class WinCFIRanges {
++  MachineFunction &MF;
++  const X86InstrInfo &TII;
++  const TargetRegisterInfo &TRI;
++  MachineBasicBlock *PrologueBlock = nullptr;
++  SmallVector<MachineBasicBlock *, 4> EpilogueBlocks;
++  DenseMap<const MachineBasicBlock *, bool> FramedOnEntry;
++
++  bool findPrologueAndEpilogues();
++  bool canMoveAcrossEpilogue(const MachineInstr &MI,
++                             const LivePhysRegs &Restored) const;
++  void endEpilogueWithReturn(MachineBasicBlock &MBB);
++  void computeFrameStates();
++  void startPrimaryRange(MachineBasicBlock &MBB,
++                         ArrayRef<MachineInstr *> PrologueSEH);
++  void insertRanges();
++
++public:
++  WinCFIRanges(MachineFunction &MF)
++      : MF(MF), TII(*MF.getSubtarget<X86Subtarget>().getInstrInfo()),
++        TRI(*MF.getSubtarget<X86Subtarget>().getRegisterInfo()) {}
++  bool run();
++};
++} // end anonymous namespace
++
++/// Finds the prologue and the epilogues. Returns whether there is code which
++/// runs without the frame.
++bool WinCFIRanges::findPrologueAndEpilogues() {
++  bool HasFramelessCode = false;
++  for (MachineBasicBlock &MBB : MF)
++    for (MachineInstr &MI : MBB)
++      if (MI.getOpcode() == X86::SEH_EndPrologue) {
++        if (PrologueBlock)
++          reportFatalInternalError("Windows x64 unwind range insertion doesn't "
++                                   "support several prologues");
++        PrologueBlock = &MBB;
++      } else if (MI.getOpcode() == X86::SEH_EndEpilogue) {
++        EpilogueBlocks.push_back(&MBB);
++        HasFramelessCode |= hasContinuation(MI);
++      }
++  if (!PrologueBlock)
++    return false;
++  if (PrologueBlock != &MF.front())
++    return true;
++  // Other code can come before the prologue in its block, once the block has
++  // been merged into its predecessor.
++  for (const MachineInstr &MI : *PrologueBlock) {
++    if (isPrologueInstruction(MI))
++      break;
++    HasFramelessCode |= isRealInstruction(MI);
++  }
++  return HasFramelessCode;
++}
++
++/// Whether \p MI, which runs after an epilogue that restores the registers in
++/// \p Restored, can run before that epilogue instead.
++bool WinCFIRanges::canMoveAcrossEpilogue(const MachineInstr &MI,
++                                         const LivePhysRegs &Restored) const {
++  if (MI.isCall() || MI.isTerminator() || MI.isPosition() || MI.isInlineAsm() ||
++      MI.isBundled() || MI.isCFIInstruction() || MI.hasUnmodeledSideEffects() ||
++      MI.isNotDuplicable() || MI.isConvergent())
++    return false;
++  // The epilogue's add changes EFLAGS, which nothing reads across the epilogue:
++  // there are no terminators but the return, and code which reads flags set
++  // before it can't have been placed after it.
++  return none_of(MI.operands(), [&](const MachineOperand &MO) {
++    return MO.isRegMask() || MO.isFI() ||
++           (MO.isReg() && MO.getReg() &&
++            (TRI.regsOverlap(MO.getReg(), X86::RSP) ||
++             any_of(Restored, [&](MCPhysReg Reg) {
++               return TRI.regsOverlap(Reg, MO.getReg());
++             })));
++  });
++}
++
++/// If only a little code comes between the epilogue of \p MBB and a return,
++/// runs that code before the epilogue, so that the epilogue ends with the
++/// return.
++void WinCFIRanges::endEpilogueWithReturn(MachineBasicBlock &MBB) {
++  MachineInstr *EpilogueEnd = findEpilogueEnd(MBB);
++  if (MBB.succ_empty() && hasLegalEnd(*EpilogueEnd))
++    return;
++
++  SmallVector<MachineInstr *, 4> Code;
++  MachineInstr *Return = nullptr;
++  auto Collect = [&](MachineBasicBlock::iterator I,
++                     MachineBasicBlock::iterator E) {
++    for (; I != E && !I->isTerminator(); ++I)
++      if (isRealInstruction(*I))
++        Code.push_back(&*I);
++    return I;
++  };
++  auto Terminator = Collect(std::next(EpilogueEnd->getIterator()), MBB.end());
++  size_t NumOwn = Code.size();
++  MachineBasicBlock *Tail = nullptr;
++  if (MBB.succ_empty()) {
++    if (Terminator == MBB.end() || !Terminator->isReturn())
++      return;
++  } else {
++    // Only a jump, or no terminator at all.
++    if (MBB.succ_size() != 1 ||
++        (Terminator != MBB.end() &&
++         (Terminator->getOpcode() != X86::JMP_1 ||
++          findRealInstruction(std::next(Terminator), MBB.end()) != MBB.end())))
++      return;
++    Tail = *MBB.succ_begin();
++    if (!Tail->succ_empty() || Tail == PrologueBlock || Tail == &MBB)
++      return;
++    auto I = Collect(Tail->begin(), Tail->end());
++    if (I == Tail->end() || I->getOpcode() != X86::RET64 ||
++        Code.size() - NumOwn > TailDupSize)
++      return;
++    Return = &*I;
++  }
++
++  // Find the start of the epilogue, and what it restores.
++  LivePhysRegs Restored(TRI);
++  MachineBasicBlock::iterator Start = EpilogueEnd->getIterator();
++  for (auto I = Start; I != MBB.begin();) {
++    --I;
++    if (I->isMetaInstruction() && I->getOpcode() != X86::SEH_BeginEpilogue)
++      continue;
++    // The stack pointer's restore from the frame pointer isn't marked.
++    if (!I->getFlag(MachineInstr::FrameDestroy) &&
++        (!I->modifiesRegister(X86::RSP, &TRI) || I->isCall()))
++      break;
++    for (const MachineOperand &MO : I->all_defs())
++      if (MO.getReg() != X86::EFLAGS && !MO.isDead())
++        Restored.addReg(MO.getReg());
++    for (const MachineOperand &MO : I->all_uses())
++      if (MO.getReg())
++        Restored.addReg(MO.getReg());
++    Start = I;
++  }
++  if (!all_of(Code, [&](const MachineInstr *MI) {
++        return canMoveAcrossEpilogue(*MI, Restored);
++      }))
++    return;
++
++  for (size_t I = 0; I != Code.size(); ++I)
++    if (I < NumOwn)
++      Code[I]->moveBefore(&*Start);
++    else
++      MBB.insert(Start, MF.CloneMachineInstr(Code[I]));
++  NumMoved += !Code.empty();
++  if (!Tail)
++    return;
++  if (Terminator != MBB.end())
++    Terminator->eraseFromParent();
++  MBB.insert(MBB.end(), MF.CloneMachineInstr(Return));
++  MBB.removeSuccessor(Tail);
++  ++NumReturns;
++}
++
++/// Computes whether each block runs with the frame, and checks that all ways to
++/// it agree.
++void WinCFIRanges::computeFrameStates() {
++  SmallPtrSet<const MachineBasicBlock *, 4> Epilogues(EpilogueBlocks.begin(),
++                                                      EpilogueBlocks.end());
++  SmallVector<const MachineBasicBlock *, 16> Worklist;
++  auto Visit = [&](const MachineBasicBlock *MBB, bool Framed) {
++    auto [It, Inserted] = FramedOnEntry.try_emplace(MBB, Framed);
++    if (Inserted)
++      Worklist.push_back(MBB);
++    else if (It->second != Framed)
++      reportFatalInternalError(
++          "inconsistent Windows x64 frame state at CFG join in " +
++          MF.getName());
++  };
++  Visit(&MF.front(), false);
++  while (!Worklist.empty()) {
++    const MachineBasicBlock *MBB = Worklist.pop_back_val();
++    // A block with both the prologue and an epilogue has the epilogue last.
++    bool Framed = FramedOnEntry.lookup(MBB);
++    if (MBB == PrologueBlock)
++      Framed = true;
++    if (Epilogues.contains(MBB))
++      Framed = false;
++    for (const MachineBasicBlock *Succ : MBB->successors())
++      Visit(Succ, Framed);
++  }
++  // Blocks which can't be reached don't run, but the epilogue of one would
++  // look odd outside of a range.
++  for (const MachineBasicBlock *MBB : EpilogueBlocks)
++    FramedOnEntry.try_emplace(MBB, MBB != PrologueBlock);
++}
++
++/// Starts a range at \p MBB which has the unwind codes \p PrologueSEH of a
++/// prologue which comes later in the function.
++void WinCFIRanges::startPrimaryRange(MachineBasicBlock &MBB,
++                                     ArrayRef<MachineInstr *> PrologueSEH) {
++  // The unwinder takes a jump to the start of the primary range for a recursive
++  // tail call, so no jump may go there: put a no-op before MBB.
++  MachineBasicBlock *Start = MF.CreateMachineBasicBlock();
++  MF.insert(MBB.getIterator(), Start);
++  Start->addSuccessor(&MBB);
++  Start->setSectionID(MBB.getSectionID());
++  Start->setIsBeginSection(MBB.isBeginSection());
++  MBB.setIsBeginSection(false);
++  for (const MachineBasicBlock::RegisterMaskPair &LiveIn : MBB.liveins())
++    Start->addLiveIn(LiveIn);
++  FramedOnEntry[Start] = true;
++
++  BuildMI(Start, DebugLoc(), TII.get(X86::SEH_StartProc)).addImm(0);
++  for (MachineInstr *MI : PrologueSEH)
++    Start->push_back(MF.CloneMachineInstr(MI));
++  BuildMI(Start, DebugLoc(), TII.get(X86::SEH_EndPrologue));
++  BuildMI(Start, DebugLoc(), TII.get(X86::NOOP));
++}
++
++/// Inserts the starts and ends of the ranges.
++void WinCFIRanges::insertRanges() {
++  // Checks code outside of the ranges: the unwinder expects the return address
++  // at the top of the stack.
++  auto CheckFrameless = [&](const MachineInstr &MI) {
++    if (MI.isReturn() || !isRealInstruction(MI))
++      return;
++    if (MI.isCall() || MI.modifiesRegister(X86::RSP, &TRI))
++      reportFatalInternalError("code without a frame calls or changes the "
++                               "stack pointer in shrink-wrapped function " +
++                               MF.getName());
++  };
++
++  SmallVector<MachineInstr *, 8> PrologueSEH;
++  bool PrologueEnded = false;
++  for (MachineInstr &MI : *PrologueBlock) {
++    if (MI.getOpcode() == X86::SEH_EndPrologue)
++      PrologueEnded = true;
++    if (!PrologueEnded && MI.isMetaInstruction() && isPrologueInstruction(MI))
++      PrologueSEH.push_back(&MI);
++  }
++
++  // Whether the primary range, to which the others are chained, was started.
++  bool HasPrimary = false;
++  // The open range's kind.
++  enum { Closed, Primary, Fragment } Range = Closed;
++  auto EndRange = [&](MachineBasicBlock &MBB) {
++    // The end marker takes effect at the end of the block, after terminators.
++    // A call must return into the range, and a block at the end which jumps go
++    // to mustn't be empty, or its address isn't in the range.
++    MachineBasicBlock::iterator Last = MBB.getLastNonDebugInstr();
++    while (Last != MBB.end() && !isRealInstruction(*Last))
++      Last = Last == MBB.begin() ? MBB.end() : std::prev(Last);
++    if (Last == MBB.end() || (Last->isCall() && !Last->isReturn()))
++      BuildMI(MBB, Last == MBB.end() ? Last : std::next(Last), DebugLoc(),
++              TII.get(MBB.succ_empty() ? X86::INT3 : X86::NOOP));
++    BuildMI(MBB, MBB.getFirstTerminator(), DebugLoc(),
++            TII.get(X86::SEH_EndRangeAtEndOfBlock));
++    Range = Closed;
++  };
++
++  MachineBasicBlock *Previous = nullptr;
++  for (MachineBasicBlock &MBB : MF) {
++    bool Framed = FramedOnEntry.lookup(&MBB);
++    if (Range != Closed && (!Framed || MBB.isBeginSection()))
++      EndRange(*Previous);
++    Previous = &MBB;
++
++    if (Framed && Range == Closed) {
++      auto I = MBB.begin();
++      if (HasPrimary) {
++        BuildMI(MBB, I, DebugLoc(), TII.get(X86::SEH_StartFragment));
++        Range = Fragment;
++      } else {
++        // The prologue comes later. Give this range the unwind codes, as those
++        // of a prologue without instructions, which has always been executed.
++        startPrimaryRange(MBB, PrologueSEH);
++        Range = Primary;
++        HasPrimary = true;
++      }
++      ++NumRanges;
++    }
++
++    MachineInstr *EpilogueEnd =
++        is_contained(EpilogueBlocks, &MBB) ? findEpilogueEnd(MBB) : nullptr;
++    for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
++      MachineInstr &MI = *I++;
++      if (!Framed && &MBB == PrologueBlock && isPrologueInstruction(MI)) {
++        // With a primary range already, the prologue is a function of its own
++        // to the unwinder, which ends right after it. It has no jumps.
++        BuildMI(MBB, MI, DebugLoc(), TII.get(X86::SEH_StartProc))
++            .addImm(HasPrimary);
++        if (HasPrimary) {
++          while (I->getOpcode() != X86::SEH_EndPrologue)
++            ++I;
++          ++I;
++          BuildMI(MBB, I, DebugLoc(), TII.get(X86::SEH_EndProc));
++          BuildMI(MBB, I, DebugLoc(), TII.get(X86::SEH_StartFragment));
++          Range = Fragment;
++          ++NumRanges;
++        } else {
++          Range = Primary;
++          HasPrimary = true;
++        }
++        ++NumRanges;
++        Framed = true;
++        continue;
++      }
++      if (!Framed) {
++        CheckFrameless(MI);
++        continue;
++      }
++      if (&MI == EpilogueEnd) {
++        Framed = false;
++        if (hasLegalEnd(MI))
++          continue;
++        // Jump to the code after the epilogue, out of the range.
++        BuildMI(MBB, I, DebugLoc(), TII.get(X86::SEH_EndRangeWithJump));
++        Range = Closed;
++        ++NumJumps;
++      }
++    }
++
++    // An epilogue's jump to an empty block would go to whatever comes next.
++    if (!Framed && MBB.succ_empty() && Range == Closed &&
++        findRealInstruction(MBB.begin(), MBB.end()) == MBB.end())
++      BuildMI(MBB, MBB.end(), DebugLoc(), TII.get(X86::INT3));
++
++    if (Range != Closed && (MBB.isEndSection() || &MBB == &MF.back()))
++      EndRange(MBB);
++  }
++}
++
++bool WinCFIRanges::run() {
++  if (!findPrologueAndEpilogues())
++    return false;
++  for (MachineBasicBlock *MBB : EpilogueBlocks)
++    endEpilogueWithReturn(*MBB);
++  computeFrameStates();
++  insertRanges();
++  MF.getInfo<X86MachineFunctionInfo>()->setHasExplicitWinCFIRanges(true);
++  ++NumFunctions;
++  return true;
++}
++
++static bool insertWinCFIRanges(MachineFunction &MF) {
++  if (MF.empty() || !MF.hasWinCFI() ||
++      !MF.getSubtarget<X86Subtarget>()
++           .getFrameLowering()
++           ->enableWindowsCFIShrinkWrapping(MF))
++    return false;
++  return WinCFIRanges(MF).run();
++}
++
++bool X86WinCFILegacy::runOnMachineFunction(MachineFunction &MF) {
++  return insertWinCFIRanges(MF);
++}
++
++PreservedAnalyses X86WinCFIPass::run(MachineFunction &MF,
++                                     MachineFunctionAnalysisManager &MFAM) {
++  return insertWinCFIRanges(MF) ? getMachineFunctionPassPreservedAnalyses()
++                                : PreservedAnalyses::all();
++}
++
++FunctionPass *llvm::createX86WinCFILegacyPass() {
++  return new X86WinCFILegacy();
++}
+diff --git a/llvm/test/CodeGen/X86/llc-pipeline-npm.ll b/llvm/test/CodeGen/X86/llc-pipeline-npm.ll
+index ec96575e266e..a1973afca4c5 100644
+--- a/llvm/test/CodeGen/X86/llc-pipeline-npm.ll
++++ b/llvm/test/CodeGen/X86/llc-pipeline-npm.ll
+@@ -274,6 +274,7 @@
+ ; O0-WINDOWS-NEXT:     x86-return-thunks
+ ; O0-WINDOWS-NEXT:     x86-avoid-trailing-call
+ ; O0-WINDOWS-NEXT:     x86-lvi-ret
++; O0-WINDOWS-NEXT:     x86-win-cfi
+ ; O0-WINDOWS-NEXT:     x86-wineh-unwindv2
+ ; O0-WINDOWS-NEXT:     verify
+ ; O0-WINDOWS-NEXT:     x86-asm-printer
+@@ -403,6 +404,7 @@
+ ; O3-WINDOWS-NEXT:     x86-return-thunks
+ ; O3-WINDOWS-NEXT:     x86-avoid-trailing-call
+ ; O3-WINDOWS-NEXT:     x86-lvi-ret
++; O3-WINDOWS-NEXT:     x86-win-cfi
+ ; O3-WINDOWS-NEXT:     x86-wineh-unwindv2
+ ; O3-WINDOWS-NEXT:     verify
+ ; O3-WINDOWS-NEXT:     x86-asm-printer
+diff --git a/llvm/test/CodeGen/X86/machine-block-hash-opcodes.mir b/llvm/test/CodeGen/X86/machine-block-hash-opcodes.mir
+new file mode 100644
+index 000000000000..5f5827802379
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-block-hash-opcodes.mir
+@@ -0,0 +1,15 @@
++# RUN: llc -mtriple=x86_64-unknown-linux-gnu -passes="print<machine-block-hash>" -filetype=null %s 2>&1 | FileCheck %s
++
++# Block profiles hold these hashes. If this fails since there are new opcodes,
++# profiles recorded before don't match any more: see
++# TargetInstrInfo::getOpcodeForBlockHash.
++
++name:            foo
++body:             |
++  ; CHECK-LABEL: Machine Block Hash Info for function: foo
++  ; CHECK-NEXT:    BB#0: 0x3430f90134300000
++  bb.0:
++    $eax = MOV32rr $edi
++    $eax = ADD32rr $eax, $esi, implicit-def dead $eflags
++    RET64 $eax
++...
+diff --git a/llvm/test/CodeGen/X86/win64-cfi-ranges-invalid.mir b/llvm/test/CodeGen/X86/win64-cfi-ranges-invalid.mir
+new file mode 100644
+index 000000000000..84aa91eb237f
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-cfi-ranges-invalid.mir
+@@ -0,0 +1,61 @@
++# RUN: split-file %s %t
++# RUN: not --crash llc -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -run-pass=x86-win-cfi -filetype=null %t/join.mir 2>&1 | FileCheck %s --check-prefix=JOIN
++# RUN: not --crash llc -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -run-pass=x86-win-cfi -filetype=null %t/call.mir 2>&1 | FileCheck %s --check-prefix=CALL
++
++# Code the unwinder would go wrong in is an error.
++
++#--- join.mir
++# JOIN: inconsistent Windows x64 frame state at CFG join in join
++--- |
++  define void @join() uwtable { ret void }
++...
++---
++name:            join
++tracksRegLiveness: true
++hasWinCFI:       true
++body:             |
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $ecx
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 5, implicit $eflags
++
++  bb.1:
++    successors: %bb.2
++    $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-setup SEH_StackAlloc 40
++    frame-setup SEH_EndPrologue
++
++  bb.2:
++    RET64
++...
++#--- call.mir
++# CALL: code without a frame calls or changes the stack pointer in shrink-wrapped function call
++--- |
++  declare void @ext()
++  define void @call() uwtable { ret void }
++...
++---
++name:            call
++tracksRegLiveness: true
++hasWinCFI:       true
++body:             |
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $ecx
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 5, implicit $eflags
++
++  bb.1:
++    $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-setup SEH_StackAlloc 40
++    frame-setup SEH_EndPrologue
++    frame-destroy SEH_BeginEpilogue
++    $rsp = frame-destroy ADD64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-destroy SEH_EndEpilogue
++    RET64
++
++  bb.2:
++    CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp
++    RET64
++...
+diff --git a/llvm/test/CodeGen/X86/win64-cfi-ranges.mir b/llvm/test/CodeGen/X86/win64-cfi-ranges.mir
+new file mode 100644
+index 000000000000..aeaf690f93cd
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-cfi-ranges.mir
+@@ -0,0 +1,328 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 6
++# RUN: llc -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -run-pass=x86-win-cfi -verify-machineinstrs %s -o - | FileCheck %s
++
++--- |
++  declare void @ext()
++  define void @framed_code_first() uwtable { ret void }
++  define void @call_last() uwtable { ret void }
++  define void @long_tail() uwtable { ret void }
++  define void @uses_restored_register() uwtable { ret void }
++  define void @short_tail() uwtable { ret void }
++  define void @entry_prologue() uwtable { ret void }
++...
++---
++# Code which runs with the frame comes before the prologue. Its range gets the
++# unwind codes, and starts with a no-op as nothing may jump to the start of the
++# primary range. The prologue is a function of its own to the unwinder.
++name:            framed_code_first
++tracksRegLiveness: true
++hasWinCFI:       true
++body:             |
++  ; CHECK-LABEL: name: framed_code_first
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.2(0x40000000), %bb.3(0x40000000)
++  ; CHECK-NEXT:   liveins: $ecx
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   TEST32rr $ecx, $ecx, implicit-def $eflags
++  ; CHECK-NEXT:   JCC_1 %bb.2, 5, implicit $eflags
++  ; CHECK-NEXT:   JMP_1 %bb.3
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.4:
++  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   SEH_StartProc 0
++  ; CHECK-NEXT:   frame-setup SEH_StackAlloc 40
++  ; CHECK-NEXT:   SEH_EndPrologue
++  ; CHECK-NEXT:   NOOP
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp
++  ; CHECK-NEXT:   frame-destroy SEH_BeginEpilogue
++  ; CHECK-NEXT:   $rsp = frame-destroy ADD64ri32 $rsp, 40, implicit-def dead $eflags
++  ; CHECK-NEXT:   frame-destroy SEH_EndEpilogue
++  ; CHECK-NEXT:   SEH_EndRangeAtEndOfBlock
++  ; CHECK-NEXT:   RET64
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   SEH_StartProc 1
++  ; CHECK-NEXT:   $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++  ; CHECK-NEXT:   frame-setup SEH_StackAlloc 40
++  ; CHECK-NEXT:   frame-setup SEH_EndPrologue
++  ; CHECK-NEXT:   SEH_EndProc
++  ; CHECK-NEXT:   SEH_StartFragment
++  ; CHECK-NEXT:   CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp
++  ; CHECK-NEXT:   SEH_EndRangeAtEndOfBlock
++  ; CHECK-NEXT:   JMP_1 %bb.1
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   RET64
++  bb.0:
++    successors: %bb.2, %bb.3
++    liveins: $ecx
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 5, implicit $eflags
++    JMP_1 %bb.3
++
++  bb.1:
++    CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp
++    frame-destroy SEH_BeginEpilogue
++    $rsp = frame-destroy ADD64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-destroy SEH_EndEpilogue
++    RET64
++
++  bb.2:
++    successors: %bb.1
++    $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-setup SEH_StackAlloc 40
++    frame-setup SEH_EndPrologue
++    CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp
++    JMP_1 %bb.1
++
++  bb.3:
++    RET64
++...
++---
++# The return address of a call has to be in the range.
++name:            call_last
++tracksRegLiveness: true
++hasWinCFI:       true
++body:             |
++  ; CHECK-LABEL: name: call_last
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT:   liveins: $ecx
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   TEST32rr $ecx, $ecx, implicit-def $eflags
++  ; CHECK-NEXT:   JCC_1 %bb.2, 5, implicit $eflags
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors:
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   SEH_StartProc 0
++  ; CHECK-NEXT:   $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++  ; CHECK-NEXT:   frame-setup SEH_StackAlloc 40
++  ; CHECK-NEXT:   frame-setup SEH_EndPrologue
++  ; CHECK-NEXT:   CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp
++  ; CHECK-NEXT:   INT3
++  ; CHECK-NEXT:   SEH_EndRangeAtEndOfBlock
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   RET64
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $ecx
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 5, implicit $eflags
++
++  bb.1:
++    successors:
++    $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-setup SEH_StackAlloc 40
++    frame-setup SEH_EndPrologue
++    CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp
++
++  bb.2:
++    RET64
++...
++---
++# After the epilogue nothing but the jump may follow in the range: the code
++# after it is too long to be copied, and in another block than the return.
++name:            long_tail
++tracksRegLiveness: true
++hasWinCFI:       true
++body:             |
++  ; CHECK-LABEL: name: long_tail
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT:   liveins: $ecx, $edx
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   TEST32rr $ecx, $ecx, implicit-def $eflags
++  ; CHECK-NEXT:   JCC_1 %bb.2, 5, implicit $eflags
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors: %bb.2(0x80000000)
++  ; CHECK-NEXT:   liveins: $edx
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   SEH_StartProc 0
++  ; CHECK-NEXT:   $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++  ; CHECK-NEXT:   frame-setup SEH_StackAlloc 40
++  ; CHECK-NEXT:   frame-setup SEH_EndPrologue
++  ; CHECK-NEXT:   CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp, implicit-def $edx
++  ; CHECK-NEXT:   frame-destroy SEH_BeginEpilogue
++  ; CHECK-NEXT:   $rsp = frame-destroy ADD64ri32 $rsp, 40, implicit-def dead $eflags
++  ; CHECK-NEXT:   frame-destroy SEH_EndEpilogue
++  ; CHECK-NEXT:   SEH_EndRangeWithJump
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   liveins: $edx
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   $eax = MOV32rr $edx
++  ; CHECK-NEXT:   $eax = ADD32rr $eax, $edx, implicit-def dead $eflags
++  ; CHECK-NEXT:   $eax = ADD32rr $eax, $edx, implicit-def dead $eflags
++  ; CHECK-NEXT:   RET64 $eax
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $ecx, $edx
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 5, implicit $eflags
++
++  bb.1:
++    successors: %bb.2
++    liveins: $edx
++    $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-setup SEH_StackAlloc 40
++    frame-setup SEH_EndPrologue
++    CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp, implicit-def $edx
++    frame-destroy SEH_BeginEpilogue
++    $rsp = frame-destroy ADD64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-destroy SEH_EndEpilogue
++
++  bb.2:
++    liveins: $edx
++    $eax = MOV32rr $edx
++    $eax = ADD32rr $eax, $edx, implicit-def dead $eflags
++    $eax = ADD32rr $eax, $edx, implicit-def dead $eflags
++    RET64 $eax
++...
++---
++# What the tail reads is only right after the epilogue, so the tail can't run
++# before it.
++name:            uses_restored_register
++tracksRegLiveness: true
++hasWinCFI:       true
++body:             |
++  ; CHECK-LABEL: name: uses_restored_register
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT:   liveins: $ecx, $rsi
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   TEST32rr $ecx, $ecx, implicit-def $eflags
++  ; CHECK-NEXT:   JCC_1 %bb.2, 5, implicit $eflags
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors: %bb.2(0x80000000)
++  ; CHECK-NEXT:   liveins: $rsi
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   SEH_StartProc 0
++  ; CHECK-NEXT:   frame-setup PUSH64r $rsi, implicit-def $rsp, implicit $rsp
++  ; CHECK-NEXT:   frame-setup SEH_PushReg 60
++  ; CHECK-NEXT:   $rsp = frame-setup SUB64ri32 $rsp, 32, implicit-def dead $eflags
++  ; CHECK-NEXT:   frame-setup SEH_StackAlloc 32
++  ; CHECK-NEXT:   frame-setup SEH_EndPrologue
++  ; CHECK-NEXT:   CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp
++  ; CHECK-NEXT:   frame-destroy SEH_BeginEpilogue
++  ; CHECK-NEXT:   $rsp = frame-destroy ADD64ri32 $rsp, 32, implicit-def dead $eflags
++  ; CHECK-NEXT:   $rsi = frame-destroy POP64r implicit-def $rsp, implicit $rsp
++  ; CHECK-NEXT:   frame-destroy SEH_EndEpilogue
++  ; CHECK-NEXT:   SEH_EndRangeWithJump
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   liveins: $rsi
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   $eax = MOV32rr $esi
++  ; CHECK-NEXT:   RET64 $eax
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $ecx, $rsi
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 5, implicit $eflags
++
++  bb.1:
++    successors: %bb.2
++    liveins: $rsi
++    frame-setup PUSH64r $rsi, implicit-def $rsp, implicit $rsp
++    frame-setup SEH_PushReg 60
++    $rsp = frame-setup SUB64ri32 $rsp, 32, implicit-def dead $eflags
++    frame-setup SEH_StackAlloc 32
++    frame-setup SEH_EndPrologue
++    CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp
++    frame-destroy SEH_BeginEpilogue
++    $rsp = frame-destroy ADD64ri32 $rsp, 32, implicit-def dead $eflags
++    $rsi = frame-destroy POP64r implicit-def $rsp, implicit $rsp
++    frame-destroy SEH_EndEpilogue
++
++  bb.2:
++    liveins: $rsi
++    $eax = MOV32rr $esi
++    RET64 $eax
++...
++---
++# The same tail with a register the epilogue doesn't restore is copied.
++name:            short_tail
++tracksRegLiveness: true
++hasWinCFI:       true
++body:             |
++  ; CHECK-LABEL: name: short_tail
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT:   liveins: $ecx, $edx
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   TEST32rr $ecx, $ecx, implicit-def $eflags
++  ; CHECK-NEXT:   JCC_1 %bb.2, 5, implicit $eflags
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   SEH_StartProc 0
++  ; CHECK-NEXT:   $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++  ; CHECK-NEXT:   frame-setup SEH_StackAlloc 40
++  ; CHECK-NEXT:   frame-setup SEH_EndPrologue
++  ; CHECK-NEXT:   CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp, implicit-def $edx
++  ; CHECK-NEXT:   $eax = MOV32rr $edx
++  ; CHECK-NEXT:   frame-destroy SEH_BeginEpilogue
++  ; CHECK-NEXT:   $rsp = frame-destroy ADD64ri32 $rsp, 40, implicit-def dead $eflags
++  ; CHECK-NEXT:   frame-destroy SEH_EndEpilogue
++  ; CHECK-NEXT:   SEH_EndRangeAtEndOfBlock
++  ; CHECK-NEXT:   RET64 $eax
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   liveins: $edx
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   $eax = MOV32rr $edx
++  ; CHECK-NEXT:   RET64 $eax
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $ecx, $edx
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 5, implicit $eflags
++
++  bb.1:
++    successors: %bb.2
++    $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-setup SEH_StackAlloc 40
++    frame-setup SEH_EndPrologue
++    CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp, implicit-def $edx
++    frame-destroy SEH_BeginEpilogue
++    $rsp = frame-destroy ADD64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-destroy SEH_EndEpilogue
++
++  bb.2:
++    liveins: $edx
++    $eax = MOV32rr $edx
++    RET64 $eax
++...
++---
++# Nothing runs without the frame, so the function is left alone.
++name:            entry_prologue
++tracksRegLiveness: true
++hasWinCFI:       true
++body:             |
++  bb.0:
++    ; CHECK-LABEL: name: entry_prologue
++    ; CHECK: $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++    ; CHECK-NEXT: frame-setup SEH_StackAlloc 40
++    ; CHECK-NEXT: frame-setup SEH_EndPrologue
++    ; CHECK-NEXT: CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp
++    ; CHECK-NEXT: frame-destroy SEH_BeginEpilogue
++    ; CHECK-NEXT: $rsp = frame-destroy ADD64ri32 $rsp, 40, implicit-def dead $eflags
++    ; CHECK-NEXT: frame-destroy SEH_EndEpilogue
++    ; CHECK-NEXT: RET64
++    $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-setup SEH_StackAlloc 40
++    frame-setup SEH_EndPrologue
++    CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit-def $rsp
++    frame-destroy SEH_BeginEpilogue
++    $rsp = frame-destroy ADD64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-destroy SEH_EndEpilogue
++    RET64
++...
+diff --git a/llvm/test/CodeGen/X86/win64-shrink-wrap-restrictions.ll b/llvm/test/CodeGen/X86/win64-shrink-wrap-restrictions.ll
+new file mode 100644
+index 000000000000..ae3bdd0d913e
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-shrink-wrap-restrictions.ll
+@@ -0,0 +1,92 @@
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,WRAPPED
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++; RUN: llc < %s -mtriple=x86_64-pc-windows-coreclr -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++; RUN: sed -e 's/^;V2 //' %s | llc -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++
++; Functions which aren't shrink-wrapped with Windows x64 unwind information.
++
++declare i32 @ext(i32)
++declare swifttailcc i32 @swift_ext(i32)
++declare i32 @__CxxFrameHandler3(...)
++
++; None of the restrictions holds for this one. But shrink wrapping is off by
++; default, the prologue of CoreCLR may contain a loop, and versions 2 and 3 of
++; the unwind information describe the epilogues.
++; CHECK-LABEL:  wrapped:
++; WRAPPED:      jl
++; WRAPPED:      .seh_proc wrapped
++; ENTRY-NEXT:   .seh_proc wrapped
++define i32 @wrapped(i32 %a, i32 %b) uwtable {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  ret i32 %y
++exit:
++  ret i32 %a
++}
++
++; The handler's data belong to the only range of a function.
++; CHECK-LABEL:  personality:
++; CHECK:        .seh_proc personality
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define i32 @personality(i32 %a, i32 %b) uwtable personality ptr @__CxxFrameHandler3 {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = invoke i32 @ext(i32 %a) to label %cont unwind label %cleanup
++cont:
++  %y = add i32 %x, %b
++  ret i32 %y
++cleanup:
++  %p = cleanuppad within none []
++  %z = call i32 @ext(i32 0) [ "funclet"(token %p) ]
++  cleanupret from %p unwind to caller
++exit:
++  ret i32 %a
++}
++
++; Inline assembly could change the stack pointer without the frame.
++; CHECK-LABEL:  inline_asm:
++; CHECK-NEXT:   .seh_proc inline_asm
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define i32 @inline_asm(i32 %a, i32 %b) uwtable {
++entry:
++  call void asm sideeffect "nop", ""()
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  ret i32 %y
++exit:
++  ret i32 %a
++}
++
++; The stack pointer changes after the epilogue when a function pops its
++; arguments.
++; CHECK-LABEL:  swift_tail:
++; CHECK-NEXT:   .seh_proc swift_tail
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define swifttailcc i32 @swift_tail(i32 %a, i32 %b) uwtable {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  %z = musttail call swifttailcc i32 @swift_tail(i32 %y, i32 %x)
++  ret i32 %z
++exit:
++  ret i32 %a
++}
++
++!0 = !{!"branch_weights", i32 1, i32 1000}
++;V2 !llvm.module.flags = !{!1}
++;V2 !1 = !{i32 1, !"winx64-eh-unwindv2", i32 2}
+diff --git a/llvm/test/CodeGen/X86/win64-shrink-wrap-sections.ll b/llvm/test/CodeGen/X86/win64-shrink-wrap-sections.ll
+new file mode 100644
+index 000000000000..c0ff6a9e9647
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-shrink-wrap-sections.ll
+@@ -0,0 +1,68 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -function-sections -basic-block-sections=all -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -function-sections -basic-block-sections=all -filetype=obj | llvm-readobj --unwind - | FileCheck %s --check-prefix=UNWIND
++
++; A range can't go on in another section. Those after the one with the prologue
++; are chained to it, and have its frame register. The section of the entry block
++; and that of the early exit have none.
++
++; UNWIND-NOT:  StartAddress: f (
++; UNWIND-NOT:  StartAddress: f.__part.1
++; UNWIND:      StartAddress: f.__part.2
++; UNWIND:        PrologSize: 6
++; UNWIND-NEXT:   FrameRegister: RBP
++; UNWIND:        UnwindCodeCount: 4
++; UNWIND:      StartAddress: f.__part.3
++; UNWIND:        ChainInfo
++; UNWIND:        PrologSize: 0
++; UNWIND-NEXT:   FrameRegister: RBP
++; UNWIND:        Chained {
++; UNWIND-NEXT:     StartAddress: f.__part.2
++; UNWIND:      StartAddress: f.__part.4
++; UNWIND:        ChainInfo
++; UNWIND:        PrologSize: 0
++; UNWIND-NEXT:   FrameRegister: RBP
++; UNWIND:        Chained {
++; UNWIND-NEXT:     StartAddress: f.__part.2
++; UNWIND:      StartAddress: f.__part.5
++; UNWIND:        ChainInfo
++; UNWIND:        PrologSize: 0
++; UNWIND-NEXT:   FrameRegister: RBP
++; UNWIND:        Chained {
++; UNWIND-NEXT:     StartAddress: f.__part.2
++; UNWIND-NOT:  StartAddress:
++
++declare i32 @ext(i32)
++declare i32 @use(ptr)
++
++define i32 @f(i32 %a, i64 %n) uwtable {
++; CHECK-LABEL: f:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    testl %ecx, %ecx
++; CHECK-NEXT:    js f.__part.2
++; CHECK-NEXT:    jmp f.__part.1
++; CHECK-NEXT:  .LBB_END0_0:
++entry:
++  %c = icmp slt i32 %a, 0
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %m = alloca i8, i64 %n
++  %x = call i32 @use(ptr %m)
++  %d = icmp eq i32 %x, 0
++  br i1 %d, label %then, label %else
++then:
++  %y = call i32 @ext(i32 %x)
++  br label %join
++else:
++  %z = call i32 @ext(i32 %a)
++  br label %join
++join:
++  %p = phi i32 [ %y, %then ], [ %z, %else ]
++  %q = call i32 @ext(i32 %p)
++  %r = add i32 %q, %a
++  ret i32 %r
++exit:
++  ret i32 %a
++}
++
++!0 = !{!"branch_weights", i32 1, i32 1000}
+diff --git a/llvm/test/CodeGen/X86/win64-shrink-wrap-tail-merge.mir b/llvm/test/CodeGen/X86/win64-shrink-wrap-tail-merge.mir
+new file mode 100644
+index 000000000000..f5a21ca8c133
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-shrink-wrap-tail-merge.mir
+@@ -0,0 +1,87 @@
++# RUN: llc -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -run-pass=branch-folder -tail-merge-size=1 -verify-machineinstrs %s -o - | FileCheck %s
++# RUN: llc -mtriple=x86_64-pc-windows-msvc -run-pass=branch-folder -tail-merge-size=1 -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=OFF
++
++# An instruction has only one unwind recipe: code which runs with the frame can't
++# be merged with the same code which runs without it. Code in the same state can.
++
++--- |
++  define void @framed_and_frameless(ptr %p) uwtable { ret void }
++  define void @both_frameless(ptr %p) uwtable { ret void }
++...
++---
++# CHECK-LABEL: name: framed_and_frameless
++# CHECK-COUNT-2: MOV32mi $rcx, 1, $noreg, 0, $noreg, 1
++# CHECK-LABEL: name: both_frameless
++# OFF-LABEL:   name: framed_and_frameless
++# OFF-COUNT-1: MOV32mi $rcx, 1, $noreg, 0, $noreg, 1
++# OFF-NOT:     MOV32mi $rcx, 1, $noreg, 0, $noreg, 1
++# OFF-LABEL:   name: both_frameless
++name:            framed_and_frameless
++tracksRegLiveness: true
++hasWinCFI:       true
++body:             |
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $rcx, $edx
++    TEST32rr $edx, $edx, implicit-def $eflags
++    JCC_1 %bb.2, 5, implicit $eflags
++
++  bb.1:
++    successors:
++    liveins: $rcx
++    $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-setup SEH_StackAlloc 40
++    frame-setup SEH_EndPrologue
++    MOV32mi $rcx, 1, $noreg, 0, $noreg, 1 :: (store (s32) into %ir.p)
++    MOV32mi $rcx, 1, $noreg, 4, $noreg, 2 :: (store (s32) into %ir.p)
++    TRAP
++
++  bb.2:
++    successors:
++    liveins: $rcx
++    MOV32mi $rcx, 1, $noreg, 0, $noreg, 1 :: (store (s32) into %ir.p)
++    MOV32mi $rcx, 1, $noreg, 4, $noreg, 2 :: (store (s32) into %ir.p)
++    TRAP
++...
++---
++# CHECK-COUNT-1: MOV32mi $rcx, 1, $noreg, 0, $noreg, 1
++# CHECK-NOT:     MOV32mi $rcx, 1, $noreg, 0, $noreg, 1
++name:            both_frameless
++tracksRegLiveness: true
++hasWinCFI:       true
++body:             |
++  bb.0:
++    successors: %bb.1, %bb.3
++    liveins: $rcx, $edx
++    TEST32rr $edx, $edx, implicit-def $eflags
++    JCC_1 %bb.3, 5, implicit $eflags
++
++  bb.1:
++    successors: %bb.2, %bb.4
++    liveins: $rcx, $edx
++    CMP32ri $edx, 7, implicit-def $eflags
++    JCC_1 %bb.4, 5, implicit $eflags
++
++  bb.2:
++    successors:
++    liveins: $rcx
++    $rsp = frame-setup SUB64ri32 $rsp, 40, implicit-def dead $eflags
++    frame-setup SEH_StackAlloc 40
++    frame-setup SEH_EndPrologue
++    TRAP
++
++  bb.3:
++    successors:
++    liveins: $rcx
++    MOV32mi $rcx, 1, $noreg, 0, $noreg, 1 :: (store (s32) into %ir.p)
++    MOV32mi $rcx, 1, $noreg, 4, $noreg, 2 :: (store (s32) into %ir.p)
++    TRAP
++
++  bb.4:
++    successors:
++    liveins: $rcx
++    $eax = MOV32ri 5
++    MOV32mi $rcx, 1, $noreg, 0, $noreg, 1 :: (store (s32) into %ir.p)
++    MOV32mi $rcx, 1, $noreg, 4, $noreg, 2 :: (store (s32) into %ir.p)
++    TRAP
++...
+diff --git a/llvm/test/CodeGen/X86/win64-shrink-wrap.ll b/llvm/test/CodeGen/X86/win64-shrink-wrap.ll
+new file mode 100644
+index 000000000000..3ca842d6fd96
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-shrink-wrap.ll
+@@ -0,0 +1,302 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -filetype=obj | llvm-readobj --unwind - | FileCheck %s --check-prefix=UNWIND
++
++; Each part of a function which runs with the frame has unwind information, and
++; the rest has none, as a leaf function. To the unwinder an epilogue ends with a
++; return or a jump out of the function's range, even one to the next instruction.
++
++; UNWIND:      RuntimeFunction {
++; UNWIND-NEXT:   StartAddress: continues +0x{{[1-9A-F][0-9A-F]*}}
++; UNWIND-NEXT:   EndAddress: continues +0x
++; UNWIND:      RuntimeFunction {
++; UNWIND-NEXT:   StartAddress: falls_through +0x{{[1-9A-F][0-9A-F]*}}
++; UNWIND-NEXT:   EndAddress: falls_through +0x
++; UNWIND:      StartAddress: short_tail +0x{{[1-9A-F][0-9A-F]*}}
++; UNWIND:      StartAddress: noreturn +0x{{[1-9A-F][0-9A-F]*}}
++; UNWIND:      StartAddress: tail +0x{{[1-9A-F][0-9A-F]*}}
++; UNWIND:      StartAddress: frame_pointer +0x{{[1-9A-F][0-9A-F]*}}
++; UNWIND:        FrameRegister: RBP
++
++declare i32 @ext(i32)
++declare i32 @use(ptr)
++declare void @fail() noreturn
++declare double @fext(double)
++
++; The epilogue is followed by code without the frame.
++define i32 @continues(ptr %p, i32 %a, i32 %b) uwtable {
++; CHECK-LABEL: continues:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    movl $7, %eax
++; CHECK-NEXT:    cmpl %r8d, %edx
++; CHECK-NEXT:    jl .LBB0_1
++; CHECK-NEXT:  .LBB0_2: # %exit
++; CHECK-NEXT:    movl %eax, %edx
++; CHECK-NEXT:    imull %edx, %edx
++; CHECK-NEXT:    leal 13(%rdx), %ecx
++; CHECK-NEXT:    xorl %eax, %ecx
++; CHECK-NEXT:    imull %edx, %ecx
++; CHECK-NEXT:    movl %ecx, %eax
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB0_1: # %slow
++; CHECK-NEXT:  .seh_proc continues
++; CHECK-NEXT:    pushq %rsi
++; CHECK-NEXT:    .seh_pushreg %rsi
++; CHECK-NEXT:    pushq %rdi
++; CHECK-NEXT:    .seh_pushreg %rdi
++; CHECK-NEXT:    subq $40, %rsp
++; CHECK-NEXT:    .seh_stackalloc 40
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    movl %edx, %ecx
++; CHECK-NEXT:    movl %r8d, %esi
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    movl %eax, %edi
++; CHECK-NEXT:    movl %esi, %ecx
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    imull %edi, %eax
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    addq $40, %rsp
++; CHECK-NEXT:    popq %rdi
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    jmp .LBB0_2
++; CHECK-NEXT:    .seh_endproc
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = call i32 @ext(i32 %b)
++  %z = mul i32 %x, %y
++  br label %exit
++exit:
++  %r = phi i32 [ %z, %slow ], [ 7, %entry ]
++  %s1 = mul i32 %r, %r
++  %s2 = add i32 %s1, 13
++  %s3 = xor i32 %s2, %r
++  %s4 = mul i32 %s3, %s1
++  ret i32 %s4
++}
++
++; The same, with the frame on the likely path, so that the code follows it.
++define i32 @falls_through(ptr %p, i32 %a, i32 %b) uwtable {
++; CHECK-LABEL: falls_through:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    cmpl %r8d, %edx
++; CHECK-NEXT:    jge .LBB1_1
++; CHECK-NEXT:  # %bb.2: # %slow
++; CHECK-NEXT:  .seh_proc falls_through
++; CHECK-NEXT:    pushq %rsi
++; CHECK-NEXT:    .seh_pushreg %rsi
++; CHECK-NEXT:    pushq %rdi
++; CHECK-NEXT:    .seh_pushreg %rdi
++; CHECK-NEXT:    subq $40, %rsp
++; CHECK-NEXT:    .seh_stackalloc 40
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    movl %r8d, %esi
++; CHECK-NEXT:    movl %edx, %ecx
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    movl %eax, %edi
++; CHECK-NEXT:    movl %esi, %ecx
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    imull %edi, %eax
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    addq $40, %rsp
++; CHECK-NEXT:    popq %rdi
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    jmp .Ltmp0
++; CHECK-NEXT:    .seh_endproc
++; CHECK-NEXT:  .Ltmp0:
++; CHECK-NEXT:  .LBB1_3: # %exit
++; CHECK-NEXT:    movl %eax, %edx
++; CHECK-NEXT:    imull %edx, %edx
++; CHECK-NEXT:    leal 13(%rdx), %ecx
++; CHECK-NEXT:    xorl %eax, %ecx
++; CHECK-NEXT:    imull %edx, %ecx
++; CHECK-NEXT:    movl %ecx, %eax
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB1_1:
++; CHECK-NEXT:    movl $7, %eax
++; CHECK-NEXT:    jmp .LBB1_3
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !1
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = call i32 @ext(i32 %b)
++  %z = mul i32 %x, %y
++  br label %exit
++exit:
++  %r = phi i32 [ %z, %slow ], [ 7, %entry ]
++  %s1 = mul i32 %r, %r
++  %s2 = add i32 %s1, 13
++  %s3 = xor i32 %s2, %r
++  %s4 = mul i32 %s3, %s1
++  ret i32 %s4
++}
++
++; A short tail is copied, and the epilogue ends with its return.
++define i32 @short_tail(i32 %a, i32 %b) uwtable {
++; CHECK-LABEL: short_tail:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    cmpl %edx, %ecx
++; CHECK-NEXT:    jge .LBB2_1
++; CHECK-NEXT:  # %bb.2: # %slow
++; CHECK-NEXT:  .seh_proc short_tail
++; CHECK-NEXT:    pushq %rsi
++; CHECK-NEXT:    .seh_pushreg %rsi
++; CHECK-NEXT:    pushq %rdi
++; CHECK-NEXT:    .seh_pushreg %rdi
++; CHECK-NEXT:    subq $40, %rsp
++; CHECK-NEXT:    .seh_stackalloc 40
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    movl %edx, %esi
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    movl %eax, %edi
++; CHECK-NEXT:    movl %esi, %ecx
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    imull %edi, %eax
++; CHECK-NEXT:    xorl $1, %eax
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    addq $40, %rsp
++; CHECK-NEXT:    popq %rdi
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:    .seh_endproc
++; CHECK-NEXT:  .LBB2_1:
++; CHECK-NEXT:    movl $7, %eax
++; CHECK-NEXT:    xorl $1, %eax
++; CHECK-NEXT:    retq
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !1
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = call i32 @ext(i32 %b)
++  %z = mul i32 %x, %y
++  br label %exit
++exit:
++  %r = phi i32 [ %z, %slow ], [ 7, %entry ]
++  %s = xor i32 %r, 1
++  ret i32 %s
++}
++
++; A call which doesn't return must not end a range.
++define i32 @noreturn(i32 %a) uwtable {
++; CHECK-LABEL: noreturn:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    testl %ecx, %ecx
++; CHECK-NEXT:    js .LBB3_2
++; CHECK-NEXT:  # %bb.1: # %exit
++; CHECK-NEXT:    movl %ecx, %eax
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB3_2: # %slow
++; CHECK-NEXT:  .seh_proc noreturn
++; CHECK-NEXT:    subq $40, %rsp
++; CHECK-NEXT:    .seh_stackalloc 40
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    callq fail
++; CHECK-NEXT:    int3
++; CHECK-NEXT:    .seh_endproc
++entry:
++  %c = icmp slt i32 %a, 0
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  call void @fail()
++  unreachable
++exit:
++  ret i32 %a
++}
++
++define i32 @tail(i32 %a, i32 %b) uwtable {
++; CHECK-LABEL: tail:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    cmpl %edx, %ecx
++; CHECK-NEXT:    jl .LBB4_2
++; CHECK-NEXT:  # %bb.1: # %exit
++; CHECK-NEXT:    movl %ecx, %eax
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB4_2: # %slow
++; CHECK-NEXT:  .seh_proc tail
++; CHECK-NEXT:    pushq %rsi
++; CHECK-NEXT:    .seh_pushreg %rsi
++; CHECK-NEXT:    subq $32, %rsp
++; CHECK-NEXT:    .seh_stackalloc 32
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    movl %edx, %esi
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    addl %eax, %esi
++; CHECK-NEXT:    movl %esi, %ecx
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    addq $32, %rsp
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    jmp ext # TAILCALL
++; CHECK-NEXT:    .seh_endproc
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  %z = tail call i32 @ext(i32 %y)
++  ret i32 %z
++exit:
++  ret i32 %a
++}
++
++; A frame pointer and an XMM register.
++define double @frame_pointer(double %a, i64 %n) uwtable {
++; CHECK-LABEL: frame_pointer:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    testq %rdx, %rdx
++; CHECK-NEXT:    jne .LBB5_1
++; CHECK-NEXT:  # %bb.2: # %exit
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB5_1: # %slow
++; CHECK-NEXT:  .seh_proc frame_pointer
++; CHECK-NEXT:    pushq %rbp
++; CHECK-NEXT:    .seh_pushreg %rbp
++; CHECK-NEXT:    subq $16, %rsp
++; CHECK-NEXT:    .seh_stackalloc 16
++; CHECK-NEXT:    leaq {{[0-9]+}}(%rsp), %rbp
++; CHECK-NEXT:    .seh_setframe %rbp, 16
++; CHECK-NEXT:    movaps %xmm6, {{[-0-9]+}}(%r{{[sb]}}p) # 16-byte Spill
++; CHECK-NEXT:    .seh_savexmm %xmm6, 0
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    addq $15, %rdx
++; CHECK-NEXT:    andq $-16, %rdx
++; CHECK-NEXT:    movq %rdx, %rax
++; CHECK-NEXT:    callq __chkstk
++; CHECK-NEXT:    subq %rax, %rsp
++; CHECK-NEXT:    movq %rsp, %rcx
++; CHECK-NEXT:    subq $32, %rsp
++; CHECK-NEXT:    movapd %xmm0, %xmm6
++; CHECK-NEXT:    callq use
++; CHECK-NEXT:    movapd %xmm6, %xmm0
++; CHECK-NEXT:    callq fext
++; CHECK-NEXT:    addq $32, %rsp
++; CHECK-NEXT:    addsd %xmm6, %xmm0
++; CHECK-NEXT:    movaps {{[-0-9]+}}(%r{{[sb]}}p), %xmm6 # 16-byte Reload
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    movq %rbp, %rsp
++; CHECK-NEXT:    popq %rbp
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:    .seh_endproc
++entry:
++  %c = icmp eq i64 %n, 0
++  br i1 %c, label %exit, label %slow, !prof !1
++slow:
++  %m = alloca i8, i64 %n
++  %u = call i32 @use(ptr %m)
++  %x = call double @fext(double %a)
++  %y = fadd double %x, %a
++  ret double %y
++exit:
++  ret double %a
++}
++!0 = !{!"branch_weights", i32 1, i32 1000}
++!1 = !{!"branch_weights", i32 1000, i32 1}

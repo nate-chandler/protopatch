@@ -1,0 +1,692 @@
+From 120fe8b355c6d12ba28f8b4a6a64dfdd86cd37ee Mon Sep 17 00:00:00 2001
+From: Daniel Paoliello <danpao@microsoft.com>
+Date: Fri, 16 Oct 2026 08:56:11 -0700
+Subject: [PATCH 1/9] [aarch64][win] Support .seh_end_c in assembly (#232054)
+
+Add support for the `.seh_end_c` directive for [phantom
+prologues](https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling?view=msvc-170#:~:text=end_c%20is%20designed,the%20section%20below.)
+whose unwind recipe describes a prologue outside the current function
+fragment.
+
+(cherry picked from commit 87141574f4ad37236410f7534f17f358009e5f1b)
+---
+ llvm/include/llvm/Support/Win64EH.h           |   1 +
+ llvm/lib/MC/MCWin64EH.cpp                     |  88 ++++---
+ .../AArch64/AsmParser/AArch64AsmParser.cpp    |   8 +
+ .../MCTargetDesc/AArch64ELFStreamer.cpp       |   1 +
+ .../MCTargetDesc/AArch64TargetStreamer.h      |   2 +
+ .../MCTargetDesc/AArch64WinCOFFStreamer.cpp   |  20 ++
+ llvm/test/MC/AArch64/seh-fragments-invalid.s  |  93 +++++++
+ llvm/test/MC/AArch64/seh-fragments.s          | 228 ++++++++++++++++++
+ 8 files changed, 403 insertions(+), 38 deletions(-)
+ create mode 100644 llvm/test/MC/AArch64/seh-fragments-invalid.s
+ create mode 100644 llvm/test/MC/AArch64/seh-fragments.s
+
+diff --git a/llvm/include/llvm/Support/Win64EH.h b/llvm/include/llvm/Support/Win64EH.h
+index 34a88f442d8e..4c8e1782c40c 100644
+--- a/llvm/include/llvm/Support/Win64EH.h
++++ b/llvm/include/llvm/Support/Win64EH.h
+@@ -61,6 +61,7 @@ enum UnwindOpcodes {
+   UOP_AddFP,
+   UOP_Nop,
+   UOP_End,
++  UOP_EndC,
+   UOP_SaveNext,
+   UOP_TrapFrame,
+   UOP_Context,
+diff --git a/llvm/lib/MC/MCWin64EH.cpp b/llvm/lib/MC/MCWin64EH.cpp
+index ab8fd1a33a5f..a033e6bf4570 100644
+--- a/llvm/lib/MC/MCWin64EH.cpp
++++ b/llvm/lib/MC/MCWin64EH.cpp
+@@ -1180,10 +1180,21 @@ static int64_t GetAbsDifference(MCStreamer &Streamer, const MCSymbol *LHS,
+   return *MaybeDiff;
+ }
+ 
++static uint32_t ARM64CountOfInstructions(ArrayRef<WinEH::Instruction> Insns,
++                                         bool IsPrologue) {
++  auto EndC = llvm::find_if(Insns, [](const WinEH::Instruction &Instruction) {
++    return Instruction.Operation == Win64EH::UOP_EndC;
++  });
++  if (EndC == Insns.end())
++    return Insns.size() - 1;
++  return IsPrologue ? std::distance(EndC + 1, Insns.end())
++                    : std::distance(Insns.begin(), EndC);
++}
++
+ static void checkARM64Instructions(MCStreamer &Streamer,
+                                    ArrayRef<WinEH::Instruction> Insns,
+                                    const MCSymbol *Begin, const MCSymbol *End,
+-                                   StringRef Name, StringRef Type) {
++                                   StringRef Name, bool IsPrologue) {
+   if (!End)
+     return;
+   std::optional<int64_t> MaybeDistance =
+@@ -1206,9 +1217,9 @@ static void checkARM64Instructions(MCStreamer &Streamer,
+       return;
+     }
+   }
+-  // Exclude the end opcode which doesn't map to an instruction.
+-  uint32_t InstructionBytes = 4 * (Insns.size() - 1);
++  uint32_t InstructionBytes = 4 * ARM64CountOfInstructions(Insns, IsPrologue);
+   if (Distance != InstructionBytes) {
++    StringRef Type = IsPrologue ? "prologue" : "epilogue";
+     Streamer.getContext().reportError(
+         SMLoc(), "Incorrect size for " + Name + " " + Type + ": " +
+                      Twine(Distance) +
+@@ -1279,6 +1290,7 @@ static uint32_t ARM64CountOfUnwindCodes(ArrayRef<WinEH::Instruction> Insns) {
+       Count += 1;
+       break;
+     case Win64EH::UOP_End:
++    case Win64EH::UOP_EndC:
+       Count += 1;
+       break;
+     case Win64EH::UOP_SaveNext:
+@@ -1467,6 +1479,9 @@ static void ARM64EmitUnwindCode(MCStreamer &streamer,
+     b = 0xE4;
+     streamer.emitInt8(b);
+     break;
++  case Win64EH::UOP_EndC:
++    streamer.emitInt8(0xE5);
++    break;
+   case Win64EH::UOP_SaveNext:
+     b = 0xE6;
+     streamer.emitInt8(b);
+@@ -1646,9 +1661,8 @@ static void simplifyARM64Opcodes(std::vector<WinEH::Instruction> &Instructions,
+ }
+ 
+ // Check if an epilog exists as a subset of the end of a prolog (backwards).
+-static int
+-getARM64OffsetInProlog(const std::vector<WinEH::Instruction> &Prolog,
+-                       const std::vector<WinEH::Instruction> &Epilog) {
++static int getARM64OffsetInProlog(ArrayRef<WinEH::Instruction> Prolog,
++                                  ArrayRef<WinEH::Instruction> Epilog) {
+   // Can't find an epilog as a subset if it is longer than the prolog.
+   if (Epilog.size() > Prolog.size())
+     return -1;
+@@ -1664,12 +1678,12 @@ getARM64OffsetInProlog(const std::vector<WinEH::Instruction> &Prolog,
+     return 0;
+ 
+   // If the epilog was a subset of the prolog, find its offset.
+-  return ARM64CountOfUnwindCodes(ArrayRef<WinEH::Instruction>(
+-      &Prolog[Epilog.size()], Prolog.size() - Epilog.size()));
++  return ARM64CountOfUnwindCodes(Prolog.drop_front(Epilog.size()));
+ }
+ 
+ static int checkARM64PackedEpilog(MCStreamer &streamer, WinEH::FrameInfo *info,
+                                   WinEH::FrameInfo::Segment *Seg,
++                                  ArrayRef<WinEH::Instruction> Prolog,
+                                   int PrologCodeBytes) {
+   // Can only pack if there's one single epilog
+   if (Seg->Epilogs.size() != 1)
+@@ -1695,7 +1709,7 @@ static int checkARM64PackedEpilog(MCStreamer &streamer, WinEH::FrameInfo *info,
+       PrologCodeBytes + ARM64CountOfUnwindCodes(Epilog) <= 124)
+     RetVal = PrologCodeBytes;
+ 
+-  int Offset = getARM64OffsetInProlog(info->Instructions, Epilog);
++  int Offset = getARM64OffsetInProlog(Prolog, Epilog);
+   if (Offset < 0)
+     return RetVal;
+ 
+@@ -2035,6 +2049,7 @@ static bool tryARM64PackedUnwind(WinEH::FrameInfo *info, uint32_t FuncLength,
+ 
+ static void ARM64ProcessEpilogs(WinEH::FrameInfo *info,
+                                 WinEH::FrameInfo::Segment *Seg,
++                                ArrayRef<WinEH::Instruction> Prolog,
+                                 uint32_t &TotalCodeBytes,
+                                 MapVector<MCSymbol *, uint32_t> &EpilogInfo) {
+ 
+@@ -2059,13 +2074,9 @@ static void ARM64ProcessEpilogs(WinEH::FrameInfo *info,
+       // Clear the unwind codes in the EpilogMap, so that they don't get output
+       // in ARM64EmitUnwindInfoForSegment().
+       EpilogInstrs.clear();
+-    } else if ((PrologOffset = getARM64OffsetInProlog(info->Instructions,
+-                                                      EpilogInstrs)) >= 0) {
++    } else if ((PrologOffset = getARM64OffsetInProlog(Prolog, EpilogInstrs)) >=
++               0) {
+       EpilogInfo[EpilogStart] = PrologOffset;
+-      // If the segment doesn't have a prolog, an end_c will be emitted before
+-      // prolog opcodes. So epilog start index in opcodes array is moved by 1.
+-      if (!Seg->HasProlog)
+-        EpilogInfo[EpilogStart] += 1;
+       // Clear the unwind codes in the EpilogMap, so that they don't get output
+       // in ARM64EmitUnwindInfoForSegment().
+       EpilogInstrs.clear();
+@@ -2084,8 +2095,7 @@ static void ARM64FindSegmentsInFunction(MCStreamer &streamer,
+   // fragment.
+   if (info->PrologEnd && !info->Fragment)
+     checkARM64Instructions(streamer, info->Instructions, info->Begin,
+-                           info->PrologEnd, info->Function->getName(),
+-                           "prologue");
++                           info->PrologEnd, info->Function->getName(), true);
+   struct EpilogStartEnd {
+     MCSymbol *Start;
+     int64_t Offset;
+@@ -2098,12 +2108,12 @@ static void ARM64FindSegmentsInFunction(MCStreamer &streamer,
+     auto &Instrs = I.second.Instructions;
+     int64_t Offset = GetAbsDifference(streamer, Start, info->Begin);
+     checkARM64Instructions(streamer, Instrs, Start, I.second.End,
+-                           info->Function->getName(), "epilogue");
++                           info->Function->getName(), false);
+     assert((Epilogs.size() == 0 || Offset >= Epilogs.back().End) &&
+            "Epilogs should be monotonically ordered");
+-    // Exclue the end opcode from Instrs.size() when calculating the end of the
+-    // epilog.
+-    Epilogs.push_back({Start, Offset, Offset + (int64_t)(Instrs.size() - 1) * 4});
++    Epilogs.push_back(
++        {Start, Offset,
++         Offset + (int64_t)ARM64CountOfInstructions(Instrs, false) * 4});
+   }
+ 
+   unsigned E = 0;
+@@ -2176,12 +2186,23 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
+ 
+   bool HasProlog = Seg.HasProlog;
+   bool HasEpilogs = (Seg.Epilogs.size() != 0);
++  SmallVector<WinEH::Instruction> PhantomProlog;
++  ArrayRef<WinEH::Instruction> Prolog = info->Instructions;
++  if (!HasProlog) {
++    for (const WinEH::Instruction &Inst : Prolog)
++      if (Inst.Operation != Win64EH::UOP_EndC)
++        PhantomProlog.push_back(Inst);
++    PhantomProlog.emplace_back(Win64EH::UOP_EndC, nullptr, -1, 0);
++    Prolog = PhantomProlog;
++  }
+ 
+   uint32_t SegLength = (uint32_t)Seg.Length / 4;
+-  uint32_t PrologCodeBytes = info->PrologCodeBytes;
++  uint32_t PrologCodeBytes = ARM64CountOfUnwindCodes(Prolog);
+ 
+-  int PackedEpilogOffset = HasEpilogs ?
+-      checkARM64PackedEpilog(streamer, info, &Seg, PrologCodeBytes) : -1;
++  int PackedEpilogOffset = HasEpilogs
++                               ? checkARM64PackedEpilog(streamer, info, &Seg,
++                                                        Prolog, PrologCodeBytes)
++                               : -1;
+ 
+   // TODO:
+   // 1. Enable packed unwind info (.pdata only) for multi-segment functions.
+@@ -2201,27 +2222,21 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
+       return;
+   }
+ 
+-  // If the prolog is not in this segment, we need to emit an end_c, which takes
+-  // 1 byte, before prolog unwind ops.
+-  if (!HasProlog) {
+-    PrologCodeBytes += 1;
+-    if (PackedEpilogOffset >= 0)
+-      PackedEpilogOffset += 1;
++  if (!HasProlog && !HasEpilogs) {
+     // If a segment has neither prolog nor epilog, "With full .xdata record,
+     // Epilog Count = 1. Epilog Start Index points to end_c."
+     // https://docs.microsoft.com/en-us/cpp/build/arm64-exception-handling#function-fragments
+     // TODO: We can remove this if testing shows zero epilog scope is ok with
+     //       MS unwinder.
+-    if (!HasEpilogs)
+-      // Pack the fake epilog into phantom prolog.
+-      PackedEpilogOffset = 0;
++    // Pack the fake epilog into phantom prolog.
++    PackedEpilogOffset = 0;
+   }
+ 
+   uint32_t TotalCodeBytes = PrologCodeBytes;
+ 
+   // Process epilogs.
+   MapVector<MCSymbol *, uint32_t> EpilogInfo;
+-  ARM64ProcessEpilogs(info, &Seg, TotalCodeBytes, EpilogInfo);
++  ARM64ProcessEpilogs(info, &Seg, Prolog, TotalCodeBytes, EpilogInfo);
+ 
+   // Code Words, Epilog count, E, X, Vers, Function Length
+   uint32_t row1 = 0x0;
+@@ -2278,12 +2293,9 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
+   // The end_c opcode at the start indicates to the unwinder that the actual
+   // prolog is outside of the current segment, and the unwinder shouldn't try
+   // to check for unwinding from a partial prolog.
+-  if (!HasProlog)
+-    // Emit an end_c.
+-    streamer.emitInt8((uint8_t)0xE5);
+ 
+   // Emit prolog unwind instructions (in reverse order).
+-  for (auto Inst : llvm::reverse(info->Instructions))
++  for (auto Inst : llvm::reverse(Prolog))
+     ARM64EmitUnwindCode(streamer, Inst);
+ 
+   // Emit epilog unwind instructions
+diff --git a/llvm/lib/Target/AArch64/AsmParser/AArch64AsmParser.cpp b/llvm/lib/Target/AArch64/AsmParser/AArch64AsmParser.cpp
+index b282f196d13f..4b88f374f531 100644
+--- a/llvm/lib/Target/AArch64/AsmParser/AArch64AsmParser.cpp
++++ b/llvm/lib/Target/AArch64/AsmParser/AArch64AsmParser.cpp
+@@ -209,6 +209,7 @@ private:
+ 
+   bool parseDirectiveSEHAllocStack(SMLoc L);
+   bool parseDirectiveSEHPrologEnd(SMLoc L);
++  bool parseDirectiveSEHEndC(SMLoc L);
+   bool parseDirectiveSEHSaveR19R20X(SMLoc L);
+   bool parseDirectiveSEHSaveFPLR(SMLoc L);
+   bool parseDirectiveSEHSaveFPLRX(SMLoc L);
+@@ -7103,6 +7104,8 @@ bool AArch64AsmParser::ParseDirective(AsmToken DirectiveID) {
+       parseDirectiveSEHAllocStack(Loc);
+     else if (IDVal == ".seh_endprologue")
+       parseDirectiveSEHPrologEnd(Loc);
++    else if (IDVal == ".seh_end_c")
++      parseDirectiveSEHEndC(Loc);
+     else if (IDVal == ".seh_save_r19r20_x")
+       parseDirectiveSEHSaveR19R20X(Loc);
+     else if (IDVal == ".seh_save_fplr")
+@@ -7636,6 +7639,11 @@ bool AArch64AsmParser::parseDirectiveSEHPrologEnd(SMLoc L) {
+   return false;
+ }
+ 
++bool AArch64AsmParser::parseDirectiveSEHEndC(SMLoc L) {
++  getTargetStreamer().emitARM64WinCFIEndC();
++  return false;
++}
++
+ /// parseDirectiveSEHSaveR19R20X
+ /// ::= .seh_save_r19r20_x
+ bool AArch64AsmParser::parseDirectiveSEHSaveR19R20X(SMLoc L) {
+diff --git a/llvm/lib/Target/AArch64/MCTargetDesc/AArch64ELFStreamer.cpp b/llvm/lib/Target/AArch64/MCTargetDesc/AArch64ELFStreamer.cpp
+index 96437aa799cb..ada4229ea523 100644
+--- a/llvm/lib/Target/AArch64/MCTargetDesc/AArch64ELFStreamer.cpp
++++ b/llvm/lib/Target/AArch64/MCTargetDesc/AArch64ELFStreamer.cpp
+@@ -108,6 +108,7 @@ class AArch64TargetAsmStreamer : public AArch64TargetStreamer {
+   void emitARM64WinCFINop() override { OS << "\t.seh_nop\n"; }
+   void emitARM64WinCFISaveNext() override { OS << "\t.seh_save_next\n"; }
+   void emitARM64WinCFIPrologEnd() override { OS << "\t.seh_endprologue\n"; }
++  void emitARM64WinCFIEndC() override { OS << "\t.seh_end_c\n"; }
+   void emitARM64WinCFIEpilogStart() override { OS << "\t.seh_startepilogue\n"; }
+   void emitARM64WinCFIEpilogEnd() override { OS << "\t.seh_endepilogue\n"; }
+   void emitARM64WinCFITrapFrame() override { OS << "\t.seh_trap_frame\n"; }
+diff --git a/llvm/lib/Target/AArch64/MCTargetDesc/AArch64TargetStreamer.h b/llvm/lib/Target/AArch64/MCTargetDesc/AArch64TargetStreamer.h
+index f840058cd759..e21801130763 100644
+--- a/llvm/lib/Target/AArch64/MCTargetDesc/AArch64TargetStreamer.h
++++ b/llvm/lib/Target/AArch64/MCTargetDesc/AArch64TargetStreamer.h
+@@ -76,6 +76,7 @@ public:
+   virtual void emitARM64WinCFINop() {}
+   virtual void emitARM64WinCFISaveNext() {}
+   virtual void emitARM64WinCFIPrologEnd() {}
++  virtual void emitARM64WinCFIEndC() {}
+   virtual void emitARM64WinCFIEpilogStart() {}
+   virtual void emitARM64WinCFIEpilogEnd() {}
+   virtual void emitARM64WinCFITrapFrame() {}
+@@ -168,6 +169,7 @@ public:
+   void emitARM64WinCFINop() override;
+   void emitARM64WinCFISaveNext() override;
+   void emitARM64WinCFIPrologEnd() override;
++  void emitARM64WinCFIEndC() override;
+   void emitARM64WinCFIEpilogStart() override;
+   void emitARM64WinCFIEpilogEnd() override;
+   void emitARM64WinCFITrapFrame() override;
+diff --git a/llvm/lib/Target/AArch64/MCTargetDesc/AArch64WinCOFFStreamer.cpp b/llvm/lib/Target/AArch64/MCTargetDesc/AArch64WinCOFFStreamer.cpp
+index 942e1bd5b4e0..cfe87c34fd93 100644
+--- a/llvm/lib/Target/AArch64/MCTargetDesc/AArch64WinCOFFStreamer.cpp
++++ b/llvm/lib/Target/AArch64/MCTargetDesc/AArch64WinCOFFStreamer.cpp
+@@ -10,6 +10,7 @@
+ #include "llvm/MC/MCAsmBackend.h"
+ #include "llvm/MC/MCAssembler.h"
+ #include "llvm/MC/MCCodeEmitter.h"
++#include "llvm/MC/MCContext.h"
+ #include "llvm/MC/MCObjectWriter.h"
+ #include "llvm/MC/MCWin64EH.h"
+ #include "llvm/MC/MCWinCOFFStreamer.h"
+@@ -182,6 +183,25 @@ void AArch64TargetWinCOFFStreamer::emitARM64WinCFIPrologEnd() {
+   CurFrame->Instructions.insert(it, Inst);
+ }
+ 
++void AArch64TargetWinCOFFStreamer::emitARM64WinCFIEndC() {
++  auto &S = getStreamer();
++  WinEH::FrameInfo *CurFrame = S.EnsureValidWinFrameInfo(SMLoc());
++  if (!CurFrame)
++    return;
++  bool InEpilogue = S.isInEpilogCFI();
++  auto &Instructions = InEpilogue ? S.getCurrentWinEpilog()->Instructions
++                                  : CurFrame->Instructions;
++  if ((!InEpilogue && CurFrame->PrologEnd) ||
++      llvm::any_of(Instructions, [](const WinEH::Instruction &I) {
++        return I.Operation == Win64EH::UOP_EndC;
++      })) {
++    S.getContext().reportError(
++        SMLoc(), ".seh_end_c must appear once in a prologue or epilogue");
++    return;
++  }
++  emitARM64WinUnwindCode(Win64EH::UOP_EndC, -1, 0);
++}
++
+ void AArch64TargetWinCOFFStreamer::emitARM64WinCFIEpilogStart() {
+   getStreamer().emitWinCFIBeginEpilogue();
+ }
+diff --git a/llvm/test/MC/AArch64/seh-fragments-invalid.s b/llvm/test/MC/AArch64/seh-fragments-invalid.s
+new file mode 100644
+index 000000000000..aa34dec92002
+--- /dev/null
++++ b/llvm/test/MC/AArch64/seh-fragments-invalid.s
+@@ -0,0 +1,93 @@
++// RUN: not llvm-mc -triple aarch64-pc-windows-msvc -filetype=obj %s -o %t.obj 2>&1 | FileCheck %s
++// CHECK-COUNT-3: .seh_end_c must appear once in a prologue or epilogue
++
++.text
++// A prologue must not contain more than one end_c marker.
++duplicate:
++  .seh_proc duplicate
++  .seh_end_c
++  .seh_end_c
++  .seh_endprologue
++  nop
++  .seh_endproc
++
++epilogue:
++  .seh_proc epilogue
++  sub sp, sp, #16
++  .seh_stackalloc 16
++  .seh_endprologue
++  .seh_startepilogue
++  add sp, sp, #16
++  .seh_stackalloc 16
++  .seh_end_c
++  .seh_end_c
++  .seh_endepilogue
++  ret
++  .seh_endproc
++
++body:
++  .seh_proc body
++  sub sp, sp, #16
++  .seh_stackalloc 16
++  .seh_endprologue
++  .seh_end_c
++  nop
++  .seh_endproc
++
++// CHECK: error: Incorrect size for prologue_size prologue: 8 bytes of instructions in range, but .seh directives corresponding to 4 bytes
++prologue_size:
++  .seh_proc prologue_size
++  sub sp, sp, #16
++  .seh_stackalloc 16
++  nop
++  .seh_endprologue
++  nop
++  .seh_endproc
++
++// CHECK: error: Incorrect size for epilogue_size epilogue: 8 bytes of instructions in range, but .seh directives corresponding to 4 bytes
++epilogue_size:
++  .seh_proc epilogue_size
++  sub sp, sp, #16
++  .seh_stackalloc 16
++  .seh_endprologue
++  .seh_startepilogue
++  add sp, sp, #16
++  .seh_stackalloc 16
++  nop
++  .seh_endepilogue
++  ret
++  .seh_endproc
++
++// CHECK: error: Incorrect size for chained_prologue_size prologue: 4 bytes of instructions in range, but .seh directives corresponding to 8 bytes
++chained_prologue_size:
++  .seh_proc chained_prologue_size
++  .seh_stackalloc 112
++  .seh_save_lrpair x19, 96
++  .seh_end_c
++  stp x21, x22, [sp, #16]
++  .seh_save_regp x21, 16
++  .seh_nop
++  .seh_endprologue
++  nop
++  .seh_endproc
++
++// CHECK: error: Incorrect size for chained_epilogue_size epilogue: 4 bytes of instructions in range, but .seh directives corresponding to 8 bytes
++chained_epilogue_size:
++  .seh_proc chained_epilogue_size
++  .seh_stackalloc 112
++  .seh_save_lrpair x19, 96
++  .seh_end_c
++  stp x21, x22, [sp, #16]
++  .seh_save_regp x21, 16
++  .seh_endprologue
++  nop
++  .seh_startepilogue
++  ldp x21, x22, [sp, #16]
++  .seh_save_regp x21, 16
++  .seh_nop
++  .seh_end_c
++  .seh_save_lrpair x19, 96
++  .seh_stackalloc 112
++  .seh_endepilogue
++  b parent_epilogue
++  .seh_endproc
+\ No newline at end of file
+diff --git a/llvm/test/MC/AArch64/seh-fragments.s b/llvm/test/MC/AArch64/seh-fragments.s
+new file mode 100644
+index 000000000000..35129311febe
+--- /dev/null
++++ b/llvm/test/MC/AArch64/seh-fragments.s
+@@ -0,0 +1,228 @@
++// RUN: llvm-mc -triple aarch64-pc-windows-msvc -filetype=obj %s -o %t.obj
++// RUN: llvm-readobj --unwind %t.obj | FileCheck %s
++
++// A body-only fragment must encode end_c followed by the parent unwind recipe,
++// even though no stack adjustment or register save appears in its code.
++// CHECK: Function: body_only
++// CHECK: Prologue [
++// CHECK-NEXT: 0xe5                ; end_c
++// CHECK-NEXT: 0xd60c              ; stp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; sub sp, #112
++// CHECK-NEXT: 0xe4                ; end
++
++.text
++.globl body_only
++body_only:
++  .seh_proc body_only
++  .seh_stackalloc 112
++  .seh_save_lrpair x19, 96
++  .seh_end_c
++  .seh_endprologue
++  nop
++  nop
++  .seh_endproc
++
++// A phantom prologue must coexist with a real epilogue whose unwind operations
++// still describe the physical restores and stack adjustment.
++// CHECK: Function: with_epilogue
++// CHECK: Prologue [
++// CHECK-NEXT: 0xe5                ; end_c
++// CHECK-NEXT: 0xd60c              ; stp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; sub sp, #112
++// CHECK-NEXT: 0xe4                ; end
++// CHECK: Epilogue [
++// CHECK-NEXT: 0xd60c              ; ldp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; add sp, #112
++// CHECK-NEXT: 0xe4                ; end
++
++.globl with_epilogue
++with_epilogue:
++  .seh_proc with_epilogue
++  .seh_stackalloc 112
++  .seh_save_lrpair x19, 96
++  .seh_end_c
++  .seh_endprologue
++  nop
++  .seh_startepilogue
++  ldp x19, lr, [sp, #96]
++  .seh_save_lrpair x19, 96
++  add sp, sp, #112
++  .seh_stackalloc 112
++  .seh_endepilogue
++  ret
++  .seh_endproc
++
++// Large-function segmentation must preserve the parent recipe in each segment
++// without duplicating the explicit end_c marker.
++// CHECK: Function: large_fragment
++// CHECK: FunctionLength: 1048572
++// CHECK: Prologue [
++// CHECK-NEXT: 0xe5                ; end_c
++// CHECK-NEXT: 0xd60c              ; stp x19, lr, [sp, #96]
++// CHECK: Function: {{.*}} (0x100014)
++// CHECK: Prologue [
++// CHECK-NEXT: 0xe5                ; end_c
++// CHECK-NEXT: 0xd60c              ; stp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; sub sp, #112
++// CHECK-NEXT: 0xe4                ; end
++
++.globl large_fragment
++large_fragment:
++  .seh_proc large_fragment
++  .seh_stackalloc 112
++  .seh_save_lrpair x19, 96
++  .seh_end_c
++  .seh_endprologue
++  .rept 262200
++  nop
++  .endr
++  .seh_endproc
++
++// A chained epilogue must retain end_c between local restores and the parent
++// recipe. Only local operations count toward its instruction range. Matching
++// epilogues share the prologue's codes; an extra nop requires a separate sequence
++// with its own correct start index.
++// CHECK: Function: chained_epilogues
++// CHECK: Prologue [
++// CHECK-NEXT: 0xc882              ; stp x21, x22, [sp, #16]
++// CHECK-NEXT: 0xe5                ; end_c
++// CHECK-NEXT: 0xd60c              ; stp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; sub sp, #112
++// CHECK-NEXT: 0xe4                ; end
++// CHECK: EpilogueScopes [
++// CHECK-NEXT: EpilogueScope {
++// CHECK-NEXT: StartOffset: 2
++// CHECK-NEXT: EpilogueStartIndex: 0
++// CHECK-NEXT: Opcodes [
++// CHECK-NEXT: 0xc882              ; ldp x21, x22, [sp, #16]
++// CHECK-NEXT: 0xe5                ; end_c
++// CHECK-NEXT: 0xd60c              ; ldp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; add sp, #112
++// CHECK-NEXT: 0xe4                ; end
++// CHECK: EpilogueScope {
++// CHECK-NEXT: StartOffset: 4
++// CHECK-NEXT: EpilogueStartIndex: 7
++// CHECK-NEXT: Opcodes [
++// CHECK-NEXT: 0xc882              ; ldp x21, x22, [sp, #16]
++// CHECK-NEXT: 0xe3                ; nop
++// CHECK-NEXT: 0xe5                ; end_c
++// CHECK-NEXT: 0xd60c              ; ldp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; add sp, #112
++// CHECK-NEXT: 0xe4                ; end
++
++.globl chained_epilogues
++chained_epilogues:
++  .seh_proc chained_epilogues
++  .seh_stackalloc 112
++  .seh_save_lrpair x19, 96
++  .seh_end_c
++  stp x21, x22, [sp, #16]
++  .seh_save_regp x21, 16
++  .seh_endprologue
++  cbz x0, 1f
++  .seh_startepilogue
++  ldp x21, x22, [sp, #16]
++  .seh_save_regp x21, 16
++  .seh_end_c
++  .seh_save_lrpair x19, 96
++  .seh_stackalloc 112
++  .seh_endepilogue
++  b parent_epilogue
++1:
++  .seh_startepilogue
++  ldp x21, x22, [sp, #16]
++  .seh_save_regp x21, 16
++  nop
++  .seh_nop
++  .seh_end_c
++  .seh_save_lrpair x19, 96
++  .seh_stackalloc 112
++  .seh_endepilogue
++  b parent_epilogue
++  .seh_endproc
++
++// Splitting a fragment with both a real and phantom prologue must preserve the
++// first segment's middle end_c, but replace it with one leading end_c in later
++// segments. The body-only segment points its synthetic epilogue at that marker.
++// Epilogue sharing and byte indexes must use the normalized prologue: the chained
++// epilogue stays separate, while the parent-only epilogue shares its suffix.
++// CHECK: Function: large_chained_fragment (0x[[#%X,FRAGMENT:]])
++// CHECK: FunctionLength: 1048572
++// CHECK: Prologue [
++// CHECK-NEXT: 0xc882              ; stp x21, x22, [sp, #16]
++// CHECK-NEXT: 0xe5                ; end_c
++// CHECK-NEXT: 0xd60c              ; stp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; sub sp, #112
++// CHECK-NEXT: 0xe4                ; end
++// CHECK-NEXT: ]
++// CHECK: Function: {{.*}} (0x[[#FRAGMENT + 0xFFFFC]])
++// CHECK: FunctionLength: 1048572
++// CHECK: EpiloguePacked: Yes
++// CHECK-NEXT: EpilogueOffset: 0
++// CHECK-NEXT: ByteCodeLength: 8
++// CHECK-NEXT: Prologue [
++// CHECK-NEXT: 0xe5                ; end_c
++// CHECK-NEXT: 0xc882              ; stp x21, x22, [sp, #16]
++// CHECK-NEXT: 0xd60c              ; stp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; sub sp, #112
++// CHECK-NEXT: 0xe4                ; end
++// CHECK-NEXT: ]
++// CHECK: Function: {{.*}} (0x[[#FRAGMENT + 0x1FFFF8]])
++// CHECK: FunctionLength: 84
++// CHECK: EpilogueScopes: 2
++// CHECK-NEXT: ByteCodeLength: 16
++// CHECK-NEXT: Prologue [
++// CHECK-NEXT: 0xe5                ; end_c
++// CHECK-NEXT: 0xc882              ; stp x21, x22, [sp, #16]
++// CHECK-NEXT: 0xd60c              ; stp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; sub sp, #112
++// CHECK-NEXT: 0xe4                ; end
++// CHECK-NEXT: ]
++// CHECK: EpilogueScopes [
++// CHECK-NEXT: EpilogueScope {
++// CHECK-NEXT: StartOffset: 16
++// CHECK-NEXT: EpilogueStartIndex: 7
++// CHECK-NEXT: Opcodes [
++// CHECK-NEXT: 0xc882              ; ldp x21, x22, [sp, #16]
++// CHECK-NEXT: 0xe5                ; end_c
++// CHECK-NEXT: 0xd60c              ; ldp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; add sp, #112
++// CHECK-NEXT: 0xe4                ; end
++// CHECK: EpilogueScope {
++// CHECK-NEXT: StartOffset: 18
++// CHECK-NEXT: EpilogueStartIndex: 3
++// CHECK-NEXT: Opcodes [
++// CHECK-NEXT: 0xd60c              ; ldp x19, lr, [sp, #96]
++// CHECK-NEXT: 0x07                ; add sp, #112
++// CHECK-NEXT: 0xe4                ; end
++
++.globl large_chained_fragment
++large_chained_fragment:
++  .seh_proc large_chained_fragment
++  .seh_stackalloc 112
++  .seh_save_lrpair x19, 96
++  .seh_end_c
++  stp x21, x22, [sp, #16]
++  .seh_save_regp x21, 16
++  .seh_endprologue
++  .rept 524300
++  nop
++  .endr
++  cbz x0, 1f
++  .seh_startepilogue
++  ldp x21, x22, [sp, #16]
++  .seh_save_regp x21, 16
++  .seh_end_c
++  .seh_save_lrpair x19, 96
++  .seh_stackalloc 112
++  .seh_endepilogue
++  b parent_epilogue
++1:
++  .seh_startepilogue
++  ldp x19, lr, [sp, #96]
++  .seh_save_lrpair x19, 96
++  add sp, sp, #112
++  .seh_stackalloc 112
++  .seh_endepilogue
++  ret
++  .seh_endproc
+
+base-commit: 726747448a3685a5267200e8376f34dfc809a662
