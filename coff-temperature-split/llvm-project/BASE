@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/llvm-project.git
+base: 726747448a3685a5267200e8376f34dfc809a662
+branch: coff_temperature_split
+head: a9ceb775fc12bd206e04a8d89ce2c54f30c309f4
+commits: 2
+exported: 2026-12-27T06:17:12Z

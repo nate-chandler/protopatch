@@ -1,0 +1,223 @@
+From a9ceb775fc12bd206e04a8d89ce2c54f30c309f4 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 08:03:38 -0800
+Subject: [PATCH 2/2] [CodeGen] Keep frequently joined blocks together when
+ splitting by temperature
+
+-mfs-split-by-temperature moved each block of a hot function whose count is
+below the hot cutoff to the warm section. Many of these blocks run almost as
+often as the hot ones: most of the moves between the two sections were along
+edges with a count within a factor of four of the cutoff. Each of them takes
+a branch, or two, to code far away.
+
+Leave a block in the hot section if a frequent edge joins it to a hot block,
+directly or by way of other blocks. An edge is frequent if its count is hot at
+-mfs-hot-edge-psi-cutoff, by default 99.9%, where blocks are hot at 99%. In
+ten large files of a compiler with its profile, this removes about 94% of the
+moves between the sections, and a bit more than half of the code moved before
+still goes to the warm section.
+---
+ llvm/lib/CodeGen/MachineFunctionSplitter.cpp  | 60 +++++++++++++++++--
+ ...e-function-splitter-coff-temperature-eh.ll |  3 +-
+ ...hine-function-splitter-coff-temperature.ll | 41 ++++++++++++-
+ 3 files changed, 97 insertions(+), 7 deletions(-)
+
+diff --git a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+index 1f0e3c578f6e..24da1a93588c 100644
+--- a/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
++++ b/llvm/lib/CodeGen/MachineFunctionSplitter.cpp
+@@ -23,6 +23,7 @@
+ // https://groups.google.com/d/msg/llvm-dev/RUegaMg-iqc/wFAVxa6fCgAJ
+ //===----------------------------------------------------------------------===//
+ 
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/Analysis/BranchProbabilityInfo.h"
+ #include "llvm/Analysis/EHUtils.h"
+@@ -32,6 +33,7 @@
+ #include "llvm/CodeGen/BasicBlockSectionsProfileReader.h"
+ #include "llvm/CodeGen/MachineBasicBlock.h"
+ #include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
++#include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
+ #include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachineModuleInfo.h"
+@@ -76,6 +78,12 @@ static cl::opt<unsigned> HotPercentileCutoff(
+              "with -mfs-split-by-temperature."),
+     cl::init(990000), cl::Hidden);
+ 
++static cl::opt<unsigned> HotEdgePercentileCutoff(
++    "mfs-hot-edge-psi-cutoff",
++    cl::desc("Percentile profile summary cutoff used to determine the edges "
++             "that -mfs-split-by-temperature keeps in the hot part."),
++    cl::init(999000), cl::Hidden);
++
+ static cl::opt<bool> SplitAllEHCode(
+     "mfs-split-ehcode",
+     cl::desc("Splits all EH code and it's descendants by default."),
+@@ -121,6 +129,10 @@ static bool isHotBlock(const MachineBasicBlock &MBB,
+ /// section is hot when the function's section prefix is "hot", as for the hot
+ /// functions of the profile, which are those with any hot block; without a
+ /// prefix, it is hot when the entry block is.
++///
++/// A warm block that a frequent edge joins to a hot one, directly or by way of
++/// others, goes with the hot blocks: control would often move between the two
++/// sections otherwise, each time by a branch, or two, to code far away.
+ static void splitByTemperature(
+     MachineFunction &MF, const MachineBlockFrequencyInfo *MBFI,
+     ProfileSummaryInfo *PSI, const TargetInstrInfo &TII,
+@@ -131,14 +143,52 @@ static void splitByTemperature(
+   std::optional<StringRef> Prefix = F.getSectionPrefix();
+   bool EntryIsHot =
+       Prefix ? *Prefix == "hot" : isHotBlock(MF.front(), MBFI, PSI);
+-  for (MachineBasicBlock &MBB : MF) {
+-    if (MBB.isEntryBlock() || MBB.getSectionID() != MF.front().getSectionID() ||
+-        StaysWithEntry(MBB) || !TII.isMBBSafeToSplitToCold(MBB))
++
++  // The blocks that may move, and those that will be with the hot ones.
++  SmallPtrSet<const MachineBasicBlock *, 16> Movable, Hot;
++  SmallVector<const MachineBasicBlock *, 16> Worklist;
++  for (const MachineBasicBlock &MBB : MF) {
++    if (MBB.getSectionID() != MF.front().getSectionID())
+       continue;
+-    if (isHotBlock(MBB, MBFI, PSI) != EntryIsHot)
++    bool CanMove = !MBB.isEntryBlock() && !StaysWithEntry(MBB) &&
++                   TII.isMBBSafeToSplitToCold(MBB);
++    if (CanMove)
++      Movable.insert(&MBB);
++    if (CanMove ? isHotBlock(MBB, MBFI, PSI) : EntryIsHot) {
++      Hot.insert(&MBB);
++      Worklist.push_back(&MBB);
++    }
++  }
++
++  auto IsFrequentEdge = [&](const MachineBasicBlock *From,
++                            const MachineBasicBlock *To) {
++    std::optional<uint64_t> Count = MBFI->getProfileCountFromFreq(
++        MBFI->getBlockFreq(From) *
++        MBFI->getMBPI()->getEdgeProbability(From, To));
++    return Count &&
++           PSI->isHotCountNthPercentile(HotEdgePercentileCutoff, *Count);
++  };
++  while (!Worklist.empty()) {
++    const MachineBasicBlock *MBB = Worklist.pop_back_val();
++    auto CanJoin = [&](const MachineBasicBlock *Other) {
++      return Movable.contains(Other) && !Hot.contains(Other);
++    };
++    auto Join = [&](const MachineBasicBlock *Other) {
++      Hot.insert(Other);
++      Worklist.push_back(Other);
++    };
++    for (const MachineBasicBlock *Succ : MBB->successors())
++      if (CanJoin(Succ) && IsFrequentEdge(MBB, Succ))
++        Join(Succ);
++    for (const MachineBasicBlock *Pred : MBB->predecessors())
++      if (CanJoin(Pred) && IsFrequentEdge(Pred, MBB))
++        Join(Pred);
++  }
++
++  for (MachineBasicBlock &MBB : MF)
++    if (Movable.contains(&MBB) && Hot.contains(&MBB) != EntryIsHot)
+       MBB.setSectionID(EntryIsHot ? MBBSectionID::WarmSectionID
+                                   : MBBSectionID::HotSectionID);
+-  }
+ }
+ 
+ static void finishAdjustingBasicBlocksAndLandingPads(MachineFunction &MF) {
+diff --git a/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature-eh.ll b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature-eh.ll
+index f78e7538a4ec..f200f12ab896 100644
+--- a/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature-eh.ll
++++ b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature-eh.ll
+@@ -84,8 +84,9 @@ declare i32 @__CxxFrameHandler3(...)
+ !7 = !{!"NumCounts", i64 10}
+ !8 = !{!"NumFunctions", i64 2}
+ !9 = !{!"DetailedSummary", !10}
+-!10 = !{!11, !12, !13}
++!10 = !{!11, !14, !12, !13}
+ !11 = !{i32 990000, i64 5000, i32 4}
++!14 = !{i32 999000, i64 2000, i32 5}
+ !12 = !{i32 999950, i64 100, i32 6}
+ !13 = !{i32 999999, i64 1, i32 8}
+ !23 = !{!"function_entry_count", i64 100000}
+diff --git a/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
+index 21670e41d847..fa1c4cc112ed 100644
+--- a/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
++++ b/llvm/test/CodeGen/X86/machine-function-splitter-coff-temperature.ll
+@@ -12,6 +12,10 @@
+ ;; those sections are calls from them in the call graph profile, and no longer
+ ;; from the function.
+ ;;
++;; A warm block that a frequent edge joins to a hot one, directly or by way of
++;; another warm block, stays with it, as in @joined: control would often move
++;; between the sections otherwise.
++;;
+ ;; Every function with a hot block has the hot section prefix. Without the
+ ;; prefixes, the function's section is hot when its entry block is, and the hot
+ ;; blocks of the others, such as the loop of @loop, go in .text$hot.
+@@ -30,6 +34,17 @@
+ ; CHECK:         callq work
+ ; CHECK:         .seh_endproc
+ 
++; CHECK-LABEL: joined:
++; CHECK-NOT:     .section
++; CHECK:         movl $11, %ecx
++; CHECK-NOT:     .section
++; CHECK:         movl $12, %ecx
++; CHECK-NEXT:    callq done
++; CHECK:         .section .text,"xr",associative,joined,unique,[[#]]
++; CHECK:       joined.warm:
++; CHECK:         movl $13, %ecx
++; CHECK:         .seh_endproc
++
+ ; CHECK-DAG:   .cg_profile hot.warm, work, 1000
+ ; CHECK-DAG:   .cg_profile hot, work, 198000
+ 
+@@ -82,7 +97,28 @@ common:
+   ret void
+ }
+ 
++;; Counts: %first 3000, %second 2500, %seldom 500. 2000 is frequent, 5000 hot.
++define void @joined(i32 %x, i32 %y) uwtable !prof !23 {
++entry:
++  %a = icmp eq i32 %x, 0
++  br i1 %a, label %first, label %common, !prof !26
++first:
++  call void @work(i32 11)
++  %b = icmp eq i32 %y, 0
++  br i1 %b, label %seldom, label %second, !prof !27
++second:
++  call void @done(i32 12) noreturn
++  unreachable
++seldom:
++  call void @work(i32 13)
++  br label %common
++common:
++  call void @work(i32 14)
++  ret void
++}
++
+ declare void @work(i32)
++declare void @done(i32)
+ 
+ !llvm.module.flags = !{!0, !30}
+ !0 = !{i32 1, !"ProfileSummary", !1}
+@@ -95,8 +131,9 @@ declare void @work(i32)
+ !7 = !{!"NumCounts", i64 10}
+ !8 = !{!"NumFunctions", i64 2}
+ !9 = !{!"DetailedSummary", !10}
+-!10 = !{!11, !12, !13}
++!10 = !{!11, !14, !12, !13}
+ !11 = !{i32 990000, i64 5000, i32 4}
++!14 = !{i32 999000, i64 2000, i32 5}
+ !12 = !{i32 999950, i64 100, i32 6}
+ !13 = !{i32 999999, i64 1, i32 8}
+ !20 = !{!"function_entry_count", i64 100}
+@@ -105,6 +142,8 @@ declare void @work(i32)
+ !23 = !{!"function_entry_count", i64 100000}
+ !24 = !{!"branch_weights", i32 1000, i32 99000}
+ !25 = !{!"branch_weights", i32 0, i32 99000}
++!26 = !{!"branch_weights", i32 3000, i32 97000}
++!27 = !{!"branch_weights", i32 500, i32 2500}
+ !30 = !{i32 5, !"CG Profile", !31}
+ !31 = !{!32, !33}
+ !32 = !{ptr @hot, ptr @work, i64 199000}

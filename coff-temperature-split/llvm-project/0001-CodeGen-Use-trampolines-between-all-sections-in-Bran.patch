@@ -1,0 +1,388 @@
+From eaf0f3addae24e2ad75f246e512c51d11aed4a49 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 07:58:48 -0800
+Subject: [PATCH 1/2] [CodeGen] Use trampolines between all sections in
+ BranchRelaxation
+
+BranchRelaxation avoids inverting the condition of a branch from the hot to
+the cold section of a function: it retargets the branch to a trampoline, a
+branch to the destination placed after the last block that isn't cold. That
+has two shortcomings once a function has more sections than these two, as
+with -mfs-split-by-temperature or several clusters in a basic block sections
+profile:
+
+- The last block that isn't cold may be in another section than the branch.
+  The trampoline is then out of range as well, and the condition is inverted.
+  In a hot function with a warm section this happened to each conditional
+  branch from the hot to the cold section.
+- Branches to other sections than the cold one never used a trampoline.
+
+In both cases the frequent path has to take a branch over the inserted
+unconditional one. With the profile of a large C++ program, functions split
+into hot, warm and cold sections executed up to 2.4 times the taken branches
+of functions that were not split.
+
+Keep an insertion point for each section, and place a trampoline at the end
+of the section of the branch. Use one for a branch to any other section if
+going there is less likely than staying: a trampoline costs a second taken
+branch when the branch is taken, an inverted condition costs one when it is
+not. Branches from the cold section are still inverted, and the output for
+functions with a hot and a cold section only is unchanged.
+---
+ llvm/lib/CodeGen/BranchRelaxation.cpp         |  91 ++++++----
+ .../CodeGen/AArch64/branch-relax-sections.mir | 155 ++++++++++++++++++
+ 2 files changed, 214 insertions(+), 32 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/branch-relax-sections.mir
+
+diff --git a/llvm/lib/CodeGen/BranchRelaxation.cpp b/llvm/lib/CodeGen/BranchRelaxation.cpp
+index 657588cb48b8..a56e24d815b6 100644
+--- a/llvm/lib/CodeGen/BranchRelaxation.cpp
++++ b/llvm/lib/CodeGen/BranchRelaxation.cpp
+@@ -7,6 +7,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "llvm/CodeGen/BranchRelaxation.h"
++#include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/Statistic.h"
+ #include "llvm/CodeGen/LivePhysRegs.h"
+@@ -24,6 +25,7 @@
+ #include "llvm/IR/DebugLoc.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Pass.h"
++#include "llvm/Support/BranchProbability.h"
+ #include "llvm/Support/Compiler.h"
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/ErrorHandling.h"
+@@ -83,9 +85,9 @@ class BranchRelaxation {
+ 
+   SmallVector<BasicBlockInfo, 16> BlockInfo;
+ 
+-  // The basic block after which trampolines are inserted. This is the last
+-  // basic block that isn't in the cold section.
+-  MachineBasicBlock *TrampolineInsertionPoint = nullptr;
++  // The last basic block of each section when the function has several, after
++  // which the trampolines of the section are inserted. See getSectionEnd.
++  SmallDenseMap<MBBSectionID, MachineBasicBlock *, 4> SectionEnds;
+   SmallDenseSet<std::pair<MachineBasicBlock *, MachineBasicBlock *>>
+       RelaxedUnconditionals;
+   std::unique_ptr<RegScavenger> RS;
+@@ -110,6 +112,9 @@ class BranchRelaxation {
+                           MachineFunction::iterator End);
+   bool isBlockInRange(const MachineInstr &MI,
+                       const MachineBasicBlock &BB) const;
++  MachineBasicBlock *&getSectionEnd(const MachineBasicBlock &MBB);
++  bool shouldUseTrampoline(const MachineBasicBlock &MBB,
++                           const MachineBasicBlock &DestBB) const;
+ 
+   bool fixupConditionalBranch(MachineInstr &MI);
+   bool fixupUnconditionalBranch(MachineInstr &MI);
+@@ -188,28 +193,53 @@ void BranchRelaxation::scanFunction() {
+   BlockInfo.clear();
+   BlockInfo.resize(MF->getNumBlockIDs());
+ 
+-  TrampolineInsertionPoint = nullptr;
++  SectionEnds.clear();
+   RelaxedUnconditionals.clear();
+ 
+   // First thing, compute the size of all basic blocks, and see if the function
+   // has any inline assembly in it. If so, we have to be conservative about
+   // alignment assumptions, as we don't know for sure the size of any
+-  // instructions in the inline assembly. At the same time, place the
+-  // trampoline insertion point at the end of the hot portion of the function.
++  // instructions in the inline assembly. At the same time, find the ends of the
++  // function's sections, where trampolines are inserted.
+   for (MachineBasicBlock &MBB : *MF) {
+     BlockInfo[MBB.getNumber()].Size = computeBlockSize(MBB);
+ 
+-    if (MBB.getSectionID() != MBBSectionID::ColdSectionID)
+-      TrampolineInsertionPoint = &MBB;
++    if (MBB.isEndSection())
++      SectionEnds[MBB.getSectionID()] = &MBB;
+   }
+ 
+   // Compute block offsets and known bits.
+   adjustBlockOffsets(*MF->begin());
++}
+ 
+-  if (TrampolineInsertionPoint == nullptr) {
+-    LLVM_DEBUG(dbgs() << "  No suitable trampoline insertion point found in "
+-                      << MF->getName() << ".\n");
+-  }
++/// Returns the last basic block of the section of \p MBB, in a function with
++/// several sections.
++MachineBasicBlock *&
++BranchRelaxation::getSectionEnd(const MachineBasicBlock &MBB) {
++  MachineBasicBlock *&End = SectionEnds[MBB.getSectionID()];
++  assert(End && "the function has no sections");
++  // Blocks may have been added after the last one.
++  while (!End->isEndSection())
++    End = End->getNextNode();
++  return End;
++}
++
++/// Returns true if a conditional branch from \p MBB to \p DestBB, which is out
++/// of range, should go by way of a trampoline at the end of the section of
++/// \p MBB, rather than have its condition inverted to jump over a branch to
++/// \p DestBB. The trampoline costs a second taken branch when the branch is
++/// taken, the inverted condition a taken branch when it is not.
++bool BranchRelaxation::shouldUseTrampoline(
++    const MachineBasicBlock &MBB, const MachineBasicBlock &DestBB) const {
++  if (MBB.getSectionID() == DestBB.getSectionID())
++    return false;
++  // Branches to the cold section are rarely taken.
++  if (DestBB.getSectionID() == MBBSectionID::ColdSectionID)
++    return true;
++  if (MBB.getSectionID() == MBBSectionID::ColdSectionID)
++    return false;
++  return MBB.getSuccProbability(find(MBB.successors(), &DestBB)) <
++         BranchProbability(1, 2);
+ }
+ 
+ /// computeBlockSize - Compute the size for MBB.
+@@ -421,22 +451,21 @@ bool BranchRelaxation::fixupConditionalBranch(MachineInstr &MI) {
+   assert(!Fail && "branches to be relaxed must be analyzable");
+   (void)Fail;
+ 
+-  // Since cross-section conditional branches to the cold section are rarely
+-  // taken, try to avoid inverting the condition. Instead, add a "trampoline
+-  // branch", which unconditionally branches to the branch destination. Place
+-  // the trampoline branch at the end of the function and retarget the
+-  // conditional branch to the trampoline.
++  // When a cross-section conditional branch is rarely taken, as those to the
++  // cold section are, try to avoid inverting the condition. Instead, add a
++  // "trampoline branch", which unconditionally branches to the branch
++  // destination. Place the trampoline branch at the end of the branch's section
++  // and retarget the conditional branch to the trampoline.
+   // tbz L1
+   // =>
+   // tbz L1Trampoline
+   // ...
+   // L1Trampoline: b  L1
+-  if (MBB->getSectionID() != TBB->getSectionID() &&
+-      TBB->getSectionID() == MBBSectionID::ColdSectionID &&
+-      TrampolineInsertionPoint != nullptr) {
+-    // If the insertion point is out of range, we can't put a trampoline there.
+-    NewBB =
+-        createNewBlockAfter(*TrampolineInsertionPoint, MBB->getBasicBlock());
++  if (shouldUseTrampoline(*MBB, *TBB)) {
++    MachineBasicBlock *&SectionEnd = getSectionEnd(*MBB);
++    // If the end of the section is out of range, we can't put a trampoline
++    // there.
++    NewBB = createNewBlockAfter(*SectionEnd, MBB->getBasicBlock());
+ 
+     if (isBlockInRange(MI, *NewBB)) {
+       LLVM_DEBUG(dbgs() << "  Retarget destination to trampoline at "
+@@ -452,7 +481,7 @@ bool BranchRelaxation::fixupConditionalBranch(MachineInstr &MI) {
+       removeBranch(MBB);
+       insertBranch(MBB, NewBB, FBB, Cond);
+ 
+-      TrampolineInsertionPoint = NewBB;
++      SectionEnd = NewBB;
+       updateOffsetAndLiveness(NewBB);
+       return true;
+     }
+@@ -461,7 +490,7 @@ bool BranchRelaxation::fixupConditionalBranch(MachineInstr &MI) {
+         dbgs() << "  Trampoline insertion point out of range for Bcc from "
+                << printMBBReference(*MBB) << " to " << printMBBReference(*TBB)
+                << ".\n");
+-    TrampolineInsertionPoint->setIsEndSection(NewBB->isEndSection());
++    SectionEnd->setIsEndSection(NewBB->isEndSection());
+     MF->erase(NewBB);
+     NewBB = nullptr;
+   }
+@@ -604,8 +633,6 @@ bool BranchRelaxation::fixupUnconditionalBranch(MachineInstr &MI) {
+     BranchBB->sortUniqueLiveIns();
+     BranchBB->addSuccessor(DestBB);
+     MBB->replaceSuccessor(DestBB, BranchBB);
+-    if (TrampolineInsertionPoint == MBB)
+-      TrampolineInsertionPoint = BranchBB;
+   }
+ 
+   DebugLoc DL = MI.getDebugLoc();
+@@ -634,17 +661,17 @@ bool BranchRelaxation::fixupUnconditionalBranch(MachineInstr &MI) {
+   // If RestoreBB is required, place it appropriately.
+   if (!RestoreBB->empty()) {
+     // If the jump is Cold -> Hot, don't place the restore block (which is
+-    // cold) in the middle of the function. Place it at the end.
++    // cold) in the middle of the function. Place it at the end of the section.
+     if (MBB->getSectionID() == MBBSectionID::ColdSectionID &&
+         DestBB->getSectionID() != MBBSectionID::ColdSectionID) {
+-      MachineBasicBlock *NewBB = createNewBlockAfter(*TrampolineInsertionPoint);
++      MachineBasicBlock *&SectionEnd = getSectionEnd(*DestBB);
++      MachineBasicBlock *NewBB = createNewBlockAfter(*SectionEnd);
+       TII->insertUnconditionalBranch(*NewBB, DestBB, DebugLoc());
+       BlockInfo[NewBB->getNumber()].Size = computeBlockSize(*NewBB);
+-      adjustBlockOffsets(*TrampolineInsertionPoint,
+-                         std::next(NewBB->getIterator()));
++      adjustBlockOffsets(*SectionEnd, std::next(NewBB->getIterator()));
+ 
+       // New trampolines should be inserted after NewBB.
+-      TrampolineInsertionPoint = NewBB;
++      SectionEnd = NewBB;
+ 
+       // Retarget the unconditional branch to the trampoline block.
+       BranchBB->replaceSuccessor(DestBB, NewBB);
+diff --git a/llvm/test/CodeGen/AArch64/branch-relax-sections.mir b/llvm/test/CodeGen/AArch64/branch-relax-sections.mir
+new file mode 100644
+index 000000000000..1e61d11d969c
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/branch-relax-sections.mir
+@@ -0,0 +1,155 @@
++# Conditional branches between the sections of a function with more than a hot
++# and a cold one: each section has its own trampolines, at its end.
++# RUN: llc -mtriple=aarch64-unknown-windows-msvc -run-pass branch-relaxation %s -o - | FileCheck %s
++# RUN: llc -mtriple=aarch64-unknown-linux-gnu -run-pass branch-relaxation %s -o - | FileCheck %s
++
++---
++# The function's own section, with branches to the cold section, seldom to the
++# warm section, and mostly to the warm section. The first two go by way of
++# trampolines at the end of the section, though the warm section is the last
++# one that is not cold. The third is inverted, as staying is less likely.
++# CHECK-LABEL: name: hot_cold_warm
++# CHECK:       bb.0:
++# CHECK-NEXT:    successors: %bb.[[#TO_COLD:]](0x00000001), %bb.1(0x7fffffff)
++# CHECK:         CBZX killed renamable $x0, %bb.[[#TO_COLD]]
++# CHECK:       bb.1:
++# CHECK-NEXT:    successors: %bb.[[#TO_WARM:]](0x08000000), %bb.2(0x78000000)
++# CHECK:         CBZX killed renamable $x1, %bb.[[#TO_WARM]]
++# CHECK:       bb.2:
++# CHECK:         CBNZX killed renamable $x2, %bb.3
++# CHECK:         B %bb.6
++# CHECK:       bb.3:
++# CHECK:         RET undef $lr
++# CHECK:       bb.[[#TO_COLD]]:
++# CHECK:         B %bb.4
++# CHECK:       bb.[[#TO_WARM]]:
++# CHECK:         B %bb.5
++# CHECK:       bb.4 (bbsections Cold):
++# CHECK:       bb.5 (bbsections Warm):
++name:            hot_cold_warm
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.4(0x00000001), %bb.1(0x7fffffff)
++    liveins: $x0, $x1, $x2
++    CBZX killed renamable $x0, %bb.4
++
++  bb.1:
++    successors: %bb.5(0x08000000), %bb.2(0x78000000)
++    liveins: $x1, $x2
++    CBZX killed renamable $x1, %bb.5
++
++  bb.2:
++    successors: %bb.6(0x60000000), %bb.3(0x20000000)
++    liveins: $x2
++    CBZX killed renamable $x2, %bb.6
++
++  bb.3:
++    RET undef $lr
++
++  bb.4 (bbsections Cold):
++    RET undef $lr
++
++  bb.5 (bbsections Warm):
++    successors: %bb.6(0x80000000)
++
++  bb.6 (bbsections Warm):
++    RET undef $lr
++...
++---
++# The warm section has trampolines too: for its branches to the cold section
++# and those seldom taken to the function's own section.
++# CHECK-LABEL: name: warm_to_others
++# CHECK:       bb.3 (bbsections Warm):
++# CHECK:         CBZX killed renamable $x1, %bb.[[#TO_COLD:]]
++# CHECK:       bb.4 (bbsections Warm):
++# CHECK:         CBZX killed renamable $x2, %bb.[[#TO_OWN:]]
++# CHECK:       bb.5 (bbsections Warm):
++# CHECK:         RET undef $lr
++# CHECK:       bb.[[#TO_COLD]] (bbsections Warm):
++# CHECK:         B %bb.2
++# CHECK:       bb.[[#TO_OWN]] (bbsections Warm):
++# CHECK:         B %bb.1
++name:            warm_to_others
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.3(0x08000000), %bb.1(0x78000000)
++    liveins: $x0, $x1, $x2
++    CBZX killed renamable $x0, %bb.3
++
++  bb.1:
++    RET undef $lr
++
++  bb.2 (bbsections Cold):
++    RET undef $lr
++
++  bb.3 (bbsections Warm):
++    successors: %bb.2(0x00000001), %bb.4(0x7fffffff)
++    liveins: $x1, $x2
++    CBZX killed renamable $x1, %bb.2
++
++  bb.4 (bbsections Warm):
++    successors: %bb.1(0x20000000), %bb.5(0x60000000)
++    liveins: $x2
++    CBZX killed renamable $x2, %bb.1
++
++  bb.5 (bbsections Warm):
++    RET undef $lr
++...
++---
++# Branches in the cold section to others have their condition inverted.
++# CHECK-LABEL: name: cold_to_own
++# CHECK:       bb.2 (bbsections Cold):
++# CHECK:         CBNZX killed renamable $x1, %bb.3
++# CHECK:         B %bb.1
++# CHECK:       bb.3 (bbsections Cold):
++# CHECK-NOT:   (bbsections Cold)
++# CHECK:       ...
++name:            cold_to_own
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.2(0x00000001), %bb.1(0x7fffffff)
++    liveins: $x0, $x1
++    CBZX killed renamable $x0, %bb.2
++
++  bb.1:
++    RET undef $lr
++
++  bb.2 (bbsections Cold):
++    successors: %bb.1(0x20000000), %bb.3(0x60000000)
++    liveins: $x1
++    CBZX killed renamable $x1, %bb.1
++
++  bb.3 (bbsections Cold):
++    RET undef $lr
++...
++---
++# Clusters of a basic block sections profile: the trampoline to the cold
++# section is at the end of the first cluster, not of the last.
++# CHECK-LABEL: name: clusters
++# CHECK:       bb.0:
++# CHECK:         CBZX killed renamable $x0, %bb.[[#TO_COLD:]]
++# CHECK:       bb.1:
++# CHECK:         RET undef $lr
++# CHECK:       bb.[[#TO_COLD]]:
++# CHECK:         B %bb.3
++# CHECK:       bb.2 (bbsections 1):
++name:            clusters
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.3(0x00000001), %bb.1(0x7fffffff)
++    liveins: $x0
++    CBZX killed renamable $x0, %bb.3
++
++  bb.1:
++    RET undef $lr
++
++  bb.2 (bbsections 1):
++    RET undef $lr
++
++  bb.3 (bbsections Cold):
++    RET undef $lr
++...
+
+base-commit: 726747448a3685a5267200e8376f34dfc809a662
