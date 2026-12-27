@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/llvm-project.git
+base: 8827b53b453233b7a3ba735654585ec6cd704b81
+branch: branch_relax_sections
+head: ffafbd3aca57c23c9153c9b385c60743711c9549
+commits: 1
+exported: 2026-12-27T06:17:33Z
