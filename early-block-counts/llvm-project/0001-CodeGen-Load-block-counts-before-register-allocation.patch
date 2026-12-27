@@ -1,0 +1,635 @@
+From 3b587f1c5398f03ee09e2607db058d829c394c76 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 26 Dec 2026 22:14:43 -0800
+Subject: [PATCH] [CodeGen] Load block counts before register allocation
+ (experiment)
+
+Stopped: a model of the changed code gains about 0.1% at most. This is the
+state it was stopped in, with the code that made the estimates (SCRATCH).
+---
+ llvm/include/llvm/CodeGen/Passes.h            |   5 +
+ llvm/include/llvm/InitializePasses.h          |   1 +
+ .../BasicBlockMatchingAndInference.cpp        |  32 ++++
+ llvm/lib/CodeGen/CMakeLists.txt               |   2 +
+ llvm/lib/CodeGen/CodeGen.cpp                  |   1 +
+ llvm/lib/CodeGen/MachineBlockCountsLoader.cpp | 173 ++++++++++++++++++
+ llvm/lib/CodeGen/ScratchBlockDump.cpp         | 133 ++++++++++++++
+ llvm/lib/CodeGen/ShrinkWrap.cpp               |  25 +++
+ llvm/lib/CodeGen/TargetPassConfig.cpp         |  49 ++++-
+ llvm/lib/Target/X86/X86FrameLowering.cpp      |   4 +-
+ 10 files changed, 422 insertions(+), 3 deletions(-)
+ create mode 100644 llvm/lib/CodeGen/MachineBlockCountsLoader.cpp
+ create mode 100644 llvm/lib/CodeGen/ScratchBlockDump.cpp
+
+diff --git a/llvm/include/llvm/CodeGen/Passes.h b/llvm/include/llvm/CodeGen/Passes.h
+index 10abb66575dc..3572d238534f 100644
+--- a/llvm/include/llvm/CodeGen/Passes.h
++++ b/llvm/include/llvm/CodeGen/Passes.h
+@@ -75,6 +75,11 @@ LLVM_ABI MachineFunctionPass *createBasicBlockMatchingAndInferencePass();
+ /// hints based on the basic block section profile.
+ LLVM_ABI MachineFunctionPass *createInsertCodePrefetchPass();
+ 
++/// createMachineBlockCountsLoaderPass - This pass sets branch probabilities
++/// from the block counts of a basic block sections profile.
++LLVM_ABI MachineFunctionPass *createMachineBlockCountsLoaderPass();
++LLVM_ABI extern char &MachineBlockCountsLoaderID;
++
+ /// createMachineBlockHashInfoPass - This pass computes basic block hashes.
+ LLVM_ABI MachineFunctionPass *createMachineBlockHashInfoPass();
+ 
+diff --git a/llvm/include/llvm/InitializePasses.h b/llvm/include/llvm/InitializePasses.h
+index 4cb7c71458c6..02b80f47ce80 100644
+--- a/llvm/include/llvm/InitializePasses.h
++++ b/llvm/include/llvm/InitializePasses.h
+@@ -66,6 +66,7 @@ LLVM_ABI void initializeBasicBlockSectionsPass(PassRegistry &);
+ LLVM_ABI void initializeBarrierNoopPass(PassRegistry &);
+ LLVM_ABI void initializeBasicAAWrapperPassPass(PassRegistry &);
+ LLVM_ABI void initializeBlockFrequencyInfoWrapperPassPass(PassRegistry &);
++LLVM_ABI void initializeMachineBlockCountsLoaderPass(PassRegistry &);
+ LLVM_ABI void initializeMachineBlockHashInfoPass(PassRegistry &);
+ LLVM_ABI void initializeMachineBlockInstrumentationInfoPass(PassRegistry &);
+ LLVM_ABI void initializeMachineBlockInstrumentationPass(PassRegistry &);
+diff --git a/llvm/lib/CodeGen/BasicBlockMatchingAndInference.cpp b/llvm/lib/CodeGen/BasicBlockMatchingAndInference.cpp
+index d956bd475c9e..de7abf73b711 100644
+--- a/llvm/lib/CodeGen/BasicBlockMatchingAndInference.cpp
++++ b/llvm/lib/CodeGen/BasicBlockMatchingAndInference.cpp
+@@ -23,6 +23,10 @@
+ #include "llvm/CodeGen/BasicBlockSectionsProfileReader.h"
+ #include "llvm/CodeGen/MachineBlockHashInfo.h"
+ #include "llvm/CodeGen/Passes.h"
++#include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
++#include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
++#include "llvm/CodeGen/MachineDominators.h"
++#include "llvm/CodeGen/MachineLoopInfo.h"
+ #include "llvm/InitializePasses.h"
+ #include <llvm/Support/CommandLine.h>
+ 
+@@ -33,6 +37,10 @@ static cl::opt<float>
+                             cl::desc("Threshold for infer stale profile"),
+                             cl::init(0.6), cl::Optional);
+ 
++// SCRATCH
++static cl::opt<std::string> LateMode("scratch-late", cl::init("hash"), cl::Hidden, cl::desc("hash, freq or id"));
++unsigned scratchBBIDBound(StringRef Name);
++
+ /// The object is used to identify and match basic blocks given their hashes.
+ class StaleMatcher {
+ public:
+@@ -175,6 +183,30 @@ void BasicBlockMatchingAndInference::generateWeightInfoByInference(
+ bool BasicBlockMatchingAndInference::runOnMachineFunction(MachineFunction &MF) {
+   if (MF.empty())
+     return false;
++  if (unsigned Bound = scratchBBIDBound(MF.getName()); Bound && LateMode != "hash") {
++    const CFGProfile *CFG = getAnalysis<BasicBlockSectionsProfileReaderWrapperPass>().getFunctionCFGProfile(MF.getName());
++    WeightInfo W;
++    if (LateMode == "id") {
++      for (auto &MBB : MF)
++        if (MBB.getBBID()->BaseID < Bound) {
++          auto It = CFG->NodeCounts.find(*MBB.getBBID());
++          if (It != CFG->NodeCounts.end()) W.BlockWeights[&MBB] = It->second;
++        }
++      generateWeightInfoByInference(MF, W);
++    } else {
++      MachineDominatorTree MDT(MF); MachineLoopInfo MLI(MDT); MachineBranchProbabilityInfo MBPI;
++      MachineBlockFrequencyInfo MBFI(MF, MBPI, MLI);
++      double E = double(CFG->NodeCounts.lookup(UniqueBBID{0, 0})) / MBFI.getEntryFreq().getFrequency();
++      for (auto &MBB : MF) {
++        double C = E * MBFI.getBlockFreq(&MBB).getFrequency();
++        W.BlockWeights[&MBB] = C + .5;
++        for (auto I = MBB.succ_begin(); I != MBB.succ_end(); ++I)
++          W.EdgeWeights[{&MBB, *I}] = C * (MBB.getSuccProbability(I).getNumerator() / 2147483648.) + .5;
++      }
++      ProgramWeightInfo.try_emplace(MF.getName(), std::move(W));
++    }
++    return false;
++  }
+   auto MatchWeight = initWeightInfoByMatching(MF);
+   // If the ratio of the number of MBBs in matching to the total number of MBBs
+   // in the function is less than the threshold value, the processing should be
+diff --git a/llvm/lib/CodeGen/CMakeLists.txt b/llvm/lib/CodeGen/CMakeLists.txt
+index a12d1bce812a..54b18eb8227c 100644
+--- a/llvm/lib/CodeGen/CMakeLists.txt
++++ b/llvm/lib/CodeGen/CMakeLists.txt
+@@ -109,7 +109,9 @@ add_llvm_component_library(LLVMCodeGen
+   LowerEmuTLS.cpp
+   MachineBasicBlock.cpp
+   MachineBlockFrequencyInfo.cpp
++  MachineBlockCountsLoader.cpp
+   MachineBlockHashInfo.cpp
++  ScratchBlockDump.cpp
+   MachineBlockInstrumentation.cpp
+   MachineBlockPlacement.cpp
+   MachineBranchProbabilityInfo.cpp
+diff --git a/llvm/lib/CodeGen/CodeGen.cpp b/llvm/lib/CodeGen/CodeGen.cpp
+index b8b9ce2e6461..9c951269dc35 100644
+--- a/llvm/lib/CodeGen/CodeGen.cpp
++++ b/llvm/lib/CodeGen/CodeGen.cpp
+@@ -82,6 +82,7 @@ void llvm::initializeCodeGen(PassRegistry &Registry) {
+   initializeMIRNamerPass(Registry);
+   initializeMIRProfileLoaderPassPass(Registry);
+   initializeMachineBlockFrequencyInfoWrapperPassPass(Registry);
++  initializeMachineBlockCountsLoaderPass(Registry);
+   initializeMachineBlockHashInfoPass(Registry);
+   initializeMachineBlockInstrumentationInfoPass(Registry);
+   initializeMachineBlockInstrumentationPass(Registry);
+diff --git a/llvm/lib/CodeGen/MachineBlockCountsLoader.cpp b/llvm/lib/CodeGen/MachineBlockCountsLoader.cpp
+new file mode 100644
+index 000000000000..e2420470322c
+--- /dev/null
++++ b/llvm/lib/CodeGen/MachineBlockCountsLoader.cpp
+@@ -0,0 +1,173 @@
++//===- MachineBlockCountsLoader.cpp - Block counts for early passes -------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Sets the branch probabilities of a machine function from the block counts of
++// a basic block sections profile, for the passes that follow to decide by what
++// ran instead of by estimates.
++//
++// The counts are those of the blocks of the final code, and this pass runs long
++// before that. It finds blocks by their IDs, which blocks get in the order in
++// which they are created: a block has the same ID in the build the counts were
++// recorded with, as long as that build and this one have the same input and do
++// the same up to here. Not all blocks that exist here make it to the final code,
++// and some run less often there than here, as tail duplication copied them to
++// their predecessors. The inference of missing and inconsistent counts from the
++// flow through the function recovers these.
++//
++//===----------------------------------------------------------------------===//
++
++#include "llvm/ADT/Statistic.h"
++#include "llvm/ADT/StringMap.h"
++#include "llvm/CodeGen/BasicBlockSectionUtils.h"
++#include "llvm/CodeGen/BasicBlockSectionsProfileReader.h"
++#include "llvm/CodeGen/MachineBasicBlock.h"
++#include "llvm/CodeGen/MachineDominators.h"
++#include "llvm/CodeGen/MachineFunction.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/MachineLoopInfo.h"
++#include "llvm/CodeGen/MachinePostDominators.h"
++#include "llvm/CodeGen/Passes.h"
++#include "llvm/InitializePasses.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Transforms/Utils/SampleProfileInference.h"
++#include <cmath> // SCRATCH
++#include <random> // SCRATCH
++
++using namespace llvm;
++
++#define DEBUG_TYPE "machine-block-counts-loader"
++
++STATISTIC(NumFunctionsLoaded, "Number of functions with counts");
++STATISTIC(NumFunctionsUnmatched,
++          "Number of functions with counts for too few of their blocks");
++STATISTIC(NumBlocksMatched, "Number of blocks with a count");
++STATISTIC(NumBlocksInferred, "Number of blocks without a count");
++
++static cl::opt<float> MinMatched(
++    "machine-block-counts-min-matched", cl::init(0.5), cl::Hidden,
++    cl::desc("Use the counts of a function only if at least this fraction of "
++             "its blocks have one"));
++
++static StringMap<unsigned> ScratchBound; // SCRATCH
++unsigned scratchBBIDBound(StringRef Name) { return ScratchBound.lookup(Name); }
++// SCRATCH: factors of up to 2^+-jitter/2 on the counts of edges, by a seed
++static cl::opt<unsigned> ScratchSeed("scratch-seed", cl::init(0), cl::Hidden);
++static cl::opt<bool> ScratchEstimate("scratch-estimate", cl::init(false), cl::Hidden, cl::desc("jitter the estimate, don't load counts"));
++static cl::opt<double> ScratchJitter("scratch-jitter", cl::init(0.1), cl::Hidden);
++
++namespace {
++
++class MachineBlockCountsLoader : public MachineFunctionPass {
++public:
++  static char ID;
++
++  MachineBlockCountsLoader() : MachineFunctionPass(ID) {}
++
++  StringRef getPassName() const override {
++    return "Machine Block Counts Loader";
++  }
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<BasicBlockSectionsProfileReaderWrapperPass>();
++    // Not the block frequencies, although they count as an analysis of the CFG:
++    // the passes that follow are to compute them again.
++    AU.addPreserved<MachineDominatorTreeWrapperPass>();
++    AU.addPreserved<MachinePostDominatorTreeWrapperPass>();
++    AU.addPreserved<MachineLoopInfoWrapperPass>();
++    MachineFunctionPass::getAnalysisUsage(AU);
++  }
++
++  bool runOnMachineFunction(MachineFunction &MF) override;
++};
++
++} // namespace
++
++char MachineBlockCountsLoader::ID = 0;
++char &llvm::MachineBlockCountsLoaderID = MachineBlockCountsLoader::ID;
++
++INITIALIZE_PASS_BEGIN(MachineBlockCountsLoader, DEBUG_TYPE,
++                      "Machine Block Counts Loader", false, false)
++INITIALIZE_PASS_DEPENDENCY(BasicBlockSectionsProfileReaderWrapperPass)
++INITIALIZE_PASS_END(MachineBlockCountsLoader, DEBUG_TYPE,
++                    "Machine Block Counts Loader", false, false)
++
++MachineFunctionPass *llvm::createMachineBlockCountsLoaderPass() {
++  return new MachineBlockCountsLoader();
++}
++
++bool MachineBlockCountsLoader::runOnMachineFunction(MachineFunction &MF) {
++  if (MF.size() < 2 || hasInstrProfHashMismatch(MF))
++    return false;
++  const CFGProfile *CFG =
++      getAnalysis<BasicBlockSectionsProfileReaderWrapperPass>()
++          .getFunctionCFGProfile(MF.getName());
++  if (!CFG || CFG->NodeCounts.empty())
++    return false;
++
++  using Inference = SampleProfileInference<MachineFunction>;
++  Inference::BlockWeightMap Counts;
++  Inference::BlockEdgeMap Successors;
++  bool Ran = false;
++  for (const MachineBasicBlock &MBB : MF) {
++    append_range(Successors[&MBB], MBB.successors());
++    if (!MBB.getBBID())
++      continue;
++    auto It = CFG->NodeCounts.find(*MBB.getBBID());
++    if (It == CFG->NodeCounts.end())
++      continue;
++    Counts[&MBB] = It->second;
++    Ran |= It->second != 0;
++  }
++  if (Counts.size() < MinMatched * MF.size()) {
++    ++NumFunctionsUnmatched;
++    return false;
++  }
++  if (!Ran)
++    return false;
++  ++NumFunctionsLoaded;
++  { unsigned N = 0; for (auto &MBB : MF) N = std::max(N, MBB.getBBID()->BaseID + 1); ScratchBound.try_emplace(MF.getName(), N); }
++  NumBlocksMatched += Counts.size();
++  NumBlocksInferred += MF.size() - Counts.size();
++
++  Inference::BlockWeightMap BlockWeights;
++  Inference::EdgeWeightMap EdgeWeights;
++  if (!ScratchEstimate)
++    Inference(MF, Successors, Counts).apply(BlockWeights, EdgeWeights);
++  else
++    for (MachineBasicBlock &MBB : MF)
++      for (auto I = MBB.succ_begin(), E = MBB.succ_end(); I != E; ++I)
++        EdgeWeights[{&MBB, *I}] = MBB.getSuccProbability(I).getNumerator();
++
++  if (ScratchSeed) {
++    std::mt19937_64 G(ScratchSeed * 1000003ull + MF.size());
++    for (MachineBasicBlock &MBB : MF)
++      for (MachineBasicBlock *Succ : MBB.successors()) {
++        double R = double(G() >> 11) / (1ull << 53) - .5;
++        uint64_t &W = EdgeWeights[{&MBB, Succ}];
++        W = W * std::exp2(R * ScratchJitter);
++      }
++  }
++
++  bool Changed = false;
++  for (MachineBasicBlock &MBB : MF) {
++    if (MBB.succ_size() < 2 || !MBB.hasSuccessorProbabilities())
++      continue;
++    uint64_t Sum = 0;
++    for (MachineBasicBlock *Succ : MBB.successors())
++      Sum = SaturatingAdd(Sum, EdgeWeights.lookup({&MBB, Succ}));
++    // Nothing is known of a block that never ran.
++    if (!Sum)
++      continue;
++    for (auto I = MBB.succ_begin(), E = MBB.succ_end(); I != E; ++I)
++      MBB.setSuccProbability(I, BranchProbability::getBranchProbability(
++                                    EdgeWeights.lookup({&MBB, *I}), Sum));
++    MBB.normalizeSuccProbs();
++    Changed = true;
++  }
++  return Changed;
++}
+diff --git a/llvm/lib/CodeGen/ScratchBlockDump.cpp b/llvm/lib/CodeGen/ScratchBlockDump.cpp
+new file mode 100644
+index 000000000000..2cef4f6b7df9
+--- /dev/null
++++ b/llvm/lib/CodeGen/ScratchBlockDump.cpp
+@@ -0,0 +1,133 @@
++// SCRATCH, not for commit: prints the blocks of each function with their
++// estimated frequencies and what their instructions are.
++#include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
++#include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
++#include "llvm/CodeGen/MachineFrameInfo.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/MachineLoopInfo.h"
++#include "llvm/CodeGen/MachineDominators.h"
++#include "llvm/CodeGen/PseudoSourceValue.h"
++#include "llvm/CodeGen/TargetInstrInfo.h"
++#include "llvm/CodeGen/TargetSubtargetInfo.h"
++#include "llvm/IR/LegacyPassManager.h"
++#include "llvm/Target/TargetMachine.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/raw_ostream.h"
++#include "llvm/Support/MemoryBuffer.h"
++#include "llvm/ADT/StringMap.h"
++#include "llvm/ADT/StringExtras.h"
++#include "llvm/Transforms/Utils/SampleProfileInference.h"
++using namespace llvm;
++static cl::opt<std::string> DumpFile("scratch-block-dump", cl::init(""), cl::Hidden);
++static cl::opt<std::string> DumpList("scratch-block-dump-list", cl::init(""), cl::Hidden, cl::desc("a profile: dump only its functions"));
++using Counts = DenseMap<unsigned, uint64_t>;
++static StringMap<Counts> &profile() {
++  static StringMap<Counts> S = [] {
++    StringMap<Counts> S;
++    if (!DumpList.empty()) {
++      auto B = MemoryBuffer::getFile(DumpList);
++      for (StringRef R = (*B)->getBuffer(), L; !R.empty();) {
++        std::tie(L, R) = R.split('\n');
++        static Counts *Cur = nullptr;
++        if (L.consume_front("f ")) Cur = &S[L];
++        else if (L.consume_front("g ")) {
++          SmallVector<StringRef, 0> V; L.split(V, ' ');
++          for (StringRef X : V) { auto [A, B] = X.split(':'); unsigned I = 0; uint64_t C = 0; A.getAsInteger(10, I); B.getAsInteger(10, C); (*Cur)[I] = C; }
++        }
++      }
++    }
++    return S;
++  }();
++  return S;
++}
++static bool wanted(StringRef Name) { return DumpList.empty() || profile().contains(Name); }
++// Blocks with IDs below the number at a point existed there; the counts of others are inferred.
++static StringMap<unsigned> Bound[2];
++static cl::opt<unsigned> BoundPoint("scratch-bound", cl::init(0), cl::Hidden);
++static raw_ostream &out() {
++  static std::error_code EC;
++  static raw_fd_ostream OS(DumpFile, EC);
++  return OS;
++}
++static cl::opt<bool> Point2("scratch-before-frame", cl::init(false), cl::Hidden, cl::desc("also before shrink wrapping, with what needs a frame"));
++raw_ostream *scratchNeedsOut(StringRef Name) { return Point2 && !DumpFile.empty() && wanted(Name) ? &out() : nullptr; }
++namespace {
++struct Dump : MachineFunctionPass {
++  static char ID;
++  unsigned Point;
++  Dump(unsigned P = 0) : MachineFunctionPass(ID), Point(P) {}
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.setPreservesAll();
++    MachineFunctionPass::getAnalysisUsage(AU);
++  }
++  bool runOnMachineFunction(MachineFunction &MF) override {
++    if (!wanted(MF.getName())) return false;
++    if (Point < 2) { unsigned N = 0; for (auto &MBB : MF) if (MBB.getBBID()) N = std::max(N, MBB.getBBID()->BaseID + 1); Bound[Point][MF.getName()] = N; }
++    using Inf = SampleProfileInference<MachineFunction>;
++    Inf::BlockWeightMap W, BW; Inf::EdgeWeightMap EW; Inf::BlockEdgeMap Succs;
++    if ((Point >= 4 || Point == 2) && !DumpList.empty()) {
++      auto &C = profile()[MF.getName()]; unsigned B = BoundPoint == 2 ? ~0u : Bound[BoundPoint].lookup(MF.getName());
++      for (auto &MBB : MF) {
++        append_range(Succs[&MBB], MBB.successors());
++        if (MBB.getBBID()->BaseID < B) if (auto It = C.find(MBB.getBBID()->BaseID); It != C.end()) W[&MBB] = It->second;
++      }
++      if (MF.size() > 1) Inf(MF, Succs, W).apply(BW, EW); else BW = W;
++    }
++    MachineDominatorTree MDT(MF);
++    MachineLoopInfo MLI(MDT);
++    MachineBranchProbabilityInfo MBPI;
++    MachineBlockFrequencyInfo MBFI(MF, MBPI, MLI);
++    const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
++    const MachineFrameInfo &MFI = MF.getFrameInfo();
++    raw_ostream &OS = out();
++    auto EC = MF.getFunction().getEntryCount();
++    OS << "F " << Point << " " << MBFI.getEntryFreq().getFrequency() << " "
++       << (EC ? (long long)*EC : -1ll) << " " << MF.getName() << "\n";
++    auto Spill = [&](ArrayRef<const MachineMemOperand *> A) {
++      for (auto *M : A)
++        if (auto *F = dyn_cast_or_null<FixedStackPseudoSourceValue>(M->getPseudoValue()))
++          if (MFI.isSpillSlotObjectIndex(F->getFrameIndex()))
++            return true;
++      return false;
++    };
++    for (MachineBasicBlock &MBB : MF) {
++      // all, spills, reloads, folded, csr saves, csr restores, copies, branches, loads, stores, calls
++      unsigned N[11] = {};
++      for (MachineInstr &MI : MBB) {
++        if (MI.isMetaInstruction() || TII.getName(MI.getOpcode()).starts_with("SEH_"))
++          continue;
++        ++N[0];
++        SmallVector<const MachineMemOperand *, 1> A;
++        if (MI.getFlag(MachineInstr::FrameSetup)) { ++N[4]; continue; }
++        if (MI.getFlag(MachineInstr::FrameDestroy) && !MI.isReturn()) { ++N[5]; continue; }
++        if (MI.isBranch() || MI.isReturn()) ++N[7];
++        if (MI.isCall()) ++N[10];
++        if (MI.mayLoad()) ++N[8];
++        if (MI.mayStore()) ++N[9];
++        int FI;
++        if (TII.isStoreToStackSlotPostFE(MI, FI) && MFI.isSpillSlotObjectIndex(FI)) ++N[1];
++        else if (TII.isLoadFromStackSlotPostFE(MI, FI) && MFI.isSpillSlotObjectIndex(FI)) ++N[2];
++        else if ((TII.hasStoreToStackSlot(MI, A) && Spill(A)) || (A.clear(), TII.hasLoadFromStackSlot(MI, A) && Spill(A))) {
++          // Spills of register pairs have no FrameSetup but are plain loads and stores.
++          if (MI.mayStore() && !MI.mayLoad()) ++N[1];
++          else if (MI.mayLoad() && !MI.mayStore() && MF.getTarget().getTargetTriple().isAArch64()) ++N[2];
++          else ++N[3];
++        } else if (TII.isCopyInstr(MI)) ++N[6];
++      }
++      OS << "B " << (MBB.getBBID() ? (long long)MBB.getBBID()->BaseID : -1ll) << " " << MBFI.getBlockFreq(&MBB).getFrequency();
++      for (unsigned X : N) OS << " " << X;
++      for (auto I = MBB.succ_begin(); I != MBB.succ_end(); ++I)
++        OS << " " << ((*I)->getBBID() ? (long long)(*I)->getBBID()->BaseID : -1ll) << ":" << (Point == 5 || Point == 2 ? EW.lookup({&MBB, *I}) : MBB.getSuccProbability(I).getNumerator());
++      if (Point == 5) OS << " s" << (MBB.getSectionID() == MBBSectionID::ColdSectionID ? 1 : 0);
++      if (Point >= 4 || Point == 2) OS << " =" << BW.lookup(&MBB);
++      OS << "\n";
++    }
++    return false;
++  }
++};
++} // namespace
++char Dump::ID = 0;
++void addScratchDump(legacy::PassManagerBase &PM, unsigned Point) {
++  if (!DumpFile.empty() && (Point != 2 || Point2) && Point != 3)
++    PM.add(new Dump(Point));
++}
+diff --git a/llvm/lib/CodeGen/ShrinkWrap.cpp b/llvm/lib/CodeGen/ShrinkWrap.cpp
+index d17192fad14f..b2ff8b57ac1e 100644
+--- a/llvm/lib/CodeGen/ShrinkWrap.cpp
++++ b/llvm/lib/CodeGen/ShrinkWrap.cpp
+@@ -941,6 +941,7 @@ bool ShrinkWrapImpl::performShrinkWrapping(
+   return true;
+ }
+ 
++raw_ostream *scratchNeedsOut(StringRef Name); // SCRATCH
+ bool ShrinkWrapImpl::run(MachineFunction &MF) {
+   LLVM_DEBUG(dbgs() << "**** Analysing " << MF.getName() << '\n');
+ 
+@@ -963,6 +964,30 @@ bool ShrinkWrapImpl::run(MachineFunction &MF) {
+   std::unique_ptr<RegScavenger> RS(
+       TRI->requiresRegisterScavenging(MF) ? new RegScavenger() : nullptr);
+ 
++  if (raw_ostream *OS = scratchNeedsOut(MF.getName())) { // SCRATCH
++    // For each block: 1 if it needs the frame as registers are allocated, 2 if
++    // it has a call or a stack object.
++    const MachineFrameInfo &MFI = MF.getFrameInfo();
++    BitVector Used(MF.getNumBlockIDs());
++    *OS << "N";
++    for (MachineBasicBlock *MBB : RPOT) {
++      bool S = any_of(MBB->predecessors(), [&](auto *P) { return Used.test(P->getNumber()); });
++      unsigned N = MBB->isEHFuncletEntry() ? 4 : MBB->isEHPad() ? 3 : 0; uint32_t Regs = 0;
++      for (const MachineInstr &MI : *MBB) {
++        if (useOrDefCSROrFI(MI, RS.get(), S)) { N |= 1; S = true; }
++        if ((MI.isCall() && !MI.isReturn()) || MI.getOpcode() == FrameSetupOpcode) N |= 2;
++        for (auto &MO : MI.operands())
++          if (MO.isFI() && !MI.isDebugValue() && !MFI.isSpillSlotObjectIndex(MO.getIndex()) && !MFI.isFixedObjectIndex(MO.getIndex())) N |= 2;
++        for (auto &MO : MI.operands())
++          if (MO.isReg() && MO.getReg().isPhysical() && !MI.isDebugInstr() && !(MO.isImplicit() && MO.isDead()))
++            for (MCPhysReg SR : TRI->superregs_inclusive(MO.getReg()))
++              if (int D = TRI->getDwarfRegNum(SR, false); D >= 0 && D < 31 && SR != MF.getSubtarget().getTargetLowering()->getStackPointerRegisterToSaveRestore()) Regs |= 1u << D;
++      }
++      Used[MBB->getNumber()] = S;
++      *OS << " " << MBB->getBBID()->BaseID << ":" << N << (MBB->isReturnBlock() ? "r" : "") << "/" << Twine::utohexstr(Regs);
++    }
++    *OS << " " << MF.getName() << "\n";
++  }
+   bool Changed = false;
+ 
+   // Initially, conservatively assume that stack addresses can be used in each
+diff --git a/llvm/lib/CodeGen/TargetPassConfig.cpp b/llvm/lib/CodeGen/TargetPassConfig.cpp
+index b2ea79e6d785..6bb5e78e2456 100644
+--- a/llvm/lib/CodeGen/TargetPassConfig.cpp
++++ b/llvm/lib/CodeGen/TargetPassConfig.cpp
+@@ -302,6 +302,32 @@ cl::opt<bool> EmitBBHash(
+         "Emit the hash of basic block in the SHT_LLVM_BB_ADDR_MAP section."),
+     cl::init(false), cl::Optional);
+ 
++void addScratchDump(legacy::PassManagerBase &PM, unsigned Point); // SCRATCH
++namespace {
++/// Where in the pipeline to load the block counts of a basic block sections
++/// profile.
++enum class BlockCountsPoint { ISel, RegAlloc, PostRA, Layout };
++} // namespace
++
++static cl::list<BlockCountsPoint> LoadBlockCountsAt(
++    "load-machine-block-counts-at", cl::CommaSeparated, cl::Hidden,
++    cl::desc("With a basic block sections profile, set the branch "
++             "probabilities from its block counts at these points, for all "
++             "passes that follow"),
++    cl::values(clEnumValN(BlockCountsPoint::ISel, "isel",
++                          "after instruction selection"),
++               clEnumValN(BlockCountsPoint::RegAlloc, "ra",
++                          "before register allocation"),
++               clEnumValN(BlockCountsPoint::PostRA, "postra",
++                          "after register allocation, before shrink wrapping"),
++               clEnumValN(BlockCountsPoint::Layout, "layout",
++                          "before block placement")));
++
++static bool loadsBlockCounts(const TargetMachine &TM) {
++  return !LoadBlockCountsAt.empty() &&
++         TM.getBBSectionsType() == BasicBlockSection::List;
++}
++
+ /// Allow standard passes to be disabled by command line options. This supports
+ /// simple binary flags that either suppress the pass or do nothing.
+ /// i.e. -disable-mypass=false has no effect.
+@@ -1155,6 +1181,16 @@ static cl::opt<RegisterRegAlloc::FunctionPassCtor, false,
+ void TargetPassConfig::addMachinePasses() {
+   AddingMachinePasses = true;
+ 
++  if (loadsBlockCounts(*TM))
++    addPass(createBasicBlockSectionsProfileReaderWrapperPass(
++        TM->getBBSectionsFuncListBuf()));
++  auto AddBlockCountsLoader = [&](BlockCountsPoint Point) {
++    if (loadsBlockCounts(*TM) && is_contained(LoadBlockCountsAt, Point))
++      addPass(createMachineBlockCountsLoaderPass());
++    addScratchDump(*PM, unsigned(Point)); // SCRATCH
++  };
++  AddBlockCountsLoader(BlockCountsPoint::ISel);
++
+   // Add passes that optimize machine instructions in SSA form.
+   if (getOptLevel() != CodeGenOptLevel::None) {
+     addMachineSSAOptimization();
+@@ -1187,6 +1223,8 @@ void TargetPassConfig::addMachinePasses() {
+                                          nullptr));
+   }
+ 
++  AddBlockCountsLoader(BlockCountsPoint::RegAlloc);
++
+   // Run register allocation and passes that are tightly coupled with it,
+   // including phi elimination and scheduling.
+   if (getOptimizeRegAlloc())
+@@ -1201,6 +1239,8 @@ void TargetPassConfig::addMachinePasses() {
+ 
+   addPass(&FixupStatepointCallerSavedID);
+ 
++  AddBlockCountsLoader(BlockCountsPoint::PostRA);
++
+   // Insert prolog/epilog code.  Eliminate abstract frame index references...
+   if (getOptLevel() != CodeGenOptLevel::None) {
+     addPass(&PostRAMachineSinkingID);
+@@ -1239,6 +1279,8 @@ void TargetPassConfig::addMachinePasses() {
+   // GC
+   addGCPasses();
+ 
++  AddBlockCountsLoader(BlockCountsPoint::Layout);
++
+   // Basic block placement.
+   if (getOptLevel() != CodeGenOptLevel::None)
+     addBlockPlacement();
+@@ -1320,6 +1362,7 @@ void TargetPassConfig::addMachinePasses() {
+   bool NeedsBBSectionsPass =
+       TM->getBBSectionsType() != llvm::BasicBlockSection::None ||
+       TM->Options.BBAddrMap;
++  addScratchDump(*PM, 4); // SCRATCH
+   if (isMachineBlockInstrumentationEnabled() ||
+       (NeedsBBSectionsPass && (EmitBBHash || BasicBlockSectionMatchInfer)))
+     addPass(llvm::createMachineBlockHashInfoPass());
+@@ -1330,8 +1373,9 @@ void TargetPassConfig::addMachinePasses() {
+     addPass(llvm::createMachineBlockInstrumentationPass());
+   if (NeedsBBSectionsPass) {
+     if (TM->getBBSectionsType() == llvm::BasicBlockSection::List) {
+-      addPass(llvm::createBasicBlockSectionsProfileReaderWrapperPass(
+-          TM->getBBSectionsFuncListBuf()));
++      if (!loadsBlockCounts(*TM))
++        addPass(llvm::createBasicBlockSectionsProfileReaderWrapperPass(
++            TM->getBBSectionsFuncListBuf()));
+       if (BasicBlockSectionMatchInfer)
+         addPass(llvm::createBasicBlockMatchingAndInferencePass());
+       else {
+@@ -1340,6 +1384,7 @@ void TargetPassConfig::addMachinePasses() {
+       }
+     }
+     addPass(llvm::createBasicBlockSectionsPass());
++    addScratchDump(*PM, 5); // SCRATCH
+   }
+ 
+   addPostBBSections();
+diff --git a/llvm/lib/Target/X86/X86FrameLowering.cpp b/llvm/lib/Target/X86/X86FrameLowering.cpp
+index 04367f5e8d7e..be95061e1e02 100644
+--- a/llvm/lib/Target/X86/X86FrameLowering.cpp
++++ b/llvm/lib/Target/X86/X86FrameLowering.cpp
+@@ -45,6 +45,7 @@ STATISTIC(NumFrameExtraProbe,
+           "Number of extra stack probes generated in prologue");
+ STATISTIC(NumFunctionUsingPush2Pop2, "Number of functions using push2/pop2");
+ 
++#include "llvm/Support/CommandLine.h" // SCRATCH
+ using namespace llvm;
+ 
+ bool llvm::requireWinX64UnwindV3(const MachineFunction &MF) {
+@@ -4093,6 +4094,7 @@ bool X86FrameLowering::canUseAsPrologue(const MachineBasicBlock &MBB) const {
+   return !TRI->hasStackRealignment(MF) && !X86FI->hasSwiftAsyncContext();
+ }
+ 
++static cl::opt<bool> ScratchWin64Epilogue("scratch-win64-epilogue", cl::Hidden); // SCRATCH
+ bool X86FrameLowering::canUseAsEpilogue(const MachineBasicBlock &MBB) const {
+   assert(MBB.getParent() && "Block is not attached to a function!");
+ 
+@@ -4100,7 +4102,7 @@ bool X86FrameLowering::canUseAsEpilogue(const MachineBasicBlock &MBB) const {
+   // not taking a chance at messing with them.
+   // I.e., unless this block is already an exit block, we can't use
+   // it as an epilogue.
+-  if (STI.isTargetWin64() && !MBB.succ_empty() && !MBB.isReturnBlock())
++  if (!ScratchWin64Epilogue && STI.isTargetWin64() && !MBB.succ_empty() && !MBB.isReturnBlock())
+     return false;
+ 
+   // Swift async context epilogue has a BTR instruction that clobbers parts of
+
+base-commit: 726747448a3685a5267200e8376f34dfc809a662
