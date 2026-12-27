@@ -1,10 +1,26 @@
 # coff-block-parts-order
 
-What it is and where its measurements are: (one or two sentences, and a link
-to its section in the build-time report).
+Two more uses of `coff-block-counts`: blocks which run in only a few of a
+function's calls become a part of the function with its own place in the
+linker's order (`llvm-profdata block-profile --split-ratio`), and calls
+through pointers, taken from the IR profile, count for that order.
 
-Repositories, in the order to apply them:
+Status: measured, worth having. Processor time of the compile commands of a
+large app's debug build, against the layout by block counts alone:
 
-- llvm-project
+| | ARM64 | x86-64 |
+|---|---|---|
+| Both (a part for blocks run in under 2% of the calls) | -0.48% | -0.36% |
+| Parts, with direct calls alone in the order | -0.14% | |
+| Calls through pointers alone | -0.03% | |
 
-Apply with `bin/protopatch apply coff-block-parts-order <checkout> --repo <name>`.
+These come from one pair of toolchains each. Copies of one toolchain differ
+by about 0.35% on that ARM64 machine and 0.1% on the x86-64 one.
+
+Three of the commits are fixes for branch relaxation between sections on
+ARM64, which functions in more than two parts need.
+
+Repositories:
+
+- `llvm-project`: 6 commits, stacked on `coff-block-counts`
+  (`726747448a36`).
