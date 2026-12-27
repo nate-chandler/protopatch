@@ -8,7 +8,14 @@ warm and cold code across functions, chosen from an instrumented profile and
 placed by lld-link: what Propeller does on ELF, without its sampled branch
 records, which the machines it was tried on can't record.
 
-Not measured yet. Tested with LLVM's lit tests (CodeGen, DebugInfo, MC/COFF,
+Measured. The sections themselves are what `coff-block-counts` builds on,
+which pays. The split by temperature does not: processor time of the compile
+commands of a large app's debug build, with compilers built with IR-level
+PGO, rose by about 6.5% on ARM64 and fell by 0.2% on x86-64, less than with
+plain machine function splitting. `coff-temperature-split` has the cause and
+a repair, which only makes it even.
+
+Tested with LLVM's lit tests (CodeGen, DebugInfo, MC/COFF,
 clang's driver and lld COFF) and with runtime tests on Windows ARM64 and
 x64, linked with lld-link and link.exe, splitting with the machine function
 splitter, with `=all` and with a list: stack walks, C++ exceptions, SEH and
@@ -42,8 +49,8 @@ commits are that prototype's v6, and the 11 after them add:
 
 With LLVM's default options, a function with any hot block is hot as a
 whole and goes in `.text$hot`, so its warm parts are what get split out;
-separate hot parts form with `-profile-guided-section-prefix=false`. Which
-layout is faster isn't measured. Functions with C++ exception handling are
+separate hot parts form with `-profile-guided-section-prefix=false`. Separate
+hot parts weren't measured. Functions with C++ exception handling are
 split by temperature as well: their ip2state table is sorted by the names
 of the parts' sections, the order the linker places them in. Their parts
 in a section with the name of the function's own (a cluster, or the warm
