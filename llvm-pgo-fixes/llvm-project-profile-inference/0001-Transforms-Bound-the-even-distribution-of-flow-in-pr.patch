@@ -1,0 +1,76 @@
+From 16ba4c8bfc36d3b1afc0bacf5624da1214349370 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 26 Dec 2026 22:14:15 -0800
+Subject: [PATCH] [Transforms] Bound the even distribution of flow in profile
+ inference
+
+With an even distribution of the flow, rounding can leave edges with a residual
+capacity of a few units. The flow may then change its way through such an edge
+again and again, a few units at a time: the number of iterations grows with the
+counts. With exact counts of billions, a function of 30 blocks took 500,000
+iterations, and a large one held up a link for an hour.
+
+Allow one iteration for each node of the network, at least 1000, and look for
+single paths after that.
+---
+ .../Utils/SampleProfileInference.cpp          | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/llvm/lib/Transforms/Utils/SampleProfileInference.cpp b/llvm/lib/Transforms/Utils/SampleProfileInference.cpp
+index 69a6f18baef1..d3ee7d7318de 100644
+--- a/llvm/lib/Transforms/Utils/SampleProfileInference.cpp
++++ b/llvm/lib/Transforms/Utils/SampleProfileInference.cpp
+@@ -183,12 +183,21 @@ private:
+   /// Iteratively find an augmentation path/dag in the network and send the
+   /// flow along its edges. The method returns the number of applied iterations.
+   size_t applyFlowAugmentation() {
++    // Rounding in the even distribution can leave edges with a residual
++    // capacity of a few units. The flow may then change its way through such an
++    // edge again and again, a few units at a time, so that the number of
++    // iterations grows with the counts rather than with the function. Stop
++    // distributing evenly before that takes long; the flow found so far stays.
++    const size_t MaxEvenIters = std::max(MinEvenFlowIters, Nodes.size());
+     size_t AugmentationIters = 0;
++    EvenFlow = Params.EvenFlowDistribution;
+     while (findAugmentingPath()) {
+       uint64_t PathCapacity = computeAugmentingPathCapacity();
+       while (PathCapacity > 0) {
+         bool Progress = false;
+-        if (Params.EvenFlowDistribution) {
++        if (AugmentationIters >= MaxEvenIters)
++          EvenFlow = false;
++        if (EvenFlow) {
+           // Identify node/edge candidates for augmentation
+           identifyShortestEdges(PathCapacity);
+ 
+@@ -261,7 +270,7 @@ private:
+       //    from Source to Target; it follows from inequalities
+       //    Dist[Source, Target] >= Dist[Source, V] + Dist[V, Target]
+       //                         >= Dist[Source, V]
+-      if (!Params.EvenFlowDistribution && Nodes[Target].Distance == 0)
++      if (!EvenFlow && Nodes[Target].Distance == 0)
+         break;
+       if (Nodes[Src].Distance > Nodes[Target].Distance)
+         continue;
+@@ -523,6 +532,10 @@ private:
+   /// Maximum number of DFS iterations for DAG finding.
+   static constexpr uint64_t MaxDfsCalls = 10;
+ 
++  /// Number of iterations that may always distribute the flow evenly; larger
++  /// networks get one for each node.
++  static constexpr size_t MinEvenFlowIters = 1000;
++
+   /// A node in a flow network.
+   struct Node {
+     /// The cost of the cheapest path from the source to the current node.
+@@ -575,6 +588,8 @@ private:
+   uint64_t Source;
+   /// Target (sink) node of the flow.
+   uint64_t Target;
++  /// Whether the flow is still distributed evenly among shortest paths.
++  bool EvenFlow = false;
+   /// Augmenting edges.
+   std::vector<std::vector<Edge *>> AugmentingEdges;
+   /// Params for flow computation.
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
