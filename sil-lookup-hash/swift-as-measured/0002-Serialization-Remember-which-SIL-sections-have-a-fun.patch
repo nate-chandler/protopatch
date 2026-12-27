@@ -1,0 +1,149 @@
+From c341f9055c4d7e79367e72e741c7e1efa57aed51 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 24 Dec 2026 09:34:43 -0800
+Subject: [PATCH 2/2] Serialization: Remember which SIL sections have a
+ function.
+
+Whenever SILLinkerVisitor::linkInVTable visits a vtable, it looks up all the
+functions in it which are still external declarations. If no module contains the
+body of such a function, every one of these lookups searches the function tables
+of all SIL sections, only to find the same declarations again.
+
+The list of sections and their function tables don't change after the
+SerializedSILLoader has been created. Remember the sections in which a function
+was found, together with its ID there, and go straight to those the next time.
+This only replaces the search in the function tables. The deserialized functions
+are still cached, and invalidated, by each SILDeserializer.
+
+NFC.
+---
+ .../swift/Serialization/SerializedSILLoader.h | 21 +++++++++++++++++++
+ lib/Serialization/DeserializeSIL.cpp          | 15 ++++++-------
+ lib/Serialization/DeserializeSIL.h            |  9 ++++++--
+ lib/Serialization/SerializedSILLoader.cpp     | 18 +++++++++++++---
+ 4 files changed, 51 insertions(+), 12 deletions(-)
+
+diff --git a/include/swift/Serialization/SerializedSILLoader.h b/include/swift/Serialization/SerializedSILLoader.h
+index a55a4caa463..964a5116a0c 100644
+--- a/include/swift/Serialization/SerializedSILLoader.h
++++ b/include/swift/Serialization/SerializedSILLoader.h
+@@ -20,6 +20,9 @@
+ #include "swift/SIL/SILDeclRef.h"
+ #include "swift/SIL/SILLinkage.h"
+ #include "swift/SIL/SILMoveOnlyDeinit.h"
++#include "llvm/ADT/ArrayRef.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/StringMap.h"
+ #include <memory>
+ #include <vector>
+ 
+@@ -46,6 +49,24 @@ private:
+   ASTContext &Context;
+   std::vector<std::unique_ptr<SILDeserializer>> LoadedSILSections;
+ 
++  /// A function in the function table of a SIL section.
++  struct SerializedFunction {
++    SILDeserializer *Section;
++    unsigned ID;
++  };
++
++  /// The names passed to getSerializedFunctions() so far, with its results.
++  ///
++  /// The same few functions, mostly those in the vtables of imported classes,
++  /// are looked up again and again, and most sections don't have them. Neither
++  /// the list of sections nor their function tables ever change, so this
++  /// doesn't need to be invalidated together with the deserialized state.
++  llvm::StringMap<llvm::SmallVector<SerializedFunction, 1>> SerializedFunctions;
++
++  /// Returns the entries for \p Name in the function tables of all sections, in
++  /// the order of LoadedSILSections.
++  llvm::ArrayRef<SerializedFunction> getSerializedFunctions(StringRef Name);
++
+   explicit SerializedSILLoader(
+       ASTContext &ctx, SILModule *SILMod,
+       DeserializationNotificationHandlerSet *callbacks);
+diff --git a/lib/Serialization/DeserializeSIL.cpp b/lib/Serialization/DeserializeSIL.cpp
+index ecacc3bfdbf..833fa608f9a 100644
+--- a/lib/Serialization/DeserializeSIL.cpp
++++ b/lib/Serialization/DeserializeSIL.cpp
+@@ -4547,18 +4547,19 @@ llvm::Error SILDeserializer::readSILInstruction(
+   return llvm::Error::success();
+ }
+ 
+-SILFunction *SILDeserializer::lookupSILFunction(SILFunction *InFunc,
+-                                                HashedName Name,
+-                                                bool onlyUpdateLinkage) {
+-  assert(InFunc->getName() == Name.getName());
++DeclID SILDeserializer::getSILFunctionID(HashedName Name) {
+   if (!FuncTable)
+-    return nullptr;
++    return 0;
+   auto iter = FuncTable->find_hashed(Name.getName(), Name.getHash());
+   if (iter == FuncTable->end())
+-    return nullptr;
++    return 0;
++  return *iter;
++}
+ 
++SILFunction *SILDeserializer::lookupSILFunction(SILFunction *InFunc, DeclID FID,
++                                                bool onlyUpdateLinkage) {
+   // Re-reading the function as declaration will update the linkage.
+-  auto maybeFunc = readSILFunctionChecked(*iter, InFunc, Name.getName(),
++  auto maybeFunc = readSILFunctionChecked(FID, InFunc, InFunc->getName(),
+                                         /*declarationOnly*/ onlyUpdateLinkage);
+   if (!maybeFunc) {
+     // Ignore the error; treat it as if we didn't have a definition.
+diff --git a/lib/Serialization/DeserializeSIL.h b/lib/Serialization/DeserializeSIL.h
+index 2d4a6284dcc..b2686f8a775 100644
+--- a/lib/Serialization/DeserializeSIL.h
++++ b/lib/Serialization/DeserializeSIL.h
+@@ -277,8 +277,13 @@ namespace swift {
+       uint32_t getHash() const { return hash; }
+     };
+ 
+-    /// Look up \p InFunc, whose name is \p Name.
+-    SILFunction *lookupSILFunction(SILFunction *InFunc, HashedName Name,
++    /// Returns the ID of the function called \p Name in this section, or 0 if
++    /// the section doesn't have it.
++    serialization::DeclID getSILFunctionID(HashedName Name);
++
++    /// Deserialize \p InFunc, which has the ID \p FID in this section.
++    SILFunction *lookupSILFunction(SILFunction *InFunc,
++                                   serialization::DeclID FID,
+                                    bool onlyUpdateLinkage);
+     SILFunction *lookupSILFunction(HashedName Name,
+                                    bool declarationOnly = false,
+diff --git a/lib/Serialization/SerializedSILLoader.cpp b/lib/Serialization/SerializedSILLoader.cpp
+index 90785da792e..f2b4c508b65 100644
+--- a/lib/Serialization/SerializedSILLoader.cpp
++++ b/lib/Serialization/SerializedSILLoader.cpp
+@@ -42,14 +42,26 @@ SerializedSILLoader::SerializedSILLoader(
+ 
+ SerializedSILLoader::~SerializedSILLoader() {}
+ 
++llvm::ArrayRef<SerializedSILLoader::SerializedFunction>
++SerializedSILLoader::getSerializedFunctions(StringRef Name) {
++  auto Result = SerializedFunctions.try_emplace(Name);
++  auto &Functions = Result.first->second;
++  if (Result.second) {
++    SILDeserializer::HashedName Key(Name);
++    for (auto &Des : LoadedSILSections)
++      if (unsigned ID = Des->getSILFunctionID(Key))
++        Functions.push_back({Des.get(), ID});
++  }
++  return Functions;
++}
++
+ SILFunction *SerializedSILLoader::lookupSILFunction(SILFunction *Callee,
+                                                     bool onlyUpdateLinkage) {
+   // It is possible that one module has a declaration of a SILFunction, while
+   // another has the full definition.
+   SILFunction *retVal = nullptr;
+-  SILDeserializer::HashedName Key(Callee->getName());
+-  for (auto &Des : LoadedSILSections) {
+-    if (auto Func = Des->lookupSILFunction(Callee, Key,
++  for (auto [Des, ID] : getSerializedFunctions(Callee->getName())) {
++    if (auto Func = Des->lookupSILFunction(Callee, ID,
+                                       /*declarationOnly*/ onlyUpdateLinkage)) {
+       LLVM_DEBUG(llvm::dbgs() << "Deserialized " << Func->getName() << " from "
+                  << Des->getModuleIdentifier().str() << "\n");
