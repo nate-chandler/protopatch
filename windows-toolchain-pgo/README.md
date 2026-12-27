@@ -1,10 +1,79 @@
 # windows-toolchain-pgo
 
-What it is and where its measurements are: (one or two sentences, and a link
-to its section in the build-time report).
+Builds the Windows Swift toolchain's compilers with profile-guided
+optimization, and lists every experiment made on top of it, with its result
+and where its patches are. The training workload and the benchmark are both
+builds of a large app.
 
-Repositories, in the order to apply them:
+The PGO options for the released toolchains are in compnerd/swift-build
+(#1228, #1242). The series here has the options of `utils/build.ps1` that the
+experiments need, which go further.
 
-- swift
+## Results
 
-Apply with `bin/protopatch apply windows-toolchain-pgo <checkout> --repo <name>`.
+Processor time of the compile commands of the app's debug build, each command
+run with every toolchain within seconds. The first two rows are against
+compilers without PGO, the others against compilers with IR-level PGO unless
+they say otherwise. Differences under about 0.5% on ARM64 and 0.2% on x86-64
+from one pair of toolchains are not certain: copies of one toolchain differ
+too.
+
+| Experiment | ARM64 | x86-64 | Outcome | Patches |
+|---|---|---|---|---|
+| IR-level PGO of the compilers | -20.5% | being measured | in use | `swift` here |
+| Hash a SIL name once | -2.1% (Swift jobs) | being measured | keep | `sil-lookup-hash` |
+| The same, with PGO | -1.5% | -1.6% | keep | `sil-lookup-hash` |
+| Layout by block counts | -3.1% | -1.3 to -1.6% | keep | `coff-block-counts` |
+| Rarely run blocks placed apart, on the block counts | -0.5% | -0.4% | keep | `coff-block-parts-order` |
+| Alignment of hot code, on the block counts | none | -0.2% | keep on x86-64 | `hot-code-alignment` |
+| Shrink wrapping | -0.5% | -0.2% | keep on ARM64, open on x86-64 | `windows-shrink-wrapping` |
+| Cost of the first use of a saved register | -0.2% | -0.3% | keep | option `regalloc-csr-first-time-cost=16384` |
+| Training on rebuilds too | -0.2% | -0.3% | keep | none: a profile |
+| PGO of the driver and the Swift runtime | none in wall time | none in wall time | see below | `swift` here |
+| Swift code profiled in the frontend instead, for the SIL optimizer | none in wall time | none in wall time | left out | `swift` here |
+| Context-sensitive PGO | -1.2 to -1.6% | -0.9% | left out: -0.25% on the block counts | option `-PGOCSInstrument` |
+| Machine function splitting | -0.2 to -0.4% | -0.7% | replaced by the block counts | `coff-machine-function-splitting` |
+| Function order alone | -0.8% | -0.6% | part of the block counts | linker option `/order` |
+| Ext-TSP placement, cold code for size, hot/cold splitting, with function splitting | -0.6% | -0.8% | left out | options of LLVM |
+| Selects to branches by profile | not measured | -0.5% | left out | option of LLVM |
+| Split by temperature | +0.2% after a repair | -0.2% before it | closed | `coff-temperature-split` |
+| Stricter threshold for hot blocks | none | not measured | closed | `block-layout-hot-threshold` |
+| Path cloning, on the block counts | -0.1% | not measured | closed | `path-cloning-block-counts` |
+| Block counts for earlier passes | -0.1% modelled | -0.1% modelled | stopped | `early-block-counts` |
+| Hot and cold data apart | under 0.1% estimated | under 0.1% estimated | not built | none |
+| Slow paths as functions of their own | at most -3.0% modelled | at most -1.8% modelled | not built, open | none |
+
+Everything marked "keep" in one toolchain, which also had the driver's and the
+runtime's PGO, against PGO of the compilers alone:
+
+| | ARM64 | x86-64 |
+|---|---|---|
+| Processor time, debug build | -7.2% | -4.2% |
+| Wall time, clean debug build | -7% | -3% |
+| Wall time, clean release build | -37% | -29% |
+
+Most of the gain in release builds comes from `sil-lookup-hash`. The
+changes one by one in release builds are being measured.
+
+Compilers with assertions gain as much from a profile recorded with them:
+wall time of a clean debug and release build -24% and -21% on ARM64, -14% and
+-21% on x86-64. A profile recorded without assertions gives them 1 to 3%.
+
+A runtime built with a compiler's profile is not meant to be shipped: programs
+use it too. It was measured only.
+
+## Repositories
+
+- `swift`: 6 commits on swiftlang/swift `3e5bd8df1d2`.
+  1. `-PGOInstrument` and `-PGOProfile`
+  2. `-PGOAssertions`: PGO for compilers with assertions, to measure it
+  3. `-PGOSwift`, `-PGODriver`, `-PGORuntime`
+  4. `-PGOLLVMFlags`, `-PGOLinkerFlags`, `-PGOCSInstrument`,
+     `-PGOBlockCounts` and others: LLVM's options for the experiments above
+  5. Counters of frontend-level profiles on COFF (swiftlang/swift#63164)
+  6. No assertion failure on a profile with inconsistent counts
+
+To rebuild the last toolchain's sources: this series and
+`sil-lookup-hash/swift-as-measured` on swift, and on llvm-project
+`coff-basic-block-sections`, `coff-block-counts`, then
+`coff-block-layout-combined`.
