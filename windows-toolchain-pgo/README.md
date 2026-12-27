@@ -27,11 +27,11 @@ marked * come from three copies of each toolchain, which tell about 0.2%.
 | IR-level PGO of the compilers | -20.5% | -16.4% | not measured | -17.0% | in use | `swift` here |
 | Hash a SIL name once | -2.1% (Swift jobs) | -17.9% | not measured | -13.7% | keep | `sil-lookup-hash` |
 | The same, with PGO | -1.5% | -20.0% | -1.6% | -15.2% | keep | `sil-lookup-hash` |
-| Layout by block counts | -2.7%* | -2.5%* | -1.3 to -1.6% | -2.0% | keep | `coff-block-counts` |
-| Rarely run blocks placed apart, on the block counts | -0.5%* | -0.9%* | -0.4% | +0.3%, being measured again | keep on ARM64 | `coff-block-parts-order` |
-| Alignment of hot code, on the row above | none | not measured | -0.2% | -1.0%, being measured again | keep on x86-64 | `hot-code-alignment` |
+| Layout by block counts | -2.7%* | -2.5%* | -1.3 to -1.6% | -1.9%* | keep | `coff-block-counts` |
+| Rarely run blocks placed apart, on the block counts | -0.5%* | -0.9%* | -0.4% | +0.3%* | keep on ARM64, not on x86-64 | `coff-block-parts-order` |
+| Alignment of hot code, on the row above | none | not measured | -0.2% | -0.8%* | keep on x86-64 | `hot-code-alignment` |
 | Shrink wrapping | -0.5%* | -1.0%* | -0.2%* | -0.3%* | keep on ARM64, open on x86-64 | `windows-shrink-wrapping` |
-| Cost of the first use of a saved register | -0.1%*, no gain shown | +0.4%* | -0.3% | +0.1%, being measured again | no use on ARM64, open on x86-64 | option `regalloc-csr-first-time-cost=16384` |
+| Cost of the first use of a saved register | -0.1%*, no gain shown | +0.4%* | -0.3% | +0.2%* | no use | option `regalloc-csr-first-time-cost=16384` |
 | Training on rebuilds too | +0.1%*, no gain shown | +0.6%* | -0.3% | -0.2% | no use on ARM64, little on x86-64 | none: a profile |
 
 The compile commands of the release build were not run with these:
