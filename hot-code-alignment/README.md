@@ -1,10 +1,21 @@
 # hot-code-alignment
 
-What it is and where its measurements are: (one or two sentences, and a link
-to its section in the build-time report).
+Aligns functions and blocks where `coff-block-counts` says they are hot and
+mostly jumped to, and nowhere else (`-bbsections-align-functions`,
+`-bbsections-align-blocks`, `-bbsections-align-hot-count=N`).
 
-Repositories, in the order to apply them:
+Status: measured; kept on x86-64 only. Processor time of the compile
+commands of a large app's debug build:
 
-- llvm-project
+| | ARM64 | x86-64 |
+|---|---|---|
+| On top of `coff-block-parts-order` | +0.06% | -0.22% |
+| On top of the block counts alone | -0.05% | not measured |
 
-Apply with `bin/protopatch apply hot-code-alignment <checkout> --repo <name>`.
+The first commit is independent of the rest: ARM64 COFF objects get the
+padding of a code alignment in one piece.
+
+Repositories:
+
+- `llvm-project`: 3 commits, stacked on `coff-block-counts`
+  (`726747448a36`).
