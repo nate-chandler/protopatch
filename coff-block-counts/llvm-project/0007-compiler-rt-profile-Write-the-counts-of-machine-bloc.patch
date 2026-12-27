@@ -1,0 +1,511 @@
+From 726747448a3685a5267200e8376f34dfc809a662 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 22 Dec 2026 12:41:53 -0800
+Subject: [PATCH 7/7] [compiler-rt][profile] Write the counts of machine blocks
+ on Windows
+
+Add the runtime of -machine-block-instrumentation to clang_rt.profile, in an
+object file of its own that only code with such counters links. Each
+executable and DLL has its own copy, which adds the image's counts to one
+file in the directory that LLVM_MACHINE_BLOCK_PROFILE_DIR names.
+
+A build runs thousands of compilers, hundreds at once, and each touches
+hundreds of thousands of counters, so a file for each process would take
+tens of gigabytes. Instead, all processes map the file and add to it
+atomically. That takes no lock that a process could hold when it dies, and
+a file is valid whatever part of its counts a process added.
+
+The runtime is a thread-local storage callback of the image, which the
+loader calls also when a process ends by ExitProcess or _exit.
+TerminateProcess calls nothing in the process, but it is how
+Process::ExitNoCleanup, and with it lld, ends its own, so the runtime
+intercepts the image's calls to it, and writes the counts of all images in
+the process then: it may be the DLL with LLVM that calls it for lld. It also
+writes the counts when an exception is raised that usually ends the process.
+---
+ compiler-rt/lib/profile/CMakeLists.txt        |   1 +
+ compiler-rt/lib/profile/MachineBlockProfile.c | 345 ++++++++++++++++++
+ .../profile/Windows/machine-block-profile.c   | 110 ++++++
+ 3 files changed, 456 insertions(+)
+ create mode 100644 compiler-rt/lib/profile/MachineBlockProfile.c
+ create mode 100644 compiler-rt/test/profile/Windows/machine-block-profile.c
+
+diff --git a/compiler-rt/lib/profile/CMakeLists.txt b/compiler-rt/lib/profile/CMakeLists.txt
+index 59cf523eef63..7159dcaad502 100644
+--- a/compiler-rt/lib/profile/CMakeLists.txt
++++ b/compiler-rt/lib/profile/CMakeLists.txt
+@@ -105,6 +105,7 @@ set(PROFILE_HEADERS
+ 
+ if(WIN32)
+   list(APPEND PROFILE_SOURCES
++    MachineBlockProfile.c
+     WindowsMMap.c
+   )
+ endif()
+diff --git a/compiler-rt/lib/profile/MachineBlockProfile.c b/compiler-rt/lib/profile/MachineBlockProfile.c
+new file mode 100644
+index 000000000000..92f1cf12dab5
+--- /dev/null
++++ b/compiler-rt/lib/profile/MachineBlockProfile.c
+@@ -0,0 +1,345 @@
++/*===- MachineBlockProfile.c - Counts of machine basic blocks -------------===*\
++|*
++|* Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++|* See https://llvm.org/LICENSE.txt for license information.
++|* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++|*
++|*===----------------------------------------------------------------------===*|
++|*
++|* The runtime of -machine-block-instrumentation, for Windows. Each executable
++|* and DLL with counters has its own copy, which the object files name in a
++|* linker directive (/DEFAULTLIB and /INCLUDE).
++|*
++|* The counts go to the directory that LLVM_MACHINE_BLOCK_PROFILE_DIR names, and
++|* nowhere if it isn't set. There is one file for each image, named after it and
++|* its time stamp and size, which all of its processes map and add their counts
++|* to with atomic additions. No process waits for another, and one that dies
++|* while it adds its counts leaves a file with some of them.
++|* llvm/include/llvm/ProfileData/MachineBlockProf.h describes the file.
++|*
++|* A process adds its counts, and sets its counters to zero, when
++|*
++|* - the image is unloaded or the process exits, by return from main, exit,
++|*   _exit or ExitProcess;
++|* - the image calls TerminateProcess for its own process, as
++|*   llvm::sys::Process::ExitNoCleanup does, for all images in the process;
++|* - an exception that usually ends the process is raised, handled or not.
++|*
++|* The counts of a process that another one terminates, or that ends by
++|* __fastfail or for want of stack, are lost.
++|*
++\*===----------------------------------------------------------------------===*/
++
++#if defined(_WIN64) && defined(_MSC_VER)
++
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++/* Must be included after <windows.h>. */
++#define PSAPI_VERSION 2
++#include <psapi.h>
++
++/* Keep in sync with llvm/ProfileData/MachineBlockProf.h. */
++#define COUNTS_MAGIC 0x31746e6362626cffLL
++#define COUNTS_VERSION 1
++
++typedef struct {
++  LONG64 Magic;
++  DWORD Version;
++  DWORD FunctionsOffset;
++  DWORD TimeDateStamp;
++  DWORD SizeOfImage;
++  ULONG64 NumFunctions;
++  ULONG64 NumCounters;
++  DWORD CountersRVA;
++  DWORD Reserved;
++  LONG64 NumWrites;
++  ULONG64 Reserved2;
++} CountsHeader;
++
++typedef struct {
++  ULONG64 ID;
++  DWORD CountersRVA;
++  DWORD NumCounters;
++} FunctionRecord;
++
++typedef struct {
++  DWORD TimeDateStamp;
++  DWORD SizeOfImage;
++  DWORD CountersRVA;
++  volatile ULONG64 *Counters;
++  ULONG64 NumCounters;
++  const FunctionRecord *Functions;
++  ULONG64 NumFunctions;
++} Image;
++
++extern IMAGE_DOS_HEADER __ImageBase;
++
++static const IMAGE_NT_HEADERS *getHeaders(const char *Base) {
++  const IMAGE_DOS_HEADER *DOS = (const IMAGE_DOS_HEADER *)Base;
++  const IMAGE_NT_HEADERS *NT;
++  if (DOS->e_magic != IMAGE_DOS_SIGNATURE)
++    return NULL;
++  NT = (const IMAGE_NT_HEADERS *)(Base + DOS->e_lfanew);
++  return NT->Signature == IMAGE_NT_SIGNATURE ? NT : NULL;
++}
++
++static int isSection(const IMAGE_SECTION_HEADER *Section, const char *Name) {
++  int I;
++  for (I = 0; I < IMAGE_SIZEOF_SHORT_NAME; ++I) {
++    if ((char)Section->Name[I] != Name[I])
++      return 0;
++    if (!Name[I])
++      break;
++  }
++  return 1;
++}
++
++/* Finds the counters of the image at Base. Returns zero if it has none. */
++static int getImage(const char *Base, Image *I) {
++  const IMAGE_NT_HEADERS *NT = getHeaders(Base);
++  const IMAGE_SECTION_HEADER *Section;
++  WORD N;
++  if (!NT)
++    return 0;
++  I->TimeDateStamp = NT->FileHeader.TimeDateStamp;
++  I->SizeOfImage = NT->OptionalHeader.SizeOfImage;
++  I->Counters = NULL;
++  I->Functions = NULL;
++  Section = IMAGE_FIRST_SECTION(NT);
++  for (N = 0; N < NT->FileHeader.NumberOfSections; ++N, ++Section) {
++    if (isSection(Section, ".lbbcnt")) {
++      I->CountersRVA = Section->VirtualAddress;
++      I->Counters = (volatile ULONG64 *)(Base + Section->VirtualAddress);
++      I->NumCounters = Section->Misc.VirtualSize / sizeof(ULONG64);
++    } else if (isSection(Section, ".lbbmap")) {
++      I->Functions = (const FunctionRecord *)(Base + Section->VirtualAddress);
++      I->NumFunctions = Section->Misc.VirtualSize / sizeof(FunctionRecord);
++    }
++  }
++  return I->Counters && I->Functions;
++}
++
++/* Room for the directory, and after it for the name of the image. */
++#define MAX_DIRECTORY 1024
++#define MAX_NAME (MAX_DIRECTORY + 300)
++
++static DWORD getDirectory(wchar_t *Directory) {
++  DWORD Length = GetEnvironmentVariableW(L"LLVM_MACHINE_BLOCK_PROFILE_DIR",
++                                         Directory, MAX_DIRECTORY);
++  return Length < MAX_DIRECTORY ? Length : 0;
++}
++
++static wchar_t *appendHex(wchar_t *Out, DWORD Value) {
++  int Shift;
++  for (Shift = 28; Shift >= 0; Shift -= 4)
++    *Out++ = L"0123456789abcdef"[(Value >> Shift) & 15];
++  return Out;
++}
++
++/* <directory>\<name of the image>-<time stamp><size>.bbcounts. Returns zero if
++ * no counts are wanted. */
++static int getFileName(const char *Base, const Image *I, wchar_t *Name) {
++  static const wchar_t Extension[] = L".bbcounts";
++  wchar_t Path[MAX_DIRECTORY];
++  wchar_t *Out;
++  DWORD Length = getDirectory(Name), PathLength, Start, J;
++  if (!Length)
++    return 0;
++  CreateDirectoryW(Name, NULL);
++  Out = Name + Length;
++  *Out++ = L'\\';
++  PathLength = GetModuleFileNameW((HMODULE)Base, Path, MAX_DIRECTORY);
++  if (!PathLength || PathLength >= MAX_DIRECTORY)
++    return 0;
++  for (Start = PathLength; Start; --Start)
++    if (Path[Start - 1] == L'\\' || Path[Start - 1] == L'/')
++      break;
++  if (PathLength - Start > 255)
++    return 0;
++  for (J = Start; J < PathLength; ++J)
++    *Out++ = Path[J];
++  *Out++ = L'-';
++  Out = appendHex(Out, I->TimeDateStamp);
++  Out = appendHex(Out, I->SizeOfImage);
++  for (J = 0; J < sizeof(Extension) / sizeof(wchar_t); ++J)
++    *Out++ = Extension[J];
++  return 1;
++}
++
++static void addCounts(const Image *I, CountsHeader *Header) {
++  const ULONG64 FunctionsSize = I->NumFunctions * sizeof(FunctionRecord);
++  FunctionRecord *Functions = (FunctionRecord *)(Header + 1);
++  volatile LONG64 *Counts = (volatile LONG64 *)(Functions + I->NumFunctions);
++  ULONG64 J;
++  /* The file is made of zeros at first. Processes that find it so at the same
++   * time all write the same, and the magic says that it's all there. */
++  if (InterlockedCompareExchange64(&Header->Magic, 0, 0) != COUNTS_MAGIC) {
++    Header->Version = COUNTS_VERSION;
++    Header->FunctionsOffset = sizeof(CountsHeader);
++    Header->TimeDateStamp = I->TimeDateStamp;
++    Header->SizeOfImage = I->SizeOfImage;
++    Header->NumFunctions = I->NumFunctions;
++    Header->NumCounters = I->NumCounters;
++    Header->CountersRVA = I->CountersRVA;
++    CopyMemory(Functions, I->Functions, FunctionsSize);
++    InterlockedExchange64(&Header->Magic, COUNTS_MAGIC);
++  } else if (Header->Version != COUNTS_VERSION ||
++             Header->TimeDateStamp != I->TimeDateStamp ||
++             Header->SizeOfImage != I->SizeOfImage ||
++             Header->NumFunctions != I->NumFunctions ||
++             Header->NumCounters != I->NumCounters ||
++             Header->CountersRVA != I->CountersRVA) {
++    return;
++  }
++  for (J = 0; J < I->NumCounters; ++J) {
++    ULONG64 Count = I->Counters[J];
++    if (!Count)
++      continue;
++    I->Counters[J] = 0;
++    InterlockedExchangeAdd64(&Counts[J], (LONG64)Count);
++  }
++  InterlockedIncrement64(&Header->NumWrites);
++}
++
++/* Adds the counts of the image at Base to its file. Uses no heap and no lock of
++ * its own, as it runs when the other threads are gone or the process has gone
++ * wrong. */
++static void writeCounts(const char *Base) {
++  wchar_t Name[MAX_NAME];
++  Image I;
++  ULARGE_INTEGER Size;
++  HANDLE File, Mapping;
++  void *View;
++  if (!getImage(Base, &I) || !getFileName(Base, &I, Name))
++    return;
++  File = CreateFileW(Name, GENERIC_READ | GENERIC_WRITE,
++                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                     NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++  if (File == INVALID_HANDLE_VALUE)
++    return;
++  /* This makes the file as large as the mapping if it's smaller. */
++  Size.QuadPart = sizeof(CountsHeader) +
++                  I.NumFunctions * sizeof(FunctionRecord) +
++                  I.NumCounters * sizeof(ULONG64);
++  Mapping = CreateFileMappingW(File, NULL, PAGE_READWRITE, Size.HighPart,
++                               Size.LowPart, NULL);
++  if (Mapping) {
++    View = MapViewOfFile(Mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
++                         (SIZE_T)Size.QuadPart);
++    if (View) {
++      addCounts(&I, (CountsHeader *)View);
++      UnmapViewOfFile(View);
++    }
++    CloseHandle(Mapping);
++  }
++  CloseHandle(File);
++}
++
++/* Writes the counts of all images in the process, whichever runtime they
++ * have. */
++static void writeAllCounts(void) {
++  HMODULE Modules[1024];
++  DWORD Size, J;
++  if (!EnumProcessModules(GetCurrentProcess(), Modules, sizeof(Modules),
++                          &Size)) {
++    writeCounts((const char *)&__ImageBase);
++    return;
++  }
++  if (Size > sizeof(Modules))
++    Size = sizeof(Modules);
++  for (J = 0; J < Size / sizeof(HMODULE); ++J)
++    writeCounts((const char *)Modules[J]);
++}
++
++typedef BOOL(WINAPI *TerminateProcessFn)(HANDLE, UINT);
++static TerminateProcessFn RealTerminateProcess;
++
++static BOOL WINAPI terminateProcess(HANDLE Process, UINT ExitCode) {
++  if (GetProcessId(Process) == GetCurrentProcessId())
++    writeAllCounts();
++  return RealTerminateProcess(Process, ExitCode);
++}
++
++/* TerminateProcess tells nobody in the process, so have the image's calls to it
++ * go through terminateProcess, by way of its import address table. */
++static void interceptTerminateProcess(void) {
++  const char *Base = (const char *)&__ImageBase;
++  const IMAGE_DATA_DIRECTORY *Directory =
++      &getHeaders(Base)
++           ->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
++  const IMAGE_IMPORT_DESCRIPTOR *Import;
++  HMODULE Kernel32 = GetModuleHandleW(L"kernel32.dll");
++  if (!Kernel32 || !Directory->VirtualAddress)
++    return;
++  RealTerminateProcess =
++      (TerminateProcessFn)GetProcAddress(Kernel32, "TerminateProcess");
++  if (!RealTerminateProcess)
++    return;
++  Import = (const IMAGE_IMPORT_DESCRIPTOR *)(Base + Directory->VirtualAddress);
++  for (; Import->Name; ++Import) {
++    /* kernel32.dll or an api-ms-win-* set. */
++    char First = Base[Import->Name] | 0x20;
++    ULONG_PTR *Slot = (ULONG_PTR *)(Base + Import->FirstThunk);
++    if (First != 'k' && First != 'a')
++      continue;
++    for (; *Slot; ++Slot) {
++      DWORD Protection;
++      if (*Slot != (ULONG_PTR)RealTerminateProcess ||
++          !VirtualProtect(Slot, sizeof(*Slot), PAGE_READWRITE, &Protection))
++        continue;
++      *Slot = (ULONG_PTR)terminateProcess;
++      VirtualProtect(Slot, sizeof(*Slot), Protection, &Protection);
++    }
++  }
++}
++
++static LONG CALLBACK handleException(EXCEPTION_POINTERS *Exception) {
++  static volatile LONG Writing;
++  switch (Exception->ExceptionRecord->ExceptionCode) {
++  case EXCEPTION_ACCESS_VIOLATION:
++  case EXCEPTION_BREAKPOINT:
++  case EXCEPTION_DATATYPE_MISALIGNMENT:
++  case EXCEPTION_ILLEGAL_INSTRUCTION:
++  case EXCEPTION_IN_PAGE_ERROR:
++  case EXCEPTION_INT_DIVIDE_BY_ZERO:
++  case EXCEPTION_INT_OVERFLOW:
++  case EXCEPTION_PRIV_INSTRUCTION:
++    /* Not again for an exception in writeCounts itself. */
++    if (!InterlockedExchange(&Writing, 1)) {
++      writeCounts((const char *)&__ImageBase);
++      InterlockedExchange(&Writing, 0);
++    }
++    break;
++  }
++  return EXCEPTION_CONTINUE_SEARCH;
++}
++
++static void NTAPI tlsCallback(PVOID Module, DWORD Reason, PVOID Reserved) {
++  static PVOID ExceptionHandler;
++  (void)Module;
++  (void)Reserved;
++  if (Reason == DLL_PROCESS_ATTACH) {
++    wchar_t Directory[MAX_DIRECTORY];
++    if (!getDirectory(Directory))
++      return;
++    interceptTerminateProcess();
++    ExceptionHandler = AddVectoredExceptionHandler(0, handleException);
++  } else if (Reason == DLL_PROCESS_DETACH) {
++    if (ExceptionHandler)
++      RemoveVectoredExceptionHandler(ExceptionHandler);
++    ExceptionHandler = NULL;
++    writeCounts((const char *)&__ImageBase);
++  }
++}
++
++/* A thread-local storage callback of the image, which the loader calls after
++ * the exit handlers of the C runtime and also where these don't run. The object
++ * files with counters name this symbol to have the linker link this file. */
++#pragma comment(linker, "/INCLUDE:_tls_used")
++#pragma section(".CRT$XLB", long, read)
++__declspec(allocate(".CRT$XLB")) extern const PIMAGE_TLS_CALLBACK
++    __llvm_machine_block_profile_runtime;
++__declspec(allocate(".CRT$XLB"))
++const PIMAGE_TLS_CALLBACK __llvm_machine_block_profile_runtime = tlsCallback;
++
++#endif
+diff --git a/compiler-rt/test/profile/Windows/machine-block-profile.c b/compiler-rt/test/profile/Windows/machine-block-profile.c
+new file mode 100644
+index 000000000000..c6cf3c83d0ae
+--- /dev/null
++++ b/compiler-rt/test/profile/Windows/machine-block-profile.c
+@@ -0,0 +1,110 @@
++// The counts of -machine-block-instrumentation add up over many processes that
++// run at the same time, in the program and in a DLL, however each one ends.
++
++// RUN: rm -rf %t && mkdir -p %t
++// RUN: %clang -O1 -mllvm -machine-block-instrumentation -DDLL -c %s -o %t/dll.obj
++// RUN: %clang -O1 -mllvm -machine-block-instrumentation -c %s -o %t/main.obj
++// RUN: %clang -shared %t/dll.obj -o %t/lib.dll
++// RUN: %clang %t/main.obj %t/lib.lib -o %t/main.exe
++
++// RUN: env LLVM_MACHINE_BLOCK_PROFILE_DIR=%t/counts %run %t/main.exe
++// RUN: llvm-profdata block-profile --info=%t/main.obj --info=%t/dll.obj \
++// RUN:   -o %t/prof %t/counts | FileCheck %s --check-prefix=SUMMARY
++// RUN: FileCheck %s --input-file=%t/prof
++
++/// Without the variable, nothing is written.
++// RUN: rm -rf %t/counts
++// RUN: cd %t && env -u LLVM_MACHINE_BLOCK_PROFILE_DIR %run %t/main.exe
++// RUN: not ls %t/counts
++
++/// 120 children and their parent.
++// SUMMARY-DAG: lib.dll-{{[0-9a-f]+}}.bbcounts: {{.*}} written 121 times
++// SUMMARY-DAG: main.exe-{{[0-9a-f]+}}.bbcounts: {{.*}} written 121 times
++
++/// Each child calls these ten and three times.
++// CHECK:      {{^}}f calledInDLL{{$}}
++// CHECK-NEXT: {{^}}g 0:360
++// CHECK:      {{^}}f calledInMain{{$}}
++// CHECK-NEXT: {{^}}g 0:1200
++
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++
++#include <stdio.h>
++#include <stdlib.h>
++
++#ifdef DLL
++
++volatile int Sink;
++__declspec(noinline) void calledInDLL(void) { ++Sink; }
++__declspec(dllexport) void work(void) {
++  for (int I = 0; I < 3; ++I)
++    calledInDLL();
++}
++
++#else
++
++__declspec(dllimport) void work(void);
++
++volatile int Sink;
++__declspec(noinline) void calledInMain(void) { ++Sink; }
++
++static int child(int Number) {
++  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
++  for (int I = 0; I < 10; ++I)
++    calledInMain();
++  work();
++  switch (Number % 6) {
++  case 0:
++    return 0;
++  case 1:
++    exit(0);
++  case 2:
++    _exit(0);
++  case 3:
++    ExitProcess(0);
++  case 4:
++    TerminateProcess(GetCurrentProcess(), 0);
++  default:
++    *(volatile int *)NULL = 0;
++  }
++  return 1;
++}
++
++#  define CHILDREN 120
++#  define AT_ONCE 60
++
++int main(int argc, char **argv) {
++  if (argc > 1)
++    return child(atoi(argv[1]));
++  for (int First = 0; First < CHILDREN; First += AT_ONCE) {
++    HANDLE Processes[AT_ONCE];
++    for (int I = 0; I < AT_ONCE; ++I) {
++      STARTUPINFOA Startup = {sizeof(Startup)};
++      PROCESS_INFORMATION Process;
++      char Command[MAX_PATH + 32];
++      snprintf(Command, sizeof(Command), "\"%s\" %d", argv[0], First + I);
++      if (!CreateProcessA(NULL, Command, NULL, NULL, FALSE, 0, NULL, NULL,
++                          &Startup, &Process)) {
++        fprintf(stderr, "CreateProcess: %lu\n", GetLastError());
++        return 1;
++      }
++      CloseHandle(Process.hThread);
++      Processes[I] = Process.hProcess;
++    }
++    WaitForMultipleObjects(AT_ONCE, Processes, TRUE, INFINITE);
++    for (int I = 0; I < AT_ONCE; ++I) {
++      DWORD ExitCode = 1;
++      GetExitCodeProcess(Processes[I], &ExitCode);
++      CloseHandle(Processes[I]);
++      // One in six crashes.
++      if ((ExitCode != 0) != ((First + I) % 6 == 5)) {
++        fprintf(stderr, "child %d: exit code %lx\n", First + I, ExitCode);
++        return 1;
++      }
++    }
++  }
++  return 0;
++}
++
++#endif

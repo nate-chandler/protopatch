@@ -1,0 +1,1353 @@
+From aef75c2af551acafd6074e93ac03f535441c5876 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 22 Dec 2026 12:41:50 -0800
+Subject: [PATCH 5/7] [CodeGen][COFF] Count machine basic blocks for basic
+ block sections profiles
+
+A basic block sections profile is made from samples of a binary with an
+address map, which needs branch records to give edge counts, or else gives
+only noisy counts of instructions. Add -machine-block-instrumentation,
+which counts how often each machine basic block runs, exactly:
+
+- The pass runs where the basic block sections pass would, after the
+  block hashes are taken, so that its blocks and hashes are those that a
+  -basic-block-sections=list build of the same code sees and that
+  -basic-block-section-match-infer matches.
+- The target adds one to the block's 64-bit counter at the start of the
+  block, after any frame setup, without changing a live register or flag:
+  INC on x86-64, or MOV, LEA and MOV through a free register when the
+  flags are live; ADRP, LDR, ADD and STR through two free registers on
+  AArch64. A block without the registers it needs isn't counted.
+- The AsmPrinter emits the counters in .lbbcnt$m, and in .lbbmap$m, for
+  each function, 16 bytes that tell whose they are. Both are associated
+  with the function's COMDAT. The rest is not needed to run the program,
+  and is larger than its code: the function's name and file, and the ID,
+  hash, size and direct callees of each counted block. It goes to
+  .llvm_bb_info, which the linker drops, so it is read from the object
+  files.
+- Object files with counters have the linker link the runtime that writes
+  the counts, with /DEFAULTLIB and /INCLUDE, so that a build needs no
+  other option than that for the compilers.
+
+It gives blocks their IDs itself, without -basic-block-address-map, whose
+section stays in the image. It is for COFF only for now.
+---
+ llvm/include/llvm/CodeGen/AsmPrinter.h        |  11 ++
+ .../CodeGen/MachineBlockInstrumentation.h     |  91 +++++++++
+ llvm/include/llvm/CodeGen/Passes.h            |   4 +
+ llvm/include/llvm/CodeGen/TargetInstrInfo.h   |  12 ++
+ llvm/include/llvm/InitializePasses.h          |   2 +
+ .../llvm/ProfileData/MachineBlockProf.h       |  92 +++++++++
+ llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp    | 185 +++++++++++++++++-
+ llvm/lib/CodeGen/CMakeLists.txt               |   1 +
+ llvm/lib/CodeGen/CodeGen.cpp                  |   2 +
+ .../CodeGen/MachineBlockInstrumentation.cpp   | 140 +++++++++++++
+ llvm/lib/CodeGen/MachineFunction.cpp          |   9 +-
+ llvm/lib/CodeGen/TargetPassConfig.cpp         |  17 +-
+ llvm/lib/Target/AArch64/AArch64InstrInfo.cpp  |  34 ++++
+ llvm/lib/Target/AArch64/AArch64InstrInfo.h    |   4 +
+ llvm/lib/Target/X86/X86InstrInfo.cpp          |  47 +++++
+ llvm/lib/Target/X86/X86InstrInfo.h            |   4 +
+ .../machine-block-instrumentation-regs.mir    |  59 ++++++
+ .../AArch64/machine-block-instrumentation.ll  | 134 +++++++++++++
+ .../machine-block-instrumentation-flags.mir   |  32 +++
+ .../X86/machine-block-instrumentation.ll      | 129 ++++++++++++
+ 20 files changed, 1000 insertions(+), 9 deletions(-)
+ create mode 100644 llvm/include/llvm/CodeGen/MachineBlockInstrumentation.h
+ create mode 100644 llvm/include/llvm/ProfileData/MachineBlockProf.h
+ create mode 100644 llvm/lib/CodeGen/MachineBlockInstrumentation.cpp
+ create mode 100644 llvm/test/CodeGen/AArch64/machine-block-instrumentation-regs.mir
+ create mode 100644 llvm/test/CodeGen/AArch64/machine-block-instrumentation.ll
+ create mode 100644 llvm/test/CodeGen/X86/machine-block-instrumentation-flags.mir
+ create mode 100644 llvm/test/CodeGen/X86/machine-block-instrumentation.ll
+
+diff --git a/llvm/include/llvm/CodeGen/AsmPrinter.h b/llvm/include/llvm/CodeGen/AsmPrinter.h
+index a25318480f0e..3a577a1c2491 100644
+--- a/llvm/include/llvm/CodeGen/AsmPrinter.h
++++ b/llvm/include/llvm/CodeGen/AsmPrinter.h
+@@ -285,6 +285,9 @@ private:
+   /// split stack prologue.
+   bool HasNoSplitStack = false;
+ 
++  /// True if the module has counters of -machine-block-instrumentation.
++  bool HasMachineBlockCounters = false;
++
+   /// True if debugging information is available in this module.
+   bool DbgInfoAvailable = false;
+ 
+@@ -497,6 +500,14 @@ public:
+ 
+   void emitBBAddrMapSection(const MachineFunction &MF);
+ 
++  /// Emit the counters of -machine-block-instrumentation for \p MF and what
++  /// tells whose they are.
++  void emitMachineBlockCounters(const MachineFunction &MF);
++
++  /// Emit the linker directives for the runtime of
++  /// -machine-block-instrumentation, if the module has counters.
++  void emitMachineBlockCountersRuntimeHook();
++
+   void emitKCFITrapEntry(const MachineFunction &MF, const MCSymbol *Symbol);
+   virtual void emitKCFITypeId(const MachineFunction &MF);
+ 
+diff --git a/llvm/include/llvm/CodeGen/MachineBlockInstrumentation.h b/llvm/include/llvm/CodeGen/MachineBlockInstrumentation.h
+new file mode 100644
+index 000000000000..24c11820aa2a
+--- /dev/null
++++ b/llvm/include/llvm/CodeGen/MachineBlockInstrumentation.h
+@@ -0,0 +1,91 @@
++//===- llvm/CodeGen/MachineBlockInstrumentation.h ---------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Counts how often each machine basic block runs, for a basic block sections
++// profile. Each block with a basic block ID gets a 64-bit counter, which the
++// target adds one to at the start of the block, after any frame setup. The
++// pass runs where the basic block sections pass would, so its blocks are the
++// ones that a -basic-block-sections=list build of the same code arranges, and
++// it records the hash of each block before it changes it, so that the counts
++// can be matched to the blocks of that build. Blocks made after it, as by
++// branch relaxation, are not counted, and nor are blocks where the target
++// needs a free register and has none; profile inference fills in both.
++//
++// The AsmPrinter emits the counters and what tells whose they are, for which
++// see llvm/ProfileData/MachineBlockProf.h, and has the linker link the
++// runtime that writes the counts to a file.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_CODEGEN_MACHINEBLOCKINSTRUMENTATION_H
++#define LLVM_CODEGEN_MACHINEBLOCKINSTRUMENTATION_H
++
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/StringMap.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/Pass.h"
++#include "llvm/Support/Compiler.h"
++
++namespace llvm {
++
++class MCSymbol;
++
++/// Whether -machine-block-instrumentation is on.
++LLVM_ABI bool isMachineBlockInstrumentationEnabled();
++
++/// The library with the runtime, for the object files to name, or nothing.
++LLVM_ABI StringRef getMachineBlockInstrumentationRuntime();
++
++/// What the instrumentation pass did to each function, for the AsmPrinter,
++/// which runs after passes that don't preserve it.
++class LLVM_ABI MachineBlockInstrumentationInfo : public ImmutablePass {
++public:
++  struct Block {
++    const MachineBasicBlock *MBB;
++    /// The block's 64-bit counter, which the AsmPrinter defines.
++    MCSymbol *Counter;
++    unsigned BBID;
++    uint64_t Hash;
++  };
++
++  struct FunctionInfo {
++    SmallVector<Block, 0> Blocks;
++    /// Blocks that couldn't be counted, as no register was free.
++    unsigned Skipped = 0;
++  };
++
++  static char ID;
++  MachineBlockInstrumentationInfo();
++
++  FunctionInfo &getOrCreateFunctionInfo(StringRef FuncName) {
++    return Functions[FuncName];
++  }
++
++  const FunctionInfo *getFunctionInfo(StringRef FuncName) const;
++
++private:
++  StringMap<FunctionInfo> Functions;
++};
++
++class LLVM_ABI MachineBlockInstrumentation : public MachineFunctionPass {
++public:
++  static char ID;
++  MachineBlockInstrumentation();
++
++  StringRef getPassName() const override {
++    return "Machine Basic Block Instrumentation";
++  }
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override;
++
++  bool runOnMachineFunction(MachineFunction &MF) override;
++};
++
++} // end namespace llvm
++
++#endif // LLVM_CODEGEN_MACHINEBLOCKINSTRUMENTATION_H
+diff --git a/llvm/include/llvm/CodeGen/Passes.h b/llvm/include/llvm/CodeGen/Passes.h
+index d48e1770a4d8..10abb66575dc 100644
+--- a/llvm/include/llvm/CodeGen/Passes.h
++++ b/llvm/include/llvm/CodeGen/Passes.h
+@@ -78,6 +78,10 @@ LLVM_ABI MachineFunctionPass *createInsertCodePrefetchPass();
+ /// createMachineBlockHashInfoPass - This pass computes basic block hashes.
+ LLVM_ABI MachineFunctionPass *createMachineBlockHashInfoPass();
+ 
++/// createMachineBlockInstrumentationPass - This pass counts how often each
++/// machine basic block runs.
++LLVM_ABI MachineFunctionPass *createMachineBlockInstrumentationPass();
++
+ /// createMachineFunctionSplitterPass - This pass splits machine functions
+ /// using profile information.
+ LLVM_ABI MachineFunctionPass *createMachineFunctionSplitterPass();
+diff --git a/llvm/include/llvm/CodeGen/TargetInstrInfo.h b/llvm/include/llvm/CodeGen/TargetInstrInfo.h
+index 8f381c5efe2e..921ea1758329 100644
+--- a/llvm/include/llvm/CodeGen/TargetInstrInfo.h
++++ b/llvm/include/llvm/CodeGen/TargetInstrInfo.h
+@@ -44,6 +44,7 @@ namespace llvm {
+ class DFAPacketizer;
+ class InstrItineraryData;
+ class LiveIntervals;
++class LiveRegUnits;
+ class LiveVariables;
+ class MachineCycleInfo;
+ class MachineLoop;
+@@ -1694,6 +1695,17 @@ public:
+   /// Return the noop instruction to use for a noop.
+   virtual MCInst getNop() const;
+ 
++  /// Insert, before \p MI, code that adds one to the 64-bit counter at
++  /// \p Counter without changing any live register or flag. \p Live holds
++  /// the registers live at \p MI. Returns false if the target can't do it
++  /// there, such as when it needs a register and none is free.
++  virtual bool insertCounterIncrement(MachineBasicBlock &MBB,
++                                      MachineBasicBlock::iterator MI,
++                                      MCSymbol *Counter,
++                                      const LiveRegUnits &Live) const {
++    return false;
++  }
++
+   /// Return true for post-incremented instructions.
+   virtual bool isPostIncrement(const MachineInstr &MI) const { return false; }
+ 
+diff --git a/llvm/include/llvm/InitializePasses.h b/llvm/include/llvm/InitializePasses.h
+index a04bf13015e0..4cb7c71458c6 100644
+--- a/llvm/include/llvm/InitializePasses.h
++++ b/llvm/include/llvm/InitializePasses.h
+@@ -67,6 +67,8 @@ LLVM_ABI void initializeBarrierNoopPass(PassRegistry &);
+ LLVM_ABI void initializeBasicAAWrapperPassPass(PassRegistry &);
+ LLVM_ABI void initializeBlockFrequencyInfoWrapperPassPass(PassRegistry &);
+ LLVM_ABI void initializeMachineBlockHashInfoPass(PassRegistry &);
++LLVM_ABI void initializeMachineBlockInstrumentationInfoPass(PassRegistry &);
++LLVM_ABI void initializeMachineBlockInstrumentationPass(PassRegistry &);
+ LLVM_ABI void initializeBranchFolderLegacyPass(PassRegistry &);
+ LLVM_ABI void initializeBranchProbabilityInfoWrapperPassPass(PassRegistry &);
+ LLVM_ABI void initializeBranchRelaxationLegacyPass(PassRegistry &);
+diff --git a/llvm/include/llvm/ProfileData/MachineBlockProf.h b/llvm/include/llvm/ProfileData/MachineBlockProf.h
+new file mode 100644
+index 000000000000..b5ddfe81ca27
+--- /dev/null
++++ b/llvm/include/llvm/ProfileData/MachineBlockProf.h
+@@ -0,0 +1,92 @@
++//===- MachineBlockProf.h - Counts of machine basic blocks ------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// What the compiler, the runtime
++// (compiler-rt/lib/profile/MachineBlockProfile.c) and llvm-profdata share of
++// -machine-block-instrumentation. All values are little-endian, and nothing is
++// aligned unless noted.
++//
++// The image has only what the program needs to count and what tells whose the
++// counters are:
++//
++//   .lbbcnt  the counters, 64 bits each and eight-byte aligned;
++//   .lbbmap  for each function, eight-byte aligned:
++//              u64 ID of the function's description
++//              u32 image-relative address of its first counter
++//              u32 number of counters
++//
++// The descriptions, with the names, are in the object files only, in a section
++// that the linker drops:
++//
++//   .llvm_bb_info  for each function:
++//              u64  ID, a hash of the fields below up to the block sizes
++//              u8   flags (MachineBlockFunctionFlags)
++//              uleb length of the name, and the name
++//              uleb length of the file name, and the file name; empty for a
++//                   function that any object file may define (as an inline
++//                   function), whose copies are all one function
++//              uleb number of blocks with a counter, in the counters' order,
++//                   and for each
++//                     uleb basic block ID
++//                     u64  hash
++//                     uleb number of direct callees, and the GUID of each
++//              for each of the blocks, uleb its size in bytes
++//
++// The runtime writes one file for each image, shared by all of its processes:
++//
++//   u64 magic (written last), u32 version, u32 offset of the functions,
++//   u32 time stamp of the image, u32 size of the image,
++//   u64 number of functions, u64 number of counters,
++//   u32 image-relative address of the first counter, u32 0,
++//   the functions, as in .lbbmap,
++//   the counters
++//
++// llvm-profdata keeps the descriptions of many object files as one file, a u64
++// magic followed by what .llvm_bb_info holds, each description once.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_PROFILEDATA_MACHINEBLOCKPROF_H
++#define LLVM_PROFILEDATA_MACHINEBLOCKPROF_H
++
++#include "llvm/ADT/StringRef.h"
++#include "llvm/Support/MD5.h"
++#include <cstdint>
++
++namespace llvm {
++namespace machineblockprof {
++
++constexpr StringLiteral CountersSectionName = ".lbbcnt";
++constexpr StringLiteral FunctionsSectionName = ".lbbmap";
++constexpr StringLiteral InfoSectionName = ".llvm_bb_info";
++
++/// The symbol by which instrumented object files pull in the runtime.
++constexpr StringLiteral RuntimeHookName =
++    "__llvm_machine_block_profile_runtime";
++
++constexpr uint64_t CountsMagic = 0x31746e6362626cff; // "\xfflbbcnt1"
++constexpr uint32_t CountsVersion = 1;
++constexpr uint64_t InfoMagic = 0x316f666e6962626c; // "lbbinfo1"
++
++enum MachineBlockFunctionFlags : uint8_t {
++  /// The function has local linkage.
++  LocalLinkage = 1,
++};
++
++/// Identifies a function as a callee. \p LocalFile is the file name of a
++/// function with local linkage, and empty for others.
++inline uint64_t getFunctionGUID(StringRef Name, StringRef LocalFile) {
++  if (LocalFile.empty())
++    return MD5Hash(Name);
++  return MD5Hash((LocalFile + ";" + Name).str());
++}
++
++} // namespace machineblockprof
++} // namespace llvm
++
++#endif // LLVM_PROFILEDATA_MACHINEBLOCKPROF_H
+diff --git a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+index f6ab39ecd6c3..c44d5b20f15b 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+@@ -44,6 +44,7 @@
+ #include "llvm/CodeGen/LazyMachineBlockFrequencyInfo.h"
+ #include "llvm/CodeGen/MachineBasicBlock.h"
+ #include "llvm/CodeGen/MachineBlockHashInfo.h"
++#include "llvm/CodeGen/MachineBlockInstrumentation.h"
+ #include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
+ #include "llvm/CodeGen/MachineConstantPool.h"
+ #include "llvm/CodeGen/MachineDominators.h"
+@@ -114,10 +115,12 @@
+ #include "llvm/MC/TargetRegistry.h"
+ #include "llvm/Object/ELFTypes.h"
+ #include "llvm/Pass.h"
++#include "llvm/ProfileData/MachineBlockProf.h"
+ #include "llvm/Remarks/RemarkStreamer.h"
+ #include "llvm/Support/Casting.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/Compiler.h"
++#include "llvm/Support/EndianStream.h"
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/FileSystem.h"
+ #include "llvm/Support/Format.h"
+@@ -126,6 +129,7 @@
+ #include "llvm/Support/VCSRevision.h"
+ #include "llvm/Support/VirtualFileSystem.h"
+ #include "llvm/Support/raw_ostream.h"
++#include "llvm/Support/xxhash.h"
+ #include "llvm/Target/TargetLoweringObjectFile.h"
+ #include "llvm/Target/TargetMachine.h"
+ #include "llvm/Target/TargetOptions.h"
+@@ -525,6 +529,7 @@ void AsmPrinter::getAnalysisUsage(AnalysisUsage &AU) const {
+   if (EmitBBHash)
+     AU.addRequired<MachineBlockHashInfo>();
+   AU.addUsedIfAvailable<BasicBlockSectionsProfileReaderWrapperPass>();
++  AU.addUsedIfAvailable<MachineBlockInstrumentationInfo>();
+ }
+ 
+ bool AsmPrinter::doInitialization(Module &M) {
+@@ -1510,6 +1515,178 @@ getBBAddrMapFeature(const MachineFunction &MF, int NumMBBSectionRanges,
+           static_cast<bool>(EmitBBHash), PostLinkCfgEnabled};
+ }
+ 
++// The functions that a block calls directly, as their GUIDs.
++static SmallVector<uint64_t, 4>
++getDirectCalleeGUIDs(const MachineBasicBlock &MBB) {
++  SmallVector<uint64_t, 4> GUIDs;
++  for (const MachineInstr &MI : MBB) {
++    if (!MI.isCall())
++      continue;
++    for (const MachineOperand &MO : MI.operands()) {
++      // Leave out the addresses of pointers to functions, as for dllimport.
++      if (MO.getTargetFlags())
++        continue;
++      if (MO.isGlobal()) {
++        const GlobalObject *GO = MO.getGlobal()->getAliaseeObject();
++        const auto *F = dyn_cast_or_null<Function>(GO);
++        if (!F)
++          continue;
++        GUIDs.push_back(machineblockprof::getFunctionGUID(
++            F->getName(), F->hasLocalLinkage()
++                              ? getBasicBlockSectionsProfileFilename(*F)
++                              : StringRef()));
++      } else if (MO.isSymbol()) {
++        GUIDs.push_back(
++            machineblockprof::getFunctionGUID(MO.getSymbolName(), ""));
++      } else {
++        continue;
++      }
++      break;
++    }
++  }
++  return GUIDs;
++}
++
++// See llvm/ProfileData/MachineBlockProf.h for the sections and their format.
++void AsmPrinter::emitMachineBlockCounters(const MachineFunction &MF) {
++  auto *MBI = getAnalysisIfAvailable<MachineBlockInstrumentationInfo>();
++  if (!MBI)
++    return;
++  const MachineBlockInstrumentationInfo::FunctionInfo *FI =
++      MBI->getFunctionInfo(MF.getName());
++  if (!FI || FI->Blocks.empty())
++    return;
++  if (!TM.getTargetTriple().isOSBinFormatCOFF()) {
++    MF.getContext().reportWarning(
++        SMLoc(), "-machine-block-instrumentation supports only COFF");
++    return;
++  }
++  HasMachineBlockCounters = true;
++
++  MCContext &Ctx = OutContext;
++  const auto &TextSec = static_cast<const MCSectionCOFF &>(*MF.getSection());
++  auto GetSection = [&](StringRef Name, unsigned Characteristics) {
++    StringRef COMDATSymName;
++    int Selection = 0;
++    if (const MCSymbol *COMDATSym = TextSec.getCOMDATSymbol()) {
++      COMDATSymName = COMDATSym->getName();
++      Characteristics |= COFF::IMAGE_SCN_LNK_COMDAT;
++      Selection = COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE;
++    }
++    return Ctx.getCOFFSection(Name, Characteristics, COMDATSymName, Selection,
++                              TextSec.getUniqueID());
++  };
++
++  // Any object file may define a function that is weak for the linker, so its
++  // file name says nothing.
++  const Function &F = MF.getFunction();
++  StringRef Name = MF.getName();
++  StringRef File;
++  if (!F.isWeakForLinker())
++    File = getBasicBlockSectionsProfileFilename(F);
++  uint8_t Flags = 0;
++  if (F.hasLocalLinkage())
++    Flags |= machineblockprof::LocalLinkage;
++
++  // The ID is a hash of all of the description but the sizes, which aren't
++  // known yet, so that it tells the copies of an inline function that were
++  // compiled to different blocks apart.
++  SmallVector<SmallVector<uint64_t, 4>, 0> Callees;
++  SmallString<512> Hashed;
++  {
++    raw_svector_ostream OS(Hashed);
++    support::endian::Writer W(OS, endianness::little);
++    W.write<uint8_t>(Flags);
++    W.write<uint32_t>(Name.size());
++    OS << Name;
++    W.write<uint32_t>(File.size());
++    OS << File;
++    for (const MachineBlockInstrumentationInfo::Block &B : FI->Blocks) {
++      Callees.push_back(getDirectCalleeGUIDs(*B.MBB));
++      W.write<uint32_t>(B.BBID);
++      W.write<uint64_t>(B.Hash);
++      W.write<uint32_t>(Callees.back().size());
++      for (uint64_t GUID : Callees.back())
++        W.write<uint64_t>(GUID);
++    }
++  }
++  uint64_t ID = xxh3_64bits(Hashed.str());
++
++  OutStreamer->pushSection();
++  OutStreamer->switchSection(
++      GetSection((machineblockprof::CountersSectionName + "$m").str(),
++                 COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
++                     COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE));
++  emitAlignment(Align(8));
++  for (const MachineBlockInstrumentationInfo::Block &B : FI->Blocks) {
++    OutStreamer->emitLabel(B.Counter);
++    OutStreamer->emitInt64(0);
++  }
++
++  OutStreamer->switchSection(GetSection(
++      (machineblockprof::FunctionsSectionName + "$m").str(),
++      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ));
++  emitAlignment(Align(8));
++  OutStreamer->AddComment("description");
++  OutStreamer->emitInt64(ID);
++  OutStreamer->AddComment("counters");
++  OutStreamer->emitCOFFImgRel32(FI->Blocks.front().Counter, 0);
++  OutStreamer->AddComment("number of counters");
++  OutStreamer->emitInt32(FI->Blocks.size());
++
++  OutStreamer->switchSection(Ctx.getCOFFSection(
++      machineblockprof::InfoSectionName, COFF::IMAGE_SCN_LNK_REMOVE));
++  OutStreamer->AddComment("description");
++  OutStreamer->emitInt64(ID);
++  OutStreamer->AddComment("flags");
++  OutStreamer->emitInt8(Flags);
++  OutStreamer->AddComment("name length");
++  OutStreamer->emitULEB128IntValue(Name.size());
++  OutStreamer->emitBytes(Name);
++  OutStreamer->AddComment("file name length");
++  OutStreamer->emitULEB128IntValue(File.size());
++  OutStreamer->emitBytes(File);
++  OutStreamer->AddComment("number of counters");
++  OutStreamer->emitULEB128IntValue(FI->Blocks.size());
++  for (auto [B, GUIDs] : zip_equal(FI->Blocks, Callees)) {
++    OutStreamer->AddComment("BB id");
++    OutStreamer->emitULEB128IntValue(B.BBID);
++    OutStreamer->AddComment("BB hash");
++    OutStreamer->emitInt64(B.Hash);
++    OutStreamer->AddComment("number of callees");
++    OutStreamer->emitULEB128IntValue(GUIDs.size());
++    for (uint64_t GUID : GUIDs) {
++      OutStreamer->AddComment("callee");
++      OutStreamer->emitInt64(GUID);
++    }
++  }
++  for (const MachineBlockInstrumentationInfo::Block &B : FI->Blocks) {
++    // A block starts where the one before it ends, unless it starts a section.
++    const MCSymbol *Begin = CurrentFnSym;
++    if (B.MBB != &MF.front())
++      Begin = B.MBB->isBeginSection()
++                  ? B.MBB->getSymbol()
++                  : std::prev(B.MBB->getIterator())->getEndSymbol();
++    OutStreamer->AddComment("BB size");
++    emitLabelDifferenceAsULEB128(B.MBB->getEndSymbol(), Begin);
++  }
++  OutStreamer->popSection();
++}
++
++// Have the linker link the runtime of -machine-block-instrumentation, so that
++// it takes no option of its own.
++void AsmPrinter::emitMachineBlockCountersRuntimeHook() {
++  if (!HasMachineBlockCounters)
++    return;
++  StringRef Library = getMachineBlockInstrumentationRuntime();
++  if (Library.empty() || !TM.getTargetTriple().isWindowsMSVCEnvironment())
++    return;
++  OutStreamer->switchSection(getObjFileLowering().getDrectveSection());
++  OutStreamer->emitBytes((" /DEFAULTLIB:\"" + Library +
++                          "\" /INCLUDE:" + machineblockprof::RuntimeHookName)
++                             .str());
++}
++
+ void AsmPrinter::emitBBAddrMapSection(const MachineFunction &MF) {
+   MCSection *BBAddrMapSection =
+       getObjFileLowering().getBBAddrMapSection(*MF.getSection());
+@@ -2438,8 +2615,10 @@ void AsmPrinter::emitFunctionBody() {
+     // We must emit temporary symbol for the end of this basic block, if either
+     // we have BBLabels enabled or if this basic blocks marks the end of a
+     // section. Debug info refers to the end of a section too, also where there
+-    // are no .size directives, as on COFF.
+-    if (MF->getTarget().Options.BBAddrMap || MBB.isEndSection())
++    // are no .size directives, as on COFF, and the description of
++    // -machine-block-instrumentation counters to the size of each block.
++    if (MF->getTarget().Options.BBAddrMap || MBB.isEndSection() ||
++        isMachineBlockInstrumentationEnabled())
+       OutStreamer->emitLabel(MBB.getEndSymbol());
+ 
+     if (MBB.isEndSection()) {
+@@ -2600,6 +2779,7 @@ void AsmPrinter::emitFunctionBody() {
+       MF->getContext().reportWarning(
+           SMLoc(), "pgo-analysis-map is enabled for function " + MF->getName() +
+                        " but it does not have labels");
++    emitMachineBlockCounters(*MF);
+   }
+ 
+   // Emit sections containing instruction and function PCs.
+@@ -3078,6 +3258,7 @@ bool AsmPrinter::doFinalization(Module &M) {
+     emitRemarksSection(*RS);
+ 
+   emitSectionCallEdges(M);
++  emitMachineBlockCountersRuntimeHook();
+   TLOF.emitModuleMetadata(*OutStreamer, M);
+ 
+   if (Target.isOSBinFormatELF()) {
+diff --git a/llvm/lib/CodeGen/CMakeLists.txt b/llvm/lib/CodeGen/CMakeLists.txt
+index d190ea82f77e..a12d1bce812a 100644
+--- a/llvm/lib/CodeGen/CMakeLists.txt
++++ b/llvm/lib/CodeGen/CMakeLists.txt
+@@ -110,6 +110,7 @@ add_llvm_component_library(LLVMCodeGen
+   MachineBasicBlock.cpp
+   MachineBlockFrequencyInfo.cpp
+   MachineBlockHashInfo.cpp
++  MachineBlockInstrumentation.cpp
+   MachineBlockPlacement.cpp
+   MachineBranchProbabilityInfo.cpp
+   MachineCFGPrinter.cpp
+diff --git a/llvm/lib/CodeGen/CodeGen.cpp b/llvm/lib/CodeGen/CodeGen.cpp
+index e0ed5731144b..b8b9ce2e6461 100644
+--- a/llvm/lib/CodeGen/CodeGen.cpp
++++ b/llvm/lib/CodeGen/CodeGen.cpp
+@@ -83,6 +83,8 @@ void llvm::initializeCodeGen(PassRegistry &Registry) {
+   initializeMIRProfileLoaderPassPass(Registry);
+   initializeMachineBlockFrequencyInfoWrapperPassPass(Registry);
+   initializeMachineBlockHashInfoPass(Registry);
++  initializeMachineBlockInstrumentationInfoPass(Registry);
++  initializeMachineBlockInstrumentationPass(Registry);
+   initializeMachineBlockPlacementLegacyPass(Registry);
+   initializeMachineBlockPlacementStatsLegacyPass(Registry);
+   initializeMachineBranchProbabilityInfoWrapperPassPass(Registry);
+diff --git a/llvm/lib/CodeGen/MachineBlockInstrumentation.cpp b/llvm/lib/CodeGen/MachineBlockInstrumentation.cpp
+new file mode 100644
+index 000000000000..55bf01c02cdf
+--- /dev/null
++++ b/llvm/lib/CodeGen/MachineBlockInstrumentation.cpp
+@@ -0,0 +1,140 @@
++//===- MachineBlockInstrumentation.cpp - Count machine basic blocks -------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// See MachineBlockInstrumentation.h.
++//
++//===----------------------------------------------------------------------===//
++
++#include "llvm/CodeGen/MachineBlockInstrumentation.h"
++#include "llvm/ADT/Statistic.h"
++#include "llvm/CodeGen/LiveRegUnits.h"
++#include "llvm/CodeGen/MachineBlockHashInfo.h"
++#include "llvm/CodeGen/Passes.h"
++#include "llvm/CodeGen/TargetInstrInfo.h"
++#include "llvm/CodeGen/TargetSubtargetInfo.h"
++#include "llvm/InitializePasses.h"
++#include "llvm/MC/MCContext.h"
++#include "llvm/Support/CommandLine.h"
++
++using namespace llvm;
++
++#define DEBUG_TYPE "machine-block-instrumentation"
++
++STATISTIC(NumCounted, "Number of machine basic blocks counted");
++STATISTIC(NumSkipped,
++          "Number of machine basic blocks not counted, for want of a register");
++
++static cl::opt<bool> EnableMachineBlockInstrumentation(
++    "machine-block-instrumentation",
++    cl::desc("Count how often each machine basic block runs, for a basic "
++             "block sections profile"),
++    cl::init(false), cl::Hidden);
++
++static cl::opt<std::string> RuntimeLibrary(
++    "machine-block-instrumentation-runtime",
++    cl::desc("The library that object files with "
++             "-machine-block-instrumentation have the linker link, for the "
++             "runtime; none if empty"),
++    cl::init("clang_rt.profile.lib"), cl::Hidden);
++
++bool llvm::isMachineBlockInstrumentationEnabled() {
++  return EnableMachineBlockInstrumentation;
++}
++
++StringRef llvm::getMachineBlockInstrumentationRuntime() {
++  return RuntimeLibrary;
++}
++
++char MachineBlockInstrumentationInfo::ID = 0;
++
++INITIALIZE_PASS(MachineBlockInstrumentationInfo,
++                "machine-block-instrumentation-info",
++                "Machine Basic Block Instrumentation Information", false, true)
++
++MachineBlockInstrumentationInfo::MachineBlockInstrumentationInfo()
++    : ImmutablePass(ID) {}
++
++const MachineBlockInstrumentationInfo::FunctionInfo *
++MachineBlockInstrumentationInfo::getFunctionInfo(StringRef FuncName) const {
++  auto It = Functions.find(FuncName);
++  return It == Functions.end() ? nullptr : &It->second;
++}
++
++char MachineBlockInstrumentation::ID = 0;
++
++INITIALIZE_PASS_BEGIN(MachineBlockInstrumentation,
++                      "machine-block-instrumentation",
++                      "Machine Basic Block Instrumentation", false, false)
++INITIALIZE_PASS_DEPENDENCY(MachineBlockHashInfo)
++INITIALIZE_PASS_DEPENDENCY(MachineBlockInstrumentationInfo)
++INITIALIZE_PASS_END(MachineBlockInstrumentation,
++                    "machine-block-instrumentation",
++                    "Machine Basic Block Instrumentation", false, false)
++
++MachineBlockInstrumentation::MachineBlockInstrumentation()
++    : MachineFunctionPass(ID) {}
++
++MachineFunctionPass *llvm::createMachineBlockInstrumentationPass() {
++  return new MachineBlockInstrumentation();
++}
++
++void MachineBlockInstrumentation::getAnalysisUsage(AnalysisUsage &AU) const {
++  AU.addRequired<MachineBlockHashInfo>();
++  AU.addRequired<MachineBlockInstrumentationInfo>();
++  AU.setPreservesAll();
++  MachineFunctionPass::getAnalysisUsage(AU);
++}
++
++// The counter goes after the frame setup, which the unwind information
++// describes instruction by instruction, and otherwise at the start of the
++// block.
++static MachineBasicBlock::iterator getInsertionPoint(MachineBasicBlock &MBB) {
++  MachineBasicBlock::iterator I = MBB.SkipPHIsLabelsAndDebug(MBB.begin());
++  for (auto J = I, E = MBB.end(); J != E; ++J)
++    if (J->getFlag(MachineInstr::FrameSetup))
++      I = std::next(J);
++  return I;
++}
++
++bool MachineBlockInstrumentation::runOnMachineFunction(MachineFunction &MF) {
++  if (!EnableMachineBlockInstrumentation || MF.empty() ||
++      !MF.getRegInfo().tracksLiveness())
++    return false;
++  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
++  const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
++  auto &MBHI = getAnalysis<MachineBlockHashInfo>();
++
++  auto &FI = getAnalysis<MachineBlockInstrumentationInfo>()
++                 .getOrCreateFunctionInfo(MF.getName());
++  FI = MachineBlockInstrumentationInfo::FunctionInfo();
++
++  for (MachineBasicBlock &MBB : MF) {
++    if (!MBB.getBBID())
++      continue;
++    MachineBasicBlock::iterator I = getInsertionPoint(MBB);
++    LiveRegUnits Live(TRI);
++    Live.addLiveOuts(MBB);
++    SmallVector<MachineInstr *, 32> After;
++    for (auto J = I, E = MBB.end(); J != E; ++J)
++      if (!J->isDebugInstr())
++        After.push_back(&*J);
++    for (MachineInstr *MI : reverse(After))
++      Live.stepBackward(*MI);
++
++    MCSymbol *Counter = MF.getContext().createTempSymbol("bbcounter");
++    uint64_t Hash = MBHI.getMBBHash(MBB);
++    if (!TII.insertCounterIncrement(MBB, I, Counter, Live)) {
++      ++FI.Skipped;
++      ++NumSkipped;
++      continue;
++    }
++    ++NumCounted;
++    FI.Blocks.push_back({&MBB, Counter, MBB.getBBID()->BaseID, Hash});
++  }
++  return true;
++}
+diff --git a/llvm/lib/CodeGen/MachineFunction.cpp b/llvm/lib/CodeGen/MachineFunction.cpp
+index 0672a47f922f..c005658413e8 100644
+--- a/llvm/lib/CodeGen/MachineFunction.cpp
++++ b/llvm/lib/CodeGen/MachineFunction.cpp
+@@ -25,6 +25,7 @@
+ #include "llvm/Analysis/ConstantFolding.h"
+ #include "llvm/Analysis/ProfileSummaryInfo.h"
+ #include "llvm/CodeGen/MachineBasicBlock.h"
++#include "llvm/CodeGen/MachineBlockInstrumentation.h"
+ #include "llvm/CodeGen/MachineConstantPool.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineInstr.h"
+@@ -546,10 +547,12 @@ MachineFunction::CreateMachineBasicBlock(const BasicBlock *BB,
+   MachineBasicBlock *MBB =
+       new (BasicBlockRecycler.Allocate<MachineBasicBlock>(Allocator))
+           MachineBasicBlock(*this, BB);
+-  // Set BBID for `-basic-block-sections=list` and `-basic-block-address-map` to
+-  // allow robust mapping of profiles to basic blocks.
++  // Set BBID for `-basic-block-sections=list`, `-basic-block-address-map` and
++  // `-machine-block-instrumentation` to allow robust mapping of profiles to
++  // basic blocks.
+   if (Target.Options.BBAddrMap ||
+-      Target.getBBSectionsType() == BasicBlockSection::List)
++      Target.getBBSectionsType() == BasicBlockSection::List ||
++      isMachineBlockInstrumentationEnabled())
+     MBB->setBBID(BBID.has_value() ? *BBID : UniqueBBID{NextBBID++, 0});
+   return MBB;
+ }
+diff --git a/llvm/lib/CodeGen/TargetPassConfig.cpp b/llvm/lib/CodeGen/TargetPassConfig.cpp
+index 7df893aa8414..b2ea79e6d785 100644
+--- a/llvm/lib/CodeGen/TargetPassConfig.cpp
++++ b/llvm/lib/CodeGen/TargetPassConfig.cpp
+@@ -23,6 +23,7 @@
+ #include "llvm/CodeGen/BasicBlockSectionsProfileReader.h"
+ #include "llvm/CodeGen/CSEConfigBase.h"
+ #include "llvm/CodeGen/CodeGenTargetMachineImpl.h"
++#include "llvm/CodeGen/MachineBlockInstrumentation.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachinePassRegistry.h"
+ #include "llvm/CodeGen/Passes.h"
+@@ -1316,10 +1317,18 @@ void TargetPassConfig::addMachinePasses() {
+   }
+   // We run the BasicBlockSections pass if either we need BB sections or BB
+   // address map (or both).
+-  if (TM->getBBSectionsType() != llvm::BasicBlockSection::None ||
+-      TM->Options.BBAddrMap) {
+-    if (EmitBBHash || BasicBlockSectionMatchInfer)
+-      addPass(llvm::createMachineBlockHashInfoPass());
++  bool NeedsBBSectionsPass =
++      TM->getBBSectionsType() != llvm::BasicBlockSection::None ||
++      TM->Options.BBAddrMap;
++  if (isMachineBlockInstrumentationEnabled() ||
++      (NeedsBBSectionsPass && (EmitBBHash || BasicBlockSectionMatchInfer)))
++    addPass(llvm::createMachineBlockHashInfoPass());
++  // The counters go in before any blocks are moved to sections, and after the
++  // hashes are taken, so that the blocks and hashes are those of a build
++  // without them.
++  if (isMachineBlockInstrumentationEnabled())
++    addPass(llvm::createMachineBlockInstrumentationPass());
++  if (NeedsBBSectionsPass) {
+     if (TM->getBBSectionsType() == llvm::BasicBlockSection::List) {
+       addPass(llvm::createBasicBlockSectionsProfileReaderWrapperPass(
+           TM->getBBSectionsFuncListBuf()));
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+index 4e824bdff8dc..57a35746bbcf 100644
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+@@ -27,6 +27,7 @@
+ #include "llvm/Analysis/AliasAnalysis.h"
+ #include "llvm/CodeGen/CFIInstBuilder.h"
+ #include "llvm/CodeGen/LivePhysRegs.h"
++#include "llvm/CodeGen/LiveRegUnits.h"
+ #include "llvm/CodeGen/MachineBasicBlock.h"
+ #include "llvm/CodeGen/MachineCombinerPattern.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+@@ -7403,6 +7404,39 @@ void AArch64InstrInfo::insertNoop(MachineBasicBlock &MBB,
+   BuildMI(MBB, MI, DL, get(AArch64::NOP));
+ }
+ 
++bool AArch64InstrInfo::insertCounterIncrement(MachineBasicBlock &MBB,
++                                              MachineBasicBlock::iterator MI,
++                                              MCSymbol *Counter,
++                                              const LiveRegUnits &Live) const {
++  // The counter's page and its value each need a register.
++  const MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
++  SmallVector<MCPhysReg, 2> Regs;
++  for (MCPhysReg Reg : AArch64::GPR64commonRegClass) {
++    if (MRI.isReserved(Reg) || !Live.available(Reg))
++      continue;
++    Regs.push_back(Reg);
++    if (Regs.size() == 2)
++      break;
++  }
++  if (Regs.size() < 2)
++    return false;
++  DebugLoc DL;
++  BuildMI(MBB, MI, DL, get(AArch64::ADRP), Regs[0])
++      .addSym(Counter, AArch64II::MO_PAGE);
++  BuildMI(MBB, MI, DL, get(AArch64::LDRXui), Regs[1])
++      .addReg(Regs[0])
++      .addSym(Counter, AArch64II::MO_PAGEOFF | AArch64II::MO_NC);
++  BuildMI(MBB, MI, DL, get(AArch64::ADDXri), Regs[1])
++      .addReg(Regs[1])
++      .addImm(1)
++      .addImm(0);
++  BuildMI(MBB, MI, DL, get(AArch64::STRXui))
++      .addReg(Regs[1], RegState::Kill)
++      .addReg(Regs[0], RegState::Kill)
++      .addSym(Counter, AArch64II::MO_PAGEOFF | AArch64II::MO_NC);
++  return true;
++}
++
+ MCInst AArch64InstrInfo::getNop() const { return MCInstBuilder(AArch64::NOP); }
+ 
+ // AArch64 supports MachineCombiner.
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.h b/llvm/lib/Target/AArch64/AArch64InstrInfo.h
+index d9e34365479f..58e781af2995 100644
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.h
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.h
+@@ -434,6 +434,10 @@ public:
+   void insertNoop(MachineBasicBlock &MBB,
+                   MachineBasicBlock::iterator MI) const override;
+ 
++  bool insertCounterIncrement(MachineBasicBlock &MBB,
++                              MachineBasicBlock::iterator MI, MCSymbol *Counter,
++                              const LiveRegUnits &Live) const override;
++
+   MCInst getNop() const override;
+ 
+   bool isSchedulingBoundary(const MachineInstr &MI,
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.cpp b/llvm/lib/Target/X86/X86InstrInfo.cpp
+index 75cc8feb985b..ab4dd936d8f2 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.cpp
++++ b/llvm/lib/Target/X86/X86InstrInfo.cpp
+@@ -21,6 +21,7 @@
+ #include "llvm/ADT/Sequence.h"
+ #include "llvm/CodeGen/LiveIntervals.h"
+ #include "llvm/CodeGen/LivePhysRegs.h"
++#include "llvm/CodeGen/LiveRegUnits.h"
+ #include "llvm/CodeGen/LiveVariables.h"
+ #include "llvm/CodeGen/MachineConstantPool.h"
+ #include "llvm/CodeGen/MachineDominators.h"
+@@ -9635,6 +9636,52 @@ void X86InstrInfo::insertNoop(MachineBasicBlock &MBB,
+   BuildMI(MBB, MI, DL, get(X86::NOOP));
+ }
+ 
++bool X86InstrInfo::insertCounterIncrement(MachineBasicBlock &MBB,
++                                          MachineBasicBlock::iterator MI,
++                                          MCSymbol *Counter,
++                                          const LiveRegUnits &Live) const {
++  if (!Subtarget.is64Bit())
++    return false;
++  DebugLoc DL;
++  if (Live.available(X86::EFLAGS)) {
++    MachineInstr *Inc = BuildMI(MBB, MI, DL, get(X86::INC64m))
++                            .addReg(X86::RIP)
++                            .addImm(1)
++                            .addReg(0)
++                            .addSym(Counter)
++                            .addReg(0);
++    Inc->findRegisterDefOperand(X86::EFLAGS, /*TRI=*/nullptr)->setIsDead();
++    return true;
++  }
++  // LEA adds without changing the flags, but needs a register.
++  const MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
++  for (MCPhysReg Reg : X86::GR64_NOSPRegClass) {
++    if (MRI.isReserved(Reg) || !Live.available(Reg))
++      continue;
++    BuildMI(MBB, MI, DL, get(X86::MOV64rm), Reg)
++        .addReg(X86::RIP)
++        .addImm(1)
++        .addReg(0)
++        .addSym(Counter)
++        .addReg(0);
++    BuildMI(MBB, MI, DL, get(X86::LEA64r), Reg)
++        .addReg(Reg)
++        .addImm(1)
++        .addReg(0)
++        .addImm(1)
++        .addReg(0);
++    BuildMI(MBB, MI, DL, get(X86::MOV64mr))
++        .addReg(X86::RIP)
++        .addImm(1)
++        .addReg(0)
++        .addSym(Counter)
++        .addReg(0)
++        .addReg(Reg, RegState::Kill);
++    return true;
++  }
++  return false;
++}
++
+ /// Return the noop instruction to use for a noop.
+ MCInst X86InstrInfo::getNop() const {
+   MCInst Nop;
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.h b/llvm/lib/Target/X86/X86InstrInfo.h
+index 54dea19023e4..602c705a7bb6 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.h
++++ b/llvm/lib/Target/X86/X86InstrInfo.h
+@@ -547,6 +547,10 @@ public:
+   void insertNoop(MachineBasicBlock &MBB,
+                   MachineBasicBlock::iterator MI) const override;
+ 
++  bool insertCounterIncrement(MachineBasicBlock &MBB,
++                              MachineBasicBlock::iterator MI, MCSymbol *Counter,
++                              const LiveRegUnits &Live) const override;
++
+   MCInst getNop() const override;
+ 
+   bool
+diff --git a/llvm/test/CodeGen/AArch64/machine-block-instrumentation-regs.mir b/llvm/test/CodeGen/AArch64/machine-block-instrumentation-regs.mir
+new file mode 100644
+index 000000000000..de3d734b218b
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/machine-block-instrumentation-regs.mir
+@@ -0,0 +1,59 @@
++# RUN: llc -mtriple=aarch64-pc-windows-msvc -machine-block-instrumentation \
++# RUN:   -run-pass=machine-block-instrumentation %s -o - | FileCheck %s
++
++# A counter needs two free registers, and a block without them isn't counted.
++# The callee-saved registers are listed as live where they must not be used:
++# without frame setup, nothing else says that they aren't saved.
++
++--- |
++  define void @few() { ret void }
++  define void @regs() { ret void }
++...
++---
++name: few
++tracksRegLiveness: true
++body: |
++  ; CHECK-LABEL: name: few
++  ; CHECK:       $x2 = ADRP target-flags(aarch64-page) <mcsymbol >
++  ; CHECK-NEXT:  $x3 = LDRXui $x2, target-flags(aarch64-pageoff, aarch64-nc) <mcsymbol >
++  ; CHECK-NEXT:  $x3 = ADDXri $x3, 1, 0
++  ; CHECK-NEXT:  STRXui killed $x3, killed $x2, target-flags(aarch64-pageoff, aarch64-nc) <mcsymbol >
++  ; CHECK-NEXT:  RET_ReallyLR
++  bb.0 (bb_id 0):
++    liveins: $x0, $x1
++    RET_ReallyLR implicit $x0, implicit $x1
++...
++---
++name: regs
++tracksRegLiveness: true
++body: |
++  ; Everything that either successor uses is live.
++  ; CHECK-LABEL: name: regs
++  ; CHECK-LABEL: bb.0 (bb_id 0):
++  ; CHECK-NOT:   ADRP
++  ; CHECK:       CBZX $x0, %bb.2
++  bb.0 (bb_id 0):
++    successors: %bb.1, %bb.2
++    liveins: $x0, $x1, $x19, $x20, $x21, $x22, $x23, $x24, $x25, $x26, $x27, $x28, $fp, $lr
++    CBZX $x0, %bb.2
++    B %bb.1
++
++  ; Only x16 and x17 are free.
++  ; CHECK-LABEL: bb.1 (bb_id 1):
++  ; CHECK:       $x16 = ADRP
++  ; CHECK-NEXT:  $x17 = LDRXui $x16
++  ; CHECK-NEXT:  $x17 = ADDXri $x17, 1, 0
++  ; CHECK-NEXT:  STRXui killed $x17, killed $x16
++  ; CHECK-NEXT:  RET_ReallyLR
++  bb.1 (bb_id 1):
++    liveins: $x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7, $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15, $x19, $x20, $x21, $x22, $x23, $x24, $x25, $x26, $x27, $x28, $fp, $lr
++    RET_ReallyLR implicit $x0, implicit $x1, implicit $x2, implicit $x3, implicit $x4, implicit $x5, implicit $x6, implicit $x7, implicit $x8, implicit $x9, implicit $x10, implicit $x11, implicit $x12, implicit $x13, implicit $x14, implicit $x15, implicit $x19, implicit $x20, implicit $x21, implicit $x22, implicit $x23, implicit $x24, implicit $x25, implicit $x26, implicit $x27, implicit $x28, implicit $fp, implicit $lr
++
++  ; No register is free, so the block isn't counted.
++  ; CHECK-LABEL: bb.2 (bb_id 2):
++  ; CHECK-NOT:   ADRP
++  ; CHECK:       RET_ReallyLR
++  bb.2 (bb_id 2):
++    liveins: $x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7, $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15, $x16, $x17, $x19, $x20, $x21, $x22, $x23, $x24, $x25, $x26, $x27, $x28, $fp, $lr
++    RET_ReallyLR implicit $x0, implicit $x1, implicit $x2, implicit $x3, implicit $x4, implicit $x5, implicit $x6, implicit $x7, implicit $x8, implicit $x9, implicit $x10, implicit $x11, implicit $x12, implicit $x13, implicit $x14, implicit $x15, implicit $x16, implicit $x17, implicit $x19, implicit $x20, implicit $x21, implicit $x22, implicit $x23, implicit $x24, implicit $x25, implicit $x26, implicit $x27, implicit $x28, implicit $fp, implicit $lr
++...
+diff --git a/llvm/test/CodeGen/AArch64/machine-block-instrumentation.ll b/llvm/test/CodeGen/AArch64/machine-block-instrumentation.ll
+new file mode 100644
+index 000000000000..ee47920adc98
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/machine-block-instrumentation.ll
+@@ -0,0 +1,134 @@
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -machine-block-instrumentation \
++; RUN:   < %s | FileCheck %s
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -machine-block-instrumentation \
++; RUN:   -machine-block-instrumentation-runtime= < %s \
++; RUN:   | FileCheck %s --check-prefix=NO-RUNTIME
++
++; Each block gets a counter after the frame setup. The image has the counters
++; and what tells whose they are, and the object file alone a description.
++
++; CHECK-LABEL: f:
++; CHECK:         .seh_endprologue
++; CHECK-NEXT:    adrp [[P0:x[0-9]+]], .Lbbcounter0
++; CHECK-NEXT:    ldr [[V0:x[0-9]+]], [[[P0]], :lo12:.Lbbcounter0]
++; CHECK-NEXT:    add [[V0]], [[V0]], #1
++; CHECK-NEXT:    str [[V0]], [[[P0]], :lo12:.Lbbcounter0]
++; CHECK:       .LBB0_{{[0-9]+}}: {{.*}}%loop
++; CHECK-NEXT:  // =>This Inner Loop Header
++; CHECK-NEXT:    adrp [[P2:x[0-9]+]], .Lbbcounter2
++; CHECK-NEXT:    ldr [[V2:x[0-9]+]], [[[P2]], :lo12:.Lbbcounter2]
++; CHECK-NEXT:    add [[V2]], [[V2]], #1
++; CHECK-NEXT:    str [[V2]], [[[P2]], :lo12:.Lbbcounter2]
++; CHECK-NEXT:    mov w0,
++; CHECK-NEXT:    bl g
++; CHECK:         .seh_endproc
++
++; CHECK:         .section .lbbcnt$m,"dw"
++; CHECK-NEXT:    .p2align 3
++; CHECK-NEXT:  .Lbbcounter0:
++; CHECK-NEXT:    .xword 0
++; CHECK:       .Lbbcounter4:
++; CHECK-NEXT:    .xword 0
++; CHECK-NEXT:    .section .lbbmap$m,"dr"
++; CHECK-NEXT:    .p2align 3
++; CHECK-NEXT:    .xword [[ID:-?[0-9]+]] // description
++; CHECK-NEXT:    .rva .Lbbcounter0 // counters
++; CHECK-NEXT:    .word 5 // number of counters
++; CHECK-NEXT:    .section .llvm_bb_info,"yn"
++; CHECK-NEXT:    .xword [[ID]] // description
++; CHECK-NEXT:    .byte 0 // flags
++; CHECK-NEXT:    .byte 1 // name length
++; CHECK-NEXT:    .byte 102
++; CHECK-NEXT:    .byte 5 // file name length
++; CHECK-NEXT:    .ascii "src.c"
++; CHECK-NEXT:    .byte 5 // number of counters
++; CHECK-NEXT:    .byte 0 // BB id
++; CHECK-NEXT:    .xword {{-?[0-9]+}} // BB hash
++; CHECK-NEXT:    .byte 0 // number of callees
++; CHECK:         .byte 2 // BB id
++; CHECK-NEXT:    .xword {{-?[0-9]+}} // BB hash
++; CHECK-NEXT:    .byte 1 // number of callees
++; CHECK-NEXT:    .xword {{-?[0-9]+}} // callee
++; CHECK:         .uleb128 .LBB_END0_0-f // BB size
++; CHECK-NEXT:    .uleb128 .LBB_END0_{{[0-9]}}-.LBB_END0_0 // BB size
++
++; The counters of a function in a COMDAT go with it. Its description names no
++; file, as another object file's copy may be the one in the image.
++; CHECK-LABEL: h:
++; CHECK:         .section .lbbcnt$m,"dw",associative,h
++; CHECK:         .section .lbbmap$m,"dr",associative,h
++; CHECK:         .section .llvm_bb_info,"yn"
++; CHECK-NEXT:    .xword {{-?[0-9]+}} // description
++; CHECK-NEXT:    .byte 0 // flags
++; CHECK-NEXT:    .byte 1 // name length
++; CHECK-NEXT:    .byte 104
++; CHECK-NEXT:    .byte 0 // file name length
++; CHECK-NEXT:    .byte 1 // number of counters
++
++; A function with debug information names the file of its compile unit, and one
++; with local linkage says so.
++; CHECK-LABEL: l:
++; CHECK:         .section .llvm_bb_info,"yn"
++; CHECK-NEXT:    .xword {{-?[0-9]+}} // description
++; CHECK-NEXT:    .byte 1 // flags
++; CHECK-NEXT:    .byte 1 // name length
++; CHECK-NEXT:    .byte 108
++; CHECK-NEXT:    .byte 3 // file name length
++; CHECK-NEXT:    .ascii "l.c"
++
++; The object file has the linker link the runtime.
++; CHECK:         .section .drectve,"yni"
++; CHECK-NEXT:    .ascii " /DEFAULTLIB:\"clang_rt.profile.lib\" /INCLUDE:__llvm_machine_block_profile_runtime"
++; NO-RUNTIME:    .section .lbbcnt$m
++; NO-RUNTIME-NOT: .drectve
++
++source_filename = "src.c"
++
++declare i32 @g(i32)
++
++define i32 @f(i32 %x, i32 %n) !prof !0 {
++entry:
++  %c = icmp sgt i32 %n, 0
++  br i1 %c, label %loop, label %exit, !prof !1
++
++loop:
++  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
++  %s = phi i32 [ 0, %entry ], [ %s.next, %loop ]
++  %v = call i32 @g(i32 %i)
++  %s.next = add i32 %s, %v
++  %i.next = add i32 %i, 1
++  %done = icmp eq i32 %i.next, %n
++  br i1 %done, label %exit, label %loop, !prof !2
++
++exit:
++  %r = phi i32 [ 0, %entry ], [ %s.next, %loop ]
++  ret i32 %r
++}
++
++$h = comdat any
++
++define linkonce_odr i32 @h(i32 %x) comdat {
++  ret i32 %x
++}
++
++define internal i32 @l(i32 %x) !dbg !7 {
++  ret i32 %x
++}
++
++define ptr @use_l() {
++  ret ptr @l
++}
++
++!llvm.dbg.cu = !{!3}
++!llvm.module.flags = !{!5, !6}
++
++!0 = !{!"function_entry_count", i64 10}
++!1 = !{!"branch_weights", i32 9, i32 1}
++!2 = !{!"branch_weights", i32 9, i32 90}
++!3 = distinct !DICompileUnit(language: DW_LANG_C11, file: !4, emissionKind: LineTablesOnly)
++!4 = !DIFile(filename: "l.c", directory: "/")
++!5 = !{i32 2, !"CodeView", i32 1}
++!6 = !{i32 2, !"Debug Info Version", i32 3}
++!7 = distinct !DISubprogram(name: "l", scope: !4, file: !4, line: 1, type: !8, unit: !3, spFlags: DISPFlagDefinition)
++!8 = !DISubroutineType(types: !9)
++!9 = !{}
+diff --git a/llvm/test/CodeGen/X86/machine-block-instrumentation-flags.mir b/llvm/test/CodeGen/X86/machine-block-instrumentation-flags.mir
+new file mode 100644
+index 000000000000..8e3efbba9708
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-block-instrumentation-flags.mir
+@@ -0,0 +1,32 @@
++# RUN: llc -mtriple=x86_64-pc-windows-msvc -machine-block-instrumentation \
++# RUN:   -run-pass=machine-block-instrumentation %s -o - | FileCheck %s
++
++# A counter is incremented in place, unless the flags are live; then it goes
++# through a free register and LEA, which keeps the flags.
++
++--- |
++  define i8 @flags(i32 %x) { ret i8 0 }
++...
++---
++name: flags
++tracksRegLiveness: true
++body: |
++  ; CHECK-LABEL: bb.0 (bb_id 0):
++  ; CHECK:       INC64m $rip, 1, $noreg, <mcsymbol >, $noreg, implicit-def dead $eflags
++  ; CHECK-NEXT:  CMP32ri $edi, 0
++  bb.0 (bb_id 0):
++    successors: %bb.1
++    liveins: $edi
++    CMP32ri $edi, 0, implicit-def $eflags
++    JMP_1 %bb.1
++
++  ; CHECK-LABEL: bb.1 (bb_id 1):
++  ; CHECK:       $rax = MOV64rm $rip, 1, $noreg, <mcsymbol >, $noreg
++  ; CHECK-NEXT:  $rax = LEA64r $rax, 1, $noreg, 1, $noreg
++  ; CHECK-NEXT:  MOV64mr $rip, 1, $noreg, <mcsymbol >, $noreg, killed $rax
++  ; CHECK-NEXT:  $al = SETCCr 4, implicit $eflags
++  bb.1 (bb_id 1):
++    liveins: $eflags
++    $al = SETCCr 4, implicit $eflags
++    RET 0, $al
++...
+diff --git a/llvm/test/CodeGen/X86/machine-block-instrumentation.ll b/llvm/test/CodeGen/X86/machine-block-instrumentation.ll
+new file mode 100644
+index 000000000000..06d8b3fd32ae
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-block-instrumentation.ll
+@@ -0,0 +1,129 @@
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -machine-block-instrumentation \
++; RUN:   < %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -machine-block-instrumentation \
++; RUN:   -machine-block-instrumentation-runtime= < %s \
++; RUN:   | FileCheck %s --check-prefix=NO-RUNTIME
++
++; Each block gets a counter after the frame setup. The image has the counters
++; and what tells whose they are, and the object file alone a description.
++
++; CHECK-LABEL: f:
++; CHECK:         .seh_endprologue
++; CHECK-NEXT:    incq .Lbbcounter0(%rip)
++; CHECK-NEXT:    testl
++; CHECK:       .LBB0_{{[0-9]+}}: {{.*}}%loop
++; CHECK-NEXT:  # =>This Inner Loop Header
++; CHECK-NEXT:    incq .Lbbcounter2(%rip)
++; CHECK-NEXT:    movl %ebx, %ecx
++; CHECK-NEXT:    callq g
++; CHECK:         .seh_endproc
++
++; CHECK:         .section .lbbcnt$m,"dw"
++; CHECK-NEXT:    .p2align 3
++; CHECK-NEXT:  .Lbbcounter0:
++; CHECK-NEXT:    .quad 0
++; CHECK:       .Lbbcounter4:
++; CHECK-NEXT:    .quad 0
++; CHECK-NEXT:    .section .lbbmap$m,"dr"
++; CHECK-NEXT:    .p2align 3
++; CHECK-NEXT:    .quad [[ID:-?[0-9]+]] # description
++; CHECK-NEXT:    .rva .Lbbcounter0 # counters
++; CHECK-NEXT:    .long 5 # number of counters
++; CHECK-NEXT:    .section .llvm_bb_info,"yn"
++; CHECK-NEXT:    .quad [[ID]] # description
++; CHECK-NEXT:    .byte 0 # flags
++; CHECK-NEXT:    .byte 1 # name length
++; CHECK-NEXT:    .byte 102
++; CHECK-NEXT:    .byte 5 # file name length
++; CHECK-NEXT:    .ascii "src.c"
++; CHECK-NEXT:    .byte 5 # number of counters
++; CHECK-NEXT:    .byte 0 # BB id
++; CHECK-NEXT:    .quad {{-?[0-9]+}} # BB hash
++; CHECK-NEXT:    .byte 0 # number of callees
++; CHECK:         .byte 2 # BB id
++; CHECK-NEXT:    .quad {{-?[0-9]+}} # BB hash
++; CHECK-NEXT:    .byte 1 # number of callees
++; CHECK-NEXT:    .quad {{-?[0-9]+}} # callee
++; CHECK:         .uleb128 .LBB_END0_0-f # BB size
++; CHECK-NEXT:    .uleb128 .LBB_END0_{{[0-9]}}-.LBB_END0_0 # BB size
++
++; The counters of a function in a COMDAT go with it. Its description names no
++; file, as another object file's copy may be the one in the image.
++; CHECK-LABEL: h:
++; CHECK:         .section .lbbcnt$m,"dw",associative,h
++; CHECK:         .section .lbbmap$m,"dr",associative,h
++; CHECK:         .section .llvm_bb_info,"yn"
++; CHECK-NEXT:    .quad {{-?[0-9]+}} # description
++; CHECK-NEXT:    .byte 0 # flags
++; CHECK-NEXT:    .byte 1 # name length
++; CHECK-NEXT:    .byte 104
++; CHECK-NEXT:    .byte 0 # file name length
++; CHECK-NEXT:    .byte 1 # number of counters
++
++; A function with debug information names the file of its compile unit, and one
++; with local linkage says so.
++; CHECK-LABEL: l:
++; CHECK:         .section .llvm_bb_info,"yn"
++; CHECK-NEXT:    .quad {{-?[0-9]+}} # description
++; CHECK-NEXT:    .byte 1 # flags
++; CHECK-NEXT:    .byte 1 # name length
++; CHECK-NEXT:    .byte 108
++; CHECK-NEXT:    .byte 3 # file name length
++; CHECK-NEXT:    .ascii "l.c"
++
++; The object file has the linker link the runtime.
++; CHECK:         .section .drectve,"yni"
++; CHECK-NEXT:    .ascii " /DEFAULTLIB:\"clang_rt.profile.lib\" /INCLUDE:__llvm_machine_block_profile_runtime"
++; NO-RUNTIME:    .section .lbbcnt$m
++; NO-RUNTIME-NOT: .drectve
++
++source_filename = "src.c"
++
++declare i32 @g(i32)
++
++define i32 @f(i32 %x, i32 %n) !prof !0 {
++entry:
++  %c = icmp sgt i32 %n, 0
++  br i1 %c, label %loop, label %exit, !prof !1
++
++loop:
++  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
++  %s = phi i32 [ 0, %entry ], [ %s.next, %loop ]
++  %v = call i32 @g(i32 %i)
++  %s.next = add i32 %s, %v
++  %i.next = add i32 %i, 1
++  %done = icmp eq i32 %i.next, %n
++  br i1 %done, label %exit, label %loop, !prof !2
++
++exit:
++  %r = phi i32 [ 0, %entry ], [ %s.next, %loop ]
++  ret i32 %r
++}
++
++$h = comdat any
++
++define linkonce_odr i32 @h(i32 %x) comdat {
++  ret i32 %x
++}
++
++define internal i32 @l(i32 %x) !dbg !7 {
++  ret i32 %x
++}
++
++define ptr @use_l() {
++  ret ptr @l
++}
++
++!llvm.dbg.cu = !{!3}
++!llvm.module.flags = !{!5, !6}
++
++!0 = !{!"function_entry_count", i64 10}
++!1 = !{!"branch_weights", i32 9, i32 1}
++!2 = !{!"branch_weights", i32 9, i32 90}
++!3 = distinct !DICompileUnit(language: DW_LANG_C11, file: !4, emissionKind: LineTablesOnly)
++!4 = !DIFile(filename: "l.c", directory: "/")
++!5 = !{i32 2, !"CodeView", i32 1}
++!6 = !{i32 2, !"Debug Info Version", i32 3}
++!7 = distinct !DISubprogram(name: "l", scope: !4, file: !4, line: 1, type: !8, unit: !3, spFlags: DISPFlagDefinition)
++!8 = !DISubroutineType(types: !9)
++!9 = !{}

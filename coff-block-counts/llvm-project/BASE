@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/llvm-project.git
+base: 8699757762fa37c67e1c63d32f396e6e94c49994
+branch: coff_propeller_profile~1
+head: 726747448a3685a5267200e8376f34dfc809a662
+commits: 7
+exported: 2026-12-27T06:17:10Z

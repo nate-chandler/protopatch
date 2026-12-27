@@ -1,0 +1,138 @@
+From 54c1ce535d5ba74cd508a57762093d2b7eca74fa Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 22 Dec 2026 12:41:23 -0800
+Subject: [PATCH 3/7] [CodeGen] Match basic block sections profiles by file
+ without debug info
+
+A basic block sections profile tells functions of the same name apart by a
+file name, which the reader compares with that of the function's compile
+unit in the debug information. Code compiled without debug information has
+none, so no such entry applied to it, and an entry without a file name
+applies to every function of the name. Compare it with the source filename
+of the module then.
+---
+ .../CodeGen/BasicBlockSectionsProfileReader.h |  9 ++++-
+ .../BasicBlockSectionsProfileReader.cpp       | 22 ++++++-----
+ ...c-block-sections-module-source-filename.ll | 38 +++++++++++++++++++
+ 3 files changed, 57 insertions(+), 12 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-module-source-filename.ll
+
+diff --git a/llvm/include/llvm/CodeGen/BasicBlockSectionsProfileReader.h b/llvm/include/llvm/CodeGen/BasicBlockSectionsProfileReader.h
+index 2f8a8a926305..e4a72cc4295a 100644
+--- a/llvm/include/llvm/CodeGen/BasicBlockSectionsProfileReader.h
++++ b/llvm/include/llvm/CodeGen/BasicBlockSectionsProfileReader.h
+@@ -100,6 +100,11 @@ struct FunctionOptimizationProfile {
+   DenseMap<unsigned, uint64_t> BBHashes;
+ };
+ 
++/// The filename by which a profile tells functions of the same name apart: that
++/// of the function's compile unit, or without debug info, the source filename
++/// of its module.
++LLVM_ABI StringRef getBasicBlockSectionsProfileFilename(const Function &F);
++
+ class BasicBlockSectionsProfileReader {
+ public:
+   friend class BasicBlockSectionsProfileReaderWrapperPass;
+@@ -178,8 +183,8 @@ private:
+   // Iterator to the line being parsed.
+   line_iterator LineIt;
+ 
+-  // Map from every function name in the module to its debug info filename or
+-  // empty string if no debug info is available.
++  // Map from every function name in the module to its filename, as
++  // getBasicBlockSectionsProfileFilename gives it.
+   StringMap<SmallString<128>> FunctionNameToDIFilename;
+ 
+   // This map contains the optimization profile for each function in the
+diff --git a/llvm/lib/CodeGen/BasicBlockSectionsProfileReader.cpp b/llvm/lib/CodeGen/BasicBlockSectionsProfileReader.cpp
+index e5935c8d2ea8..e225d984e943 100644
+--- a/llvm/lib/CodeGen/BasicBlockSectionsProfileReader.cpp
++++ b/llvm/lib/CodeGen/BasicBlockSectionsProfileReader.cpp
+@@ -227,7 +227,8 @@ Error BasicBlockSectionsProfileReader::ReadV1Profile() {
+   // of a function.
+   DenseSet<UniqueBBID> FuncBBIDs;
+ 
+-  // Debug-info-based module filename for the current function. Empty string
++  // Filename for the current function, see
++  // getBasicBlockSectionsProfileFilename. Empty string
+   // means no filename.
+   StringRef DIFilename;
+ 
+@@ -591,23 +592,24 @@ Error BasicBlockSectionsProfileReader::ReadProfile() {
+   }
+ }
+ 
++StringRef llvm::getBasicBlockSectionsProfileFilename(const Function &F) {
++  if (const DISubprogram *Subprogram = F.getSubprogram())
++    if (const DICompileUnit *CU = Subprogram->getUnit())
++      return sys::path::remove_leading_dotslash(CU->getFilename());
++  return sys::path::remove_leading_dotslash(F.getParent()->getSourceFileName());
++}
++
+ bool BasicBlockSectionsProfileReaderWrapperPass::doInitialization(Module &M) {
+   if (!BBSPR.MBuf)
+     return false;
+-  // Get the function name to debug info filename mapping.
++  // Get the function name to filename mapping.
+   BBSPR.FunctionNameToDIFilename.clear();
+   for (const Function &F : M) {
+-    SmallString<128> DIFilename;
+     if (F.isDeclaration())
+       continue;
+-    DISubprogram *Subprogram = F.getSubprogram();
+-    if (Subprogram) {
+-      llvm::DICompileUnit *CU = Subprogram->getUnit();
+-      if (CU)
+-        DIFilename = sys::path::remove_leading_dotslash(CU->getFilename());
+-    }
+     [[maybe_unused]] bool inserted =
+-        BBSPR.FunctionNameToDIFilename.try_emplace(F.getName(), DIFilename)
++        BBSPR.FunctionNameToDIFilename
++            .try_emplace(F.getName(), getBasicBlockSectionsProfileFilename(F))
+             .second;
+     assert(inserted);
+   }
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-module-source-filename.ll b/llvm/test/CodeGen/X86/basic-block-sections-module-source-filename.ll
+new file mode 100644
+index 000000000000..1d59b605e892
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-module-source-filename.ll
+@@ -0,0 +1,38 @@
++; Without debug information, a profile tells functions of the same name apart by
++; the source filename of the module.
++
++; RUN: echo 'v1' > %t1
++; RUN: echo 'm ./dir/file.c' >> %t1
++; RUN: echo 'f foo' >> %t1
++; RUN: echo 'c 0' >> %t1
++; RUN: echo 'm other.c' >> %t1
++; RUN: echo 'f foo' >> %t1
++; RUN: echo 'c 0 1 2' >> %t1
++; RUN: llc < %s -mtriple=x86_64-pc-linux-gnu -basic-block-sections=%t1 | FileCheck %s
++
++; RUN: echo 'v1' > %t2
++; RUN: echo 'm other.c' >> %t2
++; RUN: echo 'f foo' >> %t2
++; RUN: echo 'c 0' >> %t2
++; RUN: llc < %s -mtriple=x86_64-pc-linux-gnu -basic-block-sections=%t2 \
++; RUN:   | FileCheck %s --check-prefix=OTHER
++
++; CHECK: .section .text.split.foo,"ax",@progbits
++; OTHER-NOT: .text.split
++
++source_filename = "dir/file.c"
++
++define void @foo(i1 %c) {
++  br i1 %c, label %a, label %b
++
++a:
++  call void @f()
++  ret void
++
++b:
++  call void @g()
++  ret void
++}
++
++declare void @f()
++declare void @g()

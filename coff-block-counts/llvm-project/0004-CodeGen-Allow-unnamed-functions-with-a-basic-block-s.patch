@@ -1,0 +1,97 @@
+From 58f77ebbf3212188729568b7d8ab638223afe0a5 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 22 Dec 2026 19:20:52 -0800
+Subject: [PATCH 4/7] [CodeGen] Allow unnamed functions with a basic block
+ sections profile
+
+The reader of basic block sections profiles maps the names of a module's
+functions to their files and asserts that each is new, which fails for the
+second function without a name. The Swift compiler makes such functions. Skip
+them, as a profile can't refer to them.
+---
+ .../BasicBlockSectionsProfileReader.cpp       |  5 +-
+ .../basic-block-sections-unnamed-functions.ll | 57 +++++++++++++++++++
+ 2 files changed, 60 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-unnamed-functions.ll
+
+diff --git a/llvm/lib/CodeGen/BasicBlockSectionsProfileReader.cpp b/llvm/lib/CodeGen/BasicBlockSectionsProfileReader.cpp
+index e225d984e943..b34cf2437d00 100644
+--- a/llvm/lib/CodeGen/BasicBlockSectionsProfileReader.cpp
++++ b/llvm/lib/CodeGen/BasicBlockSectionsProfileReader.cpp
+@@ -602,10 +602,11 @@ StringRef llvm::getBasicBlockSectionsProfileFilename(const Function &F) {
+ bool BasicBlockSectionsProfileReaderWrapperPass::doInitialization(Module &M) {
+   if (!BBSPR.MBuf)
+     return false;
+-  // Get the function name to filename mapping.
++  // Get the function name to filename mapping. A profile can't refer to a
++  // function without a name, of which a module can have several.
+   BBSPR.FunctionNameToDIFilename.clear();
+   for (const Function &F : M) {
+-    if (F.isDeclaration())
++    if (F.isDeclaration() || !F.hasName())
+       continue;
+     [[maybe_unused]] bool inserted =
+         BBSPR.FunctionNameToDIFilename
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-unnamed-functions.ll b/llvm/test/CodeGen/X86/basic-block-sections-unnamed-functions.ll
+new file mode 100644
+index 000000000000..3f0756ceb1a5
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-unnamed-functions.ll
+@@ -0,0 +1,57 @@
++;; A profile can't name functions without a name, of which a module can have
++;; several. They get no section of their own for any block.
++
++; RUN: echo 'v1' > %t
++; RUN: echo 'f foo' >> %t
++; RUN: echo 'c 0' >> %t
++; RUN: llc < %s -mtriple=x86_64-pc-linux -function-sections -basic-block-sections=%t | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -function-sections -basic-block-sections=%t | FileCheck %s --check-prefix=COFF
++
++; CHECK:     .section .text.hot.foo,
++; CHECK:     .section .text.split.foo,
++; CHECK:     __unnamed_1:
++; CHECK-NOT: .text.split
++; CHECK:     __unnamed_2:
++; CHECK-NOT: .text.split
++
++; COFF:     foo:
++; COFF:     .section .text$split,
++; COFF:     __unnamed_1:
++; COFF-NOT: .text$split
++; COFF:     __unnamed_2:
++; COFF-NOT: .text$split
++
++@functions = global [2 x ptr] [ptr @0, ptr @1]
++
++define void @foo(i1 %c) {
++  br i1 %c, label %a, label %b
++a:
++  call void @bar()
++  ret void
++b:
++  call void @baz()
++  ret void
++}
++
++define internal void @0(i1 %c) {
++  br i1 %c, label %a, label %b
++a:
++  call void @bar()
++  ret void
++b:
++  call void @baz()
++  ret void
++}
++
++define internal void @1(i1 %c) {
++  br i1 %c, label %a, label %b
++a:
++  call void @baz()
++  ret void
++b:
++  call void @bar()
++  ret void
++}
++
++declare void @bar()
++declare void @baz()

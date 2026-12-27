@@ -1,0 +1,980 @@
+From d2023de6e991806721544d3ef6f0c6cba67baef3 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 22 Dec 2026 12:41:53 -0800
+Subject: [PATCH 6/7] [llvm-profdata] Make basic block sections profiles from
+ block counts
+
+Add two subcommands for what code compiled with
+-machine-block-instrumentation leaves:
+
+- block-info collects the descriptions of the counters from object files,
+  each once, so that the object files need not be kept until there are
+  counts.
+- block-profile adds up the counts of all images, which may share object
+  files, and writes one profile for compiling these again, and with
+  --order the functions that ran for the linker's /order, in
+  Cache-Directed Sort order of the direct calls between them.
+
+The profile can have one entry that applies to a function. Where inline
+functions were compiled to different blocks in several object files, it is
+that of the copy that ran the most. Functions of the same name in different
+files, with external linkage in different images or with local linkage, are
+told apart by their files; the names of other functions stand alone, so that
+their entries apply wherever the files are.
+---
+ llvm/docs/CommandGuide/llvm-profdata.rst      |  77 +++
+ .../Inputs/machine-block-counts.py            |  36 ++
+ .../test/tools/llvm-profdata/machine-blocks.s | 147 +++++
+ llvm/tools/llvm-profdata/CMakeLists.txt       |   2 +
+ llvm/tools/llvm-profdata/MachineBlocks.cpp    | 580 ++++++++++++++++++
+ llvm/tools/llvm-profdata/MachineBlocks.h      |  22 +
+ llvm/tools/llvm-profdata/llvm-profdata.cpp    |   4 +
+ 7 files changed, 868 insertions(+)
+ create mode 100644 llvm/test/tools/llvm-profdata/Inputs/machine-block-counts.py
+ create mode 100644 llvm/test/tools/llvm-profdata/machine-blocks.s
+ create mode 100644 llvm/tools/llvm-profdata/MachineBlocks.cpp
+ create mode 100644 llvm/tools/llvm-profdata/MachineBlocks.h
+
+diff --git a/llvm/docs/CommandGuide/llvm-profdata.rst b/llvm/docs/CommandGuide/llvm-profdata.rst
+index 0b1cd02e2230..160ed54659cd 100644
+--- a/llvm/docs/CommandGuide/llvm-profdata.rst
++++ b/llvm/docs/CommandGuide/llvm-profdata.rst
+@@ -21,6 +21,8 @@ COMMANDS
+ * :ref:`show <profdata-show>`
+ * :ref:`overlap <profdata-overlap>`
+ * :ref:`order <profdata-order>`
++* :ref:`block-info <profdata-block-info>`
++* :ref:`block-profile <profdata-block-profile>`
+ 
+ .. program:: llvm-profdata merge
+ 
+@@ -495,6 +497,81 @@ OPTIONS
+  Specify the output file name.  If *output* is ``-`` or it isn't specified,
+  then the output is sent to standard output.
+ 
++.. program:: llvm-profdata block-info
++
++.. _profdata-block-info:
++
++BLOCK-INFO
++----------
++
++SYNOPSIS
++^^^^^^^^
++
++:program:`llvm-profdata block-info` [*options*] *input...*
++
++DESCRIPTION
++^^^^^^^^^^^
++
++Code compiled with ``-mllvm -machine-block-instrumentation`` (COFF only) counts
++how often each machine basic block runs. The programs have the counters, but
++what tells which function and block each one is for is in the object files only.
++:program:`llvm-profdata block-info` collects it from *input*: object files,
++libraries, and directories, which it searches for files named ``*.obj`` and
++``*.o``. The output takes the place of the object files for
++:program:`llvm-profdata block-profile`, when they aren't kept.
++
++OPTIONS
++^^^^^^^
++
++.. option:: --output=<output>, -o
++
++ Specify the output file name. This option is required.
++
++.. program:: llvm-profdata block-profile
++
++.. _profdata-block-profile:
++
++BLOCK-PROFILE
++-------------
++
++SYNOPSIS
++^^^^^^^^
++
++:program:`llvm-profdata block-profile` --info=<input> [*options*] *counts...*
++
++DESCRIPTION
++^^^^^^^^^^^
++
++:program:`llvm-profdata block-profile` makes a basic block sections profile from
++the counts that programs compiled with ``-mllvm -machine-block-instrumentation``
++wrote. *counts* are files named ``*.bbcounts``, or directories to search for
++them. A program writes them to the directory that the environment variable
++``LLVM_MACHINE_BLOCK_PROFILE_DIR`` names, one file for each executable and DLL,
++which all of its processes add their counts to.
++
++The profile is for compiling the same code again, with the same options but
++``-machine-block-instrumentation``, and with
++``-mllvm -basic-block-sections-profile=<output>
++-mllvm -basic-block-section-match-infer``.
++
++OPTIONS
++^^^^^^^
++
++.. option:: --info=<input>
++
++ What :program:`llvm-profdata block-info` wrote for the programs, or the object
++ files, libraries or directories that it would take. This option is required,
++ and can be given more than once.
++
++.. option:: --output=<output>, -o
++
++ Specify the output file name. This option is required.
++
++.. option:: --order=<output>
++
++ Also write the names of the functions that ran, in an order that puts those
++ that call each other near each other, for ``/order:@<output>`` of the linker.
++
+ EXIT STATUS
+ -----------
+ 
+diff --git a/llvm/test/tools/llvm-profdata/Inputs/machine-block-counts.py b/llvm/test/tools/llvm-profdata/Inputs/machine-block-counts.py
+new file mode 100644
+index 000000000000..bc8848809d38
+--- /dev/null
++++ b/llvm/test/tools/llvm-profdata/Inputs/machine-block-counts.py
+@@ -0,0 +1,36 @@
++"""Writes a file of counts as the runtime of -machine-block-instrumentation does.
++
++machine-block-counts.py <output> <ID>:<count>,<count>... ...
++"""
++
++import struct
++import sys
++
++COUNTERS_RVA = 0x2000
++
++functions = b""
++counters = []
++for argument in sys.argv[2:]:
++    function_id, counts = argument.split(":")
++    counts = [int(count) for count in counts.split(",")]
++    functions += struct.pack(
++        "<QII", int(function_id, 16), COUNTERS_RVA + 8 * len(counters), len(counts)
++    )
++    counters += counts
++header = struct.pack(
++    "<8sIIIIQQIIQQ",
++    b"\xfflbbcnt1",
++    1,  # version
++    64,  # offset of the functions
++    0x12345678,  # time stamp
++    0x5000,  # size of the image
++    len(functions) // 16,
++    len(counters),
++    COUNTERS_RVA,
++    0,
++    2,  # number of writes
++    0,
++)
++with open(sys.argv[1], "wb") as output:
++    output.write(header + functions)
++    output.write(struct.pack("<%dQ" % len(counters), *counters))
+diff --git a/llvm/test/tools/llvm-profdata/machine-blocks.s b/llvm/test/tools/llvm-profdata/machine-blocks.s
+new file mode 100644
+index 000000000000..0f2e1100b882
+--- /dev/null
++++ b/llvm/test/tools/llvm-profdata/machine-blocks.s
+@@ -0,0 +1,147 @@
++# REQUIRES: x86-registered-target
++
++## Collect the descriptions of the counters from object files in a directory and
++## from a library, each description once, and make a profile and an order file
++## from the counts of two images.
++
++# RUN: rm -rf %t && mkdir -p %t/obj/sub %t/counts
++# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-windows-msvc %s --defsym ONE=1 -o %t/obj/one.obj
++# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-windows-msvc %s --defsym TWO=1 -o %t/obj/sub/two.obj
++# RUN: echo "not an object file" > %t/obj/notes.obj
++# RUN: llvm-profdata block-info -o %t/info %t/obj | FileCheck %s --check-prefix=INFO
++# RUN: llvm-ar rcs %t/lib.lib %t/obj/one.obj %t/obj/sub/two.obj
++# RUN: llvm-profdata block-info -o %t/info2 %t/lib.lib
++# RUN: cmp %t/info %t/info2
++
++# INFO: 8 functions from 3 files, {{[0-9]+}} bytes
++
++# RUN: %python %S/Inputs/machine-block-counts.py %t/counts/a.exe.bbcounts \
++# RUN:   a1:10,0,30 b1:5 c1:7 e0:0
++# RUN: %python %S/Inputs/machine-block-counts.py %t/counts/b.dll.bbcounts \
++# RUN:   a1:1,2,3 c2:100,1 c3:1 d1:4 f0:6
++# RUN: llvm-profdata block-profile --info=%t/info -o %t/prof --order=%t/order \
++# RUN:   %t/counts | FileCheck %s --check-prefix=SUMMARY
++# RUN: FileCheck %s --input-file=%t/prof --check-prefix=PROF --match-full-lines --strict-whitespace
++# RUN: FileCheck %s --input-file=%t/order --check-prefix=ORDER --match-full-lines
++
++## The object files can take the place of what block-info writes.
++# RUN: llvm-profdata block-profile --info=%t/obj -o %t/prof2 %t/counts/a.exe.bbcounts %t/counts/b.dll.bbcounts
++# RUN: cmp %t/prof %t/prof2
++
++#      SUMMARY: a.exe.bbcounts: 4 functions, 3 ran; 6 counters; written 2 times
++# SUMMARY-NEXT: b.dll.bbcounts: 5 functions, 5 ran; 8 counters; written 2 times
++# SUMMARY-NEXT: 5 functions, 8 blocks, 8 ran
++# SUMMARY-NEXT: 1 other copies of these functions left out
++# SUMMARY-NEXT: 1 functions left out, as their names don't tell them apart
++# SUMMARY-NEXT: 4 functions in order, 2 calls between them
++
++## Each image has a main of its own, and their files tell them apart. The copy
++## of inline that ran the most stands for both. The counts of shared are the sum
++## of those in both images. No other function has the name of local, so it needs
++## no file. One without a name can't be in the profile or the order.
++#      PROF:v1
++# PROF-NEXT:f inline
++# PROF-NEXT:g 0:100 1:1
++# PROF-NEXT:h 0:c2 1:c22
++# PROF-NEXT:f local
++# PROF-NEXT:g 0:4
++# PROF-NEXT:h 0:d1
++# PROF-NEXT:m one.c
++# PROF-NEXT:f main
++# PROF-NEXT:g 0:5
++# PROF-NEXT:h 0:b1
++# PROF-NEXT:m two.c
++# PROF-NEXT:f main
++# PROF-NEXT:g 0:1
++# PROF-NEXT:h 0:c3
++# PROF-NEXT:f shared
++# PROF-NEXT:g 0:11 1:2 5:33
++# PROF-NEXT:h 0:a1 1:a2 5:a3
++
++# ORDER-DAG: shared
++# ORDER-DAG: inline
++# ORDER-DAG: main
++# ORDER-DAG: local
++
++## Errors.
++# RUN: not llvm-profdata block-info -o %t/none %t/obj/notes.obj 2>&1 | FileCheck %s --check-prefix=NONE
++# RUN: not llvm-profdata block-profile --info=%t/info -o %t/bad %t/obj/one.obj 2>&1 | FileCheck %s --check-prefix=NOT-COUNTS
++# RUN: %python %S/Inputs/machine-block-counts.py %t/unknown.bbcounts f1:1 a1:1,1,1
++# RUN: llvm-profdata block-profile --info=%t/info -o %t/bad %t/unknown.bbcounts 2>&1 | FileCheck %s --check-prefix=UNKNOWN
++# RUN: %python %S/Inputs/machine-block-counts.py %t/differs.bbcounts a1:1,1
++# RUN: not llvm-profdata block-profile --info=%t/info -o %t/bad %t/differs.bbcounts 2>&1 | FileCheck %s --check-prefix=DIFFERS
++
++# NONE: error: no descriptions of counters found
++# NOT-COUNTS: error: {{.*}}one.obj: not a file of counts, or none were written to it
++# UNKNOWN: warning: 1 functions that ran have no description
++# DIFFERS: error: the description of 'shared' has another number of counters
++
++.macro function id, flags, name, file, blocks
++  .quad \id
++  .byte \flags
++  .uleb128 1002f - 1001f
++1001:
++  .ascii "\name"
++1002:
++  .uleb128 1004f - 1003f
++1003:
++  .ascii "\file"
++1004:
++  .uleb128 \blocks
++.endm
++
++.macro block id, hash
++  .uleb128 \id
++  .quad \hash
++  .uleb128 0
++.endm
++
++## The first half of the MD5 hash of the name.
++.set SHARED_GUID, 0x6313c763b9e7819e
++
++.section .llvm_bb_info,"yn"
++
++function 0xa1, 0, "shared", "", 3
++block 0, 0xa1
++block 1, 0xa2
++block 5, 0xa3
++.uleb128 4, 200, 8
++
++.ifdef ONE
++function 0xb1, 0, "main", "one.c", 1
++.uleb128 0
++.quad 0xb1
++.uleb128 1
++.quad SHARED_GUID
++.uleb128 16
++
++function 0xc1, 0, "inline", "", 1
++block 0, 0xc1
++.uleb128 4
++.endif
++
++.ifdef TWO
++function 0xc2, 0, "inline", "", 2
++block 0, 0xc2
++block 1, 0xc22
++.uleb128 4, 4
++
++function 0xc3, 0, "main", "two.c", 1
++.uleb128 0
++.quad 0xc3
++.uleb128 1
++.quad SHARED_GUID
++.uleb128 16
++
++function 0xd1, 1, "local", "two.c", 1
++block 0, 0xd1
++.uleb128 4
++
++function 0xe0, 1, "unused", "two.c", 1
++block 0, 0xe0
++.uleb128 4
++
++function 0xf0, 1, "", "two.c", 1
++block 0, 0xf0
++.uleb128 4
++.endif
+diff --git a/llvm/tools/llvm-profdata/CMakeLists.txt b/llvm/tools/llvm-profdata/CMakeLists.txt
+index be3daadf3871..2372f9b95df9 100644
+--- a/llvm/tools/llvm-profdata/CMakeLists.txt
++++ b/llvm/tools/llvm-profdata/CMakeLists.txt
+@@ -3,10 +3,12 @@ set(LLVM_LINK_COMPONENTS
+   Object
+   ProfileData
+   Support
++  TransformUtils
+   )
+ 
+ add_llvm_tool(llvm-profdata
+   llvm-profdata.cpp
++  MachineBlocks.cpp
+ 
+   DEPENDS
+   intrinsics_gen
+diff --git a/llvm/tools/llvm-profdata/MachineBlocks.cpp b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+new file mode 100644
+index 000000000000..6a9b7446e692
+--- /dev/null
++++ b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+@@ -0,0 +1,580 @@
++//===- MachineBlocks.cpp - Profiles from counts of machine blocks ---------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// The block-info and block-profile subcommands, for what programs compiled with
++// -machine-block-instrumentation record. See
++// llvm/ProfileData/MachineBlockProf.h for the formats.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MachineBlocks.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/DenseSet.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/StringExtras.h"
++#include "llvm/ADT/StringMap.h"
++#include "llvm/ADT/StringSet.h"
++#include "llvm/BinaryFormat/Magic.h"
++#include "llvm/Object/Archive.h"
++#include "llvm/Object/COFF.h"
++#include "llvm/ProfileData/MachineBlockProf.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/DataExtractor.h"
++#include "llvm/Support/Endian.h"
++#include "llvm/Support/EndianStream.h"
++#include "llvm/Support/FileSystem.h"
++#include "llvm/Support/Format.h"
++#include "llvm/Support/MemoryBuffer.h"
++#include "llvm/Support/Parallel.h"
++#include "llvm/Support/Path.h"
++#include "llvm/Support/WithColor.h"
++#include "llvm/Support/raw_ostream.h"
++#include "llvm/Transforms/Utils/CodeLayout.h"
++#include <map>
++
++using namespace llvm;
++using namespace llvm::machineblockprof;
++
++namespace {
++
++cl::SubCommand BlockInfoSubcommand(
++    "block-info",
++    "Collects the descriptions of the counters of -machine-block-"
++    "instrumentation from object files. See detailed documentation in "
++    "https://llvm.org/docs/CommandGuide/llvm-profdata.html#profdata-block-"
++    "info");
++cl::SubCommand BlockProfileSubcommand(
++    "block-profile",
++    "Makes a basic block sections profile from the counts of -machine-block-"
++    "instrumentation. See detailed documentation in "
++    "https://llvm.org/docs/CommandGuide/llvm-profdata.html#profdata-block-"
++    "profile");
++
++cl::list<std::string>
++    BlockInfoInputs(cl::Positional, cl::OneOrMore,
++                    cl::desc("<object files, libraries or directories>"),
++                    cl::sub(BlockInfoSubcommand));
++cl::opt<std::string> BlockInfoOutput("output", cl::Required,
++                                     cl::value_desc("output"),
++                                     cl::desc("Output file"),
++                                     cl::sub(BlockInfoSubcommand));
++cl::alias BlockInfoOutputA("o", cl::desc("Alias for --output"),
++                           cl::aliasopt(BlockInfoOutput));
++
++cl::list<std::string>
++    BlockProfileInputs(cl::Positional, cl::OneOrMore,
++                       cl::desc("<counts files or directories>"),
++                       cl::sub(BlockProfileSubcommand));
++cl::list<std::string> BlockProfileInfo(
++    "info", cl::OneOrMore, cl::value_desc("input"),
++    cl::desc("The descriptions of the counters: what block-info wrote, or the "
++             "object files, libraries or directories it would take"),
++    cl::sub(BlockProfileSubcommand));
++cl::opt<std::string> BlockProfileOutput("output", cl::Required,
++                                        cl::value_desc("output"),
++                                        cl::desc("Output file"),
++                                        cl::sub(BlockProfileSubcommand));
++cl::alias BlockProfileOutputA("o", cl::desc("Alias for --output"),
++                              cl::aliasopt(BlockProfileOutput));
++cl::opt<std::string> BlockProfileOrder(
++    "order", cl::value_desc("output"),
++    cl::desc("Write the functions that ran here, in Cache-Directed Sort order "
++             "of the direct calls between them, for the linker's /order"),
++    cl::sub(BlockProfileSubcommand));
++
++[[noreturn]] void fail(const Twine &Message) {
++  WithColor::error(errs(), "llvm-profdata") << Message << "\n";
++  exit(1);
++}
++
++struct Block {
++  uint64_t BBID;
++  uint64_t Hash;
++  SmallVector<uint64_t, 2> Callees;
++  uint64_t Size = 0;
++  uint64_t Count = 0;
++};
++
++struct FunctionInfo {
++  uint64_t ID = 0;
++  uint8_t Flags = 0;
++  StringRef Name;
++  StringRef File;
++  std::vector<Block> Blocks;
++  /// All of the function's bytes in the input.
++  StringRef Bytes;
++};
++
++/// Whether the blocks of the function with an ID are wanted.
++using BlocksPredicate = function_ref<bool(uint64_t)>;
++
++/// Reads the description at \p Offset and moves \p Offset past it. Leaves out
++/// the blocks unless \p WantBlocks holds.
++Error readFunctionInfo(StringRef Data, uint64_t &Offset, FunctionInfo &FI,
++                       BlocksPredicate WantBlocks) {
++  DataExtractor DE(Data, /*IsLittleEndian=*/true);
++  DataExtractor::Cursor C(Offset);
++  FI = FunctionInfo();
++  FI.ID = DE.getU64(C);
++  FI.Flags = DE.getU8(C);
++  FI.Name = DE.getBytes(C, DE.getULEB128(C));
++  FI.File = DE.getBytes(C, DE.getULEB128(C));
++  uint64_t N = DE.getULEB128(C);
++  if (C && N > Data.size())
++    return createStringError("bad number of blocks");
++  bool WithBlocks = C && WantBlocks(FI.ID);
++  if (WithBlocks)
++    FI.Blocks.reserve(N);
++  for (uint64_t I = 0; C && I < N; ++I) {
++    Block B;
++    B.BBID = DE.getULEB128(C);
++    B.Hash = DE.getU64(C);
++    uint64_t NumCallees = DE.getULEB128(C);
++    for (uint64_t J = 0; C && J < NumCallees; ++J) {
++      uint64_t Callee = DE.getU64(C);
++      if (WithBlocks)
++        B.Callees.push_back(Callee);
++    }
++    if (WithBlocks)
++      FI.Blocks.push_back(std::move(B));
++  }
++  for (uint64_t I = 0; C && I < N; ++I) {
++    uint64_t Size = DE.getULEB128(C);
++    if (WithBlocks)
++      FI.Blocks[I].Size = Size;
++  }
++  if (Error E = C.takeError())
++    return E;
++  FI.Bytes = Data.slice(Offset, C.tell());
++  Offset = C.tell();
++  return Error::success();
++}
++
++using InfoCallback = function_ref<void(const FunctionInfo &)>;
++
++Error readInfoData(StringRef Data, BlocksPredicate WantBlocks,
++                   InfoCallback Callback) {
++  uint64_t Offset = 0;
++  while (Offset < Data.size()) {
++    FunctionInfo FI;
++    if (Error E = readFunctionInfo(Data, Offset, FI, WantBlocks))
++      return E;
++    Callback(FI);
++  }
++  return Error::success();
++}
++
++Error readObjectInfo(const object::COFFObjectFile &Obj,
++                     BlocksPredicate WantBlocks, InfoCallback Callback) {
++  for (const object::SectionRef &Section : Obj.sections()) {
++    Expected<StringRef> Name = Section.getName();
++    if (!Name)
++      return Name.takeError();
++    if (*Name != InfoSectionName)
++      continue;
++    Expected<StringRef> Contents = Section.getContents();
++    if (!Contents)
++      return Contents.takeError();
++    if (Error E = readInfoData(*Contents, WantBlocks, Callback))
++      return E;
++  }
++  return Error::success();
++}
++
++/// Reads all descriptions in \p Buffer: an object file, a library of them, or
++/// what block-info wrote. Leaves out files of other kinds.
++Error readInfo(MemoryBufferRef Buffer, BlocksPredicate WantBlocks,
++               InfoCallback Callback) {
++  StringRef Data = Buffer.getBuffer();
++  if (Data.size() >= 8 && support::endian::read64le(Data.data()) == InfoMagic)
++    return readInfoData(Data.drop_front(8), WantBlocks, Callback);
++  switch (identify_magic(Data)) {
++  case file_magic::coff_object: {
++    Expected<std::unique_ptr<object::COFFObjectFile>> Obj =
++        object::COFFObjectFile::create(Buffer);
++    if (!Obj)
++      return Obj.takeError();
++    return readObjectInfo(**Obj, WantBlocks, Callback);
++  }
++  case file_magic::archive: {
++    Expected<std::unique_ptr<object::Archive>> Archive =
++        object::Archive::create(Buffer);
++    if (!Archive)
++      return Archive.takeError();
++    Error Err = Error::success();
++    for (const object::Archive::Child &Child : (*Archive)->children(Err)) {
++      Expected<MemoryBufferRef> Member = Child.getMemoryBufferRef();
++      if (!Member)
++        return joinErrors(Member.takeError(), std::move(Err));
++      if (identify_magic(Member->getBuffer()) != file_magic::coff_object)
++        continue;
++      if (Error E = readInfo(*Member, WantBlocks, Callback))
++        return joinErrors(std::move(E), std::move(Err));
++    }
++    return Err;
++  }
++  default:
++    return Error::success();
++  }
++}
++
++/// The files among \p Inputs and, sorted, those with one of \p Extensions in
++/// the directories among them.
++std::vector<std::string> findFiles(ArrayRef<std::string> Inputs,
++                                   ArrayRef<StringRef> Extensions) {
++  std::vector<std::string> Files;
++  for (const std::string &Input : Inputs) {
++    if (!sys::fs::is_directory(Input)) {
++      Files.push_back(Input);
++      continue;
++    }
++    size_t First = Files.size();
++    std::error_code EC;
++    for (sys::fs::recursive_directory_iterator I(Input, EC), E; I != E && !EC;
++         I.increment(EC))
++      if (is_contained(Extensions, sys::path::extension(I->path())) &&
++          !sys::fs::is_directory(I->path()))
++        Files.push_back(I->path());
++    if (EC)
++      fail(Input + ": " + EC.message());
++    llvm::sort(Files.begin() + First, Files.end());
++  }
++  return Files;
++}
++
++std::unique_ptr<MemoryBuffer> readFile(StringRef Path) {
++  ErrorOr<std::unique_ptr<MemoryBuffer>> Buffer = MemoryBuffer::getFile(
++      Path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
++  if (!Buffer)
++    fail(Path + ": " + Buffer.getError().message());
++  return std::move(*Buffer);
++}
++
++/// Reads the descriptions in \p Inputs, many files at a time, and calls
++/// \p Callback for the first with each ID, in the order of the files. Returns
++/// the number of files.
++size_t readUniqueInfo(ArrayRef<std::string> Inputs, BlocksPredicate WantBlocks,
++                      InfoCallback Callback) {
++  constexpr size_t BatchSize = 128;
++  std::vector<std::string> Files = findFiles(Inputs, {".obj", ".o"});
++  DenseSet<uint64_t> Seen;
++  for (size_t First = 0; First < Files.size(); First += BatchSize) {
++    size_t N = std::min(BatchSize, Files.size() - First);
++    std::vector<std::unique_ptr<MemoryBuffer>> Buffers(N);
++    std::vector<std::vector<FunctionInfo>> Infos(N);
++    parallelFor(0, N, [&](size_t I) {
++      const std::string &Path = Files[First + I];
++      Buffers[I] = readFile(Path);
++      if (Error E =
++              readInfo(Buffers[I]->getMemBufferRef(), WantBlocks,
++                       [&](const FunctionInfo &FI) { Infos[I].push_back(FI); }))
++        fail(Path + ": " + toString(std::move(E)));
++    });
++    for (const std::vector<FunctionInfo> &FileInfos : Infos)
++      for (const FunctionInfo &FI : FileInfos)
++        if (Seen.insert(FI.ID).second)
++          Callback(FI);
++  }
++  return Files.size();
++}
++
++int blockInfoMain() {
++  std::error_code EC;
++  raw_fd_ostream OS(BlockInfoOutput, EC, sys::fs::OF_None);
++  if (EC)
++    fail(BlockInfoOutput + ": " + EC.message());
++  support::endian::write<uint64_t>(OS, InfoMagic, endianness::little);
++  size_t NumFunctions = 0;
++  size_t NumFiles = readUniqueInfo(
++      BlockInfoInputs, [](uint64_t) { return false; },
++      [&](const FunctionInfo &FI) {
++        OS << FI.Bytes;
++        ++NumFunctions;
++      });
++  uint64_t Size = OS.tell();
++  OS.close();
++  if (OS.has_error())
++    fail(BlockInfoOutput + ": " + OS.error().message());
++  outs() << NumFunctions << " functions from " << NumFiles << " files, " << Size
++         << " bytes\n";
++  if (!NumFunctions)
++    fail("no descriptions of counters found");
++  return 0;
++}
++
++/// The counts of the functions that ran, by ID, from all counts files.
++using FunctionCounts = MapVector<uint64_t, std::vector<uint64_t>>;
++
++void readCounts(StringRef Path, FunctionCounts &Counts) {
++  std::unique_ptr<MemoryBuffer> Buffer = readFile(Path);
++  StringRef Data = Buffer->getBuffer();
++  constexpr size_t HeaderSize = 64, RecordSize = 16;
++  using namespace support::endian;
++  if (Data.size() < HeaderSize || read64le(Data.data()) != CountsMagic)
++    fail(Path + ": not a file of counts, or none were written to it");
++  uint32_t Version = read32le(Data.data() + 8);
++  if (Version != CountsVersion)
++    fail(Path + ": unknown version " + Twine(Version));
++  uint64_t FunctionsOffset = read32le(Data.data() + 12);
++  uint64_t NumFunctions = read64le(Data.data() + 24);
++  uint64_t NumCounters = read64le(Data.data() + 32);
++  uint32_t CountersRVA = read32le(Data.data() + 40);
++  uint64_t NumWrites = read64le(Data.data() + 48);
++  if (NumFunctions > Data.size() / RecordSize ||
++      NumCounters > Data.size() / 8 ||
++      FunctionsOffset + NumFunctions * RecordSize + NumCounters * 8 >
++          Data.size())
++    fail(Path + ": truncated");
++  const char *Functions = Data.data() + FunctionsOffset;
++  const char *Counters = Functions + NumFunctions * RecordSize;
++  size_t NumRun = 0;
++  for (uint64_t I = 0; I < NumFunctions; ++I) {
++    const char *Record = Functions + I * RecordSize;
++    uint64_t ID = read64le(Record);
++    uint64_t First = uint64_t(read32le(Record + 8) - CountersRVA) / 8;
++    uint64_t N = read32le(Record + 12);
++    if (First + N > NumCounters)
++      fail(Path + ": bad function record");
++    bool Ran = false;
++    for (uint64_t J = First; J < First + N && !Ran; ++J)
++      Ran = read64le(Counters + J * 8) != 0;
++    if (!Ran)
++      continue;
++    ++NumRun;
++    std::vector<uint64_t> &Sum = Counts[ID];
++    if (Sum.empty())
++      Sum.resize(N);
++    else if (Sum.size() != N)
++      fail(Path + ": function with another number of counters");
++    for (uint64_t J = 0; J < N; ++J)
++      Sum[J] = SaturatingAdd(Sum[J], read64le(Counters + (First + J) * 8));
++  }
++  outs() << sys::path::filename(Path) << ": " << NumFunctions << " functions, "
++         << NumRun << " ran; " << NumCounters << " counters; written "
++         << NumWrites << " times\n";
++}
++
++struct Function : FunctionInfo {
++  uint64_t Total = 0;
++  uint64_t EntryCount = 0;
++  /// The size of the blocks that ran.
++  uint64_t HotSize = 0;
++};
++
++/// What the profile can say of a function: the name and, unless any object file
++/// may define it, the file.
++using FunctionKey = std::pair<StringRef, StringRef>;
++
++bool isProfileWord(StringRef S) {
++  return !S.empty() && S.find_first_of(" \t\r\n") == StringRef::npos;
++}
++
++int blockProfileMain() {
++  FunctionCounts Counts;
++  std::vector<std::string> Files = findFiles(BlockProfileInputs, {".bbcounts"});
++  if (Files.empty())
++    fail("no counts files found");
++  for (const std::string &File : Files)
++    readCounts(File, Counts);
++
++  // Names and files, which outlive the buffers they come from.
++  BumpPtrAllocator Allocator;
++  UniqueStringSaver Strings(Allocator);
++  std::vector<Function> Functions;
++  // The file of the first function of each name, whether or not it ran, and
++  // the names that functions in other files have too.
++  StringMap<StringRef> FileOfName;
++  StringSet<> SharedNames;
++  readUniqueInfo(
++      BlockProfileInfo, [&](uint64_t ID) { return Counts.contains(ID); },
++      [&](const FunctionInfo &FI) {
++        auto [It, New] = FileOfName.try_emplace(FI.Name);
++        if (New)
++          It->second = Strings.save(FI.File);
++        else if (It->second != FI.File)
++          SharedNames.insert(FI.Name);
++        auto CountsIt = Counts.find(FI.ID);
++        if (CountsIt == Counts.end())
++          return;
++        const std::vector<uint64_t> &C = CountsIt->second;
++        if (C.size() != FI.Blocks.size())
++          fail("the description of '" + FI.Name +
++               "' has another number of counters");
++        Function F;
++        static_cast<FunctionInfo &>(F) = FI;
++        F.Name = Strings.save(FI.Name);
++        F.File = Strings.save(FI.File);
++        F.Bytes = StringRef();
++        for (auto [B, Count] : zip_equal(F.Blocks, C)) {
++          B.Count = Count;
++          F.Total = SaturatingAdd(F.Total, Count);
++          if (B.BBID == 0)
++            F.EntryCount = Count;
++          if (Count)
++            F.HotSize += B.Size;
++        }
++        Functions.push_back(std::move(F));
++      });
++  size_t NumMissing = Counts.size() - Functions.size();
++  if (Functions.empty())
++    fail("no function that ran has a description");
++  llvm::sort(Functions, [](const Function &A, const Function &B) {
++    return std::tie(A.Name, A.File, B.Total, A.ID) <
++           std::tie(B.Name, B.File, A.Total, B.ID);
++  });
++
++  // The profile has room for one entry that applies to a function in an object
++  // file. Of the copies of a function that were compiled to different blocks,
++  // take the one that ran the most. Of functions of the same name, take those
++  // told apart by their files, or the one that isn't if it ran more than all of
++  // them.
++  size_t NumCopies = 0, NumAmbiguous = 0;
++  std::vector<const Function *> Chosen;
++  for (size_t I = 0; I < Functions.size();) {
++    size_t End = I;
++    const Function *Anywhere = nullptr;
++    std::vector<const Function *> InFiles;
++    uint64_t InFilesTotal = 0;
++    for (; End < Functions.size() && Functions[End].Name == Functions[I].Name;
++         ++End) {
++      const Function &F = Functions[End];
++      if (End > I && F.File == Functions[End - 1].File) {
++        ++NumCopies;
++        continue;
++      }
++      if (isProfileWord(F.File)) {
++        InFiles.push_back(&F);
++        InFilesTotal = SaturatingAdd(InFilesTotal, F.Total);
++      } else if (!Anywhere || F.Total > Anywhere->Total) {
++        NumAmbiguous += Anywhere != nullptr;
++        Anywhere = &F;
++      } else {
++        ++NumAmbiguous;
++      }
++    }
++    if (!isProfileWord(Functions[I].Name)) {
++      NumAmbiguous += InFiles.size() + (Anywhere != nullptr);
++    } else if (Anywhere &&
++               (InFiles.empty() || Anywhere->Total > InFilesTotal)) {
++      Chosen.push_back(Anywhere);
++      NumAmbiguous += InFiles.size();
++    } else {
++      append_range(Chosen, InFiles);
++      NumAmbiguous += Anywhere != nullptr;
++    }
++    I = End;
++  }
++
++  std::error_code EC;
++  raw_fd_ostream OS(BlockProfileOutput, EC, sys::fs::OF_None);
++  if (EC)
++    fail(BlockProfileOutput + ": " + EC.message());
++  size_t NumBlocks = 0, NumBlocksRun = 0;
++  OS << "v1\n";
++  for (const Function *F : Chosen) {
++    // Most names need no file, and do without, for the profile to apply also
++    // when the files are elsewhere.
++    if (isProfileWord(F->File) && SharedNames.contains(F->Name))
++      OS << "m " << F->File << "\n";
++    OS << "f " << F->Name << "\ng";
++    for (const Block &B : F->Blocks) {
++      OS << " " << B.BBID << ":" << B.Count;
++      ++NumBlocks;
++      NumBlocksRun += B.Count != 0;
++    }
++    OS << "\nh";
++    for (const Block &B : F->Blocks)
++      OS << " " << B.BBID << ":" << utohexstr(B.Hash, /*LowerCase=*/true);
++    OS << "\n";
++  }
++  OS.close();
++  if (OS.has_error())
++    fail(BlockProfileOutput + ": " + OS.error().message());
++  outs() << Chosen.size() << " functions, " << NumBlocks << " blocks, "
++         << NumBlocksRun << " ran\n";
++  if (NumCopies)
++    outs() << NumCopies << " other copies of these functions left out\n";
++  if (NumAmbiguous)
++    outs() << NumAmbiguous
++           << " functions left out, as their names don't tell them apart\n";
++  if (NumMissing)
++    WithColor::warning(errs(), "llvm-profdata")
++        << NumMissing << " functions that ran have no description\n";
++
++  if (BlockProfileOrder.empty())
++    return 0;
++
++  // The call graph has a node for each function, with all of its copies.
++  std::map<FunctionKey, uint64_t> NodeOf;
++  DenseMap<uint64_t, uint64_t> NodeOfGUID;
++  std::vector<uint64_t> Sizes, EntryCounts;
++  std::vector<StringRef> Names;
++  std::vector<uint64_t> FunctionNodes;
++  for (const Function &F : Functions) {
++    auto [It, New] = NodeOf.try_emplace({F.Name, F.File}, Names.size());
++    if (New) {
++      Names.push_back(F.Name);
++      Sizes.push_back(std::max<uint64_t>(F.HotSize, 1));
++      EntryCounts.push_back(0);
++      NodeOfGUID.try_emplace(
++          getFunctionGUID(F.Name, F.Flags & LocalLinkage ? F.File : ""),
++          It->second);
++    }
++    EntryCounts[It->second] =
++        SaturatingAdd(EntryCounts[It->second], F.EntryCount);
++    FunctionNodes.push_back(It->second);
++  }
++  std::map<std::pair<uint64_t, uint64_t>, uint64_t> Calls;
++  for (auto [F, Node] : zip_equal(Functions, FunctionNodes))
++    for (const Block &B : F.Blocks) {
++      if (!B.Count)
++        continue;
++      for (uint64_t Callee : B.Callees) {
++        auto It = NodeOfGUID.find(Callee);
++        if (It == NodeOfGUID.end())
++          continue;
++        uint64_t &Count = Calls[{Node, It->second}];
++        Count = SaturatingAdd(Count, B.Count);
++      }
++    }
++  std::vector<codelayout::EdgeCount> Edges;
++  for (const auto &[Edge, Count] : Calls)
++    Edges.push_back({Edge.first, Edge.second, Count});
++  // The offsets of the calls in the callers would be those of another layout.
++  std::vector<uint64_t> Offsets(Edges.size(), 0);
++  std::vector<uint64_t> Order = codelayout::computeCacheDirectedLayout(
++      Sizes, EntryCounts, Edges, Offsets);
++
++  raw_fd_ostream OrderOS(BlockProfileOrder, EC, sys::fs::OF_None);
++  if (EC)
++    fail(BlockProfileOrder + ": " + EC.message());
++  // The linker takes functions by the name of their symbol alone.
++  StringSet<> Written;
++  for (uint64_t Node : Order) {
++    StringRef Name = Names[Node];
++    Name.consume_front("\1");
++    if (!Name.empty() && Written.insert(Name).second)
++      OrderOS << Name << "\n";
++  }
++  OrderOS.close();
++  if (OrderOS.has_error())
++    fail(BlockProfileOrder + ": " + OrderOS.error().message());
++  outs() << Written.size() << " functions in order, " << Edges.size()
++         << " calls between them\n";
++  return 0;
++}
++
++} // namespace
++
++std::optional<int> llvm::machineBlocksMain() {
++  if (BlockInfoSubcommand)
++    return blockInfoMain();
++  if (BlockProfileSubcommand)
++    return blockProfileMain();
++  return std::nullopt;
++}
+diff --git a/llvm/tools/llvm-profdata/MachineBlocks.h b/llvm/tools/llvm-profdata/MachineBlocks.h
+new file mode 100644
+index 000000000000..d173465ce678
+--- /dev/null
++++ b/llvm/tools/llvm-profdata/MachineBlocks.h
+@@ -0,0 +1,22 @@
++//===- MachineBlocks.h - Profiles from counts of machine blocks -*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_TOOLS_LLVM_PROFDATA_MACHINEBLOCKS_H
++#define LLVM_TOOLS_LLVM_PROFDATA_MACHINEBLOCKS_H
++
++#include <optional>
++
++namespace llvm {
++
++/// Runs the block-info or block-profile subcommand if it was given, and returns
++/// its exit code.
++std::optional<int> machineBlocksMain();
++
++} // namespace llvm
++
++#endif // LLVM_TOOLS_LLVM_PROFDATA_MACHINEBLOCKS_H
+diff --git a/llvm/tools/llvm-profdata/llvm-profdata.cpp b/llvm/tools/llvm-profdata/llvm-profdata.cpp
+index a50f427d3269..c806a2c236b6 100644
+--- a/llvm/tools/llvm-profdata/llvm-profdata.cpp
++++ b/llvm/tools/llvm-profdata/llvm-profdata.cpp
+@@ -10,6 +10,7 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++#include "MachineBlocks.h"
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/ScopeExit.h"
+ #include "llvm/ADT/SmallSet.h"
+@@ -3503,6 +3504,9 @@ int main(int argc, const char *argv[]) {
+   if (MergeSubcommand)
+     return merge_main(ProgName);
+ 
++  if (std::optional<int> ExitCode = machineBlocksMain())
++    return *ExitCode;
++
+   errs() << ProgName
+          << ": Unknown command. Run llvm-profdata --help for usage.\n";
+   return 1;

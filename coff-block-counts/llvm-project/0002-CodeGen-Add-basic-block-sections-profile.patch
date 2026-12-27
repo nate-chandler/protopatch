@@ -1,0 +1,109 @@
+From 2da49720695a6dc30c122032668355f62bbe40d5 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 22 Dec 2026 12:41:22 -0800
+Subject: [PATCH 2/7] [CodeGen] Add -basic-block-sections-profile
+
+A basic block sections profile reaches the backend through TargetOptions,
+which clang sets for -fbasic-block-sections=list=<file> and the LLVM tools
+for -basic-block-sections=<file>. Other compilers, such as Swift's, make a
+TargetOptions of their own, and pass on LLVM options but have none for this
+one: in a compiler that happens to link the options of the LLVM tools,
+-basic-block-sections=<file> is even accepted, and does nothing.
+
+Add a hidden option for it to the pass configuration, as machine function
+splitting and flow-sensitive profiles have.
+---
+ llvm/lib/CodeGen/TargetPassConfig.cpp         | 23 ++++++++++++
+ .../basic-block-sections-profile-option.ll    | 35 +++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-profile-option.ll
+
+diff --git a/llvm/lib/CodeGen/TargetPassConfig.cpp b/llvm/lib/CodeGen/TargetPassConfig.cpp
+index 0a63857e92f4..7df893aa8414 100644
+--- a/llvm/lib/CodeGen/TargetPassConfig.cpp
++++ b/llvm/lib/CodeGen/TargetPassConfig.cpp
+@@ -41,6 +41,8 @@
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/Discriminator.h"
+ #include "llvm/Support/ErrorHandling.h"
++#include "llvm/Support/IOSandbox.h"
++#include "llvm/Support/MemoryBuffer.h"
+ #include "llvm/Support/SaveAndRestore.h"
+ #include "llvm/Support/Threading.h"
+ #include "llvm/Support/VirtualFileSystem.h"
+@@ -206,6 +208,14 @@ static cl::opt<std::string> FSRemappingFile(
+     "fs-remapping-file", cl::init(""), cl::value_desc("filename"),
+     cl::desc("Flow Sensitive profile remapping file name."), cl::Hidden);
+ 
++// Specify the basic block sections profile, for compilers that have no option
++// of their own to set TargetOptions::BBSections with.
++static cl::opt<std::string> BasicBlockSectionsProfile(
++    "basic-block-sections-profile", cl::init(""), cl::value_desc("filename"),
++    cl::desc("Emit basic block sections for the functions in this profile, as "
++             "with -basic-block-sections=<filename>"),
++    cl::Hidden);
++
+ // Temporary option to allow experimenting with MachineScheduler as a post-RA
+ // scheduler. Targets can "properly" enable this with
+ // substitutePass(&PostRASchedulerID, &PostMachineSchedulerID).
+@@ -631,6 +641,19 @@ TargetPassConfig::TargetPassConfig(TargetMachine &TM, PassManagerBase &PM)
+   if (EnableGlobalISelAbort.getNumOccurrences())
+     TM.Options.GlobalISelAbort = EnableGlobalISelAbort;
+ 
++  if (!BasicBlockSectionsProfile.empty()) {
++    // Clang doesn't know of this input, and doesn't allow for reading it.
++    auto BypassSandbox = sys::sandbox::scopedDisable();
++    ErrorOr<std::unique_ptr<MemoryBuffer>> Profile =
++        MemoryBuffer::getFile(BasicBlockSectionsProfile);
++    if (std::error_code EC = Profile.getError())
++      reportFatalUsageError("cannot read basic block sections profile '" +
++                            Twine(BasicBlockSectionsProfile) +
++                            "': " + EC.message());
++    TM.Options.BBSections = BasicBlockSection::List;
++    TM.Options.BBSectionsFuncListBuf = std::move(*Profile);
++  }
++
+   setStartStopPasses();
+ }
+ 
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-profile-option.ll b/llvm/test/CodeGen/X86/basic-block-sections-profile-option.ll
+new file mode 100644
+index 000000000000..015702871a11
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-profile-option.ll
+@@ -0,0 +1,35 @@
++; -basic-block-sections-profile does what -basic-block-sections=<file> does, for
++; compilers that don't have an option for it.
++
++; RUN: echo 'v1' > %t
++; RUN: echo 'f foo' >> %t
++; RUN: echo 'c 0 1' >> %t
++; RUN: llc < %s -mtriple=x86_64-pc-linux-gnu -basic-block-sections=%t -o %t.1.s
++; RUN: llc < %s -mtriple=x86_64-pc-linux-gnu -basic-block-sections-profile=%t -o %t.2.s
++; RUN: cmp %t.1.s %t.2.s
++; RUN: FileCheck %s < %t.2.s
++
++; RUN: not llc < %s -mtriple=x86_64-pc-linux-gnu -basic-block-sections-profile=%t.missing \
++; RUN:   2>&1 | FileCheck %s --check-prefix=MISSING
++
++; CHECK:         .section .text.hot.foo,"ax",@progbits
++; CHECK-LABEL: foo:
++; CHECK:         .section .text.split.foo,"ax",@progbits
++; CHECK-NEXT:  foo.cold:
++
++; MISSING: cannot read basic block sections profile '{{.*}}.missing'
++
++define void @foo(i1 %c) {
++  br i1 %c, label %a, label %b
++
++a:
++  call void @f()
++  ret void
++
++b:
++  call void @g()
++  ret void
++}
++
++declare void @f()
++declare void @g()

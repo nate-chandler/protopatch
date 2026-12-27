@@ -1,0 +1,86 @@
+From b31a66243f876d501e783910f7dc85d8a756e457 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 22 Dec 2026 08:40:53 -0800
+Subject: [PATCH 1/7] [Clang][AArch64][COFF] Allow -fbasic-block-address-map on
+ Windows ARM64
+
+The address map was enabled for x86 COFF. The section it uses is not
+target specific, and ARM64 Windows emits it the same way, so allow the
+option there too.
+---
+ clang/lib/Driver/ToolChains/Clang.cpp         |  4 +--
+ clang/test/Driver/basic-block-address-map.c   |  1 +
+ .../AArch64/basic-block-address-map-coff.ll   | 35 +++++++++++++++++++
+ 3 files changed, 38 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/basic-block-address-map-coff.ll
+
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index 65703b62d07b..0a36f18d90d1 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -6695,8 +6695,8 @@ void Clang::ConstructJob(Compilation &C, const JobAction &Job,
+ 
+   if (Arg *A = Args.getLastArg(options::OPT_fbasic_block_address_map,
+                                options::OPT_fno_basic_block_address_map)) {
+-    if (((Triple.isX86() || Triple.isAArch64()) && Triple.isOSBinFormatELF()) ||
+-        (Triple.isX86() && Triple.isOSBinFormatCOFF())) {
++    if ((Triple.isX86() || Triple.isAArch64()) &&
++        (Triple.isOSBinFormatELF() || Triple.isOSBinFormatCOFF())) {
+       if (A->getOption().matches(options::OPT_fbasic_block_address_map))
+         A->render(Args, CmdArgs);
+     } else {
+diff --git a/clang/test/Driver/basic-block-address-map.c b/clang/test/Driver/basic-block-address-map.c
+index d060655aa8a2..392d6796b4a4 100644
+--- a/clang/test/Driver/basic-block-address-map.c
++++ b/clang/test/Driver/basic-block-address-map.c
+@@ -1,6 +1,7 @@
+ // RUN: %clang -### --target=x86_64 -fbasic-block-address-map %s -S 2>&1 | FileCheck -check-prefix=CHECK-PRESENT %s
+ // RUN: %clang -### --target=aarch64 -fbasic-block-address-map %s -S 2>&1 | FileCheck -check-prefix=CHECK-PRESENT %s
+ // RUN: %clang -### --target=x86_64-pc-windows-msvc -fbasic-block-address-map %s -S 2>&1 | FileCheck -check-prefix=CHECK-PRESENT %s
++// RUN: %clang -### --target=aarch64-pc-windows-msvc -fbasic-block-address-map %s -S 2>&1 | FileCheck -check-prefix=CHECK-PRESENT %s
+ // CHECK-PRESENT: -fbasic-block-address-map
+ 
+ // RUN: %clang -### --target=x86_64 -fno-basic-block-address-map %s -S 2>&1 | FileCheck %s --check-prefix=CHECK-ABSENT
+diff --git a/llvm/test/CodeGen/AArch64/basic-block-address-map-coff.ll b/llvm/test/CodeGen/AArch64/basic-block-address-map-coff.ll
+new file mode 100644
+index 000000000000..2bb1a86e725c
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/basic-block-address-map-coff.ll
+@@ -0,0 +1,35 @@
++; Check the basic block address map of ARM64 Windows.
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -function-sections \
++; RUN:   -basic-block-address-map | FileCheck %s
++
++declare void @g()
++
++define void @f(i1 %c) {
++entry:
++  br i1 %c, label %a, label %b
++a:
++  call void @g()
++  br label %b
++b:
++  ret void
++}
++
++; CHECK:      .section .llvm_bb_addr_map,"drD",associative,f,unique,0{{$}}
++; CHECK-NEXT: .byte 5 // version
++; CHECK-NEXT: .hword 32 // feature
++; CHECK-NEXT: .xword .Lfunc_begin0 // function address
++; CHECK-NEXT: .byte 3 // number of basic blocks
++; CHECK-NEXT: .byte 0 // BB id
++; CHECK-NEXT: .uleb128 .Lfunc_begin0-.Lfunc_begin0
++; CHECK-NEXT: .byte 0 // number of callsites
++; CHECK-NEXT: .uleb128 .LBB_END0_0-.Lfunc_begin0
++; CHECK-NEXT: .byte 8
++; CHECK-NEXT: .byte 1 // BB id
++; CHECK-NEXT: .uleb128 .LBB0_1-.LBB_END0_0
++; CHECK-NEXT: .byte 1 // number of callsites
++; CHECK-NEXT: .uleb128 .LBB0_1_CS0-.LBB0_1
++; CHECK-NEXT: .uleb128 .LBB_END0_1-.LBB0_1_CS0
++; CHECK-NEXT: .byte 8
++; CHECK-NEXT: .byte 2 // BB id
++; CHECK-NEXT: .uleb128 .LBB0_2-.LBB_END0_1
++; CHECK-NEXT: .byte 0 // number of callsites
+
+base-commit: 8699757762fa37c67e1c63d32f396e6e94c49994
