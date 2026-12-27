@@ -5,7 +5,7 @@ function's calls become a part of the function with its own place in the
 linker's order (`llvm-profdata block-profile --split-ratio`), and calls
 through pointers, taken from the IR profile, count for that order.
 
-Status: measured, worth having. Processor time of the compile commands of a
+Status: measured, worth having on ARM64. Processor time of the compile commands of a
 large app's debug build, against the layout by block counts alone:
 
 | | ARM64 | x86-64 |
@@ -16,8 +16,8 @@ large app's debug build, against the layout by block counts alone:
 
 These come from one pair of toolchains each. Three copies of each toolchain
 on ARM64, with the standard error: -0.53% ± 0.26 in the debug build, -0.90%
-± 0.17 in the release build. The x86-64 release build got 0.33% slower with one
-pair; three copies are being measured.
+± 0.17 in the release build. The x86-64 release build got slower, by 0.26% ± 0.04
+(also three copies).
 
 Three of the commits are fixes for branch relaxation between sections on
 ARM64, which functions in more than two parts need.
