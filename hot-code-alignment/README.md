@@ -12,6 +12,9 @@ commands of a large app's debug build:
 | On top of `coff-block-parts-order` | +0.06% | -0.22% |
 | On top of the block counts alone | -0.05% | not measured |
 
+The x86-64 release build gained 0.98% on top of `coff-block-parts-order` with
+one pair of toolchains; three copies of each are being measured.
+
 The first commit is independent of the rest: ARM64 COFF objects get the
 padding of a code alignment in one piece.
 
