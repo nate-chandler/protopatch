@@ -10,15 +10,13 @@ say where the saves happen.
   a function that run with the frame get unwind records of their own, the
   rest gets none.
 
-Status: measured. Processor time of the compile commands of a large app's
-debug build, three copies of each toolchain, with the standard error:
+Status: measured. Processor time of the compile commands of a large app,
+three copies of each toolchain, with the standard error:
 
-| | Change | Modelled before |
-|---|---|---|
-| ARM64 | -0.52% ± 0.16 | -0.60% |
-| x86-64 | -0.16% ± 0.07 | -0.88% |
-
-Release builds are being measured. One round on ARM64 gave -1.0%.
+| | Debug build | Release build | Modelled before |
+|---|---|---|---|
+| ARM64 | -0.52% ± 0.16 | -1.02% ± 0.08 | -0.60% |
+| x86-64 | -0.16% ± 0.07 | -0.32% ± 0.05 | -0.88% |
 
 Tested on Windows on both architectures: from every instruction the tests
 reached, `RtlVirtualUnwind` found the right caller, stack pointer and
