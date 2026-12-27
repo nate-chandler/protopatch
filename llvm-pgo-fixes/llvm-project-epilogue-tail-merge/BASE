@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/llvm-project.git
+base: 8827b53b453233b7a3ba735654585ec6cd704b81
+branch: win_epilogue_tail_merge
+head: 28768242a91a727db16998f5d7749d45e3ff90ee
+commits: 1
+exported: 2026-12-27T06:17:37Z
