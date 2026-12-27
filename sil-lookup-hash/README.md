@@ -13,8 +13,12 @@ code is the same. A large app on Windows:
 | Release build, Swift frontend's processor time | -19% | -21% |
 | Debug build, Swift frontend's processor time | -2.1% | -1.7% |
 
-x86-64, with PGO: -1.6% processor time in the debug build. Release builds are
-being measured.
+| x86-64 | Compiler without PGO | with PGO |
+|---|---|---|
+| Release build, Swift frontend's processor time | -15% | -16% |
+| Debug build, Swift frontend's processor time | not measured | -1.7% |
+
+Wall times of the x86-64 release build are being measured.
 
 The gain depends on the job: half of the modules gain about 1% or less, a
 tenth 42% or more, and one job went from 123 to 8 s. Those are the jobs which
