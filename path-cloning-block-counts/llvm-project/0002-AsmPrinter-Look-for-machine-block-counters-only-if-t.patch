@@ -1,0 +1,26 @@
+From cd8ce0aa7f210fbc2d4656435a07cc5949a9ad4c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 10:00:35 -0800
+Subject: [PATCH 2/8] [AsmPrinter] Look for machine block counters only if they
+ are enabled
+
+With the new pass manager, AsmPrinter isn't in a legacy pass manager, and
+looking up an analysis there asserts.
+---
+ llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+index c44d5b20f15b..bfdfbcdf4cd5 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+@@ -1549,6 +1549,9 @@ getDirectCalleeGUIDs(const MachineBasicBlock &MBB) {
+ 
+ // See llvm/ProfileData/MachineBlockProf.h for the sections and their format.
+ void AsmPrinter::emitMachineBlockCounters(const MachineFunction &MF) {
++  // The new pass manager doesn't have the pass or this way to get its results.
++  if (!isMachineBlockInstrumentationEnabled())
++    return;
+   auto *MBI = getAnalysisIfAvailable<MachineBlockInstrumentationInfo>();
+   if (!MBI)
+     return;

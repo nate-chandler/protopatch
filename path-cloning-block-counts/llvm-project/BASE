@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/llvm-project.git
+base: 726747448a3685a5267200e8376f34dfc809a662
+branch: bb_path_cloning
+head: 006ffb221a5582ee001edf4fc57b1b7e84e0aad7
+commits: 8
+exported: 2026-12-27T06:17:23Z

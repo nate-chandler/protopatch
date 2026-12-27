@@ -1,0 +1,766 @@
+From e684f0a1d4f21ac0a4a615a041ee01133d08e138 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 09:50:21 -0800
+Subject: [PATCH 7/8] [llvm-profdata] Choose blocks to clone from the counts of
+ paths
+
+With --clone-paths, block-profile has the compiler clone small blocks for
+one of their predecessors, using the counts of
+-machine-block-path-instrumentation.
+
+The counts of the paths give those of the edges into and out of the blocks,
+and flow inference gives the others. For each function, take the clone that
+makes the layout for these counts better by most, by the score that the
+compiler's own layout maximizes (extended TSP), until none saves enough
+jumps for its size. The profile then has the clones, and the counts of the
+blocks, clones and edges, from which the compiler makes the layout.
+---
+ llvm/docs/CommandGuide/llvm-profdata.rst      |  17 +-
+ .../llvm-profdata/machine-blocks-paths.s      | 141 ++++++
+ llvm/tools/llvm-profdata/MachineBlocks.cpp    | 453 +++++++++++++++++-
+ 3 files changed, 599 insertions(+), 12 deletions(-)
+ create mode 100644 llvm/test/tools/llvm-profdata/machine-blocks-paths.s
+
+diff --git a/llvm/docs/CommandGuide/llvm-profdata.rst b/llvm/docs/CommandGuide/llvm-profdata.rst
+index 160ed54659cd..ac3838067983 100644
+--- a/llvm/docs/CommandGuide/llvm-profdata.rst
++++ b/llvm/docs/CommandGuide/llvm-profdata.rst
+@@ -550,7 +550,8 @@ them. A program writes them to the directory that the environment variable
+ which all of its processes add their counts to.
+ 
+ The profile is for compiling the same code again, with the same options but
+-``-machine-block-instrumentation``, and with
++``-machine-block-instrumentation`` and
++``-machine-block-path-instrumentation``, and with
+ ``-mllvm -basic-block-sections-profile=<output>
+ -mllvm -basic-block-section-match-infer``.
+ 
+@@ -572,6 +573,20 @@ OPTIONS
+  Also write the names of the functions that ran, in an order that puts those
+  that call each other near each other, for ``/order:@<output>`` of the linker.
+ 
++.. option:: --clone-paths
++
++ Have the compiler copy small blocks for one of their predecessors where that
++ saves jumps, as the predecessor leads through the block to a successor that
++ the block itself is not followed by. The programs must have been compiled with
++ ``-mllvm -machine-block-path-instrumentation`` too, which counts how often each
++ path from a predecessor through a small block to a successor runs. The compiler
++ makes the copies only in functions with exactly the blocks that were counted.
++
++.. option:: --clone-paths-min-gain=<ratio>
++
++ How many jumps a copy must save for each of its bytes, as a ratio of how often
++ the average byte of the code that ran does. The default is 0.02.
++
+ EXIT STATUS
+ -----------
+ 
+diff --git a/llvm/test/tools/llvm-profdata/machine-blocks-paths.s b/llvm/test/tools/llvm-profdata/machine-blocks-paths.s
+new file mode 100644
+index 000000000000..27d0d898e298
+--- /dev/null
++++ b/llvm/test/tools/llvm-profdata/machine-blocks-paths.s
+@@ -0,0 +1,141 @@
++# REQUIRES: x86-registered-target
++
++## Choose blocks to clone from the counts of the paths through them.
++
++# RUN: rm -rf %t && mkdir -p %t
++# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-windows-msvc %s -o %t/a.obj
++# RUN: %python %S/Inputs/machine-block-counts.py %t/a.bbcounts \
++# RUN:   a1:100,60,40,100,60,40,60,0,0,40 a2:100,60,40,100,60,40,30,30,30,10 \
++# RUN:   a3:100,60,40,60,40,60,0,0,40 a4:7
++# RUN: llvm-profdata block-profile --clone-paths --info=%t/a.obj -o %t/prof %t/a.bbcounts \
++# RUN:   | FileCheck %s --check-prefix=SUMMARY
++# RUN: FileCheck %s --input-file=%t/prof --check-prefix=PROF --match-full-lines --strict-whitespace
++
++# SUMMARY: 3 copies of blocks in 3 functions, 24 bytes; jumps in the 3 functions with paths: 360, with the copies 180
++# SUMMARY: 4 functions, 18 blocks, 18 ran
++
++## Control goes from block 1 through 3 to 4, and from 2 through 3 to 5. A clone
++## of 3 for 1 lets both ways fall through. It has the counts of the paths from
++## its predecessor, and the block those of the others.
++#      PROF:v1
++# PROF-NEXT:f correlated
++# PROF-NEXT:p 1 3
++# PROF-NEXT:g 0:100,1:60,2:40 1:60,3.1:60 2:40,3:40 3:40,4:0,5:40 4:60 5:40 3.1:60,4:60,5:0
++# PROF-NEXT:h 0:10 1:11 2:12 3:13 4:14 5:15
++# PROF-NEXT:f even
++# PROF-NEXT:p 1 3
++# PROF-NEXT:g 0:100,1:60,2:40 1:60,3.1:60 2:40,3:40 3:40,4:30,5:10 4:60 5:40 3.1:60,4:30,5:30
++# PROF-NEXT:h 0:10 1:11 2:12 3:13 4:14 5:15
++## Block 3 has no counter, and gets the count that fits the others.
++# PROF-NEXT:f uncounted
++# PROF-NEXT:p 1 3
++# PROF-NEXT:g 0:100,1:60,2:40 1:60,3.1:60 2:40,3:40 4:60 5:40 3:40,4:0,5:40 3.1:60,4:60,5:0
++# PROF-NEXT:h 0:10 1:11 2:12 4:14 5:15 3:13
++# PROF-NEXT:f without
++# PROF-NEXT:g 0:7
++# PROF-NEXT:h 0:10
++
++## Where the paths split, a clone saves less, and here too little for its size.
++# RUN: llvm-profdata block-profile --clone-paths --clone-paths-min-gain=0.1 \
++# RUN:   --info=%t/a.obj -o %t/some %t/a.bbcounts
++# RUN: FileCheck %s --input-file=%t/some --check-prefix=SOME --match-full-lines --strict-whitespace
++
++#      SOME:f correlated
++# SOME-NEXT:p 1 3
++#      SOME:f even
++# SOME-NEXT:g 0:100 1:60 2:40 3:100 4:60 5:40
++#      SOME:f uncounted
++# SOME-NEXT:p 1 3
++
++## Without the option the counts of paths change nothing.
++# RUN: llvm-profdata block-profile --info=%t/a.obj -o %t/none %t/a.bbcounts
++# RUN: FileCheck %s --input-file=%t/none --check-prefix=NONE --match-full-lines --strict-whitespace
++
++#      NONE:f correlated
++# NONE-NEXT:g 0:100 1:60 2:40 3:100 4:60 5:40
++# NONE-NEXT:h 0:10 1:11 2:12 3:13 4:14 5:15
++#  NONE-NOT:p {{.*}}
++#      NONE:f uncounted
++# NONE-NEXT:g 0:100 1:60 2:40 4:60 5:40
++# NONE-NEXT:h 0:10 1:11 2:12 4:14 5:15 3:13
++
++# RUN: %python %S/Inputs/machine-block-counts.py %t/without.bbcounts a4:7
++# RUN: not llvm-profdata block-profile --clone-paths --info=%t/a.obj -o %t/bad %t/without.bbcounts 2>&1 \
++# RUN:   | FileCheck %s --check-prefix=NO-PATHS
++
++# NO-PATHS: error: no function has counts of paths; was the code compiled with -machine-block-path-instrumentation?
++
++.macro function id, flags, name, blocks
++  .quad \id
++  .byte \flags
++  .uleb128 1002f - 1001f
++1001:
++  .ascii "\name"
++1002:
++  .uleb128 0
++  .uleb128 \blocks
++.endm
++
++.macro block id
++  .uleb128 \id
++  .quad 0x10 + \id
++  .uleb128 0
++.endm
++
++.macro path from, through, to
++  .uleb128 \from, \through, \to + 1
++.endm
++
++.section .llvm_bb_info,"yn"
++
++.macro diamonds id, name
++function \id, 2, "\name", 6
++block 0
++block 1
++block 2
++block 3
++block 4
++block 5
++.uleb128 0
++.uleb128 2, 1, 2
++.uleb128 1, 3
++.uleb128 1, 3
++.uleb128 2, 4, 5
++.uleb128 0
++.uleb128 0
++.uleb128 4
++path 1, 3, 4
++path 1, 3, 5
++path 2, 3, 4
++path 2, 3, 5
++.uleb128 8, 8, 8, 8, 8, 8
++.endm
++
++diamonds 0xa1, "correlated"
++diamonds 0xa2, "even"
++
++function 0xa3, 2, "uncounted", 5
++block 0
++block 1
++block 2
++block 4
++block 5
++.uleb128 1
++.uleb128 3
++.quad 0x13
++.uleb128 2, 1, 2
++.uleb128 1, 3
++.uleb128 1, 3
++.uleb128 0
++.uleb128 0
++.uleb128 2, 4, 5
++.uleb128 4
++path 1, 3, 4
++path 1, 3, 5
++path 2, 3, 4
++path 2, 3, 5
++.uleb128 8, 8, 8, 8, 8, 8
++
++function 0xa4, 0, "without", 1
++block 0
++.uleb128 8
+diff --git a/llvm/tools/llvm-profdata/MachineBlocks.cpp b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+index 6a9b7446e692..96bc04c109e2 100644
+--- a/llvm/tools/llvm-profdata/MachineBlocks.cpp
++++ b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+@@ -35,7 +35,10 @@
+ #include "llvm/Support/WithColor.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include "llvm/Transforms/Utils/CodeLayout.h"
++#include "llvm/Transforms/Utils/SampleProfileInference.h"
+ #include <map>
++#include <numeric>
++#include <optional>
+ 
+ using namespace llvm;
+ using namespace llvm::machineblockprof;
+@@ -87,6 +90,19 @@ cl::opt<std::string> BlockProfileOrder(
+              "of the direct calls between them, for the linker's /order"),
+     cl::sub(BlockProfileSubcommand));
+ 
++cl::opt<bool> ClonePaths(
++    "clone-paths",
++    cl::desc("Have small blocks copied for predecessors that lead through them "
++             "often, where that saves jumps. Needs the counts of "
++             "-machine-block-path-instrumentation"),
++    cl::sub(BlockProfileSubcommand));
++cl::opt<double> ClonePathsMinGain(
++    "clone-paths-min-gain", cl::init(0.02), cl::value_desc("ratio"),
++    cl::desc("How many jumps a copy must save for each of its bytes, as a "
++             "ratio of how often the average byte of the code that ran runs "
++             "(default 0.02)"),
++    cl::sub(BlockProfileSubcommand));
++
+ [[noreturn]] void fail(const Twine &Message) {
+   WithColor::error(errs(), "llvm-profdata") << Message << "\n";
+   exit(1);
+@@ -96,16 +112,31 @@ struct Block {
+   uint64_t BBID;
+   uint64_t Hash;
+   SmallVector<uint64_t, 2> Callees;
++  /// Only for functions with paths.
++  SmallVector<uint64_t, 2> Successors;
+   uint64_t Size = 0;
+   uint64_t Count = 0;
+ };
+ 
++/// A path from a predecessor of a block to a successor of it.
++struct Path {
++  uint64_t PredBBID;
++  uint64_t BBID;
++  /// None for a block without successors.
++  std::optional<uint64_t> SuccBBID;
++  uint64_t Count = 0;
++};
++
+ struct FunctionInfo {
+   uint64_t ID = 0;
+   uint8_t Flags = 0;
+   StringRef Name;
+   StringRef File;
+   std::vector<Block> Blocks;
++  /// The blocks without a counter, only for functions with paths.
++  std::vector<Block> Skipped;
++  /// The paths with counters, which come after those of the blocks.
++  std::vector<Path> Paths;
+   /// All of the function's bytes in the input.
+   StringRef Bytes;
+ };
+@@ -143,10 +174,42 @@ Error readFunctionInfo(StringRef Data, uint64_t &Offset, FunctionInfo &FI,
+     if (WithBlocks)
+       FI.Blocks.push_back(std::move(B));
+   }
+-  for (uint64_t I = 0; C && I < N; ++I) {
++  uint64_t NumSkipped = 0;
++  auto GetBlock = [&](uint64_t I) -> Block & {
++    return I < N ? FI.Blocks[I] : FI.Skipped[I - N];
++  };
++  if (FI.Flags & HasPaths) {
++    NumSkipped = DE.getULEB128(C);
++    for (uint64_t I = 0; C && I < NumSkipped; ++I) {
++      Block B;
++      B.BBID = DE.getULEB128(C);
++      B.Hash = DE.getU64(C);
++      if (WithBlocks)
++        FI.Skipped.push_back(std::move(B));
++    }
++    for (uint64_t I = 0; C && I < N + NumSkipped; ++I) {
++      uint64_t NumSuccessors = DE.getULEB128(C);
++      for (uint64_t J = 0; C && J < NumSuccessors; ++J) {
++        uint64_t Successor = DE.getULEB128(C);
++        if (WithBlocks)
++          GetBlock(I).Successors.push_back(Successor);
++      }
++    }
++    uint64_t NumPaths = DE.getULEB128(C);
++    for (uint64_t I = 0; C && I < NumPaths; ++I) {
++      Path P;
++      P.PredBBID = DE.getULEB128(C);
++      P.BBID = DE.getULEB128(C);
++      if (uint64_t Successor = DE.getULEB128(C))
++        P.SuccBBID = Successor - 1;
++      if (WithBlocks)
++        FI.Paths.push_back(P);
++    }
++  }
++  for (uint64_t I = 0; C && I < N + NumSkipped; ++I) {
+     uint64_t Size = DE.getULEB128(C);
+     if (WithBlocks)
+-      FI.Blocks[I].Size = Size;
++      GetBlock(I).Size = Size;
+   }
+   if (Error E = C.takeError())
+     return E;
+@@ -359,17 +422,361 @@ void readCounts(StringRef Path, FunctionCounts &Counts) {
+          << NumWrites << " times\n";
+ }
+ 
++/// A copy of a block for one of its predecessors.
++struct Clone {
++  uint64_t PredBBID;
++  uint64_t BBID;
++};
++
++/// A block, or a copy of one, with the edges to others.
++struct CFGNode {
++  uint64_t BBID;
++  /// Which copy it is, from 1, or 0 for the block itself.
++  unsigned CloneID;
++  /// The index of the block itself.
++  unsigned Original;
++  uint64_t Size;
++  uint64_t Count;
++  /// The indices of the successors, and how often control goes there.
++  SmallVector<std::pair<unsigned, uint64_t>, 2> Successors;
++};
++
+ struct Function : FunctionInfo {
+   uint64_t Total = 0;
+   uint64_t EntryCount = 0;
+   /// The size of the blocks that ran.
+   uint64_t HotSize = 0;
++  /// The copies of blocks to make, in this order, and the function with them.
++  std::vector<Clone> Clones;
++  std::vector<CFGNode> CFG;
++
++  /// The blocks with and then those without a count.
++  auto allBlocks() const { return concat<const Block>(Blocks, Skipped); }
+ };
+ 
+ /// What the profile can say of a function: the name and, unless any object file
+ /// may define it, the file.
+ using FunctionKey = std::pair<StringRef, StringRef>;
+ 
++/// A block and one of its predecessors, and where control goes from there.
++struct CloneCandidate {
++  unsigned Pred;
++  unsigned This;
++  uint64_t Count = 0;
++  SmallVector<std::pair<unsigned, uint64_t>, 2> SuccessorCounts;
++  double Gain = 0;
++};
++
++/// Returns the block and predecessor pairs of \p F of which all paths were
++/// counted, for the blocks in \p CFG and their indices in \p IndexOf.
++std::vector<CloneCandidate>
++getCloneCandidates(const Function &F, ArrayRef<CFGNode> CFG,
++                   const DenseMap<uint64_t, unsigned> &IndexOf) {
++  MapVector<std::pair<uint64_t, uint64_t>, SmallVector<const Path *, 2>> Paths;
++  for (const Path &P : F.Paths)
++    Paths[{P.PredBBID, P.BBID}].push_back(&P);
++  std::vector<CloneCandidate> Candidates;
++  for (const auto &[Edge, EdgePaths] : Paths) {
++    auto Pred = IndexOf.find(Edge.first), This = IndexOf.find(Edge.second);
++    if (Pred == IndexOf.end() || This == IndexOf.end() ||
++        EdgePaths.size() !=
++            std::max<size_t>(CFG[This->second].Successors.size(), 1))
++      continue;
++    CloneCandidate C;
++    C.Pred = Pred->second;
++    C.This = This->second;
++    for (const Path *P : EdgePaths) {
++      C.Count = SaturatingAdd(C.Count, P->Count);
++      if (P->SuccBBID)
++        C.SuccessorCounts.push_back({IndexOf.lookup(*P->SuccBBID), P->Count});
++    }
++    Candidates.push_back(std::move(C));
++  }
++  return Candidates;
++}
++
++/// Returns the control flow graph of \p F, without the counts of the edges, and
++/// the indices of the blocks in \p IndexOf. Returns nothing for a function that
++/// inference can't do, for which the entry must have a counter and no
++/// predecessors.
++std::vector<CFGNode> getCFG(const Function &F,
++                            DenseMap<uint64_t, unsigned> &IndexOf) {
++  std::vector<CFGNode> CFG;
++  for (const Block &B : F.allBlocks()) {
++    IndexOf[B.BBID] = CFG.size();
++    CFG.push_back({B.BBID, 0, unsigned(CFG.size()), B.Size, B.Count, {}});
++  }
++  if (CFG.front().BBID != 0)
++    return {};
++  for (auto [Node, B] : zip_equal(CFG, F.allBlocks()))
++    for (uint64_t Successor : B.Successors) {
++      auto It = IndexOf.find(Successor);
++      if (It == IndexOf.end() || It->second == 0)
++        return {};
++      Node.Successors.push_back({It->second, 0});
++    }
++  return CFG;
++}
++
++/// Gives the edges in \p CFG their counts: those that the paths of
++/// \p Candidates tell, and for the others what fits the counts of the blocks.
++/// Only the first \p NumCounted blocks have a count; the others get one too.
++void inferCounts(MutableArrayRef<CFGNode> CFG, size_t NumCounted,
++                 ArrayRef<CloneCandidate> Candidates) {
++  std::vector<SmallVector<unsigned, 4>> Predecessors(CFG.size());
++  for (auto [I, Node] : enumerate(CFG))
++    for (auto [Successor, Count] : Node.Successors)
++      Predecessors[Successor].push_back(I);
++
++  // The edges into blocks with paths are known for the predecessors with paths,
++  // and those out of them if all predecessors have some.
++  std::map<std::pair<unsigned, unsigned>, uint64_t> EdgesIn, EdgesOut;
++  for (const CloneCandidate &C : Candidates) {
++    EdgesIn[{C.Pred, C.This}] = C.Count;
++    for (auto [Successor, Count] : C.SuccessorCounts) {
++      uint64_t &Out = EdgesOut[{C.This, Successor}];
++      Out = SaturatingAdd(Out, Count);
++    }
++  }
++
++  // Infer the rest, in the part of the graph that is on a way from the entry to
++  // an exit, as the inference needs.
++  auto GetReachable = [&](SmallVector<unsigned> Worklist, auto GetNext) {
++    std::vector<bool> Reachable(CFG.size());
++    while (!Worklist.empty()) {
++      unsigned I = Worklist.pop_back_val();
++      if (Reachable[I])
++        continue;
++      Reachable[I] = true;
++      GetNext(I, Worklist);
++    }
++    return Reachable;
++  };
++  SmallVector<unsigned> Exits;
++  for (auto [I, Node] : enumerate(CFG))
++    if (Node.Successors.empty())
++      Exits.push_back(I);
++  std::vector<bool> FromEntry =
++      GetReachable({0}, [&](unsigned I, SmallVectorImpl<unsigned> &Next) {
++        for (auto [Successor, Count] : CFG[I].Successors)
++          Next.push_back(Successor);
++      });
++  std::vector<bool> ToExit =
++      GetReachable(Exits, [&](unsigned I, SmallVectorImpl<unsigned> &Next) {
++        append_range(Next, Predecessors[I]);
++      });
++  if (!ToExit[0])
++    return;
++  FlowFunction Flow;
++  std::vector<unsigned> FlowIndex(CFG.size());
++  for (auto [I, Node] : enumerate(CFG)) {
++    if (!FromEntry[I] || !ToExit[I])
++      continue;
++    FlowIndex[I] = Flow.Blocks.size();
++    FlowBlock B;
++    B.Index = Flow.Blocks.size();
++    B.Weight = Node.Count;
++    B.HasUnknownWeight = I >= NumCounted;
++    Flow.Blocks.push_back(B);
++  }
++  std::vector<uint64_t *> JumpCounts;
++  for (auto [I, Node] : enumerate(CFG))
++    for (auto &[Successor, Count] : Node.Successors) {
++      if (!FromEntry[I] || !ToExit[Successor])
++        continue;
++      FlowJump J;
++      J.Source = FlowIndex[I];
++      J.Target = FlowIndex[Successor];
++      auto In = EdgesIn.find({I, Successor});
++      auto Out = EdgesOut.find({I, Successor});
++      if (In != EdgesIn.end()) {
++        J.Weight = In->second;
++        J.HasUnknownWeight = false;
++      } else if (Out != EdgesOut.end() &&
++                 all_of(Predecessors[I], [&, This = I](unsigned Pred) {
++                   return EdgesIn.count({Pred, This});
++                 })) {
++        J.Weight = Out->second;
++        J.HasUnknownWeight = false;
++      }
++      Flow.Jumps.push_back(J);
++      JumpCounts.push_back(&Count);
++    }
++  for (FlowJump &J : Flow.Jumps) {
++    Flow.Blocks[J.Source].SuccJumps.push_back(&J);
++    Flow.Blocks[J.Target].PredJumps.push_back(&J);
++  }
++  applyFlowInference(Flow);
++  for (auto [J, Count] : zip_equal(Flow.Jumps, JumpCounts))
++    *Count = J.Flow;
++  for (size_t I = NumCounted; I < CFG.size(); ++I)
++    if (FromEntry[I] && ToExit[I])
++      CFG[I].Count = Flow.Blocks[FlowIndex[I]].Flow;
++}
++
++/// The layout of the blocks that the compiler would make for \p CFG with
++/// -basic-block-section-match-infer: how good it is, and the jumps in it.
++struct Layout {
++  double Score = 0;
++  uint64_t Jumps = 0;
++
++  explicit Layout(ArrayRef<CFGNode> CFG) {
++    // Blocks that didn't run change neither, only how long this takes.
++    SmallVector<unsigned, 0> Ran;
++    std::vector<std::optional<unsigned>> Index(CFG.size());
++    for (auto [I, Node] : enumerate(CFG))
++      if (I == 0 || Node.Count) {
++        Index[I] = Ran.size();
++        Ran.push_back(I);
++      }
++    SmallVector<uint64_t, 0> Sizes, Counts;
++    SmallVector<codelayout::EdgeCount, 0> Edges;
++    for (auto [I, Node] : enumerate(map_range(
++             Ran, [&](unsigned I) -> const CFGNode & { return CFG[I]; }))) {
++      Sizes.push_back(std::max<uint64_t>(Node.Size, 1));
++      Counts.push_back(Node.Count);
++      for (auto [Successor, Count] : Node.Successors)
++        if (Index[Successor])
++          Edges.push_back({I, *Index[Successor], Count});
++    }
++    std::vector<uint64_t> Order(Ran.size());
++    std::iota(Order.begin(), Order.end(), 0);
++    if (Ran.size() > 2)
++      Order = codelayout::computeExtTspLayout(Sizes, Counts, Edges);
++    Score = codelayout::calcExtTspScore(Order, Sizes, Edges);
++    std::vector<uint64_t> Next(Ran.size(), Ran.size());
++    for (auto [This, After] : zip(Order, drop_begin(Order)))
++      Next[This] = After;
++    for (const codelayout::EdgeCount &E : Edges)
++      if (Next[E.src] != E.dst)
++        Jumps += E.count;
++  }
++};
++
++/// Gives the predecessor in \p C a copy of the block of its own.
++void addClone(std::vector<CFGNode> &CFG, const CloneCandidate &C,
++              unsigned CloneID) {
++  auto *Edge = find_if(CFG[C.Pred].Successors,
++                       [&](const auto &S) { return S.first == C.This; });
++  uint64_t Count = Edge->second;
++  Edge->first = CFG.size();
++  CFGNode Copy = CFG[C.This];
++  Copy.CloneID = CloneID;
++  Copy.Count = Count;
++  CFGNode &This = CFG[C.This];
++  This.Count -= std::min(This.Count, Count);
++  for (auto [Old, New] : zip_equal(This.Successors, Copy.Successors)) {
++    // The predecessor may have lost some of its count to a copy of its own.
++    // What is known of the paths is for all copies.
++    double Share = 0;
++    for (auto [Successor, PathCount] : C.SuccessorCounts)
++      if (Successor == CFG[Old.first].Original)
++        Share = double(PathCount) / C.Count;
++    New.second = std::min<uint64_t>(Old.second, Share * Count + 0.5);
++    Old.second -= New.second;
++  }
++  CFG.push_back(std::move(Copy));
++}
++
++/// Chooses the copies of blocks in \p F that make a better layout possible,
++/// each by at least \p MinGainPerByte jumps for each of its bytes. Returns the
++/// jumps in the layouts without and with the copies.
++std::pair<uint64_t, uint64_t> chooseClones(Function &F, double MinGainPerByte) {
++  DenseMap<uint64_t, unsigned> IndexOf;
++  std::vector<CFGNode> CFG = getCFG(F, IndexOf);
++  if (CFG.empty())
++    return {0, 0};
++  std::vector<CloneCandidate> Candidates = getCloneCandidates(F, CFG, IndexOf);
++  inferCounts(CFG, F.Blocks.size(), Candidates);
++
++  Layout Before(CFG);
++  double Score = Before.Score;
++  std::vector<unsigned> NumClones(CFG.size());
++  auto GetMinGain = [&](const CloneCandidate &C) {
++    return std::max(1.0, MinGainPerByte * CFG[C.This].Size);
++  };
++  auto UpdateGain = [&](CloneCandidate &C) {
++    // A copy can't take the place of the block itself, or do more than turn the
++    // ways to and from it into fallthroughs.
++    uint64_t Count = 0;
++    for (auto [Successor, EdgeCount] : CFG[C.Pred].Successors)
++      if (Successor == C.This)
++        Count = EdgeCount;
++    C.Gain = 0;
++    if (!C.Count || Count >= CFG[C.This].Count || 2.2 * Count < GetMinGain(C))
++      return;
++    std::vector<CFGNode> WithClone = CFG;
++    addClone(WithClone, C, NumClones[C.This] + 1);
++    C.Gain = Layout(WithClone).Score - Score;
++  };
++  auto HasLessGain = [](const CloneCandidate &A, const CloneCandidate &B) {
++    return std::tie(A.Gain, B.Pred, B.This) < std::tie(B.Gain, A.Pred, A.This);
++  };
++  for_each(Candidates, UpdateGain);
++  erase_if(Candidates,
++           [&](const CloneCandidate &C) { return C.Gain < GetMinGain(C); });
++  std::make_heap(Candidates.begin(), Candidates.end(), HasLessGain);
++  while (!Candidates.empty()) {
++    std::pop_heap(Candidates.begin(), Candidates.end(), HasLessGain);
++    CloneCandidate C = std::move(Candidates.back());
++    Candidates.pop_back();
++    // The copies made since may have changed the gain.
++    UpdateGain(C);
++    if (C.Gain < GetMinGain(C))
++      continue;
++    if (!Candidates.empty() && C.Gain < Candidates.front().Gain) {
++      Candidates.push_back(std::move(C));
++      std::push_heap(Candidates.begin(), Candidates.end(), HasLessGain);
++      continue;
++    }
++    addClone(CFG, C, ++NumClones[C.This]);
++    Score += C.Gain;
++    F.Clones.push_back({CFG[C.Pred].BBID, CFG[C.This].BBID});
++  }
++  if (F.Clones.empty())
++    return {Before.Jumps, Before.Jumps};
++  F.CFG = std::move(CFG);
++  return {Before.Jumps, Layout(F.CFG).Jumps};
++}
++
++/// Chooses the copies of blocks to make in \p Functions.
++void chooseClones(ArrayRef<Function *> Functions) {
++  double TotalSize = 0, TotalRun = 0;
++  for (const Function *F : Functions)
++    for (const Block &B : F->Blocks) {
++      if (B.Count)
++        TotalSize += B.Size;
++      TotalRun += double(B.Count) * B.Size;
++    }
++  if (!TotalSize)
++    return;
++  double MinGainPerByte = ClonePathsMinGain * TotalRun / TotalSize;
++  std::vector<std::pair<uint64_t, uint64_t>> Jumps(Functions.size());
++  parallelFor(0, Functions.size(), [&](size_t I) {
++    if (!Functions[I]->Paths.empty())
++      Jumps[I] = chooseClones(*Functions[I], MinGainPerByte);
++  });
++  size_t NumClones = 0, NumFunctions = 0, NumWithPaths = 0;
++  uint64_t Size = 0, Before = 0, After = 0;
++  for (auto [F, FunctionJumps] : zip_equal(Functions, Jumps)) {
++    NumWithPaths += !F->Paths.empty();
++    NumFunctions += !F->Clones.empty();
++    NumClones += F->Clones.size();
++    for (const CFGNode &Node : F->CFG)
++      if (Node.CloneID)
++        Size += Node.Size;
++    Before = SaturatingAdd(Before, FunctionJumps.first);
++    After = SaturatingAdd(After, FunctionJumps.second);
++  }
++  if (!NumWithPaths)
++    fail("no function has counts of paths; was the code compiled with "
++         "-machine-block-path-instrumentation?");
++  outs() << NumClones << " copies of blocks in " << NumFunctions
++         << " functions, " << Size << " bytes; jumps in the " << NumWithPaths
++         << " functions with paths: " << Before << ", with the copies " << After
++         << "\n";
++}
++
+ bool isProfileWord(StringRef S) {
+   return !S.empty() && S.find_first_of(" \t\r\n") == StringRef::npos;
+ }
+@@ -402,7 +809,7 @@ int blockProfileMain() {
+         if (CountsIt == Counts.end())
+           return;
+         const std::vector<uint64_t> &C = CountsIt->second;
+-        if (C.size() != FI.Blocks.size())
++        if (C.size() != FI.Blocks.size() + FI.Paths.size())
+           fail("the description of '" + FI.Name +
+                "' has another number of counters");
+         Function F;
+@@ -410,7 +817,10 @@ int blockProfileMain() {
+         F.Name = Strings.save(FI.Name);
+         F.File = Strings.save(FI.File);
+         F.Bytes = StringRef();
+-        for (auto [B, Count] : zip_equal(F.Blocks, C)) {
++        for (auto [P, Count] :
++             zip_equal(F.Paths, ArrayRef(C).drop_front(F.Blocks.size())))
++          P.Count = Count;
++        for (auto [B, Count] : zip(F.Blocks, C)) {
+           B.Count = Count;
+           F.Total = SaturatingAdd(F.Total, Count);
+           if (B.BBID == 0)
+@@ -434,15 +844,15 @@ int blockProfileMain() {
+   // told apart by their files, or the one that isn't if it ran more than all of
+   // them.
+   size_t NumCopies = 0, NumAmbiguous = 0;
+-  std::vector<const Function *> Chosen;
++  std::vector<Function *> Chosen;
+   for (size_t I = 0; I < Functions.size();) {
+     size_t End = I;
+-    const Function *Anywhere = nullptr;
+-    std::vector<const Function *> InFiles;
++    Function *Anywhere = nullptr;
++    std::vector<Function *> InFiles;
+     uint64_t InFilesTotal = 0;
+     for (; End < Functions.size() && Functions[End].Name == Functions[I].Name;
+          ++End) {
+-      const Function &F = Functions[End];
++      Function &F = Functions[End];
+       if (End > I && F.File == Functions[End - 1].File) {
+         ++NumCopies;
+         continue;
+@@ -470,6 +880,9 @@ int blockProfileMain() {
+     I = End;
+   }
+ 
++  if (ClonePaths)
++    chooseClones(Chosen);
++
+   std::error_code EC;
+   raw_fd_ostream OS(BlockProfileOutput, EC, sys::fs::OF_None);
+   if (EC)
+@@ -481,14 +894,32 @@ int blockProfileMain() {
+     // when the files are elsewhere.
+     if (isProfileWord(F->File) && SharedNames.contains(F->Name))
+       OS << "m " << F->File << "\n";
+-    OS << "f " << F->Name << "\ng";
++    OS << "f " << F->Name << "\n";
++    for (const Clone &C : F->Clones)
++      OS << "p " << C.PredBBID << " " << C.BBID << "\n";
++    OS << "g";
+     for (const Block &B : F->Blocks) {
+-      OS << " " << B.BBID << ":" << B.Count;
++      if (F->Clones.empty())
++        OS << " " << B.BBID << ":" << B.Count;
+       ++NumBlocks;
+       NumBlocksRun += B.Count != 0;
+     }
++    auto WriteCount = [&](const CFGNode &Node, uint64_t Count) {
++      OS << Node.BBID;
++      if (Node.CloneID)
++        OS << "." << Node.CloneID;
++      OS << ":" << Count;
++    };
++    for (const CFGNode &Node : F->CFG) {
++      OS << " ";
++      WriteCount(Node, Node.Count);
++      for (auto [Successor, Count] : Node.Successors) {
++        OS << ",";
++        WriteCount(F->CFG[Successor], Count);
++      }
++    }
+     OS << "\nh";
+-    for (const Block &B : F->Blocks)
++    for (const Block &B : F->allBlocks())
+       OS << " " << B.BBID << ":" << utohexstr(B.Hash, /*LowerCase=*/true);
+     OS << "\n";
+   }

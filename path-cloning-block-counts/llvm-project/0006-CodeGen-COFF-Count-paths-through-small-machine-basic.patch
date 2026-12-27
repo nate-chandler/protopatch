@@ -1,0 +1,991 @@
+From 8b432ed77c12582acf634d6c4a7d7b2062c4f65c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 09:50:21 -0800
+Subject: [PATCH 6/8] [CodeGen][COFF] Count paths through small machine basic
+ blocks
+
+A copy of a small block for one of its predecessors pays off where this
+leads through the block to another successor than the others do, and the
+counts of blocks don't tell where. With the new option
+-machine-block-path-instrumentation, -machine-block-instrumentation also
+counts how often each path from a predecessor of such a block to a successor
+runs. That is only for blocks that can be cloned, of up to eight
+instructions, and that ran at all if the code is compiled with a profile.
+
+To know at a successor where control came from, give each predecessor a copy
+of the block of its own, and count on the ways out of the copies. The copies
+share the counter of the block, so the counts of blocks are the same as
+without the option.
+
+The counters of the paths follow those of the blocks, so nothing changes for
+the runtime. The description of a function with such counters has a flag, and
+says what the paths and the successors of the blocks are. It also lists the
+blocks for which no register was free for a counter: the control flow graph
+isn't complete without them.
+---
+ .../CodeGen/MachineBlockInstrumentation.h     |  30 +-
+ .../llvm/ProfileData/MachineBlockProf.h       |  20 +-
+ llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp    |  61 +++-
+ .../CodeGen/MachineBlockInstrumentation.cpp   | 244 ++++++++++++++--
+ .../machine-block-path-instrumentation.mir    | 121 ++++++++
+ .../X86/basic-block-sections-cloning-coff.ll  |  15 +-
+ .../machine-block-path-instrumentation.mir    | 263 ++++++++++++++++++
+ 7 files changed, 730 insertions(+), 24 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/machine-block-path-instrumentation.mir
+ create mode 100644 llvm/test/CodeGen/X86/machine-block-path-instrumentation.mir
+
+diff --git a/llvm/include/llvm/CodeGen/MachineBlockInstrumentation.h b/llvm/include/llvm/CodeGen/MachineBlockInstrumentation.h
+index 24c11820aa2a..c280fe6fd30f 100644
+--- a/llvm/include/llvm/CodeGen/MachineBlockInstrumentation.h
++++ b/llvm/include/llvm/CodeGen/MachineBlockInstrumentation.h
+@@ -25,11 +25,13 @@
+ #ifndef LLVM_CODEGEN_MACHINEBLOCKINSTRUMENTATION_H
+ #define LLVM_CODEGEN_MACHINEBLOCKINSTRUMENTATION_H
+ 
++#include "llvm/ADT/MapVector.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/StringMap.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/Pass.h"
+ #include "llvm/Support/Compiler.h"
++#include <optional>
+ 
+ namespace llvm {
+ 
+@@ -47,16 +49,30 @@ class LLVM_ABI MachineBlockInstrumentationInfo : public ImmutablePass {
+ public:
+   struct Block {
+     const MachineBasicBlock *MBB;
+-    /// The block's 64-bit counter, which the AsmPrinter defines.
++    /// The block's 64-bit counter, which the AsmPrinter defines, or null.
+     MCSymbol *Counter;
+     unsigned BBID;
+     uint64_t Hash;
++    /// The IDs of the successors, if the function has path counters.
++    SmallVector<unsigned, 2> Successors;
++  };
++
++  /// A path from a predecessor of a block to a successor of it. Not every path
++  /// through every block has a counter.
++  struct Path {
++    unsigned PredBBID;
++    unsigned BBID;
++    /// None for a block without successors.
++    std::optional<unsigned> SuccBBID;
++    MCSymbol *Counter;
+   };
+ 
+   struct FunctionInfo {
+     SmallVector<Block, 0> Blocks;
++    /// The counters of paths, which come after those of the blocks.
++    SmallVector<Path, 0> Paths;
+     /// Blocks that couldn't be counted, as no register was free.
+-    unsigned Skipped = 0;
++    SmallVector<Block, 0> Skipped;
+   };
+ 
+   static char ID;
+@@ -84,6 +100,16 @@ public:
+   void getAnalysisUsage(AnalysisUsage &AU) const override;
+ 
+   bool runOnMachineFunction(MachineFunction &MF) override;
++
++private:
++  /// Blocks and, of their predecessors, those that branch to them. The others,
++  /// such as those with a jump table, keep the block itself.
++  using PathBlockMap =
++      MapVector<MachineBasicBlock *, SmallVector<MachineBasicBlock *, 4>>;
++
++  PathBlockMap findPathBlocks(MachineFunction &MF);
++  void countPaths(MachineFunction &MF, const PathBlockMap &PathBlocks,
++                  MachineBlockInstrumentationInfo::FunctionInfo &FI);
+ };
+ 
+ } // end namespace llvm
+diff --git a/llvm/include/llvm/ProfileData/MachineBlockProf.h b/llvm/include/llvm/ProfileData/MachineBlockProf.h
+index b5ddfe81ca27..89853f4664d7 100644
+--- a/llvm/include/llvm/ProfileData/MachineBlockProf.h
++++ b/llvm/include/llvm/ProfileData/MachineBlockProf.h
+@@ -35,7 +35,21 @@
+ //                     uleb basic block ID
+ //                     u64  hash
+ //                     uleb number of direct callees, and the GUID of each
+-//              for each of the blocks, uleb its size in bytes
++//              with the flag HasPaths
++//                uleb number of blocks without a counter, and for each
++//                     uleb basic block ID
++//                     u64  hash
++//                for each of the blocks with and then of those without a
++//                     counter, uleb number of successors, and the
++//                     uleb basic block ID of each
++//                uleb number of paths with a counter, in the counters' order
++//                     after those of the blocks, and for each
++//                     uleb basic block ID of the predecessor
++//                     uleb basic block ID of the block
++//                     uleb basic block ID of the successor plus one, or 0 for a
++//                          block without successors
++//              for each of the blocks with a counter, uleb its size in bytes
++//              with the flag HasPaths, the same for each of the others
+ //
+ // The runtime writes one file for each image, shared by all of its processes:
+ //
+@@ -76,6 +90,10 @@ constexpr uint64_t InfoMagic = 0x316f666e6962626c; // "lbbinfo1"
+ enum MachineBlockFunctionFlags : uint8_t {
+   /// The function has local linkage.
+   LocalLinkage = 1,
++  /// Paths through small blocks have counters too, those of
++  /// -machine-block-path-instrumentation, and the description has the
++  /// successors of the blocks.
++  HasPaths = 2,
+ };
+ 
+ /// Identifies a function as a callee. \p LocalFile is the file name of a
+diff --git a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+index bfdfbcdf4cd5..a7f797fd9815 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+@@ -1590,6 +1590,10 @@ void AsmPrinter::emitMachineBlockCounters(const MachineFunction &MF) {
+   uint8_t Flags = 0;
+   if (F.hasLocalLinkage())
+     Flags |= machineblockprof::LocalLinkage;
++  if (!FI->Paths.empty())
++    Flags |= machineblockprof::HasPaths;
++  auto AllBlocks = concat<const MachineBlockInstrumentationInfo::Block>(
++      FI->Blocks, FI->Skipped);
+ 
+   // The ID is a hash of all of the description but the sizes, which aren't
+   // known yet, so that it tells the copies of an inline function that were
+@@ -1612,6 +1616,22 @@ void AsmPrinter::emitMachineBlockCounters(const MachineFunction &MF) {
+       for (uint64_t GUID : Callees.back())
+         W.write<uint64_t>(GUID);
+     }
++    if (!FI->Paths.empty()) {
++      for (const MachineBlockInstrumentationInfo::Block &B : FI->Skipped) {
++        W.write<uint32_t>(B.BBID);
++        W.write<uint64_t>(B.Hash);
++      }
++      for (const MachineBlockInstrumentationInfo::Block &B : AllBlocks) {
++        W.write<uint32_t>(B.Successors.size());
++        for (unsigned BBID : B.Successors)
++          W.write<uint32_t>(BBID);
++      }
++      for (const MachineBlockInstrumentationInfo::Path &P : FI->Paths) {
++        W.write<uint32_t>(P.PredBBID);
++        W.write<uint32_t>(P.BBID);
++        W.write<uint32_t>(P.SuccBBID ? *P.SuccBBID + 1 : 0);
++      }
++    }
+   }
+   uint64_t ID = xxh3_64bits(Hashed.str());
+ 
+@@ -1625,6 +1645,10 @@ void AsmPrinter::emitMachineBlockCounters(const MachineFunction &MF) {
+     OutStreamer->emitLabel(B.Counter);
+     OutStreamer->emitInt64(0);
+   }
++  for (const MachineBlockInstrumentationInfo::Path &P : FI->Paths) {
++    OutStreamer->emitLabel(P.Counter);
++    OutStreamer->emitInt64(0);
++  }
+ 
+   OutStreamer->switchSection(GetSection(
+       (machineblockprof::FunctionsSectionName + "$m").str(),
+@@ -1635,7 +1659,7 @@ void AsmPrinter::emitMachineBlockCounters(const MachineFunction &MF) {
+   OutStreamer->AddComment("counters");
+   OutStreamer->emitCOFFImgRel32(FI->Blocks.front().Counter, 0);
+   OutStreamer->AddComment("number of counters");
+-  OutStreamer->emitInt32(FI->Blocks.size());
++  OutStreamer->emitInt32(FI->Blocks.size() + FI->Paths.size());
+ 
+   OutStreamer->switchSection(Ctx.getCOFFSection(
+       machineblockprof::InfoSectionName, COFF::IMAGE_SCN_LNK_REMOVE));
+@@ -1663,7 +1687,35 @@ void AsmPrinter::emitMachineBlockCounters(const MachineFunction &MF) {
+       OutStreamer->emitInt64(GUID);
+     }
+   }
+-  for (const MachineBlockInstrumentationInfo::Block &B : FI->Blocks) {
++  if (!FI->Paths.empty()) {
++    OutStreamer->AddComment("number of blocks without a counter");
++    OutStreamer->emitULEB128IntValue(FI->Skipped.size());
++    for (const MachineBlockInstrumentationInfo::Block &B : FI->Skipped) {
++      OutStreamer->AddComment("BB id");
++      OutStreamer->emitULEB128IntValue(B.BBID);
++      OutStreamer->AddComment("BB hash");
++      OutStreamer->emitInt64(B.Hash);
++    }
++    for (const MachineBlockInstrumentationInfo::Block &B : AllBlocks) {
++      OutStreamer->AddComment("number of successors");
++      OutStreamer->emitULEB128IntValue(B.Successors.size());
++      for (unsigned BBID : B.Successors) {
++        OutStreamer->AddComment("successor");
++        OutStreamer->emitULEB128IntValue(BBID);
++      }
++    }
++    OutStreamer->AddComment("number of paths");
++    OutStreamer->emitULEB128IntValue(FI->Paths.size());
++    for (const MachineBlockInstrumentationInfo::Path &P : FI->Paths) {
++      OutStreamer->AddComment("from");
++      OutStreamer->emitULEB128IntValue(P.PredBBID);
++      OutStreamer->AddComment("through");
++      OutStreamer->emitULEB128IntValue(P.BBID);
++      OutStreamer->AddComment("to");
++      OutStreamer->emitULEB128IntValue(P.SuccBBID ? *P.SuccBBID + 1 : 0);
++    }
++  }
++  auto EmitSize = [&](const MachineBlockInstrumentationInfo::Block &B) {
+     // A block starts where the one before it ends, unless it starts a section.
+     const MCSymbol *Begin = CurrentFnSym;
+     if (B.MBB != &MF.front())
+@@ -1672,7 +1724,10 @@ void AsmPrinter::emitMachineBlockCounters(const MachineFunction &MF) {
+                   : std::prev(B.MBB->getIterator())->getEndSymbol();
+     OutStreamer->AddComment("BB size");
+     emitLabelDifferenceAsULEB128(B.MBB->getEndSymbol(), Begin);
+-  }
++  };
++  for_each(FI->Blocks, EmitSize);
++  if (!FI->Paths.empty())
++    for_each(FI->Skipped, EmitSize);
+   OutStreamer->popSection();
+ }
+ 
+diff --git a/llvm/lib/CodeGen/MachineBlockInstrumentation.cpp b/llvm/lib/CodeGen/MachineBlockInstrumentation.cpp
+index e8e14e807e86..690184671fbd 100644
+--- a/llvm/lib/CodeGen/MachineBlockInstrumentation.cpp
++++ b/llvm/lib/CodeGen/MachineBlockInstrumentation.cpp
+@@ -11,8 +11,13 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "llvm/CodeGen/MachineBlockInstrumentation.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/Statistic.h"
++#include "llvm/CodeGen/BasicBlockSectionUtils.h"
+ #include "llvm/CodeGen/LiveRegUnits.h"
++#include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
+ #include "llvm/CodeGen/MachineBlockHashInfo.h"
+ #include "llvm/CodeGen/Passes.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
+@@ -28,6 +33,10 @@ using namespace llvm;
+ STATISTIC(NumCounted, "Number of machine basic blocks counted");
+ STATISTIC(NumSkipped,
+           "Number of machine basic blocks not counted, for want of a register");
++STATISTIC(NumPathBlocks, "Number of machine basic blocks with counted paths");
++STATISTIC(NumPaths, "Number of paths through machine basic blocks counted");
++STATISTIC(NumPathsSkipped, "Number of paths through machine basic blocks not "
++                           "counted, for want of a register");
+ 
+ static cl::opt<bool> EnableMachineBlockInstrumentation(
+     "machine-block-instrumentation",
+@@ -35,6 +44,19 @@ static cl::opt<bool> EnableMachineBlockInstrumentation(
+              "block sections profile"),
+     cl::init(false), cl::Hidden);
+ 
++static cl::opt<bool> CountPaths(
++    "machine-block-path-instrumentation",
++    cl::desc("With -machine-block-instrumentation, also count how often each "
++             "path from a predecessor of a small machine basic block to a "
++             "successor of it runs, to tell which copies of the block pay off"),
++    cl::init(false), cl::Hidden);
++
++static cl::opt<unsigned> MaxPathBlockSize(
++    "machine-block-path-max-size",
++    cl::desc("The most instructions in a block that "
++             "-machine-block-path-instrumentation counts paths through"),
++    cl::init(8), cl::Hidden);
++
+ static cl::opt<std::string> RuntimeLibrary(
+     "machine-block-instrumentation-runtime",
+     cl::desc("The library that object files with "
+@@ -69,6 +91,7 @@ char MachineBlockInstrumentation::ID = 0;
+ 
+ INITIALIZE_PASS_BEGIN(MachineBlockInstrumentation, "machine-block-counters",
+                       "Machine Basic Block Instrumentation", false, false)
++INITIALIZE_PASS_DEPENDENCY(MachineBlockFrequencyInfoWrapperPass)
+ INITIALIZE_PASS_DEPENDENCY(MachineBlockHashInfo)
+ INITIALIZE_PASS_DEPENDENCY(MachineBlockInstrumentationInfo)
+ INITIALIZE_PASS_END(MachineBlockInstrumentation, "machine-block-counters",
+@@ -84,6 +107,8 @@ MachineFunctionPass *llvm::createMachineBlockInstrumentationPass() {
+ void MachineBlockInstrumentation::getAnalysisUsage(AnalysisUsage &AU) const {
+   AU.addRequired<MachineBlockHashInfo>();
+   AU.addRequired<MachineBlockInstrumentationInfo>();
++  if (CountPaths)
++    AU.addRequired<MachineBlockFrequencyInfoWrapperPass>();
+   AU.setPreservesAll();
+   MachineFunctionPass::getAnalysisUsage(AU);
+ }
+@@ -99,14 +124,202 @@ static MachineBasicBlock::iterator getInsertionPoint(MachineBasicBlock &MBB) {
+   return I;
+ }
+ 
++// Inserts code that adds one to \p Counter at the start of \p MBB. Returns
++// false if no register is free for it.
++static bool insertCounter(MachineBasicBlock &MBB, MCSymbol *Counter) {
++  const MachineFunction &MF = *MBB.getParent();
++  MachineBasicBlock::iterator I = getInsertionPoint(MBB);
++  LiveRegUnits Live(*MF.getSubtarget().getRegisterInfo());
++  Live.addLiveOuts(MBB);
++  SmallVector<MachineInstr *, 32> After;
++  for (auto J = I, E = MBB.end(); J != E; ++J)
++    if (!J->isDebugInstr())
++      After.push_back(&*J);
++  for (MachineInstr *MI : reverse(After))
++    Live.stepBackward(*MI);
++  return MF.getSubtarget().getInstrInfo()->insertCounterIncrement(
++      MBB, I, Counter, Live);
++}
++
++// Whether the ways out of \p MBB are branches that can be changed.
++static bool hasAnalyzableBranch(MachineBasicBlock &MBB) {
++  MachineBasicBlock *TBB = nullptr, *FBB = nullptr;
++  SmallVector<MachineOperand, 4> Cond;
++  return !MBB.getParent()->getSubtarget().getInstrInfo()->analyzeBranch(
++      MBB, TBB, FBB, Cond);
++}
++
++// Whether to count the paths through \p MBB: a small block that is worth a copy
++// for one of its predecessors, if this leads to one of its successors often.
++static bool isPathBlock(MachineBasicBlock &MBB) {
++  if (MBB.isEntryBlock() || MBB.pred_size() < 2 || MBB.succ_size() > 2 ||
++      MBB.isSuccessor(&MBB) || MBB.isEHPad() || MBB.hasAddressTaken() ||
++      getCloningObstacle(MBB) ||
++      any_of(MBB.successors(), [](const auto *S) { return S->isEHPad(); }) ||
++      (!MBB.succ_empty() && !hasAnalyzableBranch(MBB)))
++    return false;
++  // What describes an epilog for unwinding is no code, though it isn't a meta
++  // instruction on AArch64.
++  const TargetInstrInfo &TII = *MBB.getParent()->getSubtarget().getInstrInfo();
++  unsigned Size = 0;
++  for (const MachineInstr &MI : MBB) {
++    if (MI.getFlag(MachineInstr::FrameSetup))
++      return false;
++    if (!MI.isMetaInstruction() &&
++        !TII.getName(MI.getOpcode()).starts_with("SEH_") &&
++        ++Size > MaxPathBlockSize)
++      return false;
++  }
++  return true;
++}
++
++// Finds the blocks to count paths through.
++MachineBlockInstrumentation::PathBlockMap
++MachineBlockInstrumentation::findPathBlocks(MachineFunction &MF) {
++  PathBlockMap PathBlocks;
++  if (!canClonePaths(MF) ||
++      any_of(MF, [](const auto &MBB) { return !MBB.getBBID(); }))
++    return PathBlocks;
++  // Blocks that never run, says the profile that the code is compiled with,
++  // aren't worth a copy.
++  const MachineBlockFrequencyInfo &MBFI =
++      getAnalysis<MachineBlockFrequencyInfoWrapperPass>().getMBFI();
++  for (MachineBasicBlock &MBB : MF) {
++    if (!isPathBlock(MBB) || MBFI.getBlockProfileCount(&MBB) == 0)
++      continue;
++    SmallVector<MachineBasicBlock *, 4> Preds;
++    for (MachineBasicBlock *Pred : MBB.predecessors())
++      if (hasAnalyzableBranch(*Pred))
++        Preds.push_back(Pred);
++    if (!Preds.empty())
++      PathBlocks.insert({&MBB, std::move(Preds)});
++  }
++  return PathBlocks;
++}
++
++// Counts the paths through the blocks in \p PathBlocks. What tells the
++// predecessor in the successor is where the code is: each predecessor gets a
++// copy of the block of its own, and each way out of the copy a counter. The
++// copies count for the block's own counter all together, as they have the code
++// for it.
++void MachineBlockInstrumentation::countPaths(
++    MachineFunction &MF, const PathBlockMap &PathBlocks,
++    MachineBlockInstrumentationInfo::FunctionInfo &FI) {
++  for (MachineBlockInstrumentationInfo::Block &B :
++       concat<MachineBlockInstrumentationInfo::Block>(FI.Blocks, FI.Skipped))
++    for (const MachineBasicBlock *Succ : B.MBB->successors())
++      B.Successors.push_back(Succ->getBBID()->BaseID);
++
++  // Blocks go in between, so make the way to the next block a branch.
++  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
++  auto EndFallThrough = [&](MachineBasicBlock &MBB) {
++    if (MachineBasicBlock *Next =
++            MBB.getFallThrough(/*JumpToFallThrough=*/false))
++      TII.insertUnconditionalBranch(MBB, Next, MBB.findBranchDebugLoc());
++  };
++  for (auto &[MBB, Preds] : PathBlocks) {
++    EndFallThrough(*MBB);
++    // The copies and counters go right after the block.
++    if (MBB != &MF.front())
++      EndFallThrough(*std::prev(MBB->getIterator()));
++    for (MachineBasicBlock *Pred : Preds)
++      EndFallThrough(*Pred);
++  }
++
++  // The first predecessor can have the block itself, unless others keep it.
++  SmallPtrSet<const MachineBasicBlock *, 8> UseBlockItself;
++  for (auto &[MBB, Preds] : PathBlocks)
++    if (Preds.size() == MBB->pred_size())
++      UseBlockItself.insert(MBB);
++
++  // Make all copies before changing any branch, so that they are copies of the
++  // blocks as they were.
++  struct Copy {
++    MachineBasicBlock *Pred;
++    MachineBasicBlock *MBB;
++  };
++  MapVector<MachineBasicBlock *, SmallVector<Copy, 4>> Copies;
++  for (auto &[MBB, Preds] : PathBlocks) {
++    SmallVector<Copy, 4> &MBBCopies = Copies[MBB];
++    for (auto [I, Pred] : enumerate(Preds))
++      MBBCopies.push_back(
++          {Pred, I == 0 && UseBlockItself.contains(MBB)
++                     ? MBB
++                     : cloneMachineBasicBlock(*MBB, I + 1,
++                                              std::next(MBB->getIterator()))});
++  }
++
++  // Have each predecessor, or its copies if it is such a block too, branch to
++  // its copy of the block.
++  for (auto &Entry : Copies) {
++    MachineBasicBlock *MBB = Entry.first;
++    for (const Copy &C : Entry.second) {
++      auto Redirect = [&](MachineBasicBlock *Pred) {
++        if (C.MBB != MBB && Pred->isSuccessor(MBB))
++          Pred->ReplaceUsesOfBlockWith(MBB, C.MBB);
++      };
++      Redirect(C.Pred);
++      auto It = Copies.find(C.Pred);
++      if (It != Copies.end())
++        for (const Copy &PredCopy : It->second)
++          Redirect(PredCopy.MBB);
++    }
++  }
++
++  for (auto &Entry : Copies) {
++    MachineBasicBlock *MBB = Entry.first;
++    ++NumPathBlocks;
++    for (const Copy &C : Entry.second) {
++      auto AddPath = [&](MachineBasicBlock &At, std::optional<unsigned> Succ) {
++        MCSymbol *Counter = MF.getContext().createTempSymbol("bbpathcounter");
++        if (!insertCounter(At, Counter)) {
++          ++NumPathsSkipped;
++          return false;
++        }
++        ++NumPaths;
++        FI.Paths.push_back(
++            {C.Pred->getBBID()->BaseID, MBB->getBBID()->BaseID, Succ, Counter});
++        return true;
++      };
++      if (C.MBB->succ_empty()) {
++        AddPath(*C.MBB, std::nullopt);
++        continue;
++      }
++      if (C.MBB->succ_size() == 1) {
++        AddPath(*C.MBB, (*C.MBB->succ_begin())->getBBID()->BaseID);
++        continue;
++      }
++      SmallVector<MachineBasicBlock *, 2> Succs(C.MBB->successors());
++      for (MachineBasicBlock *Succ : Succs) {
++        // Count on the way.
++        MachineBasicBlock *Edge = MF.CreateMachineBasicBlock();
++        MF.insert(std::next(C.MBB->getIterator()), Edge);
++        for (const auto &LiveIn : Succ->liveins())
++          Edge->addLiveIn(LiveIn);
++        Edge->addSuccessor(Succ);
++        TII.insertUnconditionalBranch(*Edge, Succ, DebugLoc());
++        if (AddPath(*Edge, Succ->getBBID()->BaseID)) {
++          C.MBB->ReplaceUsesOfBlockWith(Succ, Edge);
++        } else {
++          Edge->removeSuccessor(Succ);
++          Edge->eraseFromParent();
++        }
++      }
++    }
++  }
++}
++
+ bool MachineBlockInstrumentation::runOnMachineFunction(MachineFunction &MF) {
+   if (!EnableMachineBlockInstrumentation || MF.empty() ||
+       !MF.getRegInfo().tracksLiveness())
+     return false;
+-  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+-  const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
+   auto &MBHI = getAnalysis<MachineBlockHashInfo>();
+ 
++  // Before the counters make the blocks larger.
++  PathBlockMap PathBlocks;
++  if (CountPaths)
++    PathBlocks = findPathBlocks(MF);
++
+   auto &FI = getAnalysis<MachineBlockInstrumentationInfo>()
+                  .getOrCreateFunctionInfo(MF.getName());
+   FI = MachineBlockInstrumentationInfo::FunctionInfo();
+@@ -114,25 +327,22 @@ bool MachineBlockInstrumentation::runOnMachineFunction(MachineFunction &MF) {
+   for (MachineBasicBlock &MBB : MF) {
+     if (!MBB.getBBID())
+       continue;
+-    MachineBasicBlock::iterator I = getInsertionPoint(MBB);
+-    LiveRegUnits Live(TRI);
+-    Live.addLiveOuts(MBB);
+-    SmallVector<MachineInstr *, 32> After;
+-    for (auto J = I, E = MBB.end(); J != E; ++J)
+-      if (!J->isDebugInstr())
+-        After.push_back(&*J);
+-    for (MachineInstr *MI : reverse(After))
+-      Live.stepBackward(*MI);
+-
+-    MCSymbol *Counter = MF.getContext().createTempSymbol("bbcounter");
+-    uint64_t Hash = MBHI.getMBBHash(MBB);
+-    if (!TII.insertCounterIncrement(MBB, I, Counter, Live)) {
+-      ++FI.Skipped;
++    MachineBlockInstrumentationInfo::Block B = {
++        &MBB,
++        MF.getContext().createTempSymbol("bbcounter"),
++        MBB.getBBID()->BaseID,
++        MBHI.getMBBHash(MBB),
++        {}};
++    if (!insertCounter(MBB, B.Counter)) {
+       ++NumSkipped;
++      B.Counter = nullptr;
++      FI.Skipped.push_back(std::move(B));
+       continue;
+     }
+     ++NumCounted;
+-    FI.Blocks.push_back({&MBB, Counter, MBB.getBBID()->BaseID, Hash});
++    FI.Blocks.push_back(std::move(B));
+   }
++  if (!PathBlocks.empty())
++    countPaths(MF, PathBlocks, FI);
+   return true;
+ }
+diff --git a/llvm/test/CodeGen/AArch64/machine-block-path-instrumentation.mir b/llvm/test/CodeGen/AArch64/machine-block-path-instrumentation.mir
+new file mode 100644
+index 000000000000..9fe1f6fe9e88
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/machine-block-path-instrumentation.mir
+@@ -0,0 +1,121 @@
++# RUN: llc -mtriple=aarch64-pc-windows-msvc -machine-block-instrumentation \
++# RUN:   -machine-block-path-instrumentation -verify-machineinstrs \
++# RUN:   -run-pass=machine-block-counters %s -o - | FileCheck %s
++# RUN: llc -mtriple=aarch64-pc-windows-msvc -machine-block-instrumentation \
++# RUN:   -machine-block-path-instrumentation \
++# RUN:   -start-before=machine-block-counters %s -o - \
++# RUN:   | FileCheck %s --check-prefix=ASM
++
++--- |
++  define void @epilog() { ret void }
++  define void @regs() { ret void }
++...
++---
++# What describes the epilog for unwinding doesn't make a block larger than the
++# limit.
++name: epilog
++tracksRegLiveness: true
++body: |
++  ; CHECK-LABEL: name: epilog
++  ; CHECK:       bb.1 (bb_id 1):
++  ; CHECK:       B %bb.3
++  ; CHECK:       bb.2 (bb_id 2):
++  ; CHECK:       bb.3 (bb_id 2 2):
++  ; CHECK:       SEH_EpilogStart
++  ; CHECK:       SEH_EpilogEnd
++  ; CHECK-NEXT:  RET undef $lr
++  bb.0 (bb_id 0):
++    successors: %bb.1, %bb.2
++    liveins: $x0
++    CBZX $x0, %bb.2
++
++  bb.1 (bb_id 1):
++    successors: %bb.2
++    $x0 = ORRXrs $xzr, $xzr, 0
++
++  bb.2 (bb_id 2):
++    liveins: $x0
++    frame-destroy SEH_EpilogStart
++    $x27, $x28 = frame-destroy LDPXi $sp, 8
++    frame-destroy SEH_SaveRegP 27, 28, 64
++    $x25, $x26 = frame-destroy LDPXi $sp, 6
++    frame-destroy SEH_SaveRegP 25, 26, 48
++    $x23, $x24 = frame-destroy LDPXi $sp, 4
++    frame-destroy SEH_SaveRegP 23, 24, 32
++    $x21, $x22 = frame-destroy LDPXi $sp, 2
++    frame-destroy SEH_SaveRegP 21, 22, 16
++    early-clobber $sp, $x19, $x20 = frame-destroy LDPXpost $sp, 10
++    frame-destroy SEH_SaveRegP_X 19, 20, -80
++    frame-destroy SEH_EpilogEnd
++    RET undef $lr, implicit $x0
++...
++---
++# No register is free for a counter in block 3 or on the way to it. The paths to
++# it aren't counted then, and it is described as a block without a counter.
++name: regs
++tracksRegLiveness: true
++body: |
++  ; CHECK-LABEL: name: regs
++  ; CHECK:       bb.2 (bb_id 2):
++  ; CHECK-NEXT:  successors: %bb.[[EDGE:[0-9]+]]({{.*}}), %bb.4(
++  ; CHECK:       $x16 = ADRP
++  ; CHECK:       CBNZX $x0, %bb.4
++  ; CHECK-NEXT:  B %bb.[[EDGE]]
++  ; CHECK:       bb.[[EDGE]] (
++  ; CHECK:       B %bb.3
++  ; CHECK:       bb.[[COPY:[0-9]+]] (bb_id 2 2):
++  ; CHECK-NEXT:  successors: %bb.[[COPYEDGE:[0-9]+]]({{.*}}), %bb.4(
++  ; CHECK:       bb.4 (bb_id 3):
++  ; CHECK-NOT:   ADRP
++  ; CHECK:       RET undef $lr
++
++  ; ASM-LABEL: regs:
++  ; ASM:         .section .llvm_bb_info
++  ; ASM:         .byte 2 // flags
++  ; ASM:         .byte 4 // number of counters
++  ; ASM:         .byte 1 // number of blocks without a counter
++  ; ASM-NEXT:    .byte 3 // BB id
++  ; ASM-NEXT:    .xword {{-?[0-9]+}} // BB hash
++  ; ASM-NEXT:    .byte 2 // number of successors
++  ; ASM-NEXT:    .byte 1 // successor
++  ; ASM-NEXT:    .byte 2 // successor
++  ; ASM-NEXT:    .byte 1 // number of successors
++  ; ASM-NEXT:    .byte 2 // successor
++  ; ASM-NEXT:    .byte 2 // number of successors
++  ; ASM-NEXT:    .byte 4 // successor
++  ; ASM-NEXT:    .byte 3 // successor
++  ; ASM-NEXT:    .byte 0 // number of successors
++  ; ASM-NEXT:    .byte 0 // number of successors
++  ; ASM-NEXT:    .byte 2 // number of paths
++  ; ASM-NEXT:    .byte 0 // from
++  ; ASM-NEXT:    .byte 2 // through
++  ; ASM-NEXT:    .byte 5 // to
++  ; ASM-NEXT:    .byte 1 // from
++  ; ASM-NEXT:    .byte 2 // through
++  ; ASM-NEXT:    .byte 5 // to
++  ; ASM-COUNT-5: // BB size
++  ; ASM-NOT:     // BB size
++  bb.0 (bb_id 0):
++    successors: %bb.1, %bb.2
++    liveins: $x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7, $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15, $x19, $x20, $x21, $x22, $x23, $x24, $x25, $x26, $x27, $x28, $fp, $lr
++    CBZX $x0, %bb.2
++
++  bb.1 (bb_id 1):
++    successors: %bb.2
++    liveins: $x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7, $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15, $x19, $x20, $x21, $x22, $x23, $x24, $x25, $x26, $x27, $x28, $fp, $lr
++    $x0 = ORRXrs $xzr, $xzr, 0
++
++  bb.2 (bb_id 2):
++    successors: %bb.4, %bb.3
++    liveins: $x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7, $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15, $x19, $x20, $x21, $x22, $x23, $x24, $x25, $x26, $x27, $x28, $fp, $lr
++    $x16, $x17 = LDPXi $sp, 0
++    CBNZX $x0, %bb.3
++
++  bb.4 (bb_id 4):
++    liveins: $x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7, $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15, $x19, $x20, $x21, $x22, $x23, $x24, $x25, $x26, $x27, $x28, $fp, $lr
++    RET undef $lr, implicit $x0
++
++  bb.3 (bb_id 3):
++    liveins: $x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7, $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15, $x16, $x17, $x19, $x20, $x21, $x22, $x23, $x24, $x25, $x26, $x27, $x28, $fp, $lr
++    RET undef $lr, implicit $x0, implicit $x1, implicit $x2, implicit $x3, implicit $x4, implicit $x5, implicit $x6, implicit $x7, implicit $x8, implicit $x9, implicit $x10, implicit $x11, implicit $x12, implicit $x13, implicit $x14, implicit $x15, implicit $x16, implicit $x17, implicit $x19, implicit $x20, implicit $x21, implicit $x22, implicit $x23, implicit $x24, implicit $x25, implicit $x26, implicit $x27, implicit $x28, implicit $fp, implicit $lr
++...
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-cloning-coff.ll b/llvm/test/CodeGen/X86/basic-block-sections-cloning-coff.ll
+index c7cc3a08c953..34f9701b4bbc 100644
+--- a/llvm/test/CodeGen/X86/basic-block-sections-cloning-coff.ll
++++ b/llvm/test/CodeGen/X86/basic-block-sections-cloning-coff.ll
+@@ -1,4 +1,5 @@
+-; Path cloning on COFF. A function with funclets has no clones.
++; Path cloning on COFF. A function with funclets has no clones, and no counters
++; for paths.
+ 
+ ; RUN: echo 'v1' > %t
+ ; RUN: echo 'f plain' >> %t
+@@ -9,6 +10,9 @@
+ ; RUN: echo 'c 0 1 3 4 2 3.1 5' >> %t
+ ; RUN: llc < %s -O0 -mtriple=x86_64-pc-windows-msvc -function-sections -basic-block-sections=%t | \
+ ; RUN:   FileCheck %s
++; RUN: llc < %s -O0 -mtriple=x86_64-pc-windows-msvc -function-sections \
++; RUN:   -machine-block-instrumentation -machine-block-path-instrumentation | \
++; RUN:   FileCheck %s --check-prefix=COUNT
+ 
+ ; CHECK-LABEL: plain:
+ ; CHECK:         callq one
+@@ -31,6 +35,15 @@
+ ; CHECK-NOT:     testb
+ ; CHECK:         .seh_handlerdata
+ 
++; COUNT-LABEL: plain:
++; COUNT:         .section .llvm_bb_info,"yn"
++; COUNT:         .byte 2 # flags
++; COUNT:         .byte 4 # number of paths
++; COUNT-LABEL: funclet:
++; COUNT:         .section .llvm_bb_info,"yn"
++; COUNT:         .byte 0 # flags
++; COUNT-NOT:     # number of paths
++
+ define void @plain(i1 %a, i1 %b) {
+ entry:
+   br i1 %a, label %bb1, label %bb2
+diff --git a/llvm/test/CodeGen/X86/machine-block-path-instrumentation.mir b/llvm/test/CodeGen/X86/machine-block-path-instrumentation.mir
+new file mode 100644
+index 000000000000..04582f637cd1
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/machine-block-path-instrumentation.mir
+@@ -0,0 +1,263 @@
++# RUN: llc -mtriple=x86_64-pc-windows-msvc -machine-block-instrumentation \
++# RUN:   -machine-block-path-instrumentation -verify-machineinstrs \
++# RUN:   -run-pass=machine-block-counters %s -o - | FileCheck %s
++# RUN: llc -mtriple=x86_64-pc-windows-msvc -machine-block-instrumentation \
++# RUN:   -machine-block-path-instrumentation -machine-block-path-max-size=1 \
++# RUN:   -run-pass=machine-block-counters %s -o - \
++# RUN:   | FileCheck %s --check-prefix=SIZE
++
++# Each predecessor of a small block gets a copy of the block of its own, and
++# each way out of a copy a counter. The copies share the counter of the block.
++
++# With a smaller limit there are copies only of blocks that do nothing but
++# return.
++# SIZE-LABEL: name: branch
++# SIZE-NOT:   (bb_id 3 {{[0-9]}})
++# SIZE-LABEL: name: return
++# SIZE:       (bb_id 2 2)
++
++--- |
++  define void @branch() { ret void }
++  define void @return() { ret void }
++  define void @chain() { ret void }
++  define void @jump_table() { ret void }
++  define void @cold() !prof !0 { ret void }
++  define void @not_small() { ret void }
++  define void @loop() { ret void }
++  !0 = !{!"function_entry_count", i64 0}
++...
++---
++name: branch
++tracksRegLiveness: true
++body: |
++  ; The paths are counted between the copy and the successor.
++  ; CHECK-LABEL: name: branch
++  ; CHECK-LABEL: bb.1 (bb_id 1):
++  ; CHECK:       $eax = MOV32ri 1
++  ; CHECK-NEXT:  JMP_1 %bb.[[BLOCK:[0-9]+]]
++  ; CHECK:       bb.[[BLOCK]] (bb_id 3):
++  ; CHECK-NEXT:  successors: %bb.[[TO4:[0-9]+]]({{.*}}), %bb.[[TO5:[0-9]+]](
++  ; CHECK:       INC64m $rip, 1, $noreg, <mcsymbol >
++  ; CHECK-NEXT:  TEST32rr $edx, $edx
++  ; CHECK-NEXT:  JCC_1 %bb.[[TO5]], 4
++  ; CHECK-NEXT:  JMP_1 %bb.[[TO4]]
++  ; CHECK:       bb.[[TO5]] (
++  ; CHECK:       INC64m $rip, 1, $noreg, <mcsymbol >
++  ; CHECK-NEXT:  JMP_1 %bb.[[BLOCK5:[0-9]+]]
++  ; CHECK:       bb.[[TO4]] (
++  ; CHECK:       liveins: $eax
++  ; CHECK:       INC64m $rip, 1, $noreg, <mcsymbol >
++  ; CHECK-NEXT:  JMP_1 %bb.[[BLOCK4:[0-9]+]]
++  ; CHECK:       bb.[[COPY:[0-9]+]] (bb_id 3 2):
++  ; CHECK-NEXT:  successors: %bb.[[COPYTO4:[0-9]+]]({{.*}}), %bb.[[COPYTO5:[0-9]+]](
++  ; CHECK-NEXT:  liveins: $eax, $edx
++  ; CHECK:       INC64m $rip, 1, $noreg, <mcsymbol >
++  ; CHECK-NEXT:  TEST32rr $edx, $edx
++  ; CHECK-NEXT:  JCC_1 %bb.[[COPYTO5]], 4
++  ; CHECK-NEXT:  JMP_1 %bb.[[COPYTO4]]
++  ; CHECK:       bb.[[COPYTO5]] (
++  ; CHECK:       JMP_1 %bb.[[BLOCK5]]
++  ; CHECK:       bb.[[COPYTO4]] (
++  ; CHECK:       JMP_1 %bb.[[BLOCK4]]
++  ; CHECK:       bb.[[BLOCK4]] (bb_id 4):
++  ; CHECK:       bb.[[BLOCK5]] (bb_id 5):
++  ; CHECK:       $eax = MOV32ri 2
++  ; CHECK-NEXT:  JMP_1 %bb.[[COPY]]
++  bb.0 (bb_id 0):
++    successors: %bb.1, %bb.2
++    liveins: $ecx, $edx
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 4, implicit $eflags
++
++  bb.1 (bb_id 1):
++    successors: %bb.3
++    liveins: $edx
++    $eax = MOV32ri 1
++
++  bb.3 (bb_id 3):
++    successors: %bb.4, %bb.5
++    liveins: $eax, $edx
++    TEST32rr $edx, $edx, implicit-def $eflags
++    JCC_1 %bb.5, 4, implicit $eflags
++
++  bb.4 (bb_id 4):
++    liveins: $eax
++    RET64 $eax
++
++  bb.5 (bb_id 5):
++    $eax = MOV32ri 0
++    RET64 $eax
++
++  bb.2 (bb_id 2):
++    successors: %bb.3
++    liveins: $edx
++    $eax = MOV32ri 2
++    JMP_1 %bb.3
++...
++---
++name: return
++tracksRegLiveness: true
++body: |
++  ; Without successors the count is that of the copy.
++  ; CHECK-LABEL: name: return
++  ; CHECK:       bb.1 (bb_id 1):
++  ; CHECK:       NOOP
++  ; CHECK-NEXT:  JMP_1 %bb.3
++  ; CHECK:       bb.2 (bb_id 2):
++  ; CHECK-NEXT:  INC64m
++  ; CHECK-NEXT:  INC64m
++  ; CHECK-NEXT:  RET64
++  ; CHECK:       bb.3 (bb_id 2 2):
++  ; CHECK-NEXT:  INC64m
++  ; CHECK-NEXT:  INC64m
++  ; CHECK-NEXT:  RET64
++  bb.0 (bb_id 0):
++    successors: %bb.1, %bb.2
++    liveins: $ecx
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 4, implicit $eflags
++
++  bb.1 (bb_id 1):
++    successors: %bb.2
++    NOOP
++
++  bb.2 (bb_id 2):
++    RET64
++...
++---
++name: chain
++tracksRegLiveness: true
++body: |
++  ; The copies of a predecessor go to the copy for it, whichever they are.
++  ; CHECK-LABEL: name: chain
++  ; CHECK:       bb.2 (bb_id 2):
++  ; CHECK:       bb.[[EDGE:[0-9]+]] (
++  ; CHECK:       JMP_1 %bb.4
++  ; CHECK:       (bb_id 2 2):
++  ; CHECK:       JMP_1 %bb.4
++  ; CHECK:       bb.3 (bb_id 3):
++  ; CHECK:       NOOP
++  ; CHECK-NEXT:  JMP_1 %bb.[[FOR3:[0-9]+]]
++  ; CHECK:       bb.4 (bb_id 4):
++  ; CHECK:       bb.[[FOR3]] (bb_id 4 2):
++  bb.0 (bb_id 0):
++    successors: %bb.1, %bb.2
++    liveins: $ecx, $edx
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 4, implicit $eflags
++
++  bb.1 (bb_id 1):
++    successors: %bb.2
++    liveins: $edx
++    NOOP
++
++  bb.2 (bb_id 2):
++    successors: %bb.3, %bb.4
++    liveins: $edx
++    TEST32rr $edx, $edx, implicit-def $eflags
++    JCC_1 %bb.4, 4, implicit $eflags
++
++  bb.3 (bb_id 3):
++    successors: %bb.4
++    NOOP
++
++  bb.4 (bb_id 4):
++    RET64
++...
++---
++name: jump_table
++tracksRegLiveness: true
++body: |
++  ; A jump table leads to the block itself, which then counts no path.
++  ; CHECK-LABEL: name: jump_table
++  ; CHECK:       bb.1 (bb_id 1):
++  ; CHECK:       NOOP
++  ; CHECK-NEXT:  JMP_1 %bb.3
++  ; CHECK:       bb.2 (bb_id 2):
++  ; CHECK-NEXT:  INC64m
++  ; CHECK-NEXT:  RET64
++  ; CHECK:       bb.3 (bb_id 2 1):
++  ; CHECK-NEXT:  INC64m
++  ; CHECK-NEXT:  INC64m
++  ; CHECK-NEXT:  RET64
++  bb.0 (bb_id 0):
++    successors: %bb.1, %bb.2
++    liveins: $rcx
++    JMP64r $rcx
++
++  bb.1 (bb_id 1):
++    successors: %bb.2
++    NOOP
++
++  bb.2 (bb_id 2):
++    RET64
++...
++---
++name: cold
++tracksRegLiveness: true
++body: |
++  ; A profile says that this never runs.
++  ; CHECK-LABEL: name: cold
++  ; CHECK-NOT:   (bb_id 2 {{[0-9]}})
++  bb.0 (bb_id 0):
++    successors: %bb.1, %bb.2
++    liveins: $ecx
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 4, implicit $eflags
++
++  bb.1 (bb_id 1):
++    successors: %bb.2
++    NOOP
++
++  bb.2 (bb_id 2):
++    RET64
++...
++---
++name: not_small
++tracksRegLiveness: true
++body: |
++  ; This has nine instructions.
++  ; CHECK-LABEL: name: not_small
++  ; CHECK-NOT:   (bb_id 2 {{[0-9]}})
++  bb.0 (bb_id 0):
++    successors: %bb.1, %bb.2
++    liveins: $ecx
++    TEST32rr $ecx, $ecx, implicit-def $eflags
++    JCC_1 %bb.2, 4, implicit $eflags
++
++  bb.1 (bb_id 1):
++    successors: %bb.2
++    NOOP
++
++  bb.2 (bb_id 2):
++    NOOP
++    NOOP
++    NOOP
++    NOOP
++    NOOP
++    NOOP
++    NOOP
++    NOOP
++    RET64
++...
++---
++name: loop
++tracksRegLiveness: true
++body: |
++  ; A copy of a loop of one block is no copy for a predecessor.
++  ; CHECK-LABEL: name: loop
++  ; CHECK-NOT:   (bb_id 1 {{[0-9]}})
++  bb.0 (bb_id 0):
++    successors: %bb.1
++    liveins: $ecx
++    NOOP
++
++  bb.1 (bb_id 1):
++    successors: %bb.1, %bb.2
++    liveins: $ecx
++    $ecx = DEC32r killed $ecx, implicit-def $eflags
++    JCC_1 %bb.1, 5, implicit $eflags
++
++  bb.2 (bb_id 2):
++    RET64
++...

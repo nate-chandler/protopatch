@@ -1,0 +1,182 @@
+From 0b0a271f00678e2d1eb695a460dbd51af3efbb32 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 09:50:20 -0800
+Subject: [PATCH 5/8] [CodeGen] Share the cloning of blocks (NFC)
+
+Export how path cloning makes a copy of a block, and what blocks can't have
+one, for counting paths with such copies.
+---
+ .../llvm/CodeGen/BasicBlockSectionUtils.h     | 16 +++-
+ llvm/lib/CodeGen/BasicBlockPathCloning.cpp    | 83 +++++++++----------
+ 2 files changed, 51 insertions(+), 48 deletions(-)
+
+diff --git a/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h b/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h
+index 7786421fbcc0..3f6c81dd2f2c 100644
+--- a/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h
++++ b/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h
+@@ -10,15 +10,13 @@
+ #define LLVM_CODEGEN_BASICBLOCKSECTIONUTILS_H
+ 
+ #include "llvm/ADT/STLExtras.h"
++#include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/Support/CommandLine.h"
+ 
+ namespace llvm {
+ 
+ extern LLVM_ABI cl::opt<std::string> BBSectionsColdTextPrefix;
+ 
+-class MachineFunction;
+-class MachineBasicBlock;
+-
+ using MachineBasicBlockComparator =
+     function_ref<bool(const MachineBasicBlock &, const MachineBasicBlock &)>;
+ 
+@@ -47,6 +45,18 @@ LLVM_ABI bool isFunctionSafeToSplitOnCOFF(const MachineFunction &MF);
+ /// puts them where they pay off.
+ LLVM_ABI bool canClonePaths(const MachineFunction &MF);
+ 
++/// Inserts a copy of \p OrigBB before \p InsertPt, with the same block ID but
++/// \p CloneID as its clone ID. The copy has the live-ins and successors of
++/// \p OrigBB, and an explicit branch where that falls through. It has no
++/// predecessors.
++LLVM_ABI MachineBasicBlock *
++cloneMachineBasicBlock(MachineBasicBlock &OrigBB, unsigned CloneID,
++                       MachineFunction::iterator InsertPt);
++
++/// Returns why there can't be a copy of \p MBB for some of its predecessors, as
++/// a predicate of the block, or a null pointer if there can.
++LLVM_ABI const char *getCloningObstacle(const MachineBasicBlock &MBB);
++
+ } // end namespace llvm
+ 
+ #endif // LLVM_CODEGEN_BASICBLOCKSECTIONUTILS_H
+diff --git a/llvm/lib/CodeGen/BasicBlockPathCloning.cpp b/llvm/lib/CodeGen/BasicBlockPathCloning.cpp
+index 9488462a2177..c3e48c71f7c3 100644
+--- a/llvm/lib/CodeGen/BasicBlockPathCloning.cpp
++++ b/llvm/lib/CodeGen/BasicBlockPathCloning.cpp
+@@ -58,18 +58,18 @@ bool llvm::canClonePaths(const MachineFunction &MF) {
+   return !MF.hasEHFunclets() && isFunctionSafeToSplitOnCOFF(MF);
+ }
+ 
+-namespace {
+-
+-// Clones the given block and assigns the given `CloneID` to its BBID. Copies
+-// the instructions into the new block and sets up its successors.
+-MachineBasicBlock *CloneMachineBasicBlock(MachineBasicBlock &OrigBB,
+-                                          unsigned CloneID) {
++MachineBasicBlock *
++llvm::cloneMachineBasicBlock(MachineBasicBlock &OrigBB, unsigned CloneID,
++                             MachineFunction::iterator InsertPt) {
+   auto &MF = *OrigBB.getParent();
+   auto TII = MF.getSubtarget().getInstrInfo();
++  // The original block may have an implicit fall through. This must be checked
++  // before the clone is inserted, which may be right after the block.
++  MachineBasicBlock *FT = OrigBB.getFallThrough(/*JumpToFallThrough=*/false);
+   // Create the clone block and set its BBID based on the original block.
+   MachineBasicBlock *CloneBB = MF.CreateMachineBasicBlock(
+       OrigBB.getBasicBlock(), UniqueBBID{OrigBB.getBBID()->BaseID, CloneID});
+-  MF.push_back(CloneBB);
++  MF.insert(InsertPt, CloneBB);
+ 
+   // Copy the instructions.
+   for (auto &I : OrigBB.instrs()) {
+@@ -84,16 +84,37 @@ MachineBasicBlock *CloneMachineBasicBlock(MachineBasicBlock &OrigBB,
+   for (auto SI = OrigBB.succ_begin(), SE = OrigBB.succ_end(); SI != SE; ++SI)
+     CloneBB->copySuccessor(&OrigBB, SI);
+ 
+-  if (auto FT = OrigBB.getFallThrough(/*JumpToFallThrough=*/false)) {
+-    // The original block has an implicit fall through.
+-    // Insert an explicit unconditional jump from the cloned block to the
+-    // fallthrough block. Technically, this is only needed for the last block
+-    // of the path, but we do it for all clones for consistency.
++  // Insert an explicit unconditional jump from the cloned block to the
++  // fallthrough block. Technically, this is only needed for the last block
++  // of the path, but we do it for all clones for consistency.
++  if (FT)
+     TII->insertUnconditionalBranch(*CloneBB, FT, CloneBB->findBranchDebugLoc());
+-  }
++
++  // Copy the livein set.
++  for (auto &LiveIn : OrigBB.liveins())
++    CloneBB->addLiveIn(LiveIn);
+   return CloneBB;
+ }
+ 
++const char *llvm::getCloningObstacle(const MachineBasicBlock &MBB) {
++  // CFI instructions are marked as non-duplicable only because of Darwin,
++  // so we exclude them from this check.
++  if (any_of(MBB, [](const MachineInstr &MI) {
++        return MI.isNotDuplicable() && !MI.isCFIInstruction();
++      }))
++    return "has non-duplicable instructions";
++  // Avoid cloning blocks which have their address taken since we can't
++  // rewire branches to those blocks as easily.
++  if (MBB.isMachineBlockAddressTaken())
++    return "has its machine block address taken";
++  // Similarly for branches to the block within an asm goto.
++  if (MBB.isInlineAsmBrIndirectTarget())
++    return "is a branch target of an 'asm goto'";
++  return nullptr;
++}
++
++namespace {
++
+ // Returns if we can legally apply the cloning represented by `ClonePath`.
+ // `BBIDToBlock` contains the original basic blocks in function `MF` keyed by
+ // their `BBID::BaseID`.
+@@ -119,33 +140,9 @@ bool IsValidCloning(const MachineFunction &MF,
+         return false;
+       }
+ 
+-      for (auto &MI : *PathBB) {
+-        // Avoid cloning when the block contains non-duplicable instructions.
+-        // CFI instructions are marked as non-duplicable only because of Darwin,
+-        // so we exclude them from this check.
+-        if (MI.isNotDuplicable() && !MI.isCFIInstruction()) {
+-          WithColor::warning()
+-              << "block #" << BBID
+-              << " has non-duplicable instructions in function " << MF.getName()
+-              << "\n";
+-          return false;
+-        }
+-      }
+-      if (PathBB->isMachineBlockAddressTaken()) {
+-        // Avoid cloning blocks which have their address taken since we can't
+-        // rewire branches to those blocks as easily.
+-        WithColor::warning()
+-            << "block #" << BBID
+-            << " has its machine block address taken in function "
+-            << MF.getName() << "\n";
+-        return false;
+-      }
+-      if (PathBB->isInlineAsmBrIndirectTarget()) {
+-        // Similarly for branches to the block within an asm goto.
+-        WithColor::warning()
+-            << "block #" << BBID
+-            << " is a branch target of an 'asm goto' in function "
+-            << MF.getName() << "\n";
++      if (const char *Obstacle = getCloningObstacle(*PathBB)) {
++        WithColor::warning() << "block #" << BBID << " " << Obstacle
++                             << " in function " << MF.getName() << "\n";
+         return false;
+       }
+     }
+@@ -201,17 +198,13 @@ bool ApplyCloning(MachineFunction &MF,
+         continue;
+       }
+       MachineBasicBlock *CloneBB =
+-          CloneMachineBasicBlock(*OrigBB, ++NClonesForBBID[BBID]);
++          cloneMachineBasicBlock(*OrigBB, ++NClonesForBBID[BBID], MF.end());
+ 
+       // Set up the previous block in the path to jump to the clone. This also
+       // transfers the successor/predecessor relationship of PrevBB and OrigBB
+       // to that of PrevBB and CloneBB.
+       PrevBB->ReplaceUsesOfBlockWith(OrigBB, CloneBB);
+ 
+-      // Copy the livein set.
+-      for (auto &LiveIn : OrigBB->liveins())
+-        CloneBB->addLiveIn(LiveIn);
+-
+       PrevBB = CloneBB;
+     }
+     AnyPathsCloned = true;

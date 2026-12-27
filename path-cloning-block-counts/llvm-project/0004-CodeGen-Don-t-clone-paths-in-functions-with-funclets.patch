@@ -1,0 +1,154 @@
+From 9891ae3bb8f004aeb977163a2e39e8ad6b2043d1 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 09:50:20 -0800
+Subject: [PATCH 4/8] [CodeGen] Don't clone paths in functions with funclets
+
+Clones are made at the end of the function. In one with funclets that is in
+the last of these, and blocks of a funclet have to stay in it. On COFF there
+are also functions that are left as they are when the profile has a layout for
+them, as not every section of theirs could have unwind information; clones
+would then only be in the way.
+---
+ .../llvm/CodeGen/BasicBlockSectionUtils.h     |  5 +
+ llvm/lib/CodeGen/BasicBlockPathCloning.cpp    |  6 +-
+ .../X86/basic-block-sections-cloning-coff.ll  | 91 +++++++++++++++++++
+ 3 files changed, 101 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-cloning-coff.ll
+
+diff --git a/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h b/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h
+index e389675ef4b8..7786421fbcc0 100644
+--- a/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h
++++ b/llvm/include/llvm/CodeGen/BasicBlockSectionUtils.h
+@@ -42,6 +42,11 @@ LLVM_ABI bool hasInstrProfHashMismatch(MachineFunction &MF);
+ /// than the entry block's can get unwind information of its own.
+ LLVM_ABI bool isFunctionSafeToSplitOnCOFF(const MachineFunction &MF);
+ 
++/// Returns whether \p MF can have clones of blocks. They are made at its end,
++/// which must not be in a funclet, and it is the layout for the profile that
++/// puts them where they pay off.
++LLVM_ABI bool canClonePaths(const MachineFunction &MF);
++
+ } // end namespace llvm
+ 
+ #endif // LLVM_CODEGEN_BASICBLOCKSECTIONUTILS_H
+diff --git a/llvm/lib/CodeGen/BasicBlockPathCloning.cpp b/llvm/lib/CodeGen/BasicBlockPathCloning.cpp
+index cdf6ed1ff63e..9488462a2177 100644
+--- a/llvm/lib/CodeGen/BasicBlockPathCloning.cpp
++++ b/llvm/lib/CodeGen/BasicBlockPathCloning.cpp
+@@ -54,6 +54,10 @@
+ 
+ using namespace llvm;
+ 
++bool llvm::canClonePaths(const MachineFunction &MF) {
++  return !MF.hasEHFunclets() && isFunctionSafeToSplitOnCOFF(MF);
++}
++
+ namespace {
+ 
+ // Clones the given block and assigns the given `CloneID` to its BBID. Copies
+@@ -286,7 +290,7 @@ INITIALIZE_PASS_END(
+ bool BasicBlockPathCloning::runOnMachineFunction(MachineFunction &MF) {
+   assert(MF.getTarget().getBBSectionsType() == BasicBlockSection::List &&
+          "BB Sections list not enabled!");
+-  if (hasInstrProfHashMismatch(MF))
++  if (hasInstrProfHashMismatch(MF) || !canClonePaths(MF))
+     return false;
+ 
+   auto &ProfileReader =
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-cloning-coff.ll b/llvm/test/CodeGen/X86/basic-block-sections-cloning-coff.ll
+new file mode 100644
+index 000000000000..c7cc3a08c953
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-cloning-coff.ll
+@@ -0,0 +1,91 @@
++; Path cloning on COFF. A function with funclets has no clones.
++
++; RUN: echo 'v1' > %t
++; RUN: echo 'f plain' >> %t
++; RUN: echo 'p 2 3' >> %t
++; RUN: echo 'c 0 1 3 4 2 3.1 5' >> %t
++; RUN: echo 'f funclet' >> %t
++; RUN: echo 'p 2 3' >> %t
++; RUN: echo 'c 0 1 3 4 2 3.1 5' >> %t
++; RUN: llc < %s -O0 -mtriple=x86_64-pc-windows-msvc -function-sections -basic-block-sections=%t | \
++; RUN:   FileCheck %s
++
++; CHECK-LABEL: plain:
++; CHECK:         callq one
++; CHECK:         testb
++; CHECK-NEXT:    je [[FIVE:.LBB0_[0-9]+]]
++; CHECK:         callq four
++; CHECK:         callq two
++; CHECK:         testb
++; CHECK-NEXT:    jne
++; CHECK:       [[FIVE]]:
++; CHECK:         callq five
++; CHECK:         .seh_endproc
++
++; CHECK-LABEL: funclet:
++; CHECK:         callq one
++; CHECK:         testb
++; CHECK:         callq four
++; CHECK:         callq two
++; CHECK-NEXT:    jmp
++; CHECK-NOT:     testb
++; CHECK:         .seh_handlerdata
++
++define void @plain(i1 %a, i1 %b) {
++entry:
++  br i1 %a, label %bb1, label %bb2
++
++bb1:
++  call void @one()
++  br label %bb3
++
++bb2:
++  call void @two()
++  br label %bb3
++
++bb3:
++  br i1 %b, label %bb4, label %bb5
++
++bb4:
++  call void @four()
++  ret void
++
++bb5:
++  call void @five()
++  ret void
++}
++
++define void @funclet(i1 %a, i1 %b) personality ptr @__CxxFrameHandler3 {
++entry:
++  br i1 %a, label %bb1, label %bb2
++
++bb1:
++  call void @one()
++  br label %bb3
++
++bb2:
++  call void @two()
++  br label %bb3
++
++bb3:
++  br i1 %b, label %bb4, label %bb5
++
++bb4:
++  invoke void @four()
++          to label %bb5 unwind label %cleanup
++
++bb5:
++  call void @five()
++  ret void
++
++cleanup:
++  %p = cleanuppad within none []
++  call void @five() [ "funclet"(token %p) ]
++  cleanupret from %p unwind to caller
++}
++
++declare void @one()
++declare void @two()
++declare void @four()
++declare void @five()
++declare i32 @__CxxFrameHandler3(...)
