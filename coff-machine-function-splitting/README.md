@@ -10,7 +10,17 @@ Its row in the build-time report:
 
 - "Machine function splitting on Windows"
 
-Not measured yet. Tested with LLVM's lit tests (21,289 across CodeGen, MC,
+Measured: a small gain, and `coff-block-counts` gains more, so the toolchain
+uses that instead. Processor time of the compile commands of a large app's
+debug build, with compilers built with IR-level PGO, against the same
+compilers unsplit: -0.2 to -0.4% on ARM64, -0.7% on x86-64.
+
+Known bug on x86-64: the unwind information of a cold part lacks its
+function's frame register, so in a function with a frame pointer whose stack
+pointer moves after the prologue, saved XMM registers can be restored from
+the wrong place. The fix is in `windows-shrink-wrapping`.
+
+Tested with LLVM's lit tests (21,289 across CodeGen, MC,
 DebugInfo, llvm-pdbutil, llvm-readobj, ObjectYAML and lld COFF, none
 failing because of the series) and with runtime tests on Windows ARM64 and
 emulated x64, linked with lld-link and link.exe: stack walks, C++
