@@ -1,10 +1,42 @@
 # coff-block-counts
 
-What it is and where its measurements are: (one or two sentences, and a link
-to its section in the build-time report).
+Counts how often each machine basic block of an instrumented program runs,
+on Windows (COFF), and lays the program out by those counts: what Propeller
+does on ELF from sampled branch records, without needing them.
 
-Repositories, in the order to apply them:
+Status: measured, worth having. Processor time of the compile commands of a
+large app's debug build, with compilers built with IR-level PGO, against the
+same compilers without this:
 
-- llvm-project
+| | ARM64 | x86-64 |
+|---|---|---|
+| All commands | -3.1% | -1.3 to -1.6% |
+| clang alone | about -5.7% | about -2.6% |
 
-Apply with `bin/protopatch apply coff-block-counts <checkout> --repo <name>`.
+About a third of the ARM64 gain comes from the order of the functions
+(without it: -2.2%).
+
+How it is used:
+
+1. Build with the IR profile and `-machine-block-instrumentation`; run the
+   program. Each image adds its counts to a `.bbcounts` file in the
+   directory `LLVM_MACHINE_BLOCK_PROFILE_DIR` names.
+2. `llvm-profdata block-info` reads the blocks from the object files,
+   `llvm-profdata block-profile` makes a basic block sections profile and an
+   order of functions from both.
+3. Build again with `-basic-block-sections-profile=<file>
+   -basic-block-section-match-infer`, and link with `/order:@<file>`.
+
+Blocks are matched by their hashes, so the counts must be recorded again
+when the code changes.
+
+Repositories:
+
+- `llvm-project`: 7 commits, stacked on `coff-basic-block-sections` (its
+  v6, `8699757762fa`). Apply that first, then this with
+  `--onto protopatch/coff-basic-block-sections`.
+
+The counts can make the profile inference it uses run for hours; take
+`llvm-pgo-fixes`' profile inference series too. `coff-block-parts-order`,
+`hot-code-alignment` and `path-cloning-block-counts` are further uses of the
+counts; `coff-block-layout-combined` is the tree which was measured last.
