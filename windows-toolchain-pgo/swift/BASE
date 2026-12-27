@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift.git
+base: 3e5bd8df1d29f4494e1a08c68824536216327372
+branch: windows_pgo_build
+head: c01dc3bb2934b5731674e2901380e50ffff99123
+commits: 6
+exported: 2026-12-27T06:17:45Z

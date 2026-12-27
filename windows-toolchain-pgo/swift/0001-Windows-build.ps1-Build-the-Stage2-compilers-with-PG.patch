@@ -1,0 +1,194 @@
+From a2976fd6b447b94c3e0252f1c9cfb85203037201 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 26 Dec 2026 22:14:13 -0800
+Subject: [PATCH 1/6] [Windows] build.ps1: Build the Stage2 compilers with PGO
+
+-PGOInstrument builds the compilers without assertions instrumented at the
+level of LLVM IR, C, C++ and Swift code alike; -PGOProfile optimizes them
+with the merged profile.
+---
+ utils/build.ps1 | 113 +++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 112 insertions(+), 1 deletion(-)
+
+diff --git a/utils/build.ps1 b/utils/build.ps1
+index 3a857f2629f..1f9ead0edc0 100644
+--- a/utils/build.ps1
++++ b/utils/build.ps1
+@@ -136,6 +136,16 @@ This component is currently only supported in Android builds.
+ .PARAMETER IncludeNoAsserts
+ Build and include the no-assert toolchain variant in the output.
+ 
++.PARAMETER PGOInstrument
++Build the Stage2 compilers without assertions (see -IncludeNoAsserts) with
++instrumentation, so that running them records an execution profile. Set
++LLVM_PROFILE_FILE when running them (for example to <directory>\%m.profraw)
++and merge what they write with llvm-profdata.
++
++.PARAMETER PGOProfile
++Path to a merged profile (.profdata) recorded with -PGOInstrument. The Stage2
++compilers without assertions are optimized with it.
++
+ .PARAMETER Summary
+ Display a build time summary at the end of the build. Helpful for performance analysis.
+ 
+@@ -242,6 +252,10 @@ param
+   [ValidateSet("debug", "release")]
+   [string] $FoundationTestConfiguration = "debug",
+ 
++  # Profile-Guided Optimization
++  [switch] $PGOInstrument = $false,
++  [string] $PGOProfile = "",
++
+   [switch] $Summary,
+   [switch] $Trace
+ )
+@@ -1193,6 +1207,7 @@ enum Project {
+   BootstrapDispatch
+   BootstrapFoundation
+   Stage1Compilers
++  Stage1ProfileRuntime
+ 
+   CDispatch
+   Stage2Compilers
+@@ -2353,6 +2368,31 @@ $Compilers = @{
+   }
+ }
+ 
++# Profile-guided optimization applies to the Stage2 compilers which get
++# shipped: the ones without assertions, since a profile only matches the code
++# which recorded it. C, C++ and Swift code all use IR-level instrumentation,
++# so that a binary which mixes them writes one profile.
++if ($PGOInstrument -and $PGOProfile) {
++  throw "-PGOInstrument and -PGOProfile are mutually exclusive"
++}
++if (($PGOInstrument -or $PGOProfile) -and -not $IncludeNoAsserts) {
++  throw "-PGOInstrument and -PGOProfile require -IncludeNoAsserts"
++}
++if ($PGOProfile -and -not (Test-Path $PGOProfile -PathType Leaf)) {
++  throw "-PGOProfile: '$PGOProfile' does not exist"
++}
++$PGOFlags = @{ ClangCL = @(); Swift = @() }
++if ($PGOInstrument) {
++  # The second option is what LLVM's own instrumented build passes when LLVM
++  # is a shared library, so as not to run out of value profile nodes.
++  $PGOFlags.ClangCL = @("-fprofile-generate", "-Xclang", "-mllvm", "-Xclang", "-vp-counters-per-site=1.5")
++  $PGOFlags.Swift = @("-ir-profile-generate")
++} elseif ($PGOProfile) {
++  $PGOProfile = (Resolve-Path $PGOProfile).Path
++  $PGOFlags.ClangCL = @("-fprofile-use=$PGOProfile")
++  $PGOFlags.Swift = @("-ir-profile-use=$PGOProfile")
++}
++
+ $Compilers.Host = @{
+   C = if ($UseHostToolchain) { $Compilers.MSVC.C } else { $Compilers.Pinned.C }
+   CXX = if ($UseHostToolchain) { $Compilers.MSVC.CXX } else { $Compilers.Pinned.CXX }
+@@ -3290,6 +3330,30 @@ function Get-CompilersDefines([Hashtable] $Platform,
+   }
+ }
+ 
++# What the Stage2 compilers without assertions are configured with on top of
++# Get-CompilersDefines when they are instrumented or optimized with a profile.
++function Add-PGODefines([hashtable] $Defines, [Hashtable] $Platform) {
++  if ($PGOFlags.ClangCL.Count -eq 0) { return }
++
++  # The flags are passed here rather than with LLVM_BUILD_INSTRUMENTED and
++  # LLVM_PROFDATA_FILE: those do not cover the Swift code, and LLVM's linker
++  # flags for them are not in a form the Swift driver accepts.
++  Add-FlagsDefine $Defines CMAKE_C_FLAGS $PGOFlags.ClangCL
++  Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $PGOFlags.ClangCL
++  Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $PGOFlags.Swift
++  # The compiler's own Swift modules are compiled by a custom command which
++  # takes its flags from here, not from CMAKE_Swift_FLAGS.
++  $Defines.SWIFT_COMPILER_SOURCES_SDK_FLAGS = $PGOFlags.Swift -join ";"
++  if ($PGOInstrument) {
++    # Instrumented objects name the profile runtime; CMake runs the linker
++    # itself, so the linker has to be told where it is.
++    $RuntimeDir = "$(Get-Stage1ClangResourceDir)\lib\$($Platform.Triple)"
++    foreach ($Kind in @("EXE", "SHARED", "MODULE")) {
++      Add-FlagsDefine $Defines "CMAKE_${Kind}_LINKER_FLAGS" @("LINKER:/libpath:$RuntimeDir")
++    }
++  }
++}
++
+ function Build-Compilers([Hashtable] $Platform,
+                          [string]    $Variant,
+                          [Project]   $Project          = [Project]::Compilers,
+@@ -3304,6 +3368,11 @@ function Build-Compilers([Hashtable] $Platform,
+                          [string]    $CacheScript      = "$SourceCache\swift\cmake\caches\Windows-$($Platform.Architecture.LLVMName).cmake") {
+   New-Item -ItemType Directory -Path $BinaryCache\$($HostPlatform.Triple) -ErrorAction Ignore | Out-Null
+ 
++  $Defines = Get-CompilersDefines $Platform $Variant -SwiftSDK $SwiftSDK -DispatchPackage $DispatchPackage
++  if ($Project -eq [Project]::Stage2CompilersNoAsserts) {
++    Add-PGODefines $Defines $Platform
++  }
++
+   Build-CMakeProject `
+     -Src $SourceCache\llvm-project\llvm `
+     -Bin (Get-ProjectBinaryCache $Platform $Project) `
+@@ -3316,7 +3385,7 @@ function Build-Compilers([Hashtable] $Platform,
+     -SwiftSDK $SwiftSDK `
+     -BuildTargets @("install-distribution") `
+     -CacheScript $CacheScript `
+-    -Defines (Get-CompilersDefines $Platform $Variant -SwiftSDK $SwiftSDK -DispatchPackage $DispatchPackage)
++    -Defines $Defines
+ 
+   Copy-CMarkRuntimeToToolchain $Platform $ToolchainRoot
+   if ($RuntimeLocation) {
+@@ -3970,6 +4039,45 @@ function Patch-mimalloc() {
+   }
+ }
+ 
++# Builds the runtime which instrumented code records its profile with, for the
++# code which the Stage1 compilers build, and installs it where they look for
++# it. The toolchain's own copy is built after the Stage2 compilers, which is
++# too late for building those with instrumentation.
++function Get-Stage1ClangResourceDir() {
++  $LLVMVersionMajor = Get-LLVMVersionMajor (Get-ProjectBinaryCache $BuildPlatform Stage1Compilers)
++  return "$(Get-ProjectToolchainRoot $BuildPlatform Stage1Compilers)\usr\lib\clang\$LLVMVersionMajor"
++}
++
++function Build-Stage1ProfileRuntime([Hashtable] $Platform) {
++  $LLVMBinaryCache = Get-ProjectBinaryCache $BuildPlatform Stage1Compilers
++
++  Build-CMakeProject `
++    -Src $SourceCache\llvm-project\compiler-rt `
++    -Bin (Get-ProjectBinaryCache $Platform Stage1ProfileRuntime) `
++    -InstallTo (Get-Stage1ClangResourceDir) `
++    -Platform $Platform `
++    -Assembler $Assemblers.Stage1 `
++    -CCompiler $Compilers.Stage1.C `
++    -CXXCompiler $Compilers.Stage1.CXX `
++    -BuildTargets "install-compiler-rt" `
++    -Defines @{
++      LLVM_DIR = "$LLVMBinaryCache\lib\cmake\llvm";
++      LLVM_ENABLE_PER_TARGET_RUNTIME_DIR = "YES";
++      COMPILER_RT_DEFAULT_TARGET_ONLY = "YES";
++      COMPILER_RT_BUILD_BUILTINS = "NO";
++      COMPILER_RT_BUILD_CRT = "NO";
++      COMPILER_RT_BUILD_CTX_PROFILE = "NO";
++      COMPILER_RT_BUILD_GWP_ASAN = "NO";
++      COMPILER_RT_BUILD_LIBFUZZER = "NO";
++      COMPILER_RT_BUILD_MEMPROF = "NO";
++      COMPILER_RT_BUILD_ORC = "NO";
++      COMPILER_RT_BUILD_XRAY = "NO";
++      COMPILER_RT_BUILD_PROFILE = "YES";
++      COMPILER_RT_BUILD_SANITIZERS = "NO";
++      Python3_EXECUTABLE = (Get-PythonExecutable);
++    }
++}
++
+ function Build-CompilerRuntime([Hashtable] $Platform,
+                                [Hashtable] $Assembler,
+                                [Hashtable] $Compilers) {
+@@ -6327,6 +6435,9 @@ if ($Toolchain) {
+   }
+ 
+   # ── Stage2 Compiler ───────────────────────────────────────────────────────
++  if ($PGOInstrument) {
++    Invoke-BuildStep Build-Stage1ProfileRuntime $HostPlatform
++  }
+   Invoke-BuildStep Build-CMark $HostPlatform
+   Invoke-BuildStep Build-XML2 $HostPlatform -CCompiler $Compilers.Stage1.C -CXXCompiler $Compilers.Stage1.CXX -Phase "Compiler" -SummaryVariant "Compiler"
+   Invoke-BuildStep Build-Compilers $HostPlatform -Variant "Asserts" -Project Stage2Compilers -SummaryVariant "Stage2/Asserts" @{
+
+base-commit: 3e5bd8df1d29f4494e1a08c68824536216327372

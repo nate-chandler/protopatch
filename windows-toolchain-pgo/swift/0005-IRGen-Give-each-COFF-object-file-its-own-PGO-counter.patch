@@ -1,0 +1,74 @@
+From b89af8fa549b1dfe064eaf21a3b219ba3e2aff17 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 26 Dec 2026 22:14:13 -0800
+Subject: [PATCH 5/6] [IRGen] Give each COFF object file its own PGO counters
+
+Linkonce counters without a COMDAT become weak externals there, which the
+linker rejects as conflicting or merges across object files.
+---
+ lib/IRGen/GenCoverage.cpp | 16 +++++++++++++++-
+ lib/IRGen/IRGenModule.h   |  3 +++
+ lib/IRGen/IRGenSIL.cpp    |  2 +-
+ 3 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/lib/IRGen/GenCoverage.cpp b/lib/IRGen/GenCoverage.cpp
+index 4d1a6465d52..941a900e4ab 100644
+--- a/lib/IRGen/GenCoverage.cpp
++++ b/lib/IRGen/GenCoverage.cpp
+@@ -50,6 +50,20 @@ static std::string getInstrProfSection(IRGenModule &IGM,
+   return llvm::getInstrProfSectionName(SK, IGM.Triple.getObjectFormat());
+ }
+ 
++llvm::GlobalValue::LinkageTypes IRGenModule::getPGOFuncNameVarLinkage() const {
++  // The counters of a function are emitted in every object file which
++  // contains code of it, inlined code included. Elsewhere they are linkonce,
++  // and the linker keeps one copy. COFF has no such linkage without a COMDAT,
++  // which the counters do not get, so they would become weak externals with a
++  // default definition in each object file. The linker rejects those as
++  // conflicting, or makes the profile data of several object files share one
++  // counter. So give each object file counters of its own there, as Clang
++  // does for functions which are not in a COMDAT; the profile merger adds up
++  // their counts.
++  return Triple.isOSBinFormatCOFF() ? llvm::GlobalValue::PrivateLinkage
++                                    : llvm::GlobalValue::LinkOnceAnyLinkage;
++}
++
+ void IRGenModule::emitCoverageMaps(ArrayRef<const SILCoverageMap *> Mappings) {
+   // If there aren't any coverage maps, there's nothing to emit.
+   if (Mappings.empty())
+@@ -58,7 +72,7 @@ void IRGenModule::emitCoverageMaps(ArrayRef<const SILCoverageMap *> Mappings) {
+   SmallVector<llvm::Constant *, 4> UnusedFuncNames;
+   for (const auto *Mapping : Mappings) {
+     auto FuncName = Mapping->getPGOFuncName();
+-    auto VarLinkage = llvm::GlobalValue::LinkOnceAnyLinkage;
++    auto VarLinkage = getPGOFuncNameVarLinkage();
+     auto FuncNameVarName = llvm::getPGOFuncNameVarName(FuncName, VarLinkage);
+ 
+     // Check whether this coverage mapping can reference its name data within
+diff --git a/lib/IRGen/IRGenModule.h b/lib/IRGen/IRGenModule.h
+index 6fb55c3b3c0..685e6a3b03e 100644
+--- a/lib/IRGen/IRGenModule.h
++++ b/lib/IRGen/IRGenModule.h
+@@ -1846,6 +1846,9 @@ public:
+ 
+   void emitSILGlobalVariable(SILGlobalVariable *gv);
+   void emitCoverageMaps(ArrayRef<const SILCoverageMap *> Mappings);
++  /// The linkage of the global variable with a function's PGO name, which the
++  /// profile counters of the function take on.
++  llvm::GlobalValue::LinkageTypes getPGOFuncNameVarLinkage() const;
+   void emitSILFunction(SILFunction *f);
+   void emitSILWitnessTable(SILWitnessTable *wt);
+   void emitSILProperty(SILProperty *prop);
+diff --git a/lib/IRGen/IRGenSIL.cpp b/lib/IRGen/IRGenSIL.cpp
+index 8b4e745e38f..53b4f913ac6 100644
+--- a/lib/IRGen/IRGenSIL.cpp
++++ b/lib/IRGen/IRGenSIL.cpp
+@@ -9304,7 +9304,7 @@ void IRGenSILFunction::visitIncrementProfilerCounterInst(
+   // Retrieve the global variable that stores the PGO function name, creating it
+   // if needed.
+   auto funcName = i->getPGOFuncName();
+-  auto varLinkage = llvm::GlobalValue::LinkOnceAnyLinkage;
++  auto varLinkage = IGM.getPGOFuncNameVarLinkage();
+   auto *nameVar = IGM.Module.getNamedGlobal(
+       llvm::getPGOFuncNameVarName(funcName, varLinkage));
+   if (!nameVar)

@@ -1,0 +1,117 @@
+From 1b6a73242669011a0f1b776cce53ffa0aedb7220 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 26 Dec 2026 22:14:13 -0800
+Subject: [PATCH 4/6] [Windows] build.ps1: Pass LLVM and linker options to the
+ PGO build
+
+-PGOLLVMFlags and -PGOLinkerFlags try LLVM's profile-guided options and an
+order of functions, -PGOCSInstrument records a context-sensitive profile,
+-PGOBlockCounts counts machine basic blocks.
+---
+ utils/build.ps1 | 65 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/utils/build.ps1 b/utils/build.ps1
+index ce8d2177e5c..90760c9d9df 100644
+--- a/utils/build.ps1
++++ b/utils/build.ps1
+@@ -158,6 +158,35 @@ Instrument or optimize swift-driver and the libraries it loads as well.
+ .PARAMETER PGORuntime
+ Instrument or optimize the host's dynamic Swift runtime (swiftCore) as well.
+ 
++.PARAMETER PGOLLVMFlags
++LLVM options, separated by spaces and without their leading "-" (such as
++"enable-ext-tsp-block-placement hot-cold-split"), the Stage2 compilers
++without assertions are compiled with, C, C++ and Swift code alike, when they
++are optimized with -PGOProfile or instrumented with -PGOInstrument.
++
++.PARAMETER PGOLinkerFlags
++Linker options, separated by spaces (such as /order:@<file>), the Stage2
++compilers without assertions are linked with when they are optimized with
++-PGOProfile.
++
++.PARAMETER PGOFunctionSections
++Compile the Swift code of those compilers with a section for each function, as
++their C++ code is, so that the linker can place its functions too.
++
++.PARAMETER PGOCSInstrument
++With -PGOProfile: instrument the optimized compilers after inlining, to record
++the context-sensitive profile, which llvm-profdata merges with -PGOProfile's.
++
++.PARAMETER PGOBlockCounts
++With -PGOProfile: count how often each machine basic block of the optimized
++compilers runs, for llvm-profdata block-profile. The compilers write the
++counts to the directory LLVM_MACHINE_BLOCK_PROFILE_DIR names, if it is set.
++
++.PARAMETER PGOSwiftFlagsOnly
++Give -PGOLLVMFlags and -PGOBlockCounts to the Swift code of those compilers
++only: with -NoAssertsLTO the linker compiles their C++ code, and has options of
++its own for it.
++
+ .PARAMETER PGOProfile
+ Path to a merged profile (.profdata) recorded with -PGOInstrument. The Stage2
+ compilers without assertions are optimized with it.
+@@ -271,6 +300,12 @@ param
+   # Profile-Guided Optimization
+   [switch] $PGOInstrument = $false,
+   [string] $PGOProfile = "",
++  [string] $PGOLLVMFlags = "",
++  [string] $PGOLinkerFlags = "",
++  [switch] $PGOFunctionSections = $false,
++  [switch] $PGOCSInstrument = $false,
++  [switch] $PGOBlockCounts = $false,
++  [switch] $PGOSwiftFlagsOnly = $false,
+   [ValidateSet("IR", "Frontend")]
+   [string] $PGOSwift = "IR",
+   [switch] $PGODriver = $false,
+@@ -3369,6 +3404,32 @@ function Add-PGODefines([hashtable] $Defines, [Hashtable] $Platform) {
+   # The compiler's own Swift modules are compiled by a custom command which
+   # takes its flags from here, not from CMAKE_Swift_FLAGS.
+   $Defines.SWIFT_COMPILER_SOURCES_SDK_FLAGS = $PGOFlags.Swift -join ";"
++  if ($PGOProfile -or $PGOInstrument) {
++    $LLVMFlags = @(-split $PGOLLVMFlags | Where-Object { $_ } | ForEach-Object { "-$_" })
++    if ($PGOBlockCounts) {
++      if (-not $PGOProfile) { throw "-PGOBlockCounts requires -PGOProfile" }
++      $LLVMFlags += "-machine-block-instrumentation"
++      # The object files name the profile runtime themselves; the linker needs
++      # only its directory.
++      if (-not $PGOCSInstrument) { Add-PGOProfileRuntimeLinkerDefines $Defines $Platform }
++    }
++    $ClangCL = @($LLVMFlags | Where-Object { -not $PGOSwiftFlagsOnly } | ForEach-Object { "-Xclang", "-mllvm", "-Xclang", $_ })
++    $Swift = @($LLVMFlags | ForEach-Object { "-Xllvm", $_ })
++    if ($PGOFunctionSections) { $Swift += @("-Xfrontend", "-function-sections") }
++    if ($PGOCSInstrument) {
++      if (-not $PGOProfile) { throw "-PGOCSInstrument requires -PGOProfile" }
++      $ClangCL += "-fcs-profile-generate"
++      $Swift += "-cs-profile-generate"
++      Add-PGOProfileRuntimeLinkerDefines $Defines $Platform
++    }
++    Add-FlagsDefine $Defines CMAKE_C_FLAGS $ClangCL
++    Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $ClangCL
++    Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $Swift
++    $Defines.SWIFT_COMPILER_SOURCES_SDK_FLAGS = ($PGOFlags.Swift + $Swift) -join ";"
++    foreach ($Kind in @("EXE", "SHARED", "MODULE")) {
++      Add-FlagsDefine $Defines "CMAKE_${Kind}_LINKER_FLAGS" @(-split $PGOLinkerFlags | Where-Object { $_ } | ForEach-Object { "LINKER:$_" })
++    }
++  }
+   if ($PGOInstrument) {
+     # Instrumented objects name the profile runtime; CMake runs the linker
+     # itself, so the linker has to be told where it is.
+@@ -3382,7 +3443,7 @@ function Add-PGODefines([hashtable] $Defines, [Hashtable] $Platform) {
+ # The same for the projects of -PGODriver and -PGORuntime: their defines with
+ # the PGO flags added, or unchanged when those options are not given.
+ function Add-PGOProfileRuntimeLinkerDefines([hashtable] $Defines, [Hashtable] $Platform) {
+-  if (-not $PGOInstrument) { return }
++  if (-not $PGOInstrument -and -not $PGOCSInstrument -and -not $PGOBlockCounts) { return }
+   $RuntimeDir = "$(Get-Stage1ClangResourceDir)\lib\$($Platform.Triple)"
+   foreach ($Kind in @("EXE", "SHARED", "MODULE")) {
+     Add-FlagsDefine $Defines "CMAKE_${Kind}_LINKER_FLAGS" @("LINKER:/libpath:$RuntimeDir")
+@@ -6482,7 +6543,7 @@ if ($Toolchain) {
+   }
+ 
+   # ── Host Platform SDK ─────────────────────────────────────────────────────
+-  if ($PGOInstrument) {
++  if ($PGOInstrument -or $PGOCSInstrument -or $PGOBlockCounts) {
+     Invoke-BuildStep Build-Stage1ProfileRuntime $HostPlatform
+   }
+   Invoke-BuildStep Build-BootstrapFoundationMacros $BuildPlatform @{

@@ -1,0 +1,225 @@
+From 194aa8a447fce05e712c5975b829cd2947e5353d Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 26 Dec 2026 22:14:13 -0800
+Subject: [PATCH 3/6] [Windows] build.ps1: Choose how Swift code is profiled,
+ and what is
+
+-PGOSwift instruments Swift code in the frontend instead, -PGODriver adds
+swift-driver and its libraries, -PGORuntime the host's Swift runtime.
+---
+ utils/build.ps1 | 93 ++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 77 insertions(+), 16 deletions(-)
+
+diff --git a/utils/build.ps1 b/utils/build.ps1
+index ca4a1468361..ce8d2177e5c 100644
+--- a/utils/build.ps1
++++ b/utils/build.ps1
+@@ -147,6 +147,17 @@ Build the Stage2 compilers of the toolchain without assertions (see
+ -IncludeNoAsserts) with assertions enabled, for measuring what -PGOInstrument
+ and -PGOProfile do to compilers with assertions.
+ 
++.PARAMETER PGOSwift
++How Swift code is instrumented and optimized with a profile: IR (LLVM IR
++level, -ir-profile-generate / -ir-profile-use) or Frontend (-profile-generate /
++-profile-use, which the SIL optimizer reads too).
++
++.PARAMETER PGODriver
++Instrument or optimize swift-driver and the libraries it loads as well.
++
++.PARAMETER PGORuntime
++Instrument or optimize the host's dynamic Swift runtime (swiftCore) as well.
++
+ .PARAMETER PGOProfile
+ Path to a merged profile (.profdata) recorded with -PGOInstrument. The Stage2
+ compilers without assertions are optimized with it.
+@@ -260,6 +271,10 @@ param
+   # Profile-Guided Optimization
+   [switch] $PGOInstrument = $false,
+   [string] $PGOProfile = "",
++  [ValidateSet("IR", "Frontend")]
++  [string] $PGOSwift = "IR",
++  [switch] $PGODriver = $false,
++  [switch] $PGORuntime = $false,
+   [switch] $PGOAssertions = $false,
+ 
+   [switch] $Summary,
+@@ -2387,16 +2402,20 @@ if (($PGOInstrument -or $PGOProfile) -and -not $IncludeNoAsserts) {
+ if ($PGOProfile -and -not (Test-Path $PGOProfile -PathType Leaf)) {
+   throw "-PGOProfile: '$PGOProfile' does not exist"
+ }
+-$PGOFlags = @{ ClangCL = @(); Swift = @() }
++$PGOFlags = @{ ClangCL = @(); GNU = @(); Swift = @(); SwiftIR = @() }
+ if ($PGOInstrument) {
+   # The second option is what LLVM's own instrumented build passes when LLVM
+   # is a shared library, so as not to run out of value profile nodes.
+   $PGOFlags.ClangCL = @("-fprofile-generate", "-Xclang", "-mllvm", "-Xclang", "-vp-counters-per-site=1.5")
+-  $PGOFlags.Swift = @("-ir-profile-generate")
++  $PGOFlags.GNU = @("-fprofile-generate", "-mllvm", "-vp-counters-per-site=1.5")
++  $PGOFlags.Swift = @(if ($PGOSwift -eq "Frontend") { "-profile-generate" } else { "-ir-profile-generate" })
++  $PGOFlags.SwiftIR = @("-ir-profile-generate")
+ } elseif ($PGOProfile) {
+   $PGOProfile = (Resolve-Path $PGOProfile).Path
+   $PGOFlags.ClangCL = @("-fprofile-use=$PGOProfile")
+-  $PGOFlags.Swift = @("-ir-profile-use=$PGOProfile")
++  $PGOFlags.GNU = @("-fprofile-use=$PGOProfile")
++  $PGOFlags.Swift = @(if ($PGOSwift -eq "Frontend") { "-profile-use=$PGOProfile" } else { "-ir-profile-use=$PGOProfile" })
++  $PGOFlags.SwiftIR = @("-ir-profile-use=$PGOProfile")
+ }
+ 
+ $Compilers.Host = @{
+@@ -3360,6 +3379,48 @@ function Add-PGODefines([hashtable] $Defines, [Hashtable] $Platform) {
+   }
+ }
+ 
++# The same for the projects of -PGODriver and -PGORuntime: their defines with
++# the PGO flags added, or unchanged when those options are not given.
++function Add-PGOProfileRuntimeLinkerDefines([hashtable] $Defines, [Hashtable] $Platform) {
++  if (-not $PGOInstrument) { return }
++  $RuntimeDir = "$(Get-Stage1ClangResourceDir)\lib\$($Platform.Triple)"
++  foreach ($Kind in @("EXE", "SHARED", "MODULE")) {
++    Add-FlagsDefine $Defines "CMAKE_${Kind}_LINKER_FLAGS" @("LINKER:/libpath:$RuntimeDir")
++  }
++}
++
++function Add-PGODriverDefines([Hashtable] $Platform, [hashtable] $Defines) {
++  if (-not $PGODriver -or $PGOFlags.Swift.Count -eq 0) { return $Defines }
++  Add-FlagsDefine $Defines CMAKE_C_FLAGS $PGOFlags.ClangCL
++  Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $PGOFlags.ClangCL
++  Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $PGOFlags.Swift
++  Add-PGOProfileRuntimeLinkerDefines $Defines $Platform
++  return $Defines
++}
++
++function Add-PGORuntimeDefines([Hashtable] $Platform, [string] $Variant, [bool] $Static, [hashtable] $Defines) {
++  if (-not $PGORuntime -or $PGOFlags.Swift.Count -eq 0) { return $Defines }
++  # Only the runtime which the toolchain's own programs load.
++  if ($Static -or $Variant -ne "Dynamic" -or $Platform.Triple -ne $HostPlatform.Triple) { return $Defines }
++  Add-FlagsDefine $Defines CMAKE_C_FLAGS $PGOFlags.GNU
++  Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $PGOFlags.GNU
++  # The standard library's Swift code at the IR level even with -PGOSwift
++  # Frontend: frontend counters are serialized with inlinable code into every
++  # client, where they break constant folding (@const) among other things.
++  Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $PGOFlags.SwiftIR
++  Add-PGOProfileRuntimeLinkerDefines $Defines $Platform
++  # swiftrt.obj is linked into every Swift image: an instrumented one pulls
++  # the profile runtime, built against the static C runtime, into them all.
++  # (x64's back end failed on Concurrency\Actor.cpp with the profile, "Missing
++  # .seh_endepilogue", until patches\llvm-winehepilogue-tail-merge.patch;
++  # PGO_RUNTIME_UNOPTIMIZED names libraries whose C++ goes without the profile,
++  # should such a thing be needed again.)
++  $Defines.CMAKE_PROJECT_SwiftCore_INCLUDE = "$PSScriptRoot\pgo-swiftrt.cmake"
++  $Defines.PGO_RUNTIME_INSTRUMENT = if ($PGOInstrument) { "YES" } else { "NO" }
++  $Defines.PGO_RUNTIME_UNOPTIMIZED = ""
++  return $Defines
++}
++
+ function Build-Compilers([Hashtable] $Platform,
+                          [string]    $Variant,
+                          [Project]   $Project          = [Project]::Compilers,
+@@ -4842,7 +4903,7 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
+         -CXXCompiler $Compilers.GNUCXX `
+         -SwiftCompiler $Compilers.Swift `
+         -SwiftSDK $null `
+-        -Defines ($SDKInstallDefines + @{
++        -Defines (Add-PGORuntimeDefines $Platform $Variant $Static ($SDKInstallDefines + @{
+           BUILD_SHARED_LIBS = $BUILD_SHARED_LIBS;
+           CMAKE_NINJA_FORCE_RESPONSE_FILE = "YES";
+           CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
+@@ -4866,7 +4927,7 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
+           # FIXME(compnerd) this currently causes a build failure on Windows, but
+           # this should be enabled when building the dynamic runtime.
+           SwiftCore_ENABLE_LIBRARY_EVOLUTION = "NO";
+-        })
++        }))
+     }
+ 
+     # ── Overlay ────────────────────────────────────────────────────────────────
+@@ -5379,14 +5440,14 @@ function Build-ToolsSupportCore([Hashtable] $Platform,
+     -CCompiler $Compilers.C `
+     -SwiftCompiler $Compilers.Swift `
+     -SwiftSDK $SwiftSDK `
+-    -Defines @{
++    -Defines (Add-PGODriverDefines $Platform @{
+       CMAKE_Swift_COMPILATION_MODE = "wholemodule";
+       BUILD_SHARED_LIBS = "YES";
+       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
+ 
+       Foundation_DIR = $(Get-ProjectCMakeModules $Platform DynamicFoundation);
+       XCTest_DIR = (Get-ProjectCMakeModules $Platform XCTest);
+-    }
++    })
+ }
+ 
+ function Build-LLBuild([Hashtable] $Platform,
+@@ -5400,7 +5461,7 @@ function Build-LLBuild([Hashtable] $Platform,
+     -CXXCompiler $Compilers.CXX `
+     -SwiftCompiler $Compilers.Swift `
+     -SwiftSDK $SwiftSDK `
+-    -Defines @{
++    -Defines (Add-PGODriverDefines $Platform @{
+       CMAKE_Swift_COMPILATION_MODE = "wholemodule";
+       BUILD_SHARED_LIBS = "YES";
+       BUILD_TESTING = "NO";
+@@ -5411,7 +5472,7 @@ function Build-LLBuild([Hashtable] $Platform,
+       } else {
+         "$(Get-ProjectBinaryCache $Platform SQLite)\libsqlite3.a"
+       };
+-    }
++    })
+ }
+ 
+ function Test-LLBuild([Hashtable] $Platform) {
+@@ -5460,13 +5521,13 @@ function Build-ArgumentParser([Hashtable] $Platform,
+     -CCompiler $Compilers.C `
+     -SwiftCompiler $Compilers.Swift `
+     -SwiftSDK $SwiftSDK `
+-    -Defines @{
++    -Defines (Add-PGODriverDefines $Platform @{
+       CMAKE_Swift_COMPILATION_MODE = "wholemodule";
+       BUILD_SHARED_LIBS = "YES";
+       BUILD_TESTING = "NO";
+       BUILD_EXAMPLES = "NO";
+       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
+-    }
++    })
+ }
+ 
+ function Build-Driver([Hashtable] $Platform,
+@@ -5484,7 +5545,7 @@ function Build-Driver([Hashtable] $Platform,
+     -CXXCompiler $Compilers.CXX `
+     -SwiftCompiler $Compilers.Swift `
+     -SwiftSDK $SwiftSDK `
+-    -Defines @{
++    -Defines (Add-PGODriverDefines $Platform @{
+       CMAKE_Swift_COMPILATION_MODE = "wholemodule";
+       BUILD_SHARED_LIBS = "YES";
+       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
+@@ -5501,7 +5562,7 @@ function Build-Driver([Hashtable] $Platform,
+       LLVM_DIR = $LLVM_DIR;
+       Clang_DIR = $Clang_DIR;
+       Swift_DIR = $Swift_DIR;
+-    }
++    })
+ }
+ 
+ function Build-Crypto([Hashtable] $Platform,
+@@ -6421,6 +6482,9 @@ if ($Toolchain) {
+   }
+ 
+   # ── Host Platform SDK ─────────────────────────────────────────────────────
++  if ($PGOInstrument) {
++    Invoke-BuildStep Build-Stage1ProfileRuntime $HostPlatform
++  }
+   Invoke-BuildStep Build-BootstrapFoundationMacros $BuildPlatform @{
+     SwiftCompiler   = $Compilers.Pinned.Swift;
+     SwiftSDK        = Get-PinnedToolchainSDK -OS $BuildPlatform.OS;
+@@ -6442,9 +6506,6 @@ if ($Toolchain) {
+   }
+ 
+   # ── Stage2 Compiler ───────────────────────────────────────────────────────
+-  if ($PGOInstrument) {
+-    Invoke-BuildStep Build-Stage1ProfileRuntime $HostPlatform
+-  }
+   Invoke-BuildStep Build-CMark $HostPlatform
+   Invoke-BuildStep Build-XML2 $HostPlatform -CCompiler $Compilers.Stage1.C -CXXCompiler $Compilers.Stage1.CXX -Phase "Compiler" -SummaryVariant "Compiler"
+   Invoke-BuildStep Build-Compilers $HostPlatform -Variant "Asserts" -Project Stage2Compilers -SummaryVariant "Stage2/Asserts" @{
