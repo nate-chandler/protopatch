@@ -1,0 +1,378 @@
+From a6f76f30ed7339a178637b18d5dbfd771a32c230 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 09:48:55 -0800
+Subject: [PATCH] [CodeGen] Clone paths with -basic-block-section-match-infer
+
+The basic block sections profile can tell the compiler to clone the blocks
+along a path (its lines with "p"). With this option, which finds the blocks
+of the profile by their hashes, the pass that makes the clones was left out,
+and what the profile says of clones was lost.
+
+Run it also here. The IDs in a path are those of the code that was profiled,
+so find the blocks by their hashes, and make the clones only in functions
+that have exactly the blocks of the profile: in others its counts don't tell
+which clones pay off. The matching then gives the clones the counts that the
+profile has for them, which the layout is made for, and those of a clone that
+wasn't made to the block it would be a copy of.
+---
+ llvm/include/llvm/CodeGen/Passes.h            |  6 +-
+ .../BasicBlockMatchingAndInference.cpp        | 56 +++++------
+ llvm/lib/CodeGen/BasicBlockPathCloning.cpp    | 65 +++++++++++--
+ llvm/lib/CodeGen/BasicBlockSections.cpp       |  2 +-
+ llvm/lib/CodeGen/TargetPassConfig.cpp         |  6 +-
+ .../basic-block-sections-cloning-bb-hash.ll   | 92 +++++++++++++++++++
+ 6 files changed, 190 insertions(+), 37 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-cloning-bb-hash.ll
+
+diff --git a/llvm/include/llvm/CodeGen/Passes.h b/llvm/include/llvm/CodeGen/Passes.h
+index d48e1770a4d8..b2d19cbe50e5 100644
+--- a/llvm/include/llvm/CodeGen/Passes.h
++++ b/llvm/include/llvm/CodeGen/Passes.h
+@@ -65,7 +65,11 @@ LLVM_ABI MachineFunctionPass *createGCEmptyBasicBlocksLegacyPass();
+ /// basic blocks and is enabled with -fbasic-block-sections.
+ LLVM_ABI MachineFunctionPass *createBasicBlockSectionsPass();
+ 
+-LLVM_ABI MachineFunctionPass *createBasicBlockPathCloningPass();
++/// Clones the blocks on the paths that a basic block sections profile lists.
++/// With \p MatchByHash, finds the profile's blocks by their hashes, as for
++/// -basic-block-section-match-infer, instead of by their IDs.
++LLVM_ABI MachineFunctionPass *
++createBasicBlockPathCloningPass(bool MatchByHash = false);
+ 
+ /// createBasicBlockMatchingAndInferencePass - This pass enables matching
+ /// and inference when using propeller.
+diff --git a/llvm/lib/CodeGen/BasicBlockMatchingAndInference.cpp b/llvm/lib/CodeGen/BasicBlockMatchingAndInference.cpp
+index d956bd475c9e..91d6a42bffeb 100644
+--- a/llvm/lib/CodeGen/BasicBlockMatchingAndInference.cpp
++++ b/llvm/lib/CodeGen/BasicBlockMatchingAndInference.cpp
+@@ -109,7 +109,13 @@ BasicBlockMatchingAndInference::initWeightInfoByMatching(MachineFunction &MF) {
+   std::vector<BlendedBlockHash> Hashes;
+   auto BSPR = &getAnalysis<BasicBlockSectionsProfileReaderWrapperPass>();
+   auto MBHI = &getAnalysis<MachineBlockHashInfo>();
++  // The clones that the profile told the path cloning pass to make.
++  DenseMap<UniqueBBID, MachineBasicBlock *> Clones;
+   for (auto &Block : MF) {
++    if (Block.getBBID() && Block.getBBID()->CloneID != 0) {
++      Clones.try_emplace(*Block.getBBID(), &Block);
++      continue;
++    }
+     Blocks.push_back(&Block);
+     Hashes.push_back(BlendedBlockHash(MBHI->getMBBHash(Block)));
+   }
+@@ -119,37 +125,35 @@ BasicBlockMatchingAndInference::initWeightInfoByMatching(MachineFunction &MF) {
+   const CFGProfile *CFG = BSPR->getFunctionCFGProfile(MF.getName());
+   if (CFG == nullptr)
+     return MatchWeight;
++  // Finds the block for an ID in the profile. A clone that wasn't made here
++  // stands for the block that it is a copy of.
++  auto FindBlock = [&](const UniqueBBID &BBID) -> MachineBasicBlock * {
++    auto HashIt = CFG->BBHashes.find(BBID.BaseID);
++    if (HashIt == CFG->BBHashes.end())
++      return nullptr;
++    MachineBasicBlock *Block =
++        Matcher.matchBlock(BlendedBlockHash(HashIt->second));
++    if (Block == nullptr || BBID.CloneID == 0 || Clones.empty())
++      return Block;
++    MachineBasicBlock *Clone =
++        Clones.lookup({Block->getBBID()->BaseID, BBID.CloneID});
++    return Clone ? Clone : Block;
++  };
+   for (auto &BlockCount : CFG->NodeCounts) {
+-    if (CFG->BBHashes.count(BlockCount.first.BaseID)) {
+-      auto Hash = CFG->BBHashes.lookup(BlockCount.first.BaseID);
+-      MachineBasicBlock *Block = Matcher.matchBlock(BlendedBlockHash(Hash));
+-      // When a basic block has clone copies, sum their counts.
+-      if (Block != nullptr)
+-        MatchWeight.BlockWeights[Block] += BlockCount.second;
+-    }
++    // When a basic block has clone copies that weren't made here, sum their
++    // counts.
++    if (MachineBasicBlock *Block = FindBlock(BlockCount.first))
++      MatchWeight.BlockWeights[Block] += BlockCount.second;
+   }
+   for (auto &PredItem : CFG->EdgeCounts) {
+-    auto PredID = PredItem.first.BaseID;
+-    if (!CFG->BBHashes.count(PredID))
+-      continue;
+-    auto PredHash = CFG->BBHashes.lookup(PredID);
+-    MachineBasicBlock *PredBlock =
+-        Matcher.matchBlock(BlendedBlockHash(PredHash));
++    MachineBasicBlock *PredBlock = FindBlock(PredItem.first);
+     if (PredBlock == nullptr)
+       continue;
+-    for (auto &SuccItem : PredItem.second) {
+-      auto SuccID = SuccItem.first.BaseID;
+-      auto EdgeWeight = SuccItem.second;
+-      if (CFG->BBHashes.count(SuccID)) {
+-        auto SuccHash = CFG->BBHashes.lookup(SuccID);
+-        MachineBasicBlock *SuccBlock =
+-            Matcher.matchBlock(BlendedBlockHash(SuccHash));
+-        // When an edge has clone copies, sum their counts.
+-        if (SuccBlock != nullptr)
+-          MatchWeight.EdgeWeights[std::make_pair(PredBlock, SuccBlock)] +=
+-              EdgeWeight;
+-      }
+-    }
++    // Likewise for edges.
++    for (auto &SuccItem : PredItem.second)
++      if (MachineBasicBlock *SuccBlock = FindBlock(SuccItem.first))
++        MatchWeight.EdgeWeights[std::make_pair(PredBlock, SuccBlock)] +=
++            SuccItem.second;
+   }
+   return MatchWeight;
+ }
+diff --git a/llvm/lib/CodeGen/BasicBlockPathCloning.cpp b/llvm/lib/CodeGen/BasicBlockPathCloning.cpp
+index 6d0d23245499..cdf6ed1ff63e 100644
+--- a/llvm/lib/CodeGen/BasicBlockPathCloning.cpp
++++ b/llvm/lib/CodeGen/BasicBlockPathCloning.cpp
+@@ -30,12 +30,19 @@
+ // CloneIDs for its (supposed to be cloned) blocks will be bypassed to make sure
+ // that the `BasicBlockSections` pass can map cluster info correctly to the
+ // actually-cloned blocks.
++//
++// With -basic-block-section-match-infer, the block IDs in the profile are those
++// of the code that was profiled, and stand for the blocks with the same hashes.
++// The paths of a function are then cloned only if its blocks are exactly those
++// in the profile.
+ //===----------------------------------------------------------------------===//
+ 
++#include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/StringRef.h"
+ #include "llvm/CodeGen/BasicBlockSectionUtils.h"
+ #include "llvm/CodeGen/BasicBlockSectionsProfileReader.h"
++#include "llvm/CodeGen/MachineBlockHashInfo.h"
+ #include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/Passes.h"
+@@ -208,13 +215,46 @@ bool ApplyCloning(MachineFunction &MF,
+   return AnyPathsCloned;
+ }
+ 
++// Returns `ClonePaths` with the IDs of the blocks of `MF` that have the hashes
++// of the profile's blocks. Returns no paths if the blocks of `MF` aren't those
++// of the profile: its counts don't tell then which clones pay off.
++SmallVector<SmallVector<unsigned>>
++MatchClonePaths(const MachineFunction &MF, MachineBlockHashInfo &MBHI,
++                const CFGProfile *CFG,
++                SmallVector<SmallVector<unsigned>> ClonePaths) {
++  if (ClonePaths.empty() || !CFG || CFG->BBHashes.size() != MF.size())
++    return {};
++  // The ID of the block with each hash, or none if there are several.
++  DenseMap<uint64_t, std::optional<unsigned>> HashToBBID;
++  for (const MachineBasicBlock &MBB : MF) {
++    auto [It, Inserted] =
++        HashToBBID.try_emplace(MBHI.getMBBHash(MBB), MBB.getBBID()->BaseID);
++    if (!Inserted)
++      It->second = std::nullopt;
++  }
++  if (any_of(CFG->BBHashes, [&](const auto &BBIDAndHash) {
++        return !HashToBBID.contains(BBIDAndHash.second);
++      }))
++    return {};
++  for (SmallVector<unsigned> &ClonePath : ClonePaths) {
++    for (unsigned &BBID : ClonePath) {
++      auto It = CFG->BBHashes.find(BBID);
++      if (It == CFG->BBHashes.end() || !HashToBBID.at(It->second))
++        return {};
++      BBID = *HashToBBID.at(It->second);
++    }
++  }
++  return ClonePaths;
++}
++
+ class BasicBlockPathCloning : public MachineFunctionPass {
+ public:
+   static char ID;
+ 
+   BasicBlockSectionsProfileReaderWrapperPass *BBSectionsProfileReader = nullptr;
+ 
+-  BasicBlockPathCloning() : MachineFunctionPass(ID) {}
++  BasicBlockPathCloning(bool MatchByHash = false)
++      : MachineFunctionPass(ID), MatchByHash(MatchByHash) {}
+ 
+   StringRef getPassName() const override { return "Basic Block Path Cloning"; }
+ 
+@@ -223,6 +263,10 @@ public:
+   /// Identify basic blocks that need separate sections and prepare to emit them
+   /// accordingly.
+   bool runOnMachineFunction(MachineFunction &MF) override;
++
++private:
++  // Whether to find the profile's blocks by their hashes instead of their IDs.
++  bool MatchByHash;
+ };
+ 
+ } // namespace
+@@ -233,6 +277,7 @@ INITIALIZE_PASS_BEGIN(
+     "Applies path clonings for the -basic-block-sections=list option", false,
+     false)
+ INITIALIZE_PASS_DEPENDENCY(BasicBlockSectionsProfileReaderWrapperPass)
++INITIALIZE_PASS_DEPENDENCY(MachineBlockHashInfo)
+ INITIALIZE_PASS_END(
+     BasicBlockPathCloning, "bb-path-cloning",
+     "Applies path clonings for the -basic-block-sections=list option", false,
+@@ -244,17 +289,25 @@ bool BasicBlockPathCloning::runOnMachineFunction(MachineFunction &MF) {
+   if (hasInstrProfHashMismatch(MF))
+     return false;
+ 
+-  return ApplyCloning(MF,
+-                      getAnalysis<BasicBlockSectionsProfileReaderWrapperPass>()
+-                          .getClonePathsForFunction(MF.getName()));
++  auto &ProfileReader =
++      getAnalysis<BasicBlockSectionsProfileReaderWrapperPass>();
++  auto ClonePaths = ProfileReader.getClonePathsForFunction(MF.getName());
++  if (MatchByHash)
++    ClonePaths =
++        MatchClonePaths(MF, getAnalysis<MachineBlockHashInfo>(),
++                        ProfileReader.getFunctionCFGProfile(MF.getName()),
++                        std::move(ClonePaths));
++  return ApplyCloning(MF, ClonePaths);
+ }
+ 
+ void BasicBlockPathCloning::getAnalysisUsage(AnalysisUsage &AU) const {
+   AU.setPreservesAll();
+   AU.addRequired<BasicBlockSectionsProfileReaderWrapperPass>();
++  if (MatchByHash)
++    AU.addRequired<MachineBlockHashInfo>();
+   MachineFunctionPass::getAnalysisUsage(AU);
+ }
+ 
+-MachineFunctionPass *llvm::createBasicBlockPathCloningPass() {
+-  return new BasicBlockPathCloning();
++MachineFunctionPass *llvm::createBasicBlockPathCloningPass(bool MatchByHash) {
++  return new BasicBlockPathCloning(MatchByHash);
+ }
+diff --git a/llvm/lib/CodeGen/BasicBlockSections.cpp b/llvm/lib/CodeGen/BasicBlockSections.cpp
+index 9972d431aae8..66a5006afad7 100644
+--- a/llvm/lib/CodeGen/BasicBlockSections.cpp
++++ b/llvm/lib/CodeGen/BasicBlockSections.cpp
+@@ -177,7 +177,7 @@ updateBranches(MachineFunction &MF,
+ 
+ // This function generates the machine basic block clusters of "hot" blocks.
+ // Currently, only support one cluster creation.
+-// TODO: Support multi-cluster creation and path cloning.
++// TODO: Support multi-cluster creation.
+ static SmallVector<BBClusterInfo>
+ createBBClusterInfoForFunction(MachineFunction &MF,
+                                const BasicBlockMatchingAndInference &BMI) {
+diff --git a/llvm/lib/CodeGen/TargetPassConfig.cpp b/llvm/lib/CodeGen/TargetPassConfig.cpp
+index 0a63857e92f4..be52bd4426ef 100644
+--- a/llvm/lib/CodeGen/TargetPassConfig.cpp
++++ b/llvm/lib/CodeGen/TargetPassConfig.cpp
+@@ -1300,12 +1300,12 @@ void TargetPassConfig::addMachinePasses() {
+     if (TM->getBBSectionsType() == llvm::BasicBlockSection::List) {
+       addPass(llvm::createBasicBlockSectionsProfileReaderWrapperPass(
+           TM->getBBSectionsFuncListBuf()));
++      addPass(
++          llvm::createBasicBlockPathCloningPass(BasicBlockSectionMatchInfer));
+       if (BasicBlockSectionMatchInfer)
+         addPass(llvm::createBasicBlockMatchingAndInferencePass());
+-      else {
+-        addPass(llvm::createBasicBlockPathCloningPass());
++      else
+         addPass(llvm::createInsertCodePrefetchPass());
+-      }
+     }
+     addPass(llvm::createBasicBlockSectionsPass());
+   }
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-cloning-bb-hash.ll b/llvm/test/CodeGen/X86/basic-block-sections-cloning-bb-hash.ll
+new file mode 100644
+index 000000000000..b455dc48e966
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-cloning-bb-hash.ll
+@@ -0,0 +1,92 @@
++; Path cloning with -basic-block-section-match-infer, where the IDs in the
++; profile stand for the blocks with the same hashes.
++
++; Write the hashes to the profiles, with block IDs that aren't those of the code.
++; RUN: llc %s -O0 -mtriple=x86_64-pc-linux -function-sections -filetype=obj -basic-block-address-map -emit-bb-hash -o %t.o
++; RUN: llvm-readobj %t.o --bb-addr-map | \
++; RUN: awk 'BEGIN {printf "h"} \
++; RUN:     /ID: [0-9]+/ {id=$2 + 10} \
++; RUN:     /Hash: 0x[0-9A-Fa-f]+/ {gsub(/^0x/, "", $2); printf " %%s:%%s", id, $2} \
++; RUN:     END {print ""}' > %t.hashes
++
++; Control goes from block 1 through 3 to 4, and from 2 through 3 to 5. A clone
++; of 3 for 2 lets both ways fall through.
++; RUN: echo 'v1' > %t1
++; RUN: echo 'f foo' >> %t1
++; RUN: echo 'p 12 13' >> %t1
++; RUN: echo 'g 10:100,11:60,12:40 11:60,13:60 12:40,13.1:40 13:60,14:60,15:0 13.1:40,14:0,15:40 14:60 15:40' >> %t1
++; RUN: cat %t.hashes >> %t1
++; RUN: llc < %s -O0 -mtriple=x86_64-pc-linux -function-sections -basic-block-sections=%t1 -basic-block-section-match-infer | \
++; RUN:   FileCheck %s --check-prefix=CLONE
++
++; CLONE-LABEL: foo:
++; CLONE:         je .LBB0_2
++; CLONE:       # %bb.1:
++; CLONE-NEXT:    callq one
++; CLONE-NEXT:  # %bb.3:
++; CLONE:         testb
++; CLONE-NEXT:    je .LBB0_5
++; CLONE-NEXT:  .LBB0_4:
++; CLONE-NEXT:    callq four
++; CLONE:         retq
++; CLONE-NEXT:  .LBB0_2:
++; CLONE-NEXT:    callq two
++; CLONE-NEXT:  # %bb.6:
++; CLONE:         testb
++; CLONE-NEXT:    jne .LBB0_4
++; CLONE-NEXT:  .LBB0_5:
++; CLONE-NEXT:    callq five
++; CLONE:         retq
++
++; If a block of the function isn't in the profile, the block isn't cloned, and
++; gets the counts of the clone too.
++; RUN: sed '/^h/s/ 15:[0-9A-F]*$/ 15:123456789ABCDEF0/' %t1 > %t2
++; RUN: llc < %s -O0 -mtriple=x86_64-pc-linux -function-sections -basic-block-sections=%t2 -basic-block-section-match-infer | \
++; RUN:   FileCheck %s --check-prefix=STALE
++
++; STALE-LABEL: foo:
++; STALE:         je .LBB0_2
++; STALE:       # %bb.1:
++; STALE-NEXT:    callq one
++; STALE-NEXT:  .LBB0_3:
++; STALE:         testb
++; STALE-NEXT:    je .LBB0_5
++; STALE-NEXT:  # %bb.4:
++; STALE-NEXT:    callq four
++; STALE:         retq
++; STALE-NEXT:  .LBB0_2:
++; STALE-NEXT:    callq two
++; STALE-NEXT:    jmp .LBB0_3
++; STALE-NEXT:  .LBB0_5:
++; STALE-NEXT:    callq five
++; STALE:         retq
++; STALE-NOT:   .cold
++
++define void @foo(i1 %a, i1 %b) nounwind {
++entry:
++  br i1 %a, label %bb1, label %bb2
++
++bb1:
++  call void @one()
++  br label %bb3
++
++bb2:
++  call void @two()
++  br label %bb3
++
++bb3:
++  br i1 %b, label %bb4, label %bb5
++
++bb4:
++  call void @four()
++  ret void
++
++bb5:
++  call void @five()
++  ret void
++}
++
++declare void @one()
++declare void @two()
++declare void @four()
++declare void @five()
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
