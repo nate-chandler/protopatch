@@ -1,0 +1,57 @@
+From a1971a466595a177d9fefa470ec8a1a92a942d46 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 10:00:35 -0800
+Subject: [PATCH 07/16] [CodeGen] Don't give a pass the name of the option that
+ enables it
+
+opt has an option for each registered pass, so it stopped with "Option
+'machine-block-instrumentation' registered more than once!" whenever it
+initialized the code generator's passes.
+---
+ llvm/lib/CodeGen/MachineBlockInstrumentation.cpp            | 6 ++----
+ .../CodeGen/AArch64/machine-block-instrumentation-regs.mir  | 2 +-
+ .../CodeGen/X86/machine-block-instrumentation-flags.mir     | 2 +-
+ 3 files changed, 4 insertions(+), 6 deletions(-)
+
+diff --git a/llvm/lib/CodeGen/MachineBlockInstrumentation.cpp b/llvm/lib/CodeGen/MachineBlockInstrumentation.cpp
+index 55bf01c02cdf..e8e14e807e86 100644
+--- a/llvm/lib/CodeGen/MachineBlockInstrumentation.cpp
++++ b/llvm/lib/CodeGen/MachineBlockInstrumentation.cpp
+@@ -67,13 +67,11 @@ MachineBlockInstrumentationInfo::getFunctionInfo(StringRef FuncName) const {
+ 
+ char MachineBlockInstrumentation::ID = 0;
+ 
+-INITIALIZE_PASS_BEGIN(MachineBlockInstrumentation,
+-                      "machine-block-instrumentation",
++INITIALIZE_PASS_BEGIN(MachineBlockInstrumentation, "machine-block-counters",
+                       "Machine Basic Block Instrumentation", false, false)
+ INITIALIZE_PASS_DEPENDENCY(MachineBlockHashInfo)
+ INITIALIZE_PASS_DEPENDENCY(MachineBlockInstrumentationInfo)
+-INITIALIZE_PASS_END(MachineBlockInstrumentation,
+-                    "machine-block-instrumentation",
++INITIALIZE_PASS_END(MachineBlockInstrumentation, "machine-block-counters",
+                     "Machine Basic Block Instrumentation", false, false)
+ 
+ MachineBlockInstrumentation::MachineBlockInstrumentation()
+diff --git a/llvm/test/CodeGen/AArch64/machine-block-instrumentation-regs.mir b/llvm/test/CodeGen/AArch64/machine-block-instrumentation-regs.mir
+index de3d734b218b..d7796d69982e 100644
+--- a/llvm/test/CodeGen/AArch64/machine-block-instrumentation-regs.mir
++++ b/llvm/test/CodeGen/AArch64/machine-block-instrumentation-regs.mir
+@@ -1,5 +1,5 @@
+ # RUN: llc -mtriple=aarch64-pc-windows-msvc -machine-block-instrumentation \
+-# RUN:   -run-pass=machine-block-instrumentation %s -o - | FileCheck %s
++# RUN:   -run-pass=machine-block-counters %s -o - | FileCheck %s
+ 
+ # A counter needs two free registers, and a block without them isn't counted.
+ # The callee-saved registers are listed as live where they must not be used:
+diff --git a/llvm/test/CodeGen/X86/machine-block-instrumentation-flags.mir b/llvm/test/CodeGen/X86/machine-block-instrumentation-flags.mir
+index 8e3efbba9708..0458670df0f7 100644
+--- a/llvm/test/CodeGen/X86/machine-block-instrumentation-flags.mir
++++ b/llvm/test/CodeGen/X86/machine-block-instrumentation-flags.mir
+@@ -1,5 +1,5 @@
+ # RUN: llc -mtriple=x86_64-pc-windows-msvc -machine-block-instrumentation \
+-# RUN:   -run-pass=machine-block-instrumentation %s -o - | FileCheck %s
++# RUN:   -run-pass=machine-block-counters %s -o - | FileCheck %s
+ 
+ # A counter is incremented in place, unless the flags are live; then it goes
+ # through a free register and LEA, which keeps the flags.

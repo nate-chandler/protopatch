@@ -1,0 +1,633 @@
+From af3b952e556771caa817c5de2bb6903929de8cff Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 22:37:56 -0800
+Subject: [PATCH 12/16] [CodeGen] Align blocks by the counts of block sections
+ profiles
+
+Block placement aligns the headers of loops, by estimated frequencies and
+before the basic block sections pass orders the blocks by their counts. So
+the padding is often in the way: loops that seldom repeat run it each time
+they are entered. And blocks outside of loops with frequent jumps to them
+aren't aligned.
+
+Add -bbsections-align-blocks, which decides anew once the order is final. A
+block that runs at least -bbsections-align-hot-count times gets 32 bytes if
+the jumps to it are twice as many as the times the block before falls
+through to it, and so runs the padding. The padding is at most 16 bytes, and
+no more than what keeps the code that runs from the block on from crossing a
+boundary if that code is shorter than the alignment. All other blocks get no
+alignment, unless they were given more than that of loops explicitly.
+
+This also aligns blocks on ARM64 Windows, where loops aren't aligned
+otherwise.
+---
+ llvm/include/llvm/CodeGen/Passes.h            |   7 +-
+ llvm/lib/CodeGen/ProfileGuidedAlignment.cpp   | 169 +++++++++++--
+ llvm/lib/CodeGen/TargetPassConfig.cpp         |  13 +-
+ .../basic-block-sections-align-blocks.ll      |  71 ++++++
+ .../X86/basic-block-sections-align-blocks.ll  | 225 ++++++++++++++++++
+ 5 files changed, 465 insertions(+), 20 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/basic-block-sections-align-blocks.ll
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-align-blocks.ll
+
+diff --git a/llvm/include/llvm/CodeGen/Passes.h b/llvm/include/llvm/CodeGen/Passes.h
+index b875f4368d4e..a9691b33ca7c 100644
+--- a/llvm/include/llvm/CodeGen/Passes.h
++++ b/llvm/include/llvm/CodeGen/Passes.h
+@@ -86,9 +86,10 @@ LLVM_ABI MachineFunctionPass *createMachineBlockInstrumentationPass();
+ /// using profile information.
+ LLVM_ABI MachineFunctionPass *createMachineFunctionSplitterPass();
+ 
+-/// createProfileGuidedAlignmentPass - This pass aligns functions by the counts
+-/// of the basic block sections profile.
+-LLVM_ABI MachineFunctionPass *createProfileGuidedAlignmentPass();
++/// createProfileGuidedAlignmentPass - This pass aligns functions and basic
++/// blocks by the counts of the basic block sections profile.
++LLVM_ABI MachineFunctionPass *
++createProfileGuidedAlignmentPass(bool AlignFunctions, bool AlignBlocks);
+ 
+ /// createStaticDataSplitterPass - This is a machine-function pass that
+ /// categorizes static data hotness using profile information.
+diff --git a/llvm/lib/CodeGen/ProfileGuidedAlignment.cpp b/llvm/lib/CodeGen/ProfileGuidedAlignment.cpp
+index 6afa62fc0ff2..3659a73ace21 100644
+--- a/llvm/lib/CodeGen/ProfileGuidedAlignment.cpp
++++ b/llvm/lib/CodeGen/ProfileGuidedAlignment.cpp
+@@ -6,15 +6,23 @@
+ //
+ //===----------------------------------------------------------------------===//
+ //
+-// Decides the alignment of functions by the counts of the basic block sections
+-// profile.
++// Decides the alignment of functions and basic blocks by the counts of the
++// basic block sections profile, once the blocks have their final order.
+ //
+-// Without counts all functions get the alignment the target prefers. Alignment
+-// helps where a call lands: the processor fetches code in aligned windows, and
+-// of the first one it gets only what follows the target. It costs space
+-// between functions. With counts, a function which is entered often starts a
+-// fetch window, and the others, those which never ran included, get the
+-// smallest alignment that is safe.
++// Without counts all functions and the headers of loops get the alignment the
++// target prefers. Alignment helps where a jump or a call lands: the processor
++// fetches code in aligned windows, and of the first one it gets only what
++// follows the target. It costs space between functions, and inside a function
++// also the time to run the padding when the previous block falls through.
++// With counts, the code which is entered often gets a larger alignment, and
++// the rest none:
++//
++// - A function which is entered often starts a fetch window. The others,
++//   those which never ran included, get the smallest alignment that is safe.
++//
++// - A block is aligned if jumps to it are frequent, and more so than running
++//   into it from the block before. The padding is limited to what is needed to
++//   keep the code that runs from there on from reaching into one more window.
+ //
+ //===----------------------------------------------------------------------===//
+ 
+@@ -25,6 +33,9 @@
+ #include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/Passes.h"
++#include "llvm/CodeGen/TargetInstrInfo.h"
++#include "llvm/CodeGen/TargetLowering.h"
++#include "llvm/CodeGen/TargetSubtargetInfo.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Support/CommandLine.h"
+ 
+@@ -34,11 +45,13 @@ using namespace llvm;
+ 
+ STATISTIC(NumFunctionsRaised, "Number of functions aligned for being hot");
+ STATISTIC(NumFunctionsLowered, "Number of functions with alignment reduced");
++STATISTIC(NumBlocksAligned, "Number of blocks aligned for jumps to them");
++STATISTIC(NumBlocksUnaligned, "Number of blocks with alignment removed");
+ 
+ static cl::opt<uint64_t> HotCount(
+     "bbsections-align-hot-count",
+-    cl::desc("Count of the entry block from which profile-guided alignment "
+-             "aligns a function as hot (default: all that ran)"),
++    cl::desc("Count from which profile-guided alignment aligns blocks, and "
++             "functions by their entry block's count (default: all that ran)"),
+     cl::init(1), cl::Hidden);
+ 
+ static cl::opt<unsigned> HotFunctionAlignment(
+@@ -53,6 +66,23 @@ static cl::opt<unsigned> ColdFunctionAlignment(
+              "function pointers, as LLVM's PointerIntPair does"),
+     cl::init(4), cl::Hidden);
+ 
++static cl::opt<unsigned> HotBlockAlignment(
++    "bbsections-hot-block-alignment",
++    cl::desc("Alignment of blocks with frequent jumps to them in bytes, a "
++             "power of two"),
++    cl::init(32), cl::Hidden);
++
++static cl::opt<unsigned> MaxBlockPadding(
++    "bbsections-align-max-padding",
++    cl::desc("Limit for the padding before an aligned block in bytes"),
++    cl::init(16), cl::Hidden);
++
++static cl::opt<unsigned> JumpRatio(
++    "bbsections-align-jump-ratio",
++    cl::desc("Align a block only if it is jumped to at least this many times "
++             "as often as the block before falls through to it"),
++    cl::init(2), cl::Hidden);
++
+ namespace {
+ 
+ /// The counts of a function's blocks, from the inference if it ran, or else
+@@ -77,14 +107,34 @@ public:
+       return Weights->BlockWeights.lookup(&MBB);
+     return MBB.getBBID() ? CFG->getBlockCount(*MBB.getBBID()) : 0;
+   }
++
++  /// The count of the edge between two blocks.
++  uint64_t get(const MachineBasicBlock &From,
++               const MachineBasicBlock &To) const {
++    if (Weights)
++      return Weights->EdgeWeights.lookup({&From, &To});
++    // Without the counts of edges assume the most.
++    if (CFG->EdgeCounts.empty())
++      return std::min(get(From), get(To));
++    return From.getBBID() && To.getBBID()
++               ? CFG->getEdgeCount(*From.getBBID(), *To.getBBID())
++               : 0;
++  }
+ };
+ 
+ class ProfileGuidedAlignment : public MachineFunctionPass {
++  const bool AlignFunctions, AlignBlocks;
++
+   bool alignFunction(MachineFunction &MF, const BlockCounts *Counts);
++  bool alignBlocks(MachineFunction &MF, const BlockCounts *Counts);
++  unsigned getBlockPadding(MachineBasicBlock &MBB, MachineBasicBlock *Prev,
++                           const BlockCounts &Counts) const;
+ 
+ public:
+   static char ID;
+-  ProfileGuidedAlignment() : MachineFunctionPass(ID) {}
++  ProfileGuidedAlignment(bool AlignFunctions = true, bool AlignBlocks = true)
++      : MachineFunctionPass(ID), AlignFunctions(AlignFunctions),
++        AlignBlocks(AlignBlocks) {}
+ 
+   void getAnalysisUsage(AnalysisUsage &AU) const override {
+     AU.setPreservesAll();
+@@ -105,8 +155,31 @@ INITIALIZE_PASS_DEPENDENCY(BasicBlockSectionsProfileReaderWrapperPass)
+ INITIALIZE_PASS_END(ProfileGuidedAlignment, DEBUG_TYPE,
+                     "Profile Guided Alignment", false, false)
+ 
+-MachineFunctionPass *llvm::createProfileGuidedAlignmentPass() {
+-  return new ProfileGuidedAlignment();
++MachineFunctionPass *
++llvm::createProfileGuidedAlignmentPass(bool AlignFunctions, bool AlignBlocks) {
++  return new ProfileGuidedAlignment(AlignFunctions, AlignBlocks);
++}
++
++/// The block that \p MBB falls through to in its section, if any.
++static MachineBasicBlock *getFallThroughInSection(MachineBasicBlock &MBB) {
++  if (MBB.isEndSection())
++    return nullptr;
++  return MBB.getFallThrough(/*JumpToFallThrough=*/false);
++}
++
++/// The size of \p MBB in bytes, or an estimate if the target doesn't know.
++static unsigned getSize(const MachineBasicBlock &MBB, unsigned Limit) {
++  const TargetInstrInfo &TII = *MBB.getParent()->getSubtarget().getInstrInfo();
++  unsigned Size = 0;
++  for (const MachineInstr &MI : MBB) {
++    if (MI.isMetaInstruction())
++      continue;
++    unsigned InstSize = TII.getInstSizeInBytes(MI);
++    Size += InstSize == ~0U ? 4 : InstSize;
++    if (Size >= Limit)
++      break;
++  }
++  return Size;
+ }
+ 
+ /// Without \p Counts the function never ran.
+@@ -129,6 +202,68 @@ bool ProfileGuidedAlignment::alignFunction(MachineFunction &MF,
+   return New != Old;
+ }
+ 
++/// How much padding before \p MBB is worthwhile to align it, or zero.
++unsigned
++ProfileGuidedAlignment::getBlockPadding(MachineBasicBlock &MBB,
++                                        MachineBasicBlock *Prev,
++                                        const BlockCounts &Counts) const {
++  const uint64_t Count = Counts.get(MBB);
++  if (!Count || Count < HotCount)
++    return 0;
++
++  // The padding runs when the block before falls through.
++  uint64_t FallThroughs = 0;
++  if (Prev && getFallThroughInSection(*Prev) == &MBB)
++    FallThroughs = std::min(Count, Counts.get(*Prev, MBB));
++  const uint64_t Jumps = Count - FallThroughs;
++  if (!Jumps || Jumps / std::max(JumpRatio.getValue(), 1u) < FallThroughs)
++    return 0;
++
++  // Code which runs from the block on and is shorter than the alignment needs
++  // only so much padding as keeps it from crossing a boundary.
++  const unsigned Alignment = HotBlockAlignment;
++  unsigned Size = 0;
++  for (MachineBasicBlock *B = &MBB; B && Size < Alignment;) {
++    Size += getSize(*B, Alignment - Size);
++    MachineBasicBlock *Next = getFallThroughInSection(*B);
++    if (Next && Counts.get(*B, *Next) < Counts.get(*B) / 2)
++      break;
++    B = Next;
++  }
++  return Size ? std::min({Size - 1, Alignment - 1, MaxBlockPadding.getValue()})
++              : 0;
++}
++
++/// Without \p Counts the function never ran.
++bool ProfileGuidedAlignment::alignBlocks(MachineFunction &MF,
++                                         const BlockCounts *Counts) {
++  const TargetSubtargetInfo &STI = MF.getSubtarget();
++  const Align LoopAlignment = STI.getTargetLowering()->getPrefLoopAlignment();
++  const bool OptSize = MF.getFunction().hasOptSize();
++  bool Changed = false;
++  MachineBasicBlock *Prev = nullptr;
++  for (MachineBasicBlock &MBB : MF) {
++    MachineBasicBlock *Before = std::exchange(Prev, &MBB);
++    // The entry block has the alignment of the function. More than the
++    // preferred alignment of loops was asked for explicitly.
++    if (!Before || MBB.getAlignment() > LoopAlignment)
++      continue;
++
++    unsigned Padding =
++        Counts && !OptSize ? getBlockPadding(MBB, Before, *Counts) : 0;
++    if (Padding) {
++      MBB.setAlignment(Align(HotBlockAlignment), Padding);
++      ++NumBlocksAligned;
++      Changed = true;
++    } else if (MBB.getAlignment() > Align(1)) {
++      MBB.setAlignment(Align(1), 0);
++      ++NumBlocksUnaligned;
++      Changed = true;
++    }
++  }
++  return Changed;
++}
++
+ bool ProfileGuidedAlignment::runOnMachineFunction(MachineFunction &MF) {
+   // The counts of a function which has changed since are not used.
+   if (hasInstrProfHashMismatch(MF))
+@@ -145,5 +280,11 @@ bool ProfileGuidedAlignment::runOnMachineFunction(MachineFunction &MF) {
+       return false;
+   }
+ 
+-  return alignFunction(MF, Counts ? &*Counts : nullptr);
++  const BlockCounts *C = Counts ? &*Counts : nullptr;
++  bool Changed = false;
++  if (AlignFunctions)
++    Changed |= alignFunction(MF, C);
++  if (AlignBlocks)
++    Changed |= alignBlocks(MF, C);
++  return Changed;
+ }
+diff --git a/llvm/lib/CodeGen/TargetPassConfig.cpp b/llvm/lib/CodeGen/TargetPassConfig.cpp
+index 103dd816e0c3..94dd14a3fa18 100644
+--- a/llvm/lib/CodeGen/TargetPassConfig.cpp
++++ b/llvm/lib/CodeGen/TargetPassConfig.cpp
+@@ -289,13 +289,19 @@ static cl::opt<bool>
+                     cl::desc("Split static data sections into hot and cold "
+                              "sections using profile information"));
+ 
+-/// Align functions by the counts of the basic block sections profile.
++/// Align code by the counts of the basic block sections profile.
+ static cl::opt<bool> BBSectionsAlignFunctions(
+     "bbsections-align-functions",
+     cl::desc("Align functions by the counts of the basic block sections "
+              "profile, which must have all functions that ran"),
+     cl::init(false), cl::Hidden);
+ 
++static cl::opt<bool> BBSectionsAlignBlocks(
++    "bbsections-align-blocks",
++    cl::desc("Align basic blocks by the counts of the basic block sections "
++             "profile, which must have all functions that ran"),
++    cl::init(false), cl::Hidden);
++
+ /// Enable matching and inference when using propeller.
+ static cl::opt<bool> BasicBlockSectionMatchInfer(
+     "basic-block-section-match-infer",
+@@ -1348,8 +1354,9 @@ void TargetPassConfig::addMachinePasses() {
+     }
+     addPass(llvm::createBasicBlockSectionsPass());
+     if (TM->getBBSectionsType() == llvm::BasicBlockSection::List &&
+-        BBSectionsAlignFunctions)
+-      addPass(llvm::createProfileGuidedAlignmentPass());
++        (BBSectionsAlignFunctions || BBSectionsAlignBlocks))
++      addPass(llvm::createProfileGuidedAlignmentPass(BBSectionsAlignFunctions,
++                                                     BBSectionsAlignBlocks));
+   }
+ 
+   addPostBBSections();
+diff --git a/llvm/test/CodeGen/AArch64/basic-block-sections-align-blocks.ll b/llvm/test/CodeGen/AArch64/basic-block-sections-align-blocks.ll
+new file mode 100644
+index 000000000000..c1e62e7493c6
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/basic-block-sections-align-blocks.ll
+@@ -0,0 +1,71 @@
++;; The alignment of blocks by the counts of a basic block sections profile
++;; (-bbsections-align-blocks). On Windows no blocks are aligned without it.
++; RUN: split-file %s %t
++; RUN: llc < %t/a.ll -mtriple=aarch64-pc-windows-msvc -function-sections -basic-block-sections=%t/prof \
++; RUN:   | FileCheck %s --check-prefixes=CHECK,OFF
++; RUN: llc < %t/a.ll -mtriple=aarch64-pc-windows-msvc -function-sections -basic-block-sections=%t/prof \
++; RUN:   -bbsections-align-blocks -bbsections-align-hot-count=100 | FileCheck %s --check-prefixes=CHECK,ON
++
++;; Padding inside a function doesn't keep the unwind information from being
++;; written, and is part of the length.
++; RUN: llc < %t/a.ll -mtriple=aarch64-pc-windows-msvc -function-sections -basic-block-sections=%t/prof \
++; RUN:   -bbsections-align-functions -bbsections-align-blocks -bbsections-align-hot-count=100 -filetype=obj -o %t/a.obj
++; RUN: llvm-readobj --unwind %t/a.obj | FileCheck %s --check-prefix=UNWIND
++; RUN: llvm-objdump -d --no-show-raw-insn %t/a.obj | FileCheck %s --check-prefix=DIS
++
++;--- prof
++v1
++f hot
++g 0:1000,1:1000 1:50000,1:49000,2:1000 2:1000
++c 0 1 2
++
++;--- a.ll
++declare void @f(i32)
++
++;; The loop is 20 bytes long: no more than 19 bytes of padding keep it from
++;; crossing a boundary, but the limit is 16.
++; CHECK-LABEL: .globl hot
++; CHECK-NEXT:  .p2align 2
++; CHECK-NEXT:  hot:
++; OFF-NOT:     .p2align
++; ON:          .p2align 5, , 16
++; CHECK:       .LBB0_1:
++; UNWIND:      Function: hot
++; UNWIND:      FunctionLength: 64
++; DIS-LABEL:   <hot>:
++; DIS:          c: mov w20, wzr
++; DIS-NEXT:    10: nop
++; DIS-NEXT:    14: nop
++; DIS-NEXT:    18: nop
++; DIS-NEXT:    1c: nop
++; DIS-NEXT:    20: mov w0, w20
++define void @hot(i32 %n) {
++entry:
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %entry ], [ %j, %loop ]
++  tail call void @f(i32 %i)
++  %j = add i32 %i, 1
++  %c = icmp slt i32 %j, %n
++  br i1 %c, label %loop, label %exit
++exit:
++  ret void
++}
++
++; CHECK-LABEL: .globl never
++; CHECK-NEXT:  .p2align 2
++; CHECK-NEXT:  never:
++; CHECK-NOT:   .p2align
++; CHECK:       .LBB1_1:
++define void @never(i32 %n) {
++entry:
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %entry ], [ %j, %loop ]
++  tail call void @f(i32 %i)
++  %j = add i32 %i, 1
++  %c = icmp slt i32 %j, %n
++  br i1 %c, label %loop, label %exit
++exit:
++  ret void
++}
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-align-blocks.ll b/llvm/test/CodeGen/X86/basic-block-sections-align-blocks.ll
+new file mode 100644
+index 000000000000..a2b5826d52f8
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-align-blocks.ll
+@@ -0,0 +1,225 @@
++;; The alignment of blocks by the counts of a basic block sections profile
++;; (-bbsections-align-blocks).
++; RUN: split-file %s %t
++; RUN: llc < %t/a.ll -mtriple=x86_64-pc-windows-msvc -function-sections -basic-block-sections=%t/prof \
++; RUN:   | FileCheck %s --check-prefixes=CHECK,OFF
++; RUN: llc < %t/a.ll -mtriple=x86_64-pc-windows-msvc -function-sections -basic-block-sections=%t/prof \
++; RUN:   -bbsections-align-blocks -bbsections-align-hot-count=100 | FileCheck %s --check-prefixes=CHECK,ON
++
++;; Nothing changes without a profile.
++; RUN: llc < %t/a.ll -mtriple=x86_64-pc-windows-msvc -function-sections > %t/none.s
++; RUN: llc < %t/a.ll -mtriple=x86_64-pc-windows-msvc -function-sections \
++; RUN:   -bbsections-align-blocks | cmp - %t/none.s
++
++;; The section of a function has at least the alignment of its blocks.
++; RUN: llc < %t/a.ll -mtriple=x86_64-pc-windows-msvc -function-sections -basic-block-sections=%t/prof \
++; RUN:   -bbsections-align-functions -bbsections-align-blocks -bbsections-align-hot-count=2000 -filetype=obj -o %t/a.obj
++; RUN: llvm-readobj --sections %t/a.obj | FileCheck %s --check-prefix=SECTIONS
++
++;--- prof
++v1
++f hot
++g 0:1000,1:1000 1:50000,1:49000,2:1000 2:1000
++c 0 1 2
++f rare
++g 0:1000,1:1000 1:1100,1:100,2:1000 2:1000
++c 0 1 2
++f few
++g 0:10,1:10 1:90,1:80,2:10 2:10
++c 0 1 2
++f coldloop
++g 0:1000,3:1000 1:0,2:0 2:0,2:0,3:0 3:1000
++c 0 3
++f explicit
++g 0:10,1:10 1:90,1:80,2:10 2:10
++c 0 1 2
++f small
++g 0:1000,1:1000 1:50000,1:49000,2:1000 2:1000
++c 0 1 2
++f jump
++g 0:1000,1:0,2:1000 1:0,2:0 2:1000,3:10,4:990 3:10 4:990
++c 0 2 3 4
++
++;--- a.ll
++declare void @f(i32)
++
++;; A loop which repeats often.
++; CHECK-LABEL: hot:
++; OFF:         .p2align 4
++; ON:          .p2align 5, , 16
++; CHECK-NEXT:  .LBB0_1:
++define void @hot(i32 %n) nounwind {
++entry:
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %entry ], [ %j, %loop ]
++  tail call void @f(i32 %i)
++  %j = add i32 %i, 1
++  %c = icmp slt i32 %j, %n
++  br i1 %c, label %loop, label %exit
++exit:
++  ret void
++}
++
++;; A loop which seldom repeats: running into it would run the padding.
++; CHECK-LABEL: rare:
++; OFF:         .p2align 4
++; ON-NOT:      .p2align
++; CHECK:       .LBB1_1:
++define void @rare(i32 %n) nounwind {
++entry:
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %entry ], [ %j, %loop ]
++  tail call void @f(i32 %i)
++  %j = add i32 %i, 1
++  %c = icmp slt i32 %j, %n
++  br i1 %c, label %loop, label %exit
++exit:
++  ret void
++}
++
++;; Ran, but too few times.
++; CHECK-LABEL: few:
++; OFF:         .p2align 4
++; ON-NOT:      .p2align
++; CHECK:       .LBB2_1:
++define void @few(i32 %n) nounwind {
++entry:
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %entry ], [ %j, %loop ]
++  tail call void @f(i32 %i)
++  %j = add i32 %i, 1
++  %c = icmp slt i32 %j, %n
++  br i1 %c, label %loop, label %exit
++exit:
++  ret void
++}
++
++;; A loop in the cold part.
++; CHECK-LABEL: coldloop.cold:
++; OFF:         .p2align 4
++; ON-NOT:      .p2align
++; CHECK:       jl
++define void @coldloop(i32 %n) nounwind {
++entry:
++  %z = icmp eq i32 %n, 12345
++  br i1 %z, label %loop, label %exit
++loop:
++  %i = phi i32 [ 0, %entry ], [ %j, %loop ]
++  tail call void @f(i32 %i)
++  %j = add i32 %i, 1
++  %c = icmp slt i32 %j, %n
++  br i1 %c, label %loop, label %exit
++exit:
++  ret void
++}
++
++;; An alignment which was asked for stays.
++; CHECK-LABEL: explicit:
++; CHECK:       .p2align 6
++; CHECK-NEXT:  .LBB4_1:
++define void @explicit(i32 %n) nounwind {
++entry:
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %entry ], [ %j, %loop ]
++  tail call void @f(i32 %i)
++  %j = add i32 %i, 1
++  %c = icmp slt i32 %j, %n
++  br i1 %c, label %loop, label %exit, !llvm.loop !0
++exit:
++  ret void
++}
++
++;; Optimized for size.
++; CHECK-LABEL: small:
++; CHECK-NOT:   .p2align
++; CHECK:       .LBB5_1:
++define void @small(i32 %n) nounwind optsize {
++entry:
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %entry ], [ %j, %loop ]
++  tail call void @f(i32 %i)
++  %j = add i32 %i, 1
++  %c = icmp slt i32 %j, %n
++  br i1 %c, label %loop, label %exit
++exit:
++  ret void
++}
++
++;; Not in the profile, so it never ran.
++; CHECK-LABEL: never:
++; OFF:         .p2align 4
++; ON-NOT:      .p2align
++; CHECK:       .LBB6_1:
++define void @never(i32 %n) nounwind {
++entry:
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %entry ], [ %j, %loop ]
++  tail call void @f(i32 %i)
++  %j = add i32 %i, 1
++  %c = icmp slt i32 %j, %n
++  br i1 %c, label %loop, label %exit
++exit:
++  ret void
++}
++
++;; A block outside of loops which is only jumped to. As it is short, it takes
++;; no more padding than keeps it from crossing a boundary.
++; CHECK-LABEL: jump:
++; CHECK-NOT:   .p2align
++; CHECK:       # %few
++; ON:          .p2align 5, , 7
++; CHECK:       .LBB7_4:
++; CHECK-NOT:   .p2align
++; CHECK:       retq
++define void @jump(i32 %n, i32 %m) nounwind {
++entry:
++  %z = icmp eq i32 %n, 12345
++  br i1 %z, label %cold, label %next
++cold:
++  call void @f(i32 1)
++  br label %next
++next:
++  %y = icmp eq i32 %m, 1
++  br i1 %y, label %few, label %often
++few:
++  call void @f(i32 2)
++  br label %exit
++often:
++  call void @f(i32 3)
++  br label %exit
++exit:
++  call void @f(i32 4)
++  ret void
++}
++
++!0 = distinct !{!0, !1}
++!1 = !{!"llvm.loop.align", i32 64}
++
++;; hot, rare, few, coldloop, explicit, small, jump, never and the cold parts of
++;; coldloop and jump.
++; SECTIONS:      Name: .text$hot
++; SECTIONS:      IMAGE_SCN_ALIGN_32BYTES
++; SECTIONS:      Name: .text$hot
++; SECTIONS:      IMAGE_SCN_ALIGN_4BYTES
++; SECTIONS:      Name: .text$hot
++; SECTIONS:      IMAGE_SCN_ALIGN_4BYTES
++; SECTIONS:      Name: .text$hot
++; SECTIONS:      IMAGE_SCN_ALIGN_4BYTES
++; SECTIONS:      Name: .text$hot
++; SECTIONS:      IMAGE_SCN_ALIGN_64BYTES
++; SECTIONS:      Name: .text$hot
++; SECTIONS:      IMAGE_SCN_ALIGN_1BYTES
++; SECTIONS:      Name: .text{{ }}
++; SECTIONS:      IMAGE_SCN_ALIGN_4BYTES
++; SECTIONS:      Name: .text$hot
++; SECTIONS:      IMAGE_SCN_ALIGN_4BYTES
++; SECTIONS:      Name: .text$split
++; SECTIONS:      IMAGE_SCN_ALIGN_1BYTES
++; SECTIONS:      Name: .text$split
++; SECTIONS:      IMAGE_SCN_ALIGN_1BYTES

@@ -1,0 +1,36 @@
+From f93c75e0960b66bb192eb10f635b62b39eb529e0 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 24 Dec 2026 19:43:01 -0800
+Subject: [PATCH 15/16] [CodeGen] No tail merging inside a Windows epilogue, as
+ in the toolchain builds
+
+---
+ llvm/lib/CodeGen/BranchFolding.cpp | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/llvm/lib/CodeGen/BranchFolding.cpp b/llvm/lib/CodeGen/BranchFolding.cpp
+index e667e07d7468..188afa5e6e5d 100644
+--- a/llvm/lib/CodeGen/BranchFolding.cpp
++++ b/llvm/lib/CodeGen/BranchFolding.cpp
+@@ -423,6 +423,21 @@ static unsigned ComputeCommonTailLength(MachineBasicBlock *MBB1,
+     I2 = MBBI2;
+   }
+ 
++  // With Windows unwind info, a common tail must not start inside an epilogue
++  // or right after one: the epilogue's begin and end markers and its return
++  // have to stay in one block, or the epilogue that keeps its begin marker but
++  // branches to the shared end has no end. The instructions of an epilogue are
++  // marked FrameDestroy.
++  if (TailLen && MBB1->getParent()->hasWinCFI()) {
++    auto FollowsEpilogue = [](MachineBasicBlock *MBB,
++                              MachineBasicBlock::iterator I) {
++      MachineBasicBlock::iterator Prev = skipBackwardPastNonInstructions(I, MBB);
++      return Prev != MBB->end() && Prev->getFlag(MachineInstr::FrameDestroy);
++    };
++    if (FollowsEpilogue(MBB1, I1) || FollowsEpilogue(MBB2, I2))
++      return 0;
++  }
++
+   return TailLen;
+ }
+ 

@@ -1,0 +1,238 @@
+From 46c4208c4b0724163c7c04a7c038b298f752ec58 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 22:33:25 -0800
+Subject: [PATCH 10/16] [AArch64][COFF] Write the padding of code alignments at
+ once
+
+The unwind information of a function on ARM64 Windows is written when the
+function ends and has its length and the offsets of its epilogs. An
+alignment fragment in the function leaves these unknown until the layout,
+which is a fatal error, so nothing can align a block there.
+
+All instructions have the same size, so the offset in the section is nearly
+always known when an alignment is asked for. Write the padding as nops then,
+instead of a fragment for it. The section gets the alignment as before, also
+if the padding is more than the limit. Alignments of four bytes and those at
+offsets that aren't known, because directives whose size is computed later
+precede them in the section, still make a fragment.
+---
+ llvm/lib/MC/MCWin64EH.cpp                     |  5 +-
+ .../MCTargetDesc/AArch64WinCOFFStreamer.cpp   | 79 ++++++++++++++++++
+ llvm/test/MC/AArch64/seh-align.s              | 83 +++++++++++++++++++
+ 3 files changed, 165 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/MC/AArch64/seh-align.s
+
+diff --git a/llvm/lib/MC/MCWin64EH.cpp b/llvm/lib/MC/MCWin64EH.cpp
+index ab8fd1a33a5f..d3cd7f387576 100644
+--- a/llvm/lib/MC/MCWin64EH.cpp
++++ b/llvm/lib/MC/MCWin64EH.cpp
+@@ -2348,8 +2348,9 @@ static void ARM64EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
+     // like .align and .fill is not known until the whole file is parsed and
+     // relaxations are applied. Currently, GetAbsDifference fails with a fatal
+     // error in that case. (We mostly don't hit this because inline assembly
+-    // specifying those directives is rare, and we don't normally try to
+-    // align loops on AArch64.)
++    // specifying those directives is rare, we don't normally try to align
++    // loops on AArch64, and AArch64WinCOFFStreamer writes the padding of an
++    // alignment at once if the offset in the section is known.)
+     //
+     // There are two potential approaches to delaying the computation. One,
+     // we could emit something like ".word (endfunc-beginfunc)/4+0x10800000",
+diff --git a/llvm/lib/Target/AArch64/MCTargetDesc/AArch64WinCOFFStreamer.cpp b/llvm/lib/Target/AArch64/MCTargetDesc/AArch64WinCOFFStreamer.cpp
+index 942e1bd5b4e0..8169c7a4ce75 100644
+--- a/llvm/lib/Target/AArch64/MCTargetDesc/AArch64WinCOFFStreamer.cpp
++++ b/llvm/lib/Target/AArch64/MCTargetDesc/AArch64WinCOFFStreamer.cpp
+@@ -7,6 +7,8 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "AArch64WinCOFFStreamer.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/SmallString.h"
+ #include "llvm/MC/MCAsmBackend.h"
+ #include "llvm/MC/MCAssembler.h"
+ #include "llvm/MC/MCCodeEmitter.h"
+@@ -21,18 +23,95 @@ namespace {
+ class AArch64WinCOFFStreamer : public MCWinCOFFStreamer {
+   Win64EH::ARM64UnwindEmitter EHStreamer;
+ 
++  /// A fragment of a section and its offset in the section.
++  using KnownFragment = std::pair<MCFragment *, uint64_t>;
++
++  /// The last fragment of each section whose offset was needed and known.
++  DenseMap<MCSection *, KnownFragment> KnownFragments;
++
++  std::optional<uint64_t> getKnownSectionOffset();
++
+ public:
+   AArch64WinCOFFStreamer(MCContext &C, std::unique_ptr<MCAsmBackend> AB,
+                          std::unique_ptr<MCCodeEmitter> CE,
+                          std::unique_ptr<MCObjectWriter> OW)
+       : MCWinCOFFStreamer(C, std::move(AB), std::move(CE), std::move(OW)) {}
+ 
++  void reset() override {
++    KnownFragments.clear();
++    MCWinCOFFStreamer::reset();
++  }
++
++  void emitCodeAlignment(Align Alignment, const MCSubtargetInfo &STI,
++                         unsigned MaxBytesToEmit) override;
+   void emitWinEHHandlerData(SMLoc Loc) override;
+   void emitWindowsUnwindTables() override;
+   void emitWindowsUnwindTables(WinEH::FrameInfo *Frame) override;
+   void finishImpl() override;
+ };
+ 
++/// The offset in the current section if it doesn't depend on relaxation, which
++/// is the case unless directives with sizes that are computed later precede.
++std::optional<uint64_t> AArch64WinCOFFStreamer::getKnownSectionOffset() {
++  auto [Section, Subsection] = getCurrentSection();
++  if (Subsection)
++    return std::nullopt;
++
++  auto [It, Inserted] =
++      KnownFragments.try_emplace(Section, &*Section->begin(), 0);
++  auto &[F, Offset] = It->second;
++  for (; F != getCurrentFragment(); F = F->getNext()) {
++    switch (F->getKind()) {
++    case MCFragment::FT_Data:
++      Offset += F->getFixedSize();
++      break;
++    case MCFragment::FT_Align: {
++      Offset += F->getFixedSize();
++      uint64_t Padding = offsetToAlignment(Offset, F->getAlignment());
++      if (Padding <= F->getAlignMaxBytesToEmit())
++        Offset += Padding;
++      break;
++    }
++    case MCFragment::FT_Fill: {
++      auto *Fill = cast<MCFillFragment>(F);
++      int64_t NumValues;
++      if (!Fill->getNumValues().evaluateAsAbsolute(NumValues))
++        return std::nullopt;
++      Offset += NumValues * Fill->getValueSize();
++      break;
++    }
++    default:
++      return std::nullopt;
++    }
++  }
++  return Offset + getCurFragSize();
++}
++
++void AArch64WinCOFFStreamer::emitCodeAlignment(Align Alignment,
++                                               const MCSubtargetInfo &STI,
++                                               unsigned MaxBytesToEmit) {
++  // The unwind information needs the lengths of functions and the offsets of
++  // their epilogs before the layout, and they can't be computed across an
++  // alignment fragment. Instructions have a fixed size and need no alignment
++  // fragments between them; write the padding of larger alignments at once.
++  std::optional<uint64_t> Offset;
++  if (Alignment > Align(4))
++    Offset = getKnownSectionOffset();
++  if (!Offset || !isAligned(Align(4), *Offset)) {
++    MCWinCOFFStreamer::emitCodeAlignment(Alignment, STI, MaxBytesToEmit);
++    return;
++  }
++
++  getCurrentSectionOnly()->ensureMinAlignment(Alignment);
++  uint64_t Padding = offsetToAlignment(*Offset, Alignment);
++  if (!Padding || (MaxBytesToEmit && Padding > MaxBytesToEmit))
++    return;
++  SmallString<64> Nops;
++  raw_svector_ostream OS(Nops);
++  getAssembler().getBackend().writeNopData(OS, Padding, &STI);
++  appendContents(Nops);
++}
++
+ void AArch64WinCOFFStreamer::emitWinEHHandlerData(SMLoc Loc) {
+   MCStreamer::emitWinEHHandlerData(Loc);
+ 
+diff --git a/llvm/test/MC/AArch64/seh-align.s b/llvm/test/MC/AArch64/seh-align.s
+new file mode 100644
+index 000000000000..0ea285644dd6
+--- /dev/null
++++ b/llvm/test/MC/AArch64/seh-align.s
+@@ -0,0 +1,83 @@
++// RUN: llvm-mc -triple aarch64-pc-win32 -filetype=obj %s -o %t.obj
++// RUN: llvm-objdump -d --no-show-raw-insn %t.obj | FileCheck %s
++// RUN: llvm-readobj --sections --unwind %t.obj | FileCheck %s --check-prefix=UNWIND
++
++// Alignments in functions with unwind information: the length of the function
++// and the offset of the epilog count the padding, and the section gets the
++// largest alignment, that of a skipped one included.
++
++// CHECK-LABEL: <func>:
++// CHECK-NEXT:   0: str x30, [sp, #-0x10]!
++// CHECK-NEXT:   4: nop
++// CHECK-NEXT:   8: nop
++// CHECK-NEXT:   c: nop
++// CHECK-NEXT:  10: subs x0, x0, #0x1
++// CHECK-NEXT:  14: b.ne 0x10
++// 40 bytes of padding are more than the limit of 20, and 4 less than 8.
++// CHECK-NEXT:  18: subs x1, x1, #0x1
++// CHECK-NEXT:  1c: b.ne 0x18
++// CHECK-NEXT:  20: mov x2, x0
++// CHECK-NEXT:  24: mov x3, x0
++// CHECK-NEXT:  28: mov x4, x0
++// CHECK-NEXT:  2c: nop
++// CHECK-NEXT:  30: ldr x30, [sp], #0x10
++// CHECK-NEXT:  34: ret
++
++// The next function in the section: its offset is known as well.
++// CHECK:       <func2>:
++// CHECK-NEXT:  40: str x30, [sp, #-0x10]!
++// CHECK-NEXT:  44: nop
++// CHECK:       5c: nop
++// CHECK-NEXT:  60: bl
++// CHECK-NEXT:  64: ldr x30, [sp], #0x10
++// CHECK-NEXT:  68: ret
++
++// UNWIND:      Name: .text
++// UNWIND:      IMAGE_SCN_ALIGN_64BYTES
++// UNWIND:      Function: func (0x0)
++// UNWIND:      FunctionLength: 56
++// UNWIND:      Function: func2
++// UNWIND:      FunctionLength: 44
++
++        .text
++        .globl func
++        .p2align 2
++        .seh_proc func
++func:
++        str x30, [sp, #-16]!
++        .seh_save_reg_x x30, 16
++        .seh_endprologue
++        .p2align 4
++1:      subs x0, x0, #1
++        b.ne 1b
++        .p2align 6, , 20
++2:      subs x1, x1, #1
++        b.ne 2b
++        mov x2, x0
++        mov x3, x0
++        mov x4, x0
++        .p2align 4, , 8
++        .seh_startepilogue
++        ldr x30, [sp], #16
++        .seh_save_reg_x x30, 16
++        .seh_endepilogue
++        ret
++        .seh_endfunclet
++        .seh_endproc
++
++        .globl func2
++        .p2align 4
++        .seh_proc func2
++func2:
++        str x30, [sp, #-16]!
++        .seh_save_reg_x x30, 16
++        .seh_endprologue
++        .p2align 5
++        bl func
++        .seh_startepilogue
++        ldr x30, [sp], #16
++        .seh_save_reg_x x30, 16
++        .seh_endepilogue
++        ret
++        .seh_endfunclet
++        .seh_endproc

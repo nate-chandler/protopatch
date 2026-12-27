@@ -1,0 +1,57 @@
+From eda269ac3c358b345ebebcff1c14ba772f5d5b56 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Fri, 25 Dec 2026 12:56:40 -0800
+Subject: [PATCH 16/16] [llvm-profdata] Find functions that ThinLTO renamed in
+ the IR profile
+
+---
+ .../tools/llvm-profdata/machine-blocks-indirect.s   | 13 +++++++++++++
+ llvm/tools/llvm-profdata/MachineBlocks.cpp          | 10 +++++++---
+ 2 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/llvm/test/tools/llvm-profdata/machine-blocks-indirect.s b/llvm/test/tools/llvm-profdata/machine-blocks-indirect.s
+index 39ecae519533..40e11741705b 100644
+--- a/llvm/test/tools/llvm-profdata/machine-blocks-indirect.s
++++ b/llvm/test/tools/llvm-profdata/machine-blocks-indirect.s
+@@ -19,6 +19,19 @@
+ ## It changes the order only.
+ # RUN: cmp %t/prof %t/prof2
+ 
++## ThinLTO renames a local function that another module uses. The IR profile
++## still has its first name.
++# RUN: sed -e 's/"caller_b", ""/"caller_b.llvm.123", "b.c"/' %t/a.s > %t/c.s
++# RUN: sed -e 's/^caller_b$/b.c;caller_b/' %t/ir.proftext > %t/c.proftext
++# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-windows-msvc %t/c.s -o %t/c.obj
++# RUN: llvm-profdata merge -o %t/c.profdata %t/c.proftext
++# RUN: llvm-profdata block-profile --info=%t/c.obj -o %t/prof4 --order=%t/order4 \
++# RUN:   --ir-profile=%t/c.profdata %t/a.exe.bbcounts | FileCheck %s --check-prefix=INDIRECT
++# RUN: FileCheck %s --input-file=%t/order4 --check-prefix=RENAMED-ORDER --match-full-lines
++
++# RENAMED-ORDER:      caller_b.llvm.123
++# RENAMED-ORDER-NEXT: second
++
+ # DIRECT-NOT: calls:
+ # DIRECT: 6 functions in order, 2 calls between them
+ 
+diff --git a/llvm/tools/llvm-profdata/MachineBlocks.cpp b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+index d38d017d2334..0b019d4a578c 100644
+--- a/llvm/tools/llvm-profdata/MachineBlocks.cpp
++++ b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+@@ -479,10 +479,14 @@ FunctionNodes CallGraph::addFunction(const Function &F) {
+     bool IsLocal = F.Flags & LocalLinkage;
+     NodesOfGUID.try_emplace(getFunctionGUID(F.Name, IsLocal ? F.File : ""),
+                             It->second);
++    // ThinLTO renames a local function that another module uses, after the IR
++    // profile was read.
++    StringRef IRName = StringRef(F.Name).split(".llvm.").first;
++    bool IsIRLocal = IsLocal || IRName.size() != F.Name.size();
+     NodesOfIRName.try_emplace(MD5Hash(GlobalValue::getGlobalIdentifier(
+-                                  F.Name,
+-                                  IsLocal ? GlobalValue::InternalLinkage
+-                                          : GlobalValue::ExternalLinkage,
++                                  IRName,
++                                  IsIRLocal ? GlobalValue::InternalLinkage
++                                            : GlobalValue::ExternalLinkage,
+                                   F.File)),
+                               It->second);
+   }

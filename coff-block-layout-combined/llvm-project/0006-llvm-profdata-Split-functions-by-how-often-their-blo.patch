@@ -1,0 +1,647 @@
+From b87928011f20c865b52d48e800f15bb95e28776c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 22:40:00 -0800
+Subject: [PATCH 06/16] [llvm-profdata] Split functions by how often their
+ blocks run
+
+With --split-ratio, block-profile puts the blocks that ran, but in less than
+that part of the calls of their function, in a second cluster, and --order
+places the clusters of all functions rather than the functions. The blocks that
+often run are then closer together, and the others are near what they call.
+
+The nodes of the call graph become the clusters. The counters don't tell the
+jumps between blocks, so those between the clusters are estimated. The IR
+profile doesn't tell which block an indirect call is in, either: it goes to the
+seldom blocks if these ran often enough.
+
+In a model of the caches and TLBs that replays walks over the counts of one C++
+and Swift compiler, a ratio of 0.02 gives the fewest misses of 0.01 to 0.5.
+---
+ llvm/docs/CommandGuide/llvm-profdata.rst      |  16 +
+ .../llvm-profdata/machine-blocks-split.s      | 151 +++++++++
+ llvm/tools/llvm-profdata/MachineBlocks.cpp    | 311 ++++++++++++------
+ 3 files changed, 385 insertions(+), 93 deletions(-)
+ create mode 100644 llvm/test/tools/llvm-profdata/machine-blocks-split.s
+
+diff --git a/llvm/docs/CommandGuide/llvm-profdata.rst b/llvm/docs/CommandGuide/llvm-profdata.rst
+index 98b4b19557a7..304cc5d94dc0 100644
+--- a/llvm/docs/CommandGuide/llvm-profdata.rst
++++ b/llvm/docs/CommandGuide/llvm-profdata.rst
+@@ -580,6 +580,22 @@ OPTIONS
+  are from. It is an indexed profile of ``-fprofile-generate``, such as the one
+  the programs were compiled with, that has value profiles of indirect calls.
+ 
++.. option:: --split-ratio=<ratio>
++
++ Put the blocks of a function that ran, but in less than this part of its calls,
++ in a cluster of their own. The compiler gives the cluster a section with the
++ symbol ``<function>.__part.1``. With ``--order``, the order has these symbols
++ too, near those of the functions that the blocks call, so that the blocks that
++ often run are closer together. The default, 0, leaves functions whole. A ratio
++ of 0.02 is a good start.
++
++.. option:: --split-min-size=<bytes>
++
++ With ``--split-ratio``, leave the blocks where they are if they are smaller than
++ this together. The sizes are those in the program that wrote the counts, so
++ they include the counters: 16 bytes for each block on AArch64, 7 or more on
++ x86-64. The default is 64.
++
+ EXIT STATUS
+ -----------
+ 
+diff --git a/llvm/test/tools/llvm-profdata/machine-blocks-split.s b/llvm/test/tools/llvm-profdata/machine-blocks-split.s
+new file mode 100644
+index 000000000000..51a582d545a9
+--- /dev/null
++++ b/llvm/test/tools/llvm-profdata/machine-blocks-split.s
+@@ -0,0 +1,151 @@
++# REQUIRES: x86-registered-target
++
++## With --split-ratio the profile has a cluster of the blocks of each function
++## that seldom run, and the order has the symbols that the compiler gives these.
++
++# RUN: rm -rf %t && split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-windows-msvc %t/a.s -o %t/a.obj
++# RUN: %python %S/Inputs/machine-block-counts.py %t/a.exe.bbcounts \
++# RUN:   a1:1000,990,10,9,0,1000 a2:1000,10,990 b1:990 b2:10 b3:1000 b4:9
++# RUN: llvm-profdata merge -o %t/ir.profdata %t/ir.proftext
++
++# RUN: llvm-profdata block-profile --info=%t/a.obj -o %t/prof --order=%t/order \
++# RUN:   --split-ratio=0.02 %t/a.exe.bbcounts | FileCheck %s
++# RUN: FileCheck %s --input-file=%t/prof --check-prefix=PROF --match-full-lines
++# RUN: FileCheck %s --input-file=%t/order --check-prefix=ORDER --match-full-lines
++
++# CHECK: 6 functions in order, 6 calls between them
++# CHECK: 1 other clusters of these functions
++
++## Blocks that didn't run aren't in any cluster. The entry block comes first.
++## The seldom block of small is too small to be worth a cluster.
++# PROF:      f caller
++# PROF-NEXT: g 0:1000 1:990 2:10 3:9 4:0 5:1000
++# PROF-NEXT: h {{.*}}
++# PROF-NEXT: c 0 1 5
++# PROF-NEXT: c 2 3
++# PROF-NEXT: f common
++# PROF-NEXT: g 0:1000
++# PROF-NEXT: h {{.*}}
++# PROF-NEXT: c 0
++# PROF:      f small
++# PROF-NEXT: g 0:1000 1:10 2:990
++# PROF-NEXT: h {{.*}}
++# PROF-NEXT: c 0 1 2
++
++## The cluster is next to the function that it calls.
++# ORDER:      small
++# ORDER-NEXT: often
++# ORDER-NEXT: common
++# ORDER-NEXT: caller
++# ORDER-NEXT: caller.__part.1
++# ORDER-NEXT: seldom
++# ORDER-NEXT: elsewhere
++
++# RUN: llvm-profdata block-profile --info=%t/a.obj -o %t/prof2 --split-ratio=0.02 \
++# RUN:   --split-min-size=65 %t/a.exe.bbcounts
++# RUN: FileCheck %s --input-file=%t/prof2 --check-prefix=LARGER --match-full-lines
++# RUN: llvm-profdata block-profile --info=%t/a.obj -o %t/prof3 --split-ratio=0.02 \
++# RUN:   --split-min-size=16 %t/a.exe.bbcounts
++# RUN: FileCheck %s --input-file=%t/prof3 --check-prefix=SMALLER --match-full-lines
++
++# LARGER:      f caller
++# LARGER:      c 0 1 2 3 5
++# LARGER-NEXT: f common
++# SMALLER:      f small
++# SMALLER:      c 0 2
++# SMALLER-NEXT: c 1
++
++## An indirect call is taken to be in the seldom cluster if a block there ran
++## often enough, as for that from caller to elsewhere.
++# RUN: llvm-profdata block-profile --info=%t/a.obj -o %t/prof4 --order=%t/order4 \
++# RUN:   --split-ratio=0.02 --ir-profile=%t/ir.profdata %t/a.exe.bbcounts
++# RUN: cmp %t/prof %t/prof4
++# RUN: FileCheck %s --input-file=%t/order4 --check-prefix=INDIRECT --match-full-lines
++
++# INDIRECT:      caller
++# INDIRECT-NEXT: elsewhere
++# INDIRECT-NEXT: caller.__part.1
++# INDIRECT-NEXT: seldom
++
++## Without the option there are no clusters.
++# RUN: llvm-profdata block-profile --info=%t/a.obj -o %t/prof5 --order=%t/order5 %t/a.exe.bbcounts
++# RUN: FileCheck %s --input-file=%t/prof5 --check-prefix=NONE --implicit-check-not="{{^}}c "
++# RUN: FileCheck %s --input-file=%t/order5 --check-prefix=NONE --implicit-check-not=__part
++# NONE: caller
++
++#--- a.s
++.macro function id, flags, name, file, blocks
++  .quad \id
++  .byte \flags
++  .uleb128 1002f - 1001f
++1001:
++  .ascii "\name"
++1002:
++  .uleb128 1004f - 1003f
++1003:
++  .ascii "\file"
++1004:
++  .uleb128 \blocks
++.endm
++
++.macro block id, hash, callee
++  .uleb128 \id
++  .quad \hash
++  .ifb \callee
++    .uleb128 0
++  .else
++    .uleb128 1
++    .quad \callee
++  .endif
++.endm
++
++## The first halves of the MD5 hashes of the names.
++.set OFTEN_GUID, 0xe7adc3174a8b16fd
++.set SELDOM_GUID, 0x5f0157590f30eab3
++.set COMMON_GUID, 0xb567c9c39b2fa9e
++
++.section .llvm_bb_info,"yn"
++
++function 0xa1, 0, "caller", "", 6
++block 0, 0xa1, COMMON_GUID
++block 1, 0xa2, OFTEN_GUID
++block 2, 0xa3, SELDOM_GUID
++block 3, 0xa4
++block 4, 0xa5
++block 5, 0xa6
++.uleb128 64, 64, 32, 32, 64, 64
++
++function 0xa2, 0, "small", "", 3
++block 0, 0xa1, COMMON_GUID
++block 1, 0xa2
++block 2, 0xa3
++.uleb128 64, 32, 64
++
++function 0xb1, 0, "often", "", 1
++block 0, 0xb1
++.uleb128 64
++
++function 0xb2, 0, "seldom", "", 1
++block 0, 0xb1
++.uleb128 64
++
++function 0xb3, 0, "common", "", 1
++block 0, 0xb1
++.uleb128 64
++
++function 0xb4, 0, "elsewhere", "", 1
++block 0, 0xb1
++.uleb128 64
++
++#--- ir.proftext
++:ir
++caller
++1
++1
++100
++1
++0
++1
++1
++elsewhere:9
+diff --git a/llvm/tools/llvm-profdata/MachineBlocks.cpp b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+index 248e666d17fe..d38d017d2334 100644
+--- a/llvm/tools/llvm-profdata/MachineBlocks.cpp
++++ b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+@@ -95,6 +95,17 @@ cl::opt<std::string> BlockProfileIRProfile(
+              "pointers from the value profiles in this indexed profile, of "
+              "-fprofile-generate; without it, only direct calls count"),
+     cl::sub(BlockProfileSubcommand));
++cl::opt<double> BlockProfileSplitRatio(
++    "split-ratio", cl::value_desc("ratio"), cl::init(0),
++    cl::desc("Put the blocks that ran, but in less than this part of the calls "
++             "of their function, in a cluster of their own"),
++    cl::sub(BlockProfileSubcommand));
++cl::opt<uint64_t> BlockProfileSplitMinSize(
++    "split-min-size", cl::value_desc("bytes"), cl::init(64),
++    cl::desc("Leave blocks in the cluster of the function's entry if a cluster "
++             "of their own would be smaller than this, counters included "
++             "(default: 64)"),
++    cl::sub(BlockProfileSubcommand));
+ 
+ [[noreturn]] void fail(const Twine &Message) {
+   WithColor::error(errs(), "llvm-profdata") << Message << "\n";
+@@ -107,6 +118,8 @@ struct Block {
+   SmallVector<uint64_t, 2> Callees;
+   uint64_t Size = 0;
+   uint64_t Count = 0;
++  /// The cluster of the function that the block goes in, if it ran.
++  unsigned Cluster = 0;
+ };
+ 
+ struct FunctionInfo {
+@@ -371,10 +384,35 @@ void readCounts(StringRef Path, FunctionCounts &Counts) {
+ struct Function : FunctionInfo {
+   uint64_t Total = 0;
+   uint64_t EntryCount = 0;
+-  /// The size of the blocks that ran.
+-  uint64_t HotSize = 0;
++  /// The size of the blocks that ran, for each cluster. The first one is that
++  /// of the entry block.
++  SmallVector<uint64_t, 3> ClusterSizes;
+ };
+ 
++bool hasClusters() { return BlockProfileSplitRatio > 0; }
++
++/// Divides the blocks of \p F that ran into clusters by how often they ran, so
++/// that those that seldom run don't spread out the others, and the order can
++/// put them near what they call.
++void makeClusters(Function &F) {
++  double SeldomCount = BlockProfileSplitRatio * F.EntryCount;
++  uint64_t Sizes[2] = {};
++  for (Block &B : F.Blocks) {
++    if (!B.Count)
++      continue;
++    B.Cluster = B.BBID != 0 && B.Count < SeldomCount;
++    Sizes[B.Cluster] += B.Size;
++  }
++  F.ClusterSizes.push_back(Sizes[0]);
++  if (Sizes[1] && Sizes[1] >= BlockProfileSplitMinSize) {
++    F.ClusterSizes.push_back(Sizes[1]);
++    return;
++  }
++  F.ClusterSizes[0] += Sizes[1];
++  for (Block &B : F.Blocks)
++    B.Cluster = 0;
++}
++
+ /// What the profile can say of a function: the name and, unless any object file
+ /// may define it, the file.
+ using FunctionKey = std::pair<StringRef, StringRef>;
+@@ -383,11 +421,14 @@ bool isProfileWord(StringRef S) {
+   return !S.empty() && S.find_first_of(" \t\r\n") == StringRef::npos;
+ }
+ 
+-/// A function in the call graph, with all of its copies.
++/// A cluster of a function, with all copies of the function. The functions are
++/// nodes of the call graph when they aren't divided.
+ struct CallGraphNode {
+   StringRef Name;
++  unsigned Cluster = 0;
+   /// The size of the blocks that ran, in the first copy.
+   uint64_t Size = 0;
++  /// How many times control enters the cluster.
+   uint64_t EntryCount = 0;
+   /// How many of these are direct calls.
+   uint64_t DirectCount = 0;
+@@ -395,53 +436,155 @@ struct CallGraphNode {
+   uint64_t MaxCount = 0;
+ };
+ 
+-/// The number of calls from one function to another.
+-using CallCounts = std::map<std::pair<uint64_t, uint64_t>, uint64_t>;
+-
+-/// Adds the calls that aren't direct to \p Calls. The counts of blocks say how
+-/// many there are to each function: those that no direct call accounts for. The
+-/// value profiles of the indirect calls in \p IRProfile say where they are
+-/// from: they are shared out among the callers there in proportion to the
+-/// counts there, which can be those of another run. The share of a caller that
+-/// didn't run as a function of its own, as it was inlined, is left out.
+-void addIndirectCalls(StringRef IRProfile, ArrayRef<CallGraphNode> Nodes,
+-                      const DenseMap<uint64_t, uint64_t> &NodeOfIRName,
+-                      CallCounts &Calls) {
++/// The clusters of a function follow each other.
++struct FunctionNodes {
++  uint64_t First = 0;
++  unsigned NumClusters = 0;
++};
++
++class CallGraph {
++  std::vector<CallGraphNode> Nodes;
++  /// By name and file, by the GUID that calls have, and by the hash of the name
++  /// that the function has in IR profiles.
++  std::map<FunctionKey, FunctionNodes> NodesOf;
++  DenseMap<uint64_t, FunctionNodes> NodesOfGUID, NodesOfIRName;
++  /// The number of calls, and jumps between clusters, from one node to another.
++  std::map<std::pair<uint64_t, uint64_t>, uint64_t> Calls;
++
++  void addCalls(uint64_t From, uint64_t To, uint64_t Count) {
++    uint64_t &Sum = Calls[{From, To}];
++    Sum = SaturatingAdd(Sum, Count);
++  }
++  FunctionNodes addFunction(const Function &F);
++
++public:
++  explicit CallGraph(ArrayRef<Function> Functions);
++  void addIndirectCalls(StringRef IRProfile);
++  void writeOrder(StringRef Path) const;
++};
++
++/// Adds the clusters of \p F, or the counts of another copy of a function.
++FunctionNodes CallGraph::addFunction(const Function &F) {
++  auto [It, New] = NodesOf.try_emplace({F.Name, F.File});
++  if (New) {
++    It->second.First = Nodes.size();
++    It->second.NumClusters = F.ClusterSizes.size();
++    for (auto [I, Size] : enumerate(F.ClusterSizes)) {
++      CallGraphNode Node;
++      Node.Name = F.Name;
++      Node.Cluster = I;
++      Node.Size = std::max<uint64_t>(Size, 1);
++      Nodes.push_back(Node);
++    }
++    bool IsLocal = F.Flags & LocalLinkage;
++    NodesOfGUID.try_emplace(getFunctionGUID(F.Name, IsLocal ? F.File : ""),
++                            It->second);
++    NodesOfIRName.try_emplace(MD5Hash(GlobalValue::getGlobalIdentifier(
++                                  F.Name,
++                                  IsLocal ? GlobalValue::InternalLinkage
++                                          : GlobalValue::ExternalLinkage,
++                                  F.File)),
++                              It->second);
++  }
++  return It->second;
++}
++
++/// Makes the graph of the direct calls between \p Functions, which ran.
++CallGraph::CallGraph(ArrayRef<Function> Functions) {
++  std::vector<FunctionNodes> NodesOfFunction;
++  for (const Function &F : Functions)
++    NodesOfFunction.push_back(addFunction(F));
++  for (auto [F, FNodes] : zip_equal(Functions, NodesOfFunction)) {
++    CallGraphNode &EntryNode = Nodes[FNodes.First];
++    EntryNode.EntryCount = SaturatingAdd(EntryNode.EntryCount, F.EntryCount);
++    // Another copy may have clusters that the first one hasn't.
++    auto GetNode = [&, FNodes = FNodes](const Block &B) {
++      return FNodes.First + (B.Cluster < FNodes.NumClusters ? B.Cluster : 0);
++    };
++    SmallVector<uint64_t, 3> MaxCounts(FNodes.NumClusters, 0);
++    const Block *Previous = nullptr;
++    for (const Block &B : F.Blocks) {
++      if (!B.Count)
++        continue;
++      uint64_t Node = GetNode(B);
++      uint64_t &MaxCount = MaxCounts[Node - FNodes.First];
++      MaxCount = std::max(MaxCount, B.Count);
++      for (uint64_t Callee : B.Callees) {
++        auto It = NodesOfGUID.find(Callee);
++        if (It == NodesOfGUID.end())
++          continue;
++        addCalls(Node, It->second.First, B.Count);
++        uint64_t &DirectCount = Nodes[It->second.First].DirectCount;
++        DirectCount = SaturatingAdd(DirectCount, B.Count);
++      }
++      // The jumps between blocks aren't known. Suppose that they lead from one
++      // block to the next that ran, in the order of a build without clusters.
++      if (Previous && GetNode(*Previous) != Node) {
++        uint64_t N = std::min(Previous->Count, B.Count);
++        addCalls(GetNode(*Previous), Node, N);
++        if (Node != FNodes.First)
++          Nodes[Node].EntryCount = SaturatingAdd(Nodes[Node].EntryCount, N);
++      }
++      Previous = &B;
++    }
++    for (auto [I, MaxCount] : enumerate(MaxCounts)) {
++      uint64_t &Sum = Nodes[FNodes.First + I].MaxCount;
++      Sum = SaturatingAdd(Sum, MaxCount);
++    }
++  }
++}
++
++/// Adds the calls that aren't direct. The counts of blocks say how many there
++/// are to each function: those that no direct call accounts for. The value
++/// profiles of the indirect calls in \p IRProfile say where they are from: they
++/// are shared out among the callers there in proportion to the counts there,
++/// which can be those of another run. The share of a caller that didn't run as
++/// a function of its own, as it was inlined, is left out.
++void CallGraph::addIndirectCalls(StringRef IRProfile) {
+   auto FS = vfs::getRealFileSystem();
+   Expected<std::unique_ptr<IndexedInstrProfReader>> ReaderOrErr =
+       IndexedInstrProfReader::create(IRProfile, *FS);
+   if (!ReaderOrErr)
+     fail(IRProfile + ": " + toString(ReaderOrErr.takeError()));
+   struct ProfiledCall {
+-    uint64_t Caller;
++    FunctionNodes Caller;
+     uint64_t Callee;
+     uint64_t Count;
++    /// The count of all targets of the call.
++    uint64_t SiteCount;
+   };
+   std::vector<ProfiledCall> Profiled;
+-  std::vector<uint64_t> ProfiledTotal(Nodes.size(), 0);
++  DenseMap<uint64_t, uint64_t> ProfiledTotal;
+   for (const NamedInstrProfRecord &Record : **ReaderOrErr) {
+     uint32_t NumSites = Record.getNumValueSites(IPVK_IndirectCallTarget);
+     if (!NumSites)
+       continue;
+-    auto CallerIt = NodeOfIRName.find(MD5Hash(Record.Name));
+-    for (uint32_t Site = 0; Site < NumSites; ++Site)
+-      for (const InstrProfValueData &Target :
+-           Record.getValueArrayForSite(IPVK_IndirectCallTarget, Site)) {
+-        auto CalleeIt = NodeOfIRName.find(Target.Value);
+-        if (CalleeIt == NodeOfIRName.end() || !Target.Count)
++    auto CallerIt = NodesOfIRName.find(MD5Hash(Record.Name));
++    for (uint32_t Site = 0; Site < NumSites; ++Site) {
++      auto Targets = Record.getValueArrayForSite(IPVK_IndirectCallTarget, Site);
++      uint64_t SiteCount = 0;
++      for (const InstrProfValueData &Target : Targets)
++        SiteCount = SaturatingAdd(SiteCount, Target.Count);
++      for (const InstrProfValueData &Target : Targets) {
++        auto CalleeIt = NodesOfIRName.find(Target.Value);
++        if (CalleeIt == NodesOfIRName.end() || !Target.Count)
+           continue;
+-        uint64_t &Total = ProfiledTotal[CalleeIt->second];
++        uint64_t Callee = CalleeIt->second.First;
++        uint64_t &Total = ProfiledTotal[Callee];
+         Total = SaturatingAdd(Total, Target.Count);
+-        if (CallerIt != NodeOfIRName.end())
++        if (CallerIt != NodesOfIRName.end())
+           Profiled.push_back(
+-              {CallerIt->second, CalleeIt->second, Target.Count});
++              {CallerIt->second, Callee, Target.Count, SiteCount});
+       }
++    }
+   }
+   if ((*ReaderOrErr)->hasError())
+     fail(IRProfile + ": " + toString((*ReaderOrErr)->getError()));
+ 
+   uint64_t NumCalls = 0, NumDirect = 0, NumIndirect = 0;
+   for (const CallGraphNode &Node : Nodes) {
++    if (Node.Cluster)
++      continue;
+     NumCalls = SaturatingAdd(NumCalls, Node.EntryCount);
+     NumDirect =
+         SaturatingAdd(NumDirect, std::min(Node.DirectCount, Node.EntryCount));
+@@ -451,16 +594,24 @@ void addIndirectCalls(StringRef IRProfile, ArrayRef<CallGraphNode> Nodes,
+     if (Callee.EntryCount <= Callee.DirectCount)
+       continue;
+     double Scale = double(Callee.EntryCount - Callee.DirectCount) /
+-                   ProfiledTotal[Call.Callee];
++                   ProfiledTotal.lookup(Call.Callee);
+     // Calls from other images aren't direct either. No call runs more often
+     // than the block it is in.
+-    uint64_t N =
+-        std::min<double>(Scale * Call.Count, Nodes[Call.Caller].MaxCount);
++    ArrayRef<CallGraphNode> Caller =
++        ArrayRef(Nodes).slice(Call.Caller.First, Call.Caller.NumClusters);
++    uint64_t MaxCount = 0;
++    for (const CallGraphNode &Node : Caller)
++      MaxCount = std::max(MaxCount, Node.MaxCount);
++    uint64_t N = std::min<double>(Scale * Call.Count, MaxCount);
+     if (!N)
+       continue;
++    // The profile doesn't say which block has the call. Take the last cluster,
++    // which is the least frequent, with a block that ran often enough.
++    unsigned Cluster = Caller.size() - 1;
++    while (Cluster && Caller[Cluster].MaxCount < Scale * Call.SiteCount)
++      --Cluster;
++    addCalls(Call.Caller.First + Cluster, Call.Callee, N);
+     NumIndirect = SaturatingAdd(NumIndirect, N);
+-    uint64_t &Total = Calls[{Call.Caller, Call.Callee}];
+-    Total = SaturatingAdd(Total, N);
+   }
+   auto Percent = [&](uint64_t N) {
+     return format("%.1f%%", 100.0 * N / std::max<uint64_t>(NumCalls, 1));
+@@ -469,58 +620,9 @@ void addIndirectCalls(StringRef IRProfile, ArrayRef<CallGraphNode> Nodes,
+          << Percent(NumIndirect) << " indirect with a known caller\n";
+ }
+ 
+-/// Writes the names of \p Functions, which ran, in an order that puts callers
++/// Writes the names of the symbols of the nodes, in an order that puts callers
+ /// and callees near each other.
+-void writeOrder(ArrayRef<Function> Functions) {
+-  std::map<FunctionKey, uint64_t> NodeOf;
+-  // By the GUID that calls have, and by the hash of the name that the function
+-  // has in IR profiles.
+-  DenseMap<uint64_t, uint64_t> NodeOfGUID, NodeOfIRName;
+-  std::vector<CallGraphNode> Nodes;
+-  std::vector<uint64_t> FunctionNodes;
+-  for (const Function &F : Functions) {
+-    auto [It, New] = NodeOf.try_emplace({F.Name, F.File}, Nodes.size());
+-    if (New) {
+-      CallGraphNode Node;
+-      Node.Name = F.Name;
+-      Node.Size = std::max<uint64_t>(F.HotSize, 1);
+-      Nodes.push_back(Node);
+-      bool IsLocal = F.Flags & LocalLinkage;
+-      NodeOfGUID.try_emplace(getFunctionGUID(F.Name, IsLocal ? F.File : ""),
+-                             It->second);
+-      NodeOfIRName.try_emplace(MD5Hash(GlobalValue::getGlobalIdentifier(
+-                                   F.Name,
+-                                   IsLocal ? GlobalValue::InternalLinkage
+-                                           : GlobalValue::ExternalLinkage,
+-                                   F.File)),
+-                               It->second);
+-    }
+-    CallGraphNode &Node = Nodes[It->second];
+-    Node.EntryCount = SaturatingAdd(Node.EntryCount, F.EntryCount);
+-    uint64_t MaxCount = 0;
+-    for (const Block &B : F.Blocks)
+-      MaxCount = std::max(MaxCount, B.Count);
+-    Node.MaxCount = SaturatingAdd(Node.MaxCount, MaxCount);
+-    FunctionNodes.push_back(It->second);
+-  }
+-  CallCounts Calls;
+-  for (auto [F, Node] : zip_equal(Functions, FunctionNodes))
+-    for (const Block &B : F.Blocks) {
+-      if (!B.Count)
+-        continue;
+-      for (uint64_t Callee : B.Callees) {
+-        auto It = NodeOfGUID.find(Callee);
+-        if (It == NodeOfGUID.end())
+-          continue;
+-        uint64_t &Count = Calls[{Node, It->second}];
+-        Count = SaturatingAdd(Count, B.Count);
+-        uint64_t &DirectCount = Nodes[It->second].DirectCount;
+-        DirectCount = SaturatingAdd(DirectCount, B.Count);
+-      }
+-    }
+-  if (!BlockProfileIRProfile.empty())
+-    addIndirectCalls(BlockProfileIRProfile, Nodes, NodeOfIRName, Calls);
+-
++void CallGraph::writeOrder(StringRef Path) const {
+   std::vector<uint64_t> Sizes, EntryCounts;
+   for (const CallGraphNode &Node : Nodes) {
+     Sizes.push_back(Node.Size);
+@@ -535,22 +637,33 @@ void writeOrder(ArrayRef<Function> Functions) {
+       Sizes, EntryCounts, Edges, Offsets);
+ 
+   std::error_code EC;
+-  raw_fd_ostream OS(BlockProfileOrder, EC, sys::fs::OF_None);
++  raw_fd_ostream OS(Path, EC, sys::fs::OF_None);
+   if (EC)
+-    fail(BlockProfileOrder + ": " + EC.message());
++    fail(Path + ": " + EC.message());
+   // The linker takes functions by the name of their symbol alone.
+   StringSet<> Written;
++  size_t NumClusters = 0;
+   for (uint64_t I : Order) {
+     StringRef Name = Nodes[I].Name;
+     Name.consume_front("\1");
+-    if (!Name.empty() && Written.insert(Name).second)
+-      OS << Name << "\n";
++    if (Name.empty())
++      continue;
++    // The name that the compiler gives the section of a cluster.
++    std::string Symbol = Name.str();
++    if (unsigned Cluster = Nodes[I].Cluster)
++      Symbol += (".__part." + Twine(Cluster)).str();
++    if (!Written.insert(Symbol).second)
++      continue;
++    OS << Symbol << "\n";
++    NumClusters += Nodes[I].Cluster != 0;
+   }
+   OS.close();
+   if (OS.has_error())
+-    fail(BlockProfileOrder + ": " + OS.error().message());
+-  outs() << Written.size() << " functions in order, " << Edges.size()
+-         << " calls between them\n";
++    fail(Path + ": " + OS.error().message());
++  outs() << Written.size() - NumClusters << " functions in order, "
++         << Edges.size() << " calls between them\n";
++  if (hasClusters())
++    outs() << NumClusters << " other clusters of these functions\n";
+ }
+ 
+ int blockProfileMain() {
+@@ -594,9 +707,8 @@ int blockProfileMain() {
+           F.Total = SaturatingAdd(F.Total, Count);
+           if (B.BBID == 0)
+             F.EntryCount = Count;
+-          if (Count)
+-            F.HotSize += B.Size;
+         }
++        makeClusters(F);
+         Functions.push_back(std::move(F));
+       });
+   size_t NumMissing = Counts.size() - Functions.size();
+@@ -670,6 +782,15 @@ int blockProfileMain() {
+     for (const Block &B : F->Blocks)
+       OS << " " << B.BBID << ":" << utohexstr(B.Hash, /*LowerCase=*/true);
+     OS << "\n";
++    if (!hasClusters())
++      continue;
++    for (unsigned I = 0, N = F->ClusterSizes.size(); I != N; ++I) {
++      OS << (I ? "c" : "c 0");
++      for (const Block &B : F->Blocks)
++        if (B.BBID && B.Count && B.Cluster == I)
++          OS << " " << B.BBID;
++      OS << "\n";
++    }
+   }
+   OS.close();
+   if (OS.has_error())
+@@ -685,8 +806,12 @@ int blockProfileMain() {
+     WithColor::warning(errs(), "llvm-profdata")
+         << NumMissing << " functions that ran have no description\n";
+ 
+-  if (!BlockProfileOrder.empty())
+-    writeOrder(Functions);
++  if (!BlockProfileOrder.empty()) {
++    CallGraph Graph(Functions);
++    if (!BlockProfileIRProfile.empty())
++      Graph.addIndirectCalls(BlockProfileIRProfile);
++    Graph.writeOrder(BlockProfileOrder);
++  }
+   return 0;
+ }
+ 

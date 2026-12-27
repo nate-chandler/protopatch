@@ -1,0 +1,52 @@
+From 0b7e0d5d61d8b10dc3cd2d4239c4515d2e35cfa5 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 22:33:16 -0800
+Subject: [PATCH 03/16] [CodeGen] Add live-ins to the jumps of restore blocks
+
+If a restore block is placed at the end of a section, the jump from there to
+the destination is in a block of its own, which had no live-ins. The machine
+verifier rejects that if NZCV is live into the destination.
+---
+ llvm/lib/CodeGen/BranchRelaxation.cpp                    | 2 ++
+ llvm/test/CodeGen/AArch64/branch-relax-cross-section.mir | 3 +++
+ 2 files changed, 5 insertions(+)
+
+diff --git a/llvm/lib/CodeGen/BranchRelaxation.cpp b/llvm/lib/CodeGen/BranchRelaxation.cpp
+index a56e24d815b6..9cb11b7f2a86 100644
+--- a/llvm/lib/CodeGen/BranchRelaxation.cpp
++++ b/llvm/lib/CodeGen/BranchRelaxation.cpp
+@@ -676,6 +676,8 @@ bool BranchRelaxation::fixupUnconditionalBranch(MachineInstr &MI) {
+       // Retarget the unconditional branch to the trampoline block.
+       BranchBB->replaceSuccessor(DestBB, NewBB);
+       NewBB->addSuccessor(DestBB);
++      if (TRI->trackLivenessAfterRegAlloc(*MF))
++        computeAndAddLiveIns(LiveRegs, *NewBB);
+ 
+       DestBB = NewBB;
+     }
+diff --git a/llvm/test/CodeGen/AArch64/branch-relax-cross-section.mir b/llvm/test/CodeGen/AArch64/branch-relax-cross-section.mir
+index cc54e494e4e6..1a18a8e04de2 100644
+--- a/llvm/test/CodeGen/AArch64/branch-relax-cross-section.mir
++++ b/llvm/test/CodeGen/AArch64/branch-relax-cross-section.mir
+@@ -553,6 +553,7 @@ body:             |
+   ; INDIRECT-NEXT:    {{ $}}
+   ; INDIRECT-NEXT:  bb.7.hot:
+   ; INDIRECT-NEXT:    successors: %bb.1({{.*}})
++  ; INDIRECT-NEXT:    liveins: $x16
+   ; INDIRECT-NEXT:    {{ $}}
+   ; INDIRECT-NEXT:    B %bb.1
+   ; INDIRECT:       bb.4.cold (bbsections Cold):
+@@ -666,11 +667,13 @@ body:             |
+   ; INDIRECT-NEXT:     {{ $}}
+   ; INDIRECT-NEXT:   bb.6.exit:
+   ; INDIRECT-NEXT:     successors: %bb.7(0x80000000)
++  ; INDIRECT-NEXT:     liveins: {{.*}}
+   ; INDIRECT-NEXT:     {{ $}}
+   ; INDIRECT-NEXT:     early-clobber $sp, $[[SPILL_REGISTER]] = LDRXpost $sp, 16
+   ; INDIRECT-NEXT:     {{ $}}
+   ; INDIRECT-NEXT:   bb.7.exit:
+   ; INDIRECT-NEXT:     successors: %bb.1(0x80000000)
++  ; INDIRECT-NEXT:     liveins: {{.*}}
+   ; INDIRECT-NEXT:     {{ $}}
+   ; INDIRECT-NEXT:     B %bb.1
+   ; INDIRECT-NEXT:     {{ $}}
