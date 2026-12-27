@@ -15,8 +15,9 @@ without this:
 | Release build, all commands | -2.5 to -2.9% | -2.0% |
 | Release build, clang alone | about -5% | about -3% |
 
-The wall time of a clean release build on ARM64 showed no difference in three
-builds (-0.2%, single builds between -2.1 and +2.4%).
+The wall time of a clean release build showed no certain difference in three
+builds: -0.2% on ARM64 (single builds between -2.1 and +2.4%), -1.3% on x86-64
+(0.0 to -3.2%).
 
 About a third of the ARM64 gain comes from the order of the functions
 (without it: -2.2%).
