@@ -11,24 +11,33 @@ experiments need, which go further.
 
 ## Results
 
-Processor time of the compile commands of the app's debug build, each command
-run with every toolchain within seconds. The first two rows are against
-compilers without PGO, the others against compilers with IR-level PGO unless
-they say otherwise. Differences under about 0.5% on ARM64 and 0.2% on x86-64
-from one pair of toolchains are not certain: copies of one toolchain differ
-too.
+Processor time of the compile commands of the app's debug and release builds,
+each command run with every toolchain within seconds. The first two rows are
+against compilers without PGO, the others against compilers with IR-level PGO
+unless they say otherwise. Where the objects were compared they were the same
+from every toolchain, except from those which also shrink-wrap the app's ARM64
+code.
+
+Copies of one toolchain differ as well, so a single pair of toolchains tells
+differences only above about 0.5 to 1% on ARM64 and 0.2% on x86-64. Results
+marked * come from three copies of each toolchain, which tell about 0.2%.
+
+| Experiment | ARM64 debug | ARM64 release | x86-64 debug | x86-64 release | Outcome | Patches |
+|---|---|---|---|---|---|---|
+| IR-level PGO of the compilers | -20.5% | -16.4% | not measured | -17.0% | in use | `swift` here |
+| Hash a SIL name once | -2.1% (Swift jobs) | -17.9% | not measured | -13.7% | keep | `sil-lookup-hash` |
+| The same, with PGO | -1.5% | -20.0% | -1.6% | -15.2% | keep | `sil-lookup-hash` |
+| Layout by block counts | -2.7%* | -2.5%* | -1.3 to -1.6% | -2.0% | keep | `coff-block-counts` |
+| Rarely run blocks placed apart, on the block counts | -0.5%* | -0.9%* | -0.4% | +0.3%, being measured again | keep on ARM64 | `coff-block-parts-order` |
+| Alignment of hot code, on the row above | none | not measured | -0.2% | -1.0%, being measured again | keep on x86-64 | `hot-code-alignment` |
+| Shrink wrapping | -0.5%* | -1.0%* | -0.2%* | -0.3%* | keep on ARM64, open on x86-64 | `windows-shrink-wrapping` |
+| Cost of the first use of a saved register | -0.1%*, no gain shown | +0.4%* | -0.3% | +0.1%, being measured again | no use on ARM64, open on x86-64 | option `regalloc-csr-first-time-cost=16384` |
+| Training on rebuilds too | +0.1%*, no gain shown | +0.6%* | -0.3% | -0.2% | no use on ARM64, little on x86-64 | none: a profile |
+
+The compile commands of the release build were not run with these:
 
 | Experiment | ARM64 | x86-64 | Outcome | Patches |
 |---|---|---|---|---|
-| IR-level PGO of the compilers | -20.5% | being measured | in use | `swift` here |
-| Hash a SIL name once | -2.1% (Swift jobs) | being measured | keep | `sil-lookup-hash` |
-| The same, with PGO | -1.5% | -1.6% | keep | `sil-lookup-hash` |
-| Layout by block counts | -3.1% | -1.3 to -1.6% | keep | `coff-block-counts` |
-| Rarely run blocks placed apart, on the block counts | -0.5% | -0.4% | keep | `coff-block-parts-order` |
-| Alignment of hot code, on the block counts | none | -0.2% | keep on x86-64 | `hot-code-alignment` |
-| Shrink wrapping | -0.5% | -0.2% | keep on ARM64, open on x86-64 | `windows-shrink-wrapping` |
-| Cost of the first use of a saved register | -0.2% | -0.3% | keep | option `regalloc-csr-first-time-cost=16384` |
-| Training on rebuilds too | -0.2% | -0.3% | keep | none: a profile |
 | PGO of the driver and the Swift runtime | none in wall time | none in wall time | see below | `swift` here |
 | Swift code profiled in the frontend instead, for the SIL optimizer | none in wall time | none in wall time | left out | `swift` here |
 | Context-sensitive PGO | -1.2 to -1.6% | -0.9% | left out: -0.25% on the block counts | option `-PGOCSInstrument` |
@@ -43,17 +52,21 @@ too.
 | Hot and cold data apart | under 0.1% estimated | under 0.1% estimated | not built | none |
 | Slow paths as functions of their own | at most -3.0% modelled | at most -1.8% modelled | not built, open | none |
 
-Everything marked "keep" in one toolchain, which also had the driver's and the
-runtime's PGO, against PGO of the compilers alone:
+The changes marked "keep", the register cost and the training on rebuilds in
+one toolchain, which also had the driver's and the runtime's PGO, against PGO
+of the compilers alone. The two that turned out to be of no use on ARM64 are
+still in it:
 
 | | ARM64 | x86-64 |
 |---|---|---|
 | Processor time, debug build | -7.2% | -4.2% |
+| Processor time, release build | -25.7% | -18.6% |
 | Wall time, clean debug build | -7% | -3% |
 | Wall time, clean release build | -37% | -29% |
 
-Most of the gain in release builds comes from `sil-lookup-hash`. The
-changes one by one in release builds are being measured.
+Most of the gain in release builds comes from `sil-lookup-hash`. It saves more
+wall time than processor time, because the jobs it helps most are the ones the
+end of the build waits for.
 
 Compilers with assertions gain as much from a profile recorded with them:
 wall time of a clean debug and release build -24% and -21% on ARM64, -14% and
