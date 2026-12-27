@@ -1,0 +1,127 @@
+From 242f41a5624cce2dbe974bad95a958a4b93040be Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 09:01:53 -0800
+Subject: [PATCH] [llvm-profdata] Print thresholds for hot blocks in
+ block-profile
+
+A few blocks make up nearly all runs of blocks, and the others that ran only
+dilute the hot code when a layout keeps all of them together. To tell them
+apart by a count takes one that fits the profile: print how often the blocks
+ran that make up 99%, 99.9% and 99.99% of all runs.
+---
+ llvm/docs/CommandGuide/llvm-profdata.rst      |  4 +++
+ .../test/tools/llvm-profdata/machine-blocks.s | 14 +++++++++
+ llvm/tools/llvm-profdata/MachineBlocks.cpp    | 30 +++++++++++++++++--
+ 3 files changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/llvm/docs/CommandGuide/llvm-profdata.rst b/llvm/docs/CommandGuide/llvm-profdata.rst
+index 160ed54659cd..929f289f6eb6 100644
+--- a/llvm/docs/CommandGuide/llvm-profdata.rst
++++ b/llvm/docs/CommandGuide/llvm-profdata.rst
+@@ -554,6 +554,10 @@ The profile is for compiling the same code again, with the same options but
+ ``-mllvm -basic-block-sections-profile=<output>
+ -mllvm -basic-block-section-match-infer``.
+ 
++The command prints how often the blocks ran that make up 99%, 99.9% and 99.99%
++of all runs of blocks. These counts can serve as thresholds for blocks that are
++hot.
++
+ OPTIONS
+ ^^^^^^^
+ 
+diff --git a/llvm/test/tools/llvm-profdata/machine-blocks.s b/llvm/test/tools/llvm-profdata/machine-blocks.s
+index 0f2e1100b882..8f187b56efa5 100644
+--- a/llvm/test/tools/llvm-profdata/machine-blocks.s
++++ b/llvm/test/tools/llvm-profdata/machine-blocks.s
+@@ -33,8 +33,22 @@
+ # SUMMARY-NEXT: 5 functions, 8 blocks, 8 ran
+ # SUMMARY-NEXT: 1 other copies of these functions left out
+ # SUMMARY-NEXT: 1 functions left out, as their names don't tell them apart
++# SUMMARY-NEXT: 99% of the runs are of 7 blocks, which ran at least 1 times
++# SUMMARY-NEXT: 99.9% of the runs are of 8 blocks, which ran at least 1 times
++# SUMMARY-NEXT: 99.99% of the runs are of 8 blocks, which ran at least 1 times
+ # SUMMARY-NEXT: 4 functions in order, 2 calls between them
+ 
++## The counts of the blocks that make up most of 101000 runs.
++# RUN: %python %S/Inputs/machine-block-counts.py %t/cutoffs.bbcounts \
++# RUN:   a1:900,0,100000 b1:9 c1:90 d1:1
++# RUN: llvm-profdata block-profile --info=%t/info -o %t/cutoffs.prof \
++# RUN:   %t/cutoffs.bbcounts | FileCheck %s --check-prefix=CUTOFFS
++
++#      CUTOFFS: 4 functions, 6 blocks, 5 ran
++# CUTOFFS-NEXT: 99% of the runs are of 1 blocks, which ran at least 100000 times
++# CUTOFFS-NEXT: 99.9% of the runs are of 2 blocks, which ran at least 900 times
++# CUTOFFS-NEXT: 99.99% of the runs are of 3 blocks, which ran at least 90 times
++
+ ## Each image has a main of its own, and their files tell them apart. The copy
+ ## of inline that ran the most stands for both. The counts of shared are the sum
+ ## of those in both images. No other function has the name of local, so it needs
+diff --git a/llvm/tools/llvm-profdata/MachineBlocks.cpp b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+index 6a9b7446e692..f8f681d75643 100644
+--- a/llvm/tools/llvm-profdata/MachineBlocks.cpp
++++ b/llvm/tools/llvm-profdata/MachineBlocks.cpp
+@@ -374,6 +374,27 @@ bool isProfileWord(StringRef S) {
+   return !S.empty() && S.find_first_of(" \t\r\n") == StringRef::npos;
+ }
+ 
++/// Prints how often the blocks ran that make up most of the runs of blocks:
++/// thresholds to tell the blocks that matter from those that hardly run.
++void printCutoffs(std::vector<uint64_t> Counts) {
++  llvm::sort(Counts, [](uint64_t A, uint64_t B) { return A > B; });
++  uint64_t Total = 0;
++  for (uint64_t Count : Counts)
++    Total = SaturatingAdd(Total, Count);
++  uint64_t Sum = 0;
++  size_t NumBlocks = 0;
++  for (auto [Share, OneIn] : {std::pair<const char *, uint64_t>("99%", 100),
++                              {"99.9%", 1000},
++                              {"99.99%", 10000}}) {
++    while (NumBlocks < Counts.size() && Sum < Total - Total / OneIn)
++      Sum = SaturatingAdd(Sum, Counts[NumBlocks++]);
++    if (NumBlocks)
++      outs() << Share << " of the runs are of " << NumBlocks
++             << " blocks, which ran at least " << Counts[NumBlocks - 1]
++             << " times\n";
++  }
++}
++
+ int blockProfileMain() {
+   FunctionCounts Counts;
+   std::vector<std::string> Files = findFiles(BlockProfileInputs, {".bbcounts"});
+@@ -474,7 +495,8 @@ int blockProfileMain() {
+   raw_fd_ostream OS(BlockProfileOutput, EC, sys::fs::OF_None);
+   if (EC)
+     fail(BlockProfileOutput + ": " + EC.message());
+-  size_t NumBlocks = 0, NumBlocksRun = 0;
++  size_t NumBlocks = 0;
++  std::vector<uint64_t> CountsRun;
+   OS << "v1\n";
+   for (const Function *F : Chosen) {
+     // Most names need no file, and do without, for the profile to apply also
+@@ -485,7 +507,8 @@ int blockProfileMain() {
+     for (const Block &B : F->Blocks) {
+       OS << " " << B.BBID << ":" << B.Count;
+       ++NumBlocks;
+-      NumBlocksRun += B.Count != 0;
++      if (B.Count)
++        CountsRun.push_back(B.Count);
+     }
+     OS << "\nh";
+     for (const Block &B : F->Blocks)
+@@ -496,12 +519,13 @@ int blockProfileMain() {
+   if (OS.has_error())
+     fail(BlockProfileOutput + ": " + OS.error().message());
+   outs() << Chosen.size() << " functions, " << NumBlocks << " blocks, "
+-         << NumBlocksRun << " ran\n";
++         << CountsRun.size() << " ran\n";
+   if (NumCopies)
+     outs() << NumCopies << " other copies of these functions left out\n";
+   if (NumAmbiguous)
+     outs() << NumAmbiguous
+            << " functions left out, as their names don't tell them apart\n";
++  printCutoffs(std::move(CountsRun));
+   if (NumMissing)
+     WithColor::warning(errs(), "llvm-profdata")
+         << NumMissing << " functions that ran have no description\n";
+
+base-commit: 726747448a3685a5267200e8376f34dfc809a662
