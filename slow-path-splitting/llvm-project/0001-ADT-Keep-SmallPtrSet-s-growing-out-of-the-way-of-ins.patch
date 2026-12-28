@@ -1,0 +1,91 @@
+From 4953a4e4e77502707815c035ab04c90b047a4571 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 09:40:17 -0800
+Subject: [PATCH] [ADT] Keep SmallPtrSet's growing out of the way of insertion
+
+insert_imp_big needed a stack frame, and to save registers in it, for the
+call to Grow in its middle. Growing is a function of its own now, which
+starts over when it is done, and the result is the bucket alone, in a
+register: whether it is new shows in NumEntries.
+---
+ llvm/include/llvm/ADT/SmallPtrSet.h |  8 ++++++--
+ llvm/lib/Support/SmallPtrSet.cpp    | 24 ++++++++++++++++--------
+ 2 files changed, 22 insertions(+), 10 deletions(-)
+
+diff --git a/llvm/include/llvm/ADT/SmallPtrSet.h b/llvm/include/llvm/ADT/SmallPtrSet.h
+index d685279d3c31..2e76b469f817 100644
+--- a/llvm/include/llvm/ADT/SmallPtrSet.h
++++ b/llvm/include/llvm/ADT/SmallPtrSet.h
+@@ -180,7 +180,9 @@ protected:
+       }
+       // Otherwise, hit the big set case, which will call grow.
+     }
+-    return insert_imp_big(Ptr);
++    unsigned OldNumEntries = NumEntries;
++    const void *const *Bucket = insert_imp_big(Ptr);
++    return {Bucket, NumEntries != OldNumEntries};
+   }
+ 
+   /// erase_imp - If the set contains the specified pointer, remove it and
+@@ -242,7 +244,9 @@ protected:
+   bool isSmall() const { return IsSmall; }
+ 
+ private:
+-  LLVM_ABI std::pair<const void *const *, bool> insert_imp_big(const void *Ptr);
++  /// insert_imp for a set that isn't small, or is about to stop being so.
++  /// Returns the bucket only, in a register: NumEntries tells whether it's new.
++  LLVM_ABI const void *const *insert_imp_big(const void *Ptr);
+ 
+   LLVM_ABI const void *const *doFind(const void *Ptr) const;
+   LLVM_ABI void shrink_and_clear();
+diff --git a/llvm/lib/Support/SmallPtrSet.cpp b/llvm/lib/Support/SmallPtrSet.cpp
+index 265b8eba4076..db5586450f66 100644
+--- a/llvm/lib/Support/SmallPtrSet.cpp
++++ b/llvm/lib/Support/SmallPtrSet.cpp
+@@ -37,12 +37,20 @@ void SmallPtrSetImplBase::shrink_and_clear() {
+   memset(CurArray, -1, CurArraySize*sizeof(void*));
+ }
+ 
+-std::pair<const void *const *, bool>
+-SmallPtrSetImplBase::insert_imp_big(const void *Ptr) {
+-  if (LLVM_UNLIKELY(size() * 3 >= CurArraySize * 2)) {
+-    // If more than 2/3 of the array is full, grow.
+-    Grow(CurArraySize < 64 ? 128 : CurArraySize * 2);
+-  }
++const void *const *SmallPtrSetImplBase::insert_imp_big(const void *Ptr) {
++  // Growing is a function of its own, which starts over when it is done: a call
++  // in here that the probe loop follows would make every insertion save the
++  // registers that have to survive it.
++  struct GrowPath {
++    LLVM_ATTRIBUTE_NOINLINE static const void *const *
++    insert(SmallPtrSetImplBase &Set, const void *Ptr) {
++      Set.Grow(Set.CurArraySize < 64 ? 128 : Set.CurArraySize * 2);
++      return Set.insert_imp_big(Ptr);
++    }
++  };
++  // If more than 2/3 of the array is full, grow.
++  if (LLVM_UNLIKELY(size() * 3 >= CurArraySize * 2))
++    return GrowPath::insert(*this, Ptr);
+ 
+   // Find the first empty bucket or Ptr itself on the probe chain.
+   unsigned Mask = CurArraySize - 1;
+@@ -50,7 +58,7 @@ SmallPtrSetImplBase::insert_imp_big(const void *Ptr) {
+   const void **Array = CurArray;
+   while (Array[I] != getEmptyMarker()) {
+     if (Array[I] == Ptr)
+-      return {Array + I, false};
++      return Array + I;
+     I = (I + 1) & Mask;
+   }
+ 
+@@ -58,7 +66,7 @@ SmallPtrSetImplBase::insert_imp_big(const void *Ptr) {
+   ++NumEntries;
+   Array[I] = Ptr;
+   incrementEpoch();
+-  return {Array + I, true};
++  return Array + I;
+ }
+ 
+ const void *const *SmallPtrSetImplBase::doFind(const void *Ptr) const {
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
