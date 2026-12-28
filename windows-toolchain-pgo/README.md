@@ -31,6 +31,7 @@ marked * come from three copies of each toolchain, which tell about 0.2%.
 | Rarely run blocks placed apart, on the block counts | -0.5%* | -0.9%* | -0.4% | +0.3%* | keep on ARM64, not on x86-64 | `coff-block-parts-order` |
 | Alignment of hot code, on the row above | none | not measured | -0.2% | -0.8%* | keep on x86-64 | `hot-code-alignment` |
 | Shrink wrapping | -0.5%* | -1.0%* | -0.2%* | -0.3%* | keep on ARM64, open on x86-64 | `windows-shrink-wrapping` |
+| Two slow paths split off by hand, on all rows marked keep | -0.1%*, no gain shown | -0.4%* | not measured | not measured | small gain on ARM64 | `slow-path-splitting` |
 | Cost of the first use of a saved register | -0.1%*, no gain shown | +0.4%* | -0.3% | +0.2%* | no use | option `regalloc-csr-first-time-cost=16384` |
 | Training on rebuilds too | +0.1%*, no gain shown | +0.6%* | -0.3% | -0.2% | no use on ARM64, little on x86-64 | none: a profile |
 
@@ -50,7 +51,7 @@ The compile commands of the release build were not run with these:
 | Path cloning, on the block counts | -0.1% | not measured | closed | `path-cloning-block-counts` |
 | Block counts for earlier passes | -0.1% modelled | -0.1% modelled | stopped | `early-block-counts` |
 | Hot and cold data apart | under 0.1% estimated | under 0.1% estimated | not built | none |
-| Slow paths as functions of their own | at most -3.0% modelled | at most -1.8% modelled | not built, open | none |
+| Slow paths split off by the compiler, everywhere | at most -3.0% modelled | at most -1.8% modelled | not built, open | none; two by hand: above |
 
 The changes marked "keep", the register cost and the training on rebuilds in
 one toolchain, which also had the driver's and the runtime's PGO, against PGO
