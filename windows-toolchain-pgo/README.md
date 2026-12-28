@@ -73,6 +73,12 @@ Compilers with assertions gain as much from a profile recorded with them:
 wall time of a clean debug and release build -24% and -21% on ARM64, -14% and
 -21% on x86-64. A profile recorded without assertions gives them 1 to 3%.
 
+A change to the app's build rather than to the toolchain was measured with a
+toolchain from these experiments (PGO and `sil-lookup-hash`): with each Swift
+module emitted in a build edge of its own, a clean release build takes 59% less
+wall time on ARM64 and 48% less on x86-64. It needs more memory. See
+`separate-module-emission`.
+
 A runtime built with a compiler's profile is not meant to be shipped: programs
 use it too. It was measured only.
 
