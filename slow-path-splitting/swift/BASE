@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift.git
+base: 3e5bd8df1d29f4494e1a08c68824536216327372
+branch: slow_path_split
+head: 0375e31565d2e08d07b2c0442a023d37e80e2d78
+commits: 1
+exported: 2026-12-28T09:12:07Z

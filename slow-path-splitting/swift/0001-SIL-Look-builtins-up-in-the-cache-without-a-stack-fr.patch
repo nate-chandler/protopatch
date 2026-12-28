@@ -1,0 +1,69 @@
+From 0375e31565d2e08d07b2c0442a023d37e80e2d78 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 09:40:17 -0800
+Subject: [PATCH] [SIL] Look builtins up in the cache without a stack frame
+
+getBuiltinInfo needed one, and to save registers in it, for what it does
+when a builtin isn't in the cache yet. That is a function of its own now.
+---
+ include/swift/SIL/SILModule.h |  6 ++++++
+ lib/SIL/IR/SILModule.cpp      | 18 +++++++++++-------
+ 2 files changed, 17 insertions(+), 7 deletions(-)
+
+diff --git a/include/swift/SIL/SILModule.h b/include/swift/SIL/SILModule.h
+index 2225c319c70..75468604471 100644
+--- a/include/swift/SIL/SILModule.h
++++ b/include/swift/SIL/SILModule.h
+@@ -369,6 +369,12 @@ private:
+   /// This is a cache of builtin Function declarations to numeric ID mappings.
+   llvm::DenseMap<Identifier, BuiltinInfo> BuiltinIDCache;
+ 
++  /// Looks up the ID and types of a builtin that isn't in BuiltinIDCache yet and
++  /// adds them. Not inlined, so that getBuiltinInfo needs no stack frame to find
++  /// a builtin which is there, by far the most frequent case.
++  LLVM_ATTRIBUTE_NOINLINE
++  const BuiltinInfo &addBuiltinInfo(Identifier ID);
++
+   llvm::DenseMap<std::pair<Decl *, VarDecl *>, unsigned> fieldIndices;
+   llvm::DenseMap<EnumElementDecl *, unsigned> enumCaseIndices;
+ 
+diff --git a/lib/SIL/IR/SILModule.cpp b/lib/SIL/IR/SILModule.cpp
+index 1b7bedb5fd1..23fad8218e6 100644
+--- a/lib/SIL/IR/SILModule.cpp
++++ b/lib/SIL/IR/SILModule.cpp
+@@ -378,15 +378,10 @@ const IntrinsicInfo &SILModule::getIntrinsicInfo(Identifier ID) {
+   return Info;
+ }
+ 
+-const BuiltinInfo &SILModule::getBuiltinInfo(Identifier ID) {
+-  unsigned OldSize = BuiltinIDCache.size();
++const BuiltinInfo &SILModule::addBuiltinInfo(Identifier ID) {
+   BuiltinInfo &Info = BuiltinIDCache[ID];
+ 
+-  // If the element was is in the cache, return it.
+-  if (OldSize == BuiltinIDCache.size())
+-    return Info;
+-
+-  // Otherwise, lookup the ID and Type and store them in the map.
++  // Lookup the ID and Type and store them in the map.
+   // Find the matching ID.
+   StringRef OperationName =
+     getBuiltinBaseName(getASTContext(), ID.str(), Info.Types);
+@@ -420,6 +415,15 @@ const BuiltinInfo &SILModule::getBuiltinInfo(Identifier ID) {
+   return Info;
+ }
+ 
++const BuiltinInfo &SILModule::getBuiltinInfo(Identifier ID) {
++  // If the element is in the cache, return it.
++  auto Known = BuiltinIDCache.find(ID);
++  if (LLVM_LIKELY(Known != BuiltinIDCache.end()))
++    return Known->second;
++
++  return addBuiltinInfo(ID);
++}
++
+ SILFunction *SILModule::lookUpFunction(SILDeclRef fnRef) {
+   auto name = fnRef.mangle();
+   return lookUpFunction(name);
+
+base-commit: 3e5bd8df1d29f4494e1a08c68824536216327372
