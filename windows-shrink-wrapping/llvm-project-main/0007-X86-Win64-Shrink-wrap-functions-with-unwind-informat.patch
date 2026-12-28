@@ -1,0 +1,924 @@
+From 601ffe7ee53e803d6f87cd0c33c30d2084b33df5 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 18:59:38 -0800
+Subject: [PATCH 7/8] [X86][Win64] Shrink-wrap functions with unwind
+ information
+
+Shrink wrapping was off for all functions on Windows x64, as prologues in any
+other block than the entry couldn't be described to the unwinder. X86WinCFI
+does that now. Enable shrink wrapping with -x86-win64-shrink-wrap, off by
+default.
+
+Version 1 of the unwind information doesn't describe epilogues. The unwinder
+recognizes one by its instructions, up to a return or tail call. So epilogues
+stay in exit blocks. Where other instructions come between the epilogue and the
+return or tail call, like the check of KCFI before an indirect tail call, the
+unwinder doesn't recognize it, but that's the same without shrink wrapping.
+
+These functions keep the prologue in the entry block:
+- those with funclets, landing pads or an unknown personality, as handler data
+  belong to the only range of a function;
+- with versions 2 or 3 of the unwind information, which describe epilogues;
+- with inline assembly, fentry-call or LVI-CFI, which may change the stack
+  pointer or call where the function has no frame;
+- those which call llvm.eh.return, pop their arguments or are compiled with
+  guaranteed tail calls, where the stack pointer changes between the epilogue
+  and the return;
+- those with a Swift async context;
+- all for CoreCLR, whose stack probe is a loop in the prologue.
+
+In a shrink-wrapped function, the first RUNTIME_FUNCTION no longer starts at
+the function's entry. Tools which take the start of each for that of a
+function will notice, as they do for functions split into hot and cold parts.
+---
+ llvm/lib/Target/X86/X86FrameLowering.cpp      |  65 ++++
+ llvm/lib/Target/X86/X86FrameLowering.h        |   4 +
+ llvm/lib/Target/X86/X86Options.td             |   4 +
+ .../CodeGen/X86/win64-shrink-wrap-kcfi.ll     |  40 +++
+ .../win64-shrink-wrap-large-code-model.mir    |  52 ++++
+ .../CodeGen/X86/win64-shrink-wrap-outliner.ll |  95 ++++++
+ .../X86/win64-shrink-wrap-restrictions.ll     | 253 ++++++++++++++++
+ llvm/test/CodeGen/X86/win64-shrink-wrap.ll    | 286 ++++++++++++++++++
+ 8 files changed, 799 insertions(+)
+ create mode 100644 llvm/test/CodeGen/X86/win64-shrink-wrap-kcfi.ll
+ create mode 100644 llvm/test/CodeGen/X86/win64-shrink-wrap-large-code-model.mir
+ create mode 100644 llvm/test/CodeGen/X86/win64-shrink-wrap-outliner.ll
+ create mode 100644 llvm/test/CodeGen/X86/win64-shrink-wrap-restrictions.ll
+ create mode 100644 llvm/test/CodeGen/X86/win64-shrink-wrap.ll
+
+diff --git a/llvm/lib/Target/X86/X86FrameLowering.cpp b/llvm/lib/Target/X86/X86FrameLowering.cpp
+index b55fdee7e3fa..35bebd3482a1 100644
+--- a/llvm/lib/Target/X86/X86FrameLowering.cpp
++++ b/llvm/lib/Target/X86/X86FrameLowering.cpp
+@@ -2411,6 +2411,8 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
+   if (NeedsWinCFI && HasWinCFI) {
+     BuildMI(MBB, MBBI, DL, TII.get(X86::SEH_EndPrologue))
+         .setMIFlag(MachineInstr::FrameSetup);
++    if (&MBB != &MF.front() && enableWindowsCFIShrinkWrapping(MF))
++      X86FI->setHasExplicitWinCFIRanges(true);
+   }
+ 
+   if (FnHasClrFunclet && !IsFunclet) {
+@@ -4216,6 +4218,15 @@ MachineBasicBlock::iterator X86FrameLowering::eliminateCallFramePseudoInstr(
+ bool X86FrameLowering::canUseAsPrologue(const MachineBasicBlock &MBB) const {
+   assert(MBB.getParent() && "Block is not attached to a function!");
+   const MachineFunction &MF = *MBB.getParent();
++
++  // The large code model needs R11 to call a stack probe.
++  if (MF.getTarget().getCodeModel() == CodeModel::Large &&
++      enableWindowsCFIShrinkWrapping(MF) &&
++      any_of(MBB.liveins(), [&](const MachineBasicBlock::RegisterMaskPair &P) {
++        return TRI->regsOverlap(P.PhysReg, X86::R11);
++      }))
++    return false;
++
+   if (!MBB.isLiveIn(X86::EFLAGS))
+     return true;
+ 
+@@ -4272,6 +4283,60 @@ bool X86FrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
+          !MF.shouldSplitStack();
+ }
+ 
++bool X86FrameLowering::enableWindowsCFIShrinkWrapping(
++    const MachineFunction &MF) const {
++  const Function &F = MF.getFunction();
++  if (!STI.getCLOpts().win64_shrink_wrap || !STI.isTargetWin64() ||
++      !enableShrinkWrapping(MF))
++    return false;
++
++  // The stack probe of CoreCLR is a loop in the prologue, which has to be in
++  // one block.
++  if (STI.isTargetWindowsCoreCLR())
++    return false;
++
++  // There is nothing to describe to the unwinder.
++  if (!F.needsUnwindTableEntry())
++    return true;
++
++  // The data of an exception handler belong to the only unwind range of a
++  // function, and funclets have frames of their own.
++  if (MF.hasEHFunclets() ||
++      (F.hasPersonalityFn() &&
++       (!isNoOpWithoutInvoke(classifyEHPersonality(F.getPersonalityFn())) ||
++        any_of(MF,
++               [](const MachineBasicBlock &MBB) { return MBB.isEHPad(); }))))
++    return false;
++
++  // Versions 2 and 3 of the unwind information describe the epilogues, too.
++  if (F.getParent()->getWinX64EHUnwindMode() != WinX64EHUnwindMode::V1 ||
++      STI.getCLOpts().wineh_unwindv2_force_mode.value_or(0) != 0 ||
++      requireWinX64UnwindV3(MF))
++    return false;
++
++  // Code which runs without the frame mustn't call, as the stack isn't aligned
++  // there and has no home space for the callee, or change the stack pointer, as
++  // the unwinder expects the return address there. Inline assembly might do
++  // either unnoticed, and hardened returns change the stack pointer.
++  if (MF.hasInlineAsm() || F.hasFnAttribute("fentry-call") ||
++      STI.useLVIControlFlowIntegrity())
++    return false;
++
++  // An epilogue has to end with the return. llvm.eh.return and functions which
++  // pop their arguments change the stack pointer in between, and the latter
++  // also in returns which bypass the frame.
++  if (MF.callsEHReturn())
++    return false;
++  const X86MachineFunctionInfo *X86FI = MF.getInfo<X86MachineFunctionInfo>();
++  CallingConv::ID CC = F.getCallingConv();
++  if (CC == CallingConv::SwiftTail || CC == CallingConv::Tail ||
++      X86FI->getBytesToPopOnReturn() || X86FI->getTCReturnAddrDelta() ||
++      MF.getTarget().Options.GuaranteedTailCallOpt)
++    return false;
++
++  return !X86FI->hasSwiftAsyncContext();
++}
++
+ MachineBasicBlock::iterator X86FrameLowering::restoreWin32EHStackPointers(
+     MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI,
+     const DebugLoc &DL, bool RestoreSP) const {
+diff --git a/llvm/lib/Target/X86/X86FrameLowering.h b/llvm/lib/Target/X86/X86FrameLowering.h
+index 2eec42ad55f1..505aa2a2e76f 100644
+--- a/llvm/lib/Target/X86/X86FrameLowering.h
++++ b/llvm/lib/Target/X86/X86FrameLowering.h
+@@ -207,6 +207,10 @@ public:
+   /// Returns true if the target will correctly handle shrink wrapping.
+   bool enableShrinkWrapping(const MachineFunction &MF) const override;
+ 
++  /// Returns true if \p MF should be shrink-wrapped, and X86WinCFI can describe
++  /// it to the Windows x64 unwinder then.
++  bool enableWindowsCFIShrinkWrapping(const MachineFunction &MF) const override;
++
+   /// Order the symbols in the local stack.
+   /// We want to place the local stack objects in some sort of sensible order.
+   /// The heuristic we use is to try and pack them according to static number
+diff --git a/llvm/lib/Target/X86/X86Options.td b/llvm/lib/Target/X86/X86Options.td
+index 1768b16e6a6a..9acf4a6aa6ad 100644
+--- a/llvm/lib/Target/X86/X86Options.td
++++ b/llvm/lib/Target/X86/X86Options.td
+@@ -66,6 +66,10 @@ defm : ValueField<"x86-experimental-pref-innermost-loop-alignment", "std::option
+   "Sets the preferable loop alignment for experiments (as log2 bytes) for innermost loops only. "
+   "If specified, this option overrides alignment set by x86-experimental-pref-loop-alignment">;
+ 
++// X86FrameLowering.cpp
++defm : BoolField<"x86-win64-shrink-wrap", "false",
++  "Shrink-wrap functions with version 1 of the Windows x64 unwind information">;
++
+ // X86IndirectBranchTracking.cpp
+ defm : BoolField<"x86-indirect-branch-tracking", "false",
+   "Enable X86 indirect branch tracking pass">;
+diff --git a/llvm/test/CodeGen/X86/win64-shrink-wrap-kcfi.ll b/llvm/test/CodeGen/X86/win64-shrink-wrap-kcfi.ll
+new file mode 100644
+index 000000000000..b8c97114de7b
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-shrink-wrap-kcfi.ll
+@@ -0,0 +1,40 @@
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,WRAPPED
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++
++; The check before an indirect tail call stays next to the call. So it comes
++; between the epilogue and the call, and the unwinder doesn't recognize the
++; epilogue, with and without shrink wrapping.
++
++declare i32 @ext(i32)
++
++; CHECK-LABEL: tail:
++; WRAPPED:     # %exit
++; WRAPPED:     retq
++; CHECK:       .seh_proc tail
++; ENTRY:       # %exit
++; ENTRY:       .seh_endepilogue
++; ENTRY-NEXT:  retq
++; CHECK:       .seh_endepilogue
++; CHECK-NEXT:  movl $4282621618, %r10d
++; CHECK-NEXT:  addl -4(%rax), %r10d
++; CHECK-NEXT:  je [[OK:.*]]
++; CHECK:       ud2
++; CHECK-NEXT:  [[OK]]:
++; CHECK-NEXT:  jmpq *%rax # TAILCALL
++; CHECK-NEXT:  .seh_endproc
++define i32 @tail(i32 %a, i32 %b, ptr %f) uwtable {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  %z = tail call i32 %f(i32 %y) [ "kcfi"(i32 12345678) ]
++  ret i32 %z
++exit:
++  ret i32 %a
++}
++
++!llvm.module.flags = !{!1}
++!0 = !{!"branch_weights", i32 1, i32 1000}
++!1 = !{i32 4, !"kcfi", i32 1}
+diff --git a/llvm/test/CodeGen/X86/win64-shrink-wrap-large-code-model.mir b/llvm/test/CodeGen/X86/win64-shrink-wrap-large-code-model.mir
+new file mode 100644
+index 000000000000..5b93ad196819
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-shrink-wrap-large-code-model.mir
+@@ -0,0 +1,52 @@
++# RUN: llc -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -run-pass=shrink-wrap -o - %s | FileCheck %s --check-prefix=SMALL
++# RUN: llc -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -code-model=large -run-pass=shrink-wrap -o - %s | FileCheck %s --check-prefix=LARGE
++
++# With the large code model, the prologue loads the address of the stack probe
++# into R11, which is in use where the call is.
++
++# SMALL:      savePoint:
++# SMALL-NEXT:   - point: '%bb.1'
++# SMALL:      restorePoint:
++# SMALL-NEXT:   - point: '%bb.1'
++# LARGE-NOT:  {{(save|restore)Point:}}
++# LARGE:      body:
++
++--- |
++  declare void @ext(i64)
++  define i64 @r11(i64 %a, i64 %b) uwtable {
++    ret i64 0
++  }
++...
++---
++name:            r11
++tracksRegLiveness: true
++liveins:
++  - { reg: '$rcx' }
++  - { reg: '$rdx' }
++frameInfo:
++  adjustsStack:    true
++  hasCalls:        true
++  maxCallFrameSize: 32
++body:             |
++  bb.0:
++    successors: %bb.1(0x10000000), %bb.2(0x70000000)
++    liveins: $rcx, $rdx
++
++    $r11 = COPY $rdx
++    TEST64rr renamable $rcx, renamable $rcx, implicit-def $eflags
++    JCC_1 %bb.2, 5, implicit killed $eflags
++
++  bb.1:
++    liveins: $r11
++
++    $rcx = COPY killed $r11
++    ADJCALLSTACKDOWN64 32, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
++    CALL64pcrel32 @ext, csr_win64, implicit $rsp, implicit $ssp, implicit killed $rcx, implicit-def $rsp, implicit-def $ssp
++    ADJCALLSTACKUP64 32, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
++    $eax = MOV32ri 1
++    RET64 $eax
++
++  bb.2:
++    $eax = MOV32r0 implicit-def dead $eflags
++    RET64 $eax
++...
+diff --git a/llvm/test/CodeGen/X86/win64-shrink-wrap-outliner.ll b/llvm/test/CodeGen/X86/win64-shrink-wrap-outliner.ll
+new file mode 100644
+index 000000000000..49689fcff9fe
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-shrink-wrap-outliner.ll
+@@ -0,0 +1,95 @@
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -enable-machine-outliner -verify-machineinstrs | FileCheck %s
++
++; Nothing is outlined from a shrink-wrapped function. The code which runs without
++; the frame mustn't call: the stack isn't aligned there and has no home space for
++; the callee. The other functions can call an outlined one.
++
++declare i32 @ext(i32)
++
++; CHECK-LABEL:  wrapped:
++; CHECK:        js
++; CHECK-NOT:    OUTLINED_FUNCTION
++; CHECK:        retq
++; CHECK:        .seh_proc wrapped
++define i32 @wrapped(ptr %p, i32 %b) uwtable {
++entry:
++  %c = icmp slt i32 %b, 0
++  br i1 %c, label %slow, label %fast, !prof !0
++slow:
++  %x = call i32 @ext(i32 1)
++  %y = add i32 %x, %b
++  ret i32 %y
++fast:
++  %q0 = getelementptr i32, ptr %p, i32 1
++  store volatile i32 100, ptr %q0
++  %q1 = getelementptr i32, ptr %p, i32 4
++  store volatile i32 107, ptr %q1
++  %q2 = getelementptr i32, ptr %p, i32 7
++  store volatile i32 114, ptr %q2
++  %q3 = getelementptr i32, ptr %p, i32 10
++  store volatile i32 121, ptr %q3
++  %q4 = getelementptr i32, ptr %p, i32 13
++  store volatile i32 128, ptr %q4
++  %q5 = getelementptr i32, ptr %p, i32 16
++  store volatile i32 135, ptr %q5
++  ret i32 %b
++}
++
++; CHECK-LABEL:  leaf1:
++; CHECK:        OUTLINED_FUNCTION
++define i32 @leaf1(ptr %p, i32 %b) uwtable {
++  %q0 = getelementptr i32, ptr %p, i32 1
++  store volatile i32 100, ptr %q0
++  %q1 = getelementptr i32, ptr %p, i32 4
++  store volatile i32 107, ptr %q1
++  %q2 = getelementptr i32, ptr %p, i32 7
++  store volatile i32 114, ptr %q2
++  %q3 = getelementptr i32, ptr %p, i32 10
++  store volatile i32 121, ptr %q3
++  %q4 = getelementptr i32, ptr %p, i32 13
++  store volatile i32 128, ptr %q4
++  %q5 = getelementptr i32, ptr %p, i32 16
++  store volatile i32 135, ptr %q5
++  %r = add i32 %b, 49
++  ret i32 %r
++}
++
++; CHECK-LABEL:  leaf2:
++; CHECK:        OUTLINED_FUNCTION
++define i32 @leaf2(ptr %p, i32 %b) uwtable {
++  %q0 = getelementptr i32, ptr %p, i32 1
++  store volatile i32 100, ptr %q0
++  %q1 = getelementptr i32, ptr %p, i32 4
++  store volatile i32 107, ptr %q1
++  %q2 = getelementptr i32, ptr %p, i32 7
++  store volatile i32 114, ptr %q2
++  %q3 = getelementptr i32, ptr %p, i32 10
++  store volatile i32 121, ptr %q3
++  %q4 = getelementptr i32, ptr %p, i32 13
++  store volatile i32 128, ptr %q4
++  %q5 = getelementptr i32, ptr %p, i32 16
++  store volatile i32 135, ptr %q5
++  %r = add i32 %b, 50
++  ret i32 %r
++}
++
++; CHECK-LABEL:  leaf3:
++; CHECK:        OUTLINED_FUNCTION
++define i32 @leaf3(ptr %p, i32 %b) uwtable {
++  %q0 = getelementptr i32, ptr %p, i32 1
++  store volatile i32 100, ptr %q0
++  %q1 = getelementptr i32, ptr %p, i32 4
++  store volatile i32 107, ptr %q1
++  %q2 = getelementptr i32, ptr %p, i32 7
++  store volatile i32 114, ptr %q2
++  %q3 = getelementptr i32, ptr %p, i32 10
++  store volatile i32 121, ptr %q3
++  %q4 = getelementptr i32, ptr %p, i32 13
++  store volatile i32 128, ptr %q4
++  %q5 = getelementptr i32, ptr %p, i32 16
++  store volatile i32 135, ptr %q5
++  %r = add i32 %b, 51
++  ret i32 %r
++}
++
++!0 = !{!"branch_weights", i32 1, i32 1000}
+diff --git a/llvm/test/CodeGen/X86/win64-shrink-wrap-restrictions.ll b/llvm/test/CodeGen/X86/win64-shrink-wrap-restrictions.ll
+new file mode 100644
+index 000000000000..371a227f28c2
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-shrink-wrap-restrictions.ll
+@@ -0,0 +1,253 @@
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,WRAPPED
++; RUN: llc < %s -mtriple=x86_64-pc-windows-gnu -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,WRAPPED
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++; RUN: llc < %s -mtriple=x86_64-pc-windows-coreclr -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -tailcallopt -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -mattr=+lvi-cfi -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -mattr=+seses -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++; RUN: sed -e 's/^;V2 //' %s | llc -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -x86-wineh-unwindv2-force-mode=1 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++; RUN: sed -e 's/^;V3 //' %s | llc -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,ENTRY
++
++; Functions which aren't shrink-wrapped with Windows x64 unwind information.
++
++declare i32 @ext(i32)
++declare i32 @__CxxFrameHandler3(...)
++declare i32 @__gxx_personality_seh0(...)
++declare i32 @unknown_handler(...)
++declare void @llvm.eh.return.i64(i64, ptr)
++
++; None of the restrictions holds for this one. But shrink wrapping is off by
++; default, the prologue of CoreCLR may contain a loop, functions pop their
++; arguments with -tailcallopt, LVI hardening changes the stack pointer before a
++; return, and versions 2 and 3 of the unwind information describe the epilogues.
++; CHECK-LABEL:  wrapped:
++; WRAPPED:      jl
++; WRAPPED:      .seh_proc wrapped
++; ENTRY-NEXT:   .seh_proc wrapped
++define i32 @wrapped(i32 %a, i32 %b) uwtable {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  ret i32 %y
++exit:
++  ret i32 %a
++}
++
++; Without any exception handling code, this personality has no handler data.
++; CHECK-LABEL:  unused_personality:
++; WRAPPED:      jl
++; WRAPPED:      .seh_proc unused_personality
++; ENTRY-NEXT:   .seh_proc unused_personality
++define i32 @unused_personality(i32 %a, i32 %b) uwtable personality ptr @__CxxFrameHandler3 {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  ret i32 %y
++exit:
++  ret i32 %a
++}
++
++; An unknown personality has them anyway. They belong to the only range of a
++; function.
++; CHECK-LABEL:  unknown_personality:
++; CHECK:        .seh_proc unknown_personality
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define i32 @unknown_personality(i32 %a, i32 %b) uwtable personality ptr @unknown_handler {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  ret i32 %y
++exit:
++  ret i32 %a
++}
++
++; A funclet has a frame of its own.
++; CHECK-LABEL:  personality:
++; CHECK:        .seh_proc personality
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define i32 @personality(i32 %a, i32 %b) uwtable personality ptr @__CxxFrameHandler3 {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = invoke i32 @ext(i32 %a) to label %cont unwind label %cleanup
++cont:
++  %y = add i32 %x, %b
++  ret i32 %y
++cleanup:
++  %p = cleanuppad within none []
++  %z = call i32 @ext(i32 0) [ "funclet"(token %p) ]
++  cleanupret from %p unwind to caller
++exit:
++  ret i32 %a
++}
++
++; A landing pad without funclets, as on MinGW, needs handler data as well.
++; CHECK-LABEL:  landing_pad:
++; CHECK:        .seh_proc landing_pad
++; CHECK-NEXT:   .seh_handler __gxx_personality_seh0, @unwind, @except
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define i32 @landing_pad(i32 %a, i32 %b) uwtable personality ptr @__gxx_personality_seh0 {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = invoke i32 @ext(i32 %a) to label %cont unwind label %cleanup
++cont:
++  %y = add i32 %x, %b
++  ret i32 %y
++cleanup:
++  %p = landingpad { ptr, i32 } cleanup
++  %z = call i32 @ext(i32 0)
++  resume { ptr, i32 } %p
++exit:
++  ret i32 %a
++}
++
++; Inline assembly could change the stack pointer without the frame.
++; CHECK-LABEL:  inline_asm:
++; CHECK:        .seh_proc inline_asm
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define i32 @inline_asm(i32 %a, i32 %b) uwtable {
++entry:
++  call void asm sideeffect "nop", ""()
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  ret i32 %y
++exit:
++  ret i32 %a
++}
++
++; The call at the start of the function would come before the prologue.
++; CHECK-LABEL:  fentry_call:
++; CHECK:        .seh_proc fentry_call
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define i32 @fentry_call(i32 %a, i32 %b) uwtable "fentry-call"="true" {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  ret i32 %y
++exit:
++  ret i32 %a
++}
++
++; Being patchable is no restriction: the first instruction only has to be at least
++; two bytes long.
++; CHECK-LABEL:  patchable_function:
++; WRAPPED-NEXT: # %bb.0:
++; WRAPPED-NEXT: cmpl %edx, %ecx
++; WRAPPED-NEXT: jl
++; WRAPPED:      .seh_proc patchable_function
++; WRAPPED-NEXT: pushq
++; ENTRY-NEXT:   .seh_proc patchable_function
++define i32 @patchable_function(i32 %a, i32 %b) uwtable "patchable-function"="prologue-short-redirect" {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  ret i32 %y
++exit:
++  ret i32 %a
++}
++
++; The extended frame has to be there from the start.
++; CHECK-LABEL:  swift_async:
++; CHECK:        .seh_proc swift_async
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define i32 @swift_async(ptr swiftasync %ctx, i32 %a, i32 %b) uwtable {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  ret i32 %y
++exit:
++  ret i32 %a
++}
++
++; The stack pointer changes after the epilogue when a function pops its
++; arguments.
++; CHECK-LABEL:  swift_tail:
++; CHECK:        .seh_proc swift_tail
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define swifttailcc i32 @swift_tail(i32 %a, i32 %b) uwtable {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  %z = musttail call swifttailcc i32 @swift_tail(i32 %y, i32 %x)
++  ret i32 %z
++exit:
++  ret i32 %a
++}
++
++; llvm.eh.return changes it after the epilogue, too.
++; CHECK-LABEL:  eh_return:
++; CHECK:        .seh_proc eh_return
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define i32 @eh_return(i32 %a, i32 %b) uwtable {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  %o = sext i32 %y to i64
++  call void @llvm.eh.return.i64(i64 %o, ptr null)
++  unreachable
++exit:
++  ret i32 %a
++}
++
++; The check of the stack's size comes before the prologue at the function's entry.
++; CHECK-LABEL:  split_stack:
++; CHECK:        .seh_proc split_stack
++; CHECK:        cmpq %gs:
++; CHECK:        .seh_endprologue
++; CHECK:        jl
++define i32 @split_stack(i32 %a, i32 %b) uwtable "split-stack" {
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  ret i32 %y
++exit:
++  ret i32 %a
++}
++
++!0 = !{!"branch_weights", i32 1, i32 1000}
++;V2 !llvm.module.flags = !{!1}
++;V2 !1 = !{i32 4, !"winx64-eh-unwind", i32 1}
++;V3 !llvm.module.flags = !{!1}
++;V3 !1 = !{i32 4, !"winx64-eh-unwind", i32 3}
+diff --git a/llvm/test/CodeGen/X86/win64-shrink-wrap.ll b/llvm/test/CodeGen/X86/win64-shrink-wrap.ll
+new file mode 100644
+index 000000000000..7ec6e6818c61
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-shrink-wrap.ll
+@@ -0,0 +1,286 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -filetype=obj | llvm-readobj --unwind - | FileCheck %s --check-prefix=UNWIND
++; RUN: llc < %s -mtriple=x86_64-pc-windows-gnu -x86-win64-shrink-wrap -filetype=obj | llvm-readobj --unwind - | FileCheck %s --check-prefix=UNWIND
++
++; Each part of a function which runs with the frame has unwind information, and
++; the rest has none, as a leaf function.
++
++; UNWIND:      StartAddress: noreturn +0x{{[1-9A-F][0-9A-F]*}}
++; UNWIND:      StartAddress: tail +0x{{[1-9A-F][0-9A-F]*}}
++; UNWIND:      StartAddress: frame_pointer +0x{{[1-9A-F][0-9A-F]*}}
++; UNWIND:        FrameRegister: RBP
++; UNWIND:      StartAddress: realigned +0x{{[1-9A-F][0-9A-F]*}}
++; UNWIND:        FrameRegister: RBP
++; UNWIND:      StartAddress: stack_probe +0x{{[1-9A-F][0-9A-F]*}}
++; UNWIND-NOT:  StartAddress: no_unwind_table
++
++declare i32 @ext(i32)
++declare i32 @use(ptr)
++declare void @fail() noreturn
++declare double @fext(double)
++
++; A call which doesn't return must not end a range.
++define i32 @noreturn(i32 %a) uwtable {
++; CHECK-LABEL: noreturn:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    testl %ecx, %ecx
++; CHECK-NEXT:    js .LBB0_2
++; CHECK-NEXT:  # %bb.1: # %exit
++; CHECK-NEXT:    movl %ecx, %eax
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB0_2: # %slow
++; CHECK-NEXT:  .seh_proc noreturn
++; CHECK-NEXT:    subq $40, %rsp
++; CHECK-NEXT:    .seh_stackalloc 40
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    callq fail
++; CHECK-NEXT:    int3
++; CHECK-NEXT:    .seh_endproc
++entry:
++  %c = icmp slt i32 %a, 0
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  call void @fail()
++  unreachable
++exit:
++  ret i32 %a
++}
++
++; An epilogue ends with a tail call.
++define i32 @tail(i32 %a, i32 %b) uwtable {
++; CHECK-LABEL: tail:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    cmpl %edx, %ecx
++; CHECK-NEXT:    jl .LBB1_2
++; CHECK-NEXT:  # %bb.1: # %exit
++; CHECK-NEXT:    movl %ecx, %eax
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB1_2: # %slow
++; CHECK-NEXT:  .seh_proc tail
++; CHECK-NEXT:    pushq %rsi
++; CHECK-NEXT:    .seh_pushreg %rsi
++; CHECK-NEXT:    subq $32, %rsp
++; CHECK-NEXT:    .seh_stackalloc 32
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    movl %edx, %esi
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    addl %eax, %esi
++; CHECK-NEXT:    movl %esi, %ecx
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    addq $32, %rsp
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    jmp ext # TAILCALL
++; CHECK-NEXT:    .seh_endproc
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  %z = tail call i32 @ext(i32 %y)
++  ret i32 %z
++exit:
++  ret i32 %a
++}
++
++; A frame pointer and an XMM register.
++define double @frame_pointer(double %a, i64 %n) uwtable {
++; CHECK-LABEL: frame_pointer:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    testq %rdx, %rdx
++; CHECK-NEXT:    jne .LBB2_1
++; CHECK-NEXT:  # %bb.2: # %exit
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB2_1: # %slow
++; CHECK-NEXT:  .seh_proc frame_pointer
++; CHECK-NEXT:    pushq %rbp
++; CHECK-NEXT:    .seh_pushreg %rbp
++; CHECK-NEXT:    subq $16, %rsp
++; CHECK-NEXT:    .seh_stackalloc 16
++; CHECK-NEXT:    leaq {{[0-9]+}}(%rsp), %rbp
++; CHECK-NEXT:    .seh_setframe %rbp, 16
++; CHECK-NEXT:    movaps %xmm6, {{[-0-9]+}}(%r{{[sb]}}p) # 16-byte Spill
++; CHECK-NEXT:    .seh_savexmm %xmm6, 0
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    addq $15, %rdx
++; CHECK-NEXT:    andq $-16, %rdx
++; CHECK-NEXT:    movq %rdx, %rax
++; CHECK-NEXT:    callq __chkstk
++; CHECK-NEXT:    subq %rax, %rsp
++; CHECK-NEXT:    movq %rsp, %rcx
++; CHECK-NEXT:    subq $32, %rsp
++; CHECK-NEXT:    movapd %xmm0, %xmm6
++; CHECK-NEXT:    callq use
++; CHECK-NEXT:    movapd %xmm6, %xmm0
++; CHECK-NEXT:    callq fext
++; CHECK-NEXT:    addq $32, %rsp
++; CHECK-NEXT:    addsd %xmm6, %xmm0
++; CHECK-NEXT:    movaps {{[-0-9]+}}(%r{{[sb]}}p), %xmm6 # 16-byte Reload
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    movq %rbp, %rsp
++; CHECK-NEXT:    popq %rbp
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:    .seh_endproc
++entry:
++  %c = icmp eq i64 %n, 0
++  br i1 %c, label %exit, label %slow, !prof !1
++slow:
++  %m = alloca i8, i64 %n
++  %u = call i32 @use(ptr %m)
++  %x = call double @fext(double %a)
++  %y = fadd double %x, %a
++  ret double %y
++exit:
++  ret double %a
++}
++
++; A realigned stack and a base pointer.
++define i32 @realigned(i32 %a, i64 %n) uwtable {
++; CHECK-LABEL: realigned:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    testl %ecx, %ecx
++; CHECK-NEXT:    js .LBB3_1
++; CHECK-NEXT:  # %bb.2: # %exit
++; CHECK-NEXT:    movl %ecx, %eax
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB3_1: # %slow
++; CHECK-NEXT:  .seh_proc realigned
++; CHECK-NEXT:    pushq %rbp
++; CHECK-NEXT:    .seh_pushreg %rbp
++; CHECK-NEXT:    pushq %rsi
++; CHECK-NEXT:    .seh_pushreg %rsi
++; CHECK-NEXT:    pushq %rbx
++; CHECK-NEXT:    .seh_pushreg %rbx
++; CHECK-NEXT:    subq $32, %rsp
++; CHECK-NEXT:    .seh_stackalloc 32
++; CHECK-NEXT:    leaq {{[0-9]+}}(%rsp), %rbp
++; CHECK-NEXT:    .seh_setframe %rbp, 32
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    andq $-64, %rsp
++; CHECK-NEXT:    movq %rsp, %rbx
++; CHECK-NEXT:    addq $15, %rdx
++; CHECK-NEXT:    andq $-16, %rdx
++; CHECK-NEXT:    movq %rdx, %rax
++; CHECK-NEXT:    callq __chkstk
++; CHECK-NEXT:    subq %rax, %rsp
++; CHECK-NEXT:    movq %rsp, %rcx
++; CHECK-NEXT:    movl $16, %eax
++; CHECK-NEXT:    callq __chkstk
++; CHECK-NEXT:    subq %rax, %rsp
++; CHECK-NEXT:    movq %rsp, %rsi
++; CHECK-NEXT:    andq $-64, %rsi
++; CHECK-NEXT:    movq %rsi, %rsp
++; CHECK-NEXT:    subq $32, %rsp
++; CHECK-NEXT:    callq use
++; CHECK-NEXT:    addq $32, %rsp
++; CHECK-NEXT:    movl %eax, (%rsi)
++; CHECK-NEXT:    subq $32, %rsp
++; CHECK-NEXT:    movq %rsi, %rcx
++; CHECK-NEXT:    callq use
++; CHECK-NEXT:    addq $32, %rsp
++; CHECK-NEXT:    addl (%rsi), %eax
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    movq %rbp, %rsp
++; CHECK-NEXT:    popq %rbx
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    popq %rbp
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:    .seh_endproc
++entry:
++  %c = icmp slt i32 %a, 0
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %m = alloca i8, i64 %n
++  %l = alloca i32, align 64
++  %u = call i32 @use(ptr %m)
++  store i32 %u, ptr %l
++  %x = call i32 @use(ptr %l)
++  %y = load i32, ptr %l
++  %z = add i32 %x, %y
++  ret i32 %z
++exit:
++  ret i32 %a
++}
++
++; RAX is live at the start of the prologue, which calls the stack probe.
++define i64 @stack_probe(i64 %a, ptr %p) uwtable {
++; CHECK-LABEL: stack_probe:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    movq (%rdx), %rax
++; CHECK-NEXT:    imulq %rcx, %rax
++; CHECK-NEXT:    testq %rcx, %rcx
++; CHECK-NEXT:    js .LBB4_1
++; CHECK-NEXT:  # %bb.2: # %exit
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB4_1: # %slow
++; CHECK-NEXT:  .seh_proc stack_probe
++; CHECK-NEXT:    pushq %rsi
++; CHECK-NEXT:    .seh_pushreg %rsi
++; CHECK-NEXT:    pushq %rax
++; CHECK-NEXT:    .seh_stackalloc 8
++; CHECK-NEXT:    movl $6024, %eax # imm = 0x1788
++; CHECK-NEXT:    callq __chkstk
++; CHECK-NEXT:    subq %rax, %rsp
++; CHECK-NEXT:    .seh_stackalloc 6024
++; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rax
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    leaq {{[0-9]+}}(%rsp), %rcx
++; CHECK-NEXT:    movq %rax, %rsi
++; CHECK-NEXT:    callq use
++; CHECK-NEXT:    incq %rsi
++; CHECK-NEXT:    movq %rsi, %rax
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    addq $6032, %rsp # imm = 0x1790
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:    .seh_endproc
++entry:
++  %l = alloca [6000 x i8]
++  %v = load volatile i64, ptr %p
++  %m = mul i64 %v, %a
++  %c = icmp slt i64 %a, 0
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %u = call i32 @use(ptr %l)
++  %y = add i64 %m, 1
++  ret i64 %y
++exit:
++  ret i64 %m
++}
++
++; This function needs no unwind information.
++define i32 @no_unwind_table(i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: no_unwind_table:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    cmpl %edx, %ecx
++; CHECK-NEXT:    jl .LBB5_1
++; CHECK-NEXT:  # %bb.2: # %exit
++; CHECK-NEXT:    movl %ecx, %eax
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB5_1: # %slow
++; CHECK-NEXT:    pushq %rsi
++; CHECK-NEXT:    subq $32, %rsp
++; CHECK-NEXT:    movl %edx, %esi
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    addl %esi, %eax
++; CHECK-NEXT:    addq $32, %rsp
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    retq
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = add i32 %x, %b
++  ret i32 %y
++exit:
++  ret i32 %a
++}
++
++!0 = !{!"branch_weights", i32 1, i32 1000}
++!1 = !{!"branch_weights", i32 1000, i32 1}

@@ -1,0 +1,6 @@
+upstream: https://github.com/llvm/llvm-project.git
+base: d93fb0753b02d87f572eca801befbccc7da30f63
+branch: win_x64_shrink_wrapping_main
+head: 47f8036384f4d44bddcca4ead7fce93f4e87d078
+commits: 8
+exported: 2026-12-28T04:23:33Z

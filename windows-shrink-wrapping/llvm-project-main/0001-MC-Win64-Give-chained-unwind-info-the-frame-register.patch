@@ -1,0 +1,128 @@
+From eb7dee867d0425a15d2630a8aaa1bb9cc9315ef7 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 18:59:27 -0800
+Subject: [PATCH 1/8] [MC][Win64] Give chained unwind info the frame register
+ of its parent
+
+The unwinder computes the base of the frame from the UNWIND_INFO it finds for
+the instruction pointer, before it follows the chain, and restores XMM
+registers and those saved with MOV relative to that base. Chained unwind info
+had no frame register, so in the parts of a function described by it, the
+stack pointer was taken for the base. That is wrong once the function has
+changed the stack pointer after its prologue, for dynamic allocas or
+realignment.
+
+This happens today with version 2 of the unwind information, for which large
+functions are split with .seh_splitchained.
+---
+ llvm/include/llvm/MC/MCWinEH.h                |  2 +
+ llvm/lib/MC/MCWin64EH.cpp                     |  6 +++
+ .../test/MC/COFF/seh-chained-frame-register.s | 50 +++++++++++++++++++
+ llvm/test/MC/COFF/seh.s                       |  4 +-
+ 4 files changed, 60 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/MC/COFF/seh-chained-frame-register.s
+
+diff --git a/llvm/include/llvm/MC/MCWinEH.h b/llvm/include/llvm/MC/MCWinEH.h
+index 3d96f1d842fa..62de7f41a6c3 100644
+--- a/llvm/include/llvm/MC/MCWinEH.h
++++ b/llvm/include/llvm/MC/MCWinEH.h
+@@ -64,6 +64,8 @@ struct FrameInfo {
+   uint8_t Version = DefaultVersion;
+ 
+   int LastFrameInst = -1;
++  /// The frame register field of the x64 UNWIND_INFO, once it was emitted.
++  uint8_t FrameRegisterAndOffset = 0;
+   FrameInfo *ChainedParent = nullptr;
+   std::vector<Instruction> Instructions;
+   struct Epilog {
+diff --git a/llvm/lib/MC/MCWin64EH.cpp b/llvm/lib/MC/MCWin64EH.cpp
+index 542e2ea6b26e..f6427d380c94 100644
+--- a/llvm/lib/MC/MCWin64EH.cpp
++++ b/llvm/lib/MC/MCWin64EH.cpp
+@@ -993,7 +993,13 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
+     WinEH::Instruction &frameInst = info->Instructions[info->LastFrameInst];
+     assert(frameInst.Operation == Win64EH::UOP_SetFPReg);
+     frame = (frameInst.Register & 0x0F) | (frameInst.Offset & 0xF0);
++  } else if (info->ChainedParent) {
++    // The unwinder takes the base of the frame, to which save slots are
++    // relative, from the UNWIND_INFO it starts with, even if the frame register
++    // is set by the unwind codes of the parent.
++    frame = info->ChainedParent->FrameRegisterAndOffset;
+   }
++  info->FrameRegisterAndOffset = frame;
+   streamer.emitInt8(frame);
+ 
+   // Emit the epilog instructions.
+diff --git a/llvm/test/MC/COFF/seh-chained-frame-register.s b/llvm/test/MC/COFF/seh-chained-frame-register.s
+new file mode 100644
+index 000000000000..d392a4cd3ea2
+--- /dev/null
++++ b/llvm/test/MC/COFF/seh-chained-frame-register.s
+@@ -0,0 +1,50 @@
++// RUN: llvm-mc -triple x86_64-pc-win32 -filetype=obj %s | llvm-readobj --unwind - | FileCheck %s
++
++// The unwinder finds the save slot of XMM6 from the frame register of the
++// UNWIND_INFO it starts with, so chained ones need the function's.
++
++// CHECK:      UnwindInformation [
++// CHECK:        Flags [ (0x0)
++// CHECK:        PrologSize: 14
++// CHECK-NEXT:   FrameRegister: RBP
++// CHECK-NEXT:   FrameOffset: 0x2
++// CHECK:          SAVE_XMM128 reg=XMM6, offset=0x20
++// CHECK:        ChainInfo (0x4)
++// CHECK:        PrologSize: 0
++// CHECK-NEXT:   FrameRegister: RBP
++// CHECK-NEXT:   FrameOffset: 0x2
++// CHECK-NEXT:   UnwindCodeCount: 0
++// CHECK:        ChainInfo (0x4)
++// CHECK:        PrologSize: 1
++// CHECK-NEXT:   FrameRegister: RBP
++// CHECK-NEXT:   FrameOffset: 0x2
++// CHECK-NEXT:   UnwindCodeCount: 1
++
++    .text
++    .def func; .scl 2; .type 32; .endef
++    .seh_proc func
++func:
++    pushq %rbp
++    .seh_pushreg %rbp
++    subq $48, %rsp
++    .seh_stackalloc 48
++    leaq 32(%rsp), %rbp
++    .seh_setframe %rbp, 32
++    movaps %xmm6, (%rbp)
++    .seh_savexmm %xmm6, 32
++    .seh_endprologue
++    subq %rax, %rsp
++    .seh_splitchained
++    .seh_endprologue
++    callq g
++    .seh_splitchained
++    pushq %rsi
++    .seh_pushreg %rsi
++    .seh_endprologue
++    callq g
++    popq %rsi
++    movaps (%rbp), %xmm6
++    leaq 16(%rbp), %rsp
++    popq %rbp
++    retq
++    .seh_endproc
+diff --git a/llvm/test/MC/COFF/seh.s b/llvm/test/MC/COFF/seh.s
+index f3dd77877e14..86ad145cdda5 100644
+--- a/llvm/test/MC/COFF/seh.s
++++ b/llvm/test/MC/COFF/seh.s
+@@ -99,8 +99,8 @@
+ // CHECK-NEXT:         ChainInfo
+ // CHECK-NEXT:       ]
+ // CHECK-NEXT:       PrologSize: 0
+-// CHECK-NEXT:       FrameRegister: -
+-// CHECK-NEXT:       FrameOffset: -
++// CHECK-NEXT:       FrameRegister: RBX
++// CHECK-NEXT:       FrameOffset: 0x0
+ // CHECK-NEXT:       UnwindCodeCount: 0
+ // CHECK-NEXT:       UnwindCodes [
+ // CHECK-NEXT:       ]
+
+base-commit: d93fb0753b02d87f572eca801befbccc7da30f63

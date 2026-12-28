@@ -1,0 +1,438 @@
+From 47f8036384f4d44bddcca4ead7fce93f4e87d078 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 18:59:40 -0800
+Subject: [PATCH 8/8] [ShrinkWrap] Copy a short return into the restore point
+
+On Windows x64, an epilogue has to end with a return or tail call. Often, all
+paths of a function meet in one block with the return, which then is the only
+possible restore point, and wrapping isn't worthwhile or possible.
+
+If the target asks for it, accept a restore point whose only successor is a
+short block with a return, and copy that into it. The paths which bypass the
+frame keep the original.
+
+The limit is 4 instructions before the return, by default
+(-shrink-wrap-max-return-dup-size). Estimated from the block counts of 24,128
+functions of the Swift and Clang compilers, built with LLVM 23, shrink wrapping
+saves 0.89% of all executed instructions with a limit of 2, and 0.98% with 4, 8
+or 99.
+---
+ .../llvm/CodeGen/TargetFrameLowering.h        |   7 +
+ llvm/lib/CodeGen/CodeGenOptions.td            |   2 +
+ llvm/lib/CodeGen/ShrinkWrap.cpp               |  54 ++++-
+ llvm/lib/Target/X86/X86FrameLowering.h        |   6 +
+ .../win64-shrink-wrap-return-debug-info.ll    |  63 ++++++
+ .../CodeGen/X86/win64-shrink-wrap-return.ll   | 186 ++++++++++++++++++
+ 6 files changed, 316 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/win64-shrink-wrap-return-debug-info.ll
+ create mode 100644 llvm/test/CodeGen/X86/win64-shrink-wrap-return.ll
+
+diff --git a/llvm/include/llvm/CodeGen/TargetFrameLowering.h b/llvm/include/llvm/CodeGen/TargetFrameLowering.h
+index 2f1de0437bdc..4771cf062006 100644
+--- a/llvm/include/llvm/CodeGen/TargetFrameLowering.h
++++ b/llvm/include/llvm/CodeGen/TargetFrameLowering.h
+@@ -203,6 +203,13 @@ public:
+     return false;
+   }
+ 
++  /// Returns true if an epilogue has to be in a block which returns. Shrink
++  /// wrapping then considers blocks from which a copy of a short return block
++  /// makes one, too.
++  virtual bool epilogueNeedsReturn(const MachineFunction &MF) const {
++    return false;
++  }
++
+   /// Returns true if the stack slot holes in the fixed and callee-save stack
+   /// area should be used when allocating other stack locations to reduce stack
+   /// size.
+diff --git a/llvm/lib/CodeGen/CodeGenOptions.td b/llvm/lib/CodeGen/CodeGenOptions.td
+index 11759ff09877..d6a2218e65d5 100644
+--- a/llvm/lib/CodeGen/CodeGenOptions.td
++++ b/llvm/lib/CodeGen/CodeGenOptions.td
+@@ -569,6 +569,8 @@ defm : OptionalBoolField<"shrink-wrap",
+   "Enable the shrink-wrapping pass">;
+ defm : BoolField<"shrink-wrap-region-split", "true",
+   "Enable splitting of the restore block if possible">;
++defm : ValueField<"shrink-wrap-max-return-dup-size", "unsigned", "4",
++  "Maximum number of instructions before a return which are copied into the restore block with it if the target needs the return there">;
+ // TODO: Remove the old spelling after 2027-05.
+ def : AliasOf<"enable-shrink-wrap", "shrink-wrap">;
+ 
+diff --git a/llvm/lib/CodeGen/ShrinkWrap.cpp b/llvm/lib/CodeGen/ShrinkWrap.cpp
+index db04bbef3c54..a491697c15ec 100644
+--- a/llvm/lib/CodeGen/ShrinkWrap.cpp
++++ b/llvm/lib/CodeGen/ShrinkWrap.cpp
+@@ -95,6 +95,7 @@ STATISTIC(NumFunc, "Number of functions");
+ STATISTIC(NumCandidates, "Number of shrink-wrapping candidates");
+ STATISTIC(NumCandidatesDropped,
+           "Number of shrink-wrapping candidates dropped because of frequency");
++STATISTIC(NumReturnsCopied, "Number of returns copied into restore points");
+ 
+ namespace {
+ 
+@@ -216,6 +217,12 @@ class ShrinkWrapImpl {
+       SmallVectorImpl<MachineBasicBlock *> &CleanPreds,
+       const TargetInstrInfo *TII, RegScavenger *RS);
+ 
++  /// Returns the block after \p MBB if it is short, returns, and has to be
++  /// copied into \p MBB to make that a restore point.
++  MachineBasicBlock *getReturnToCopy(MachineBasicBlock &MBB) const;
++
++  bool canUseAsEpilogue(MachineBasicBlock &MBB) const;
++
+   /// Initialize the pass for \p MF.
+   void init(MachineFunction &MF) {
+     Save = nullptr;
+@@ -397,6 +404,35 @@ static bool isAnalyzableBB(const TargetInstrInfo &TII,
+   return !TII.analyzeBranch(Entry, TBB, FBB, Cond);
+ }
+ 
++MachineBasicBlock *
++ShrinkWrapImpl::getReturnToCopy(MachineBasicBlock &MBB) const {
++  const TargetSubtargetInfo &STI = MachineFunc->getSubtarget();
++  if (!STI.getFrameLowering()->epilogueNeedsReturn(*MachineFunc) ||
++      MBB.succ_size() != 1 || !isAnalyzableBB(*STI.getInstrInfo(), MBB))
++    return nullptr;
++  MachineBasicBlock *Return = *MBB.succ_begin();
++  if (!Return->isReturnBlock() || !Return->succ_empty() || Return->isEHPad())
++    return nullptr;
++
++  unsigned NumInstrs = 0;
++  for (const MachineInstr &MI : *Return) {
++    if (MI.isNotDuplicable() || MI.isConvergent() || MI.isPosition() ||
++        MI.isInlineAsm() || (MI.isCall() && !MI.isReturn()))
++      return nullptr;
++    NumInstrs += !MI.isMetaInstruction() && !MI.isTerminator();
++  }
++  if (NumInstrs >
++      getCodeGenOptions(*MachineFunc).shrink_wrap_max_return_dup_size)
++    return nullptr;
++  return Return;
++}
++
++bool ShrinkWrapImpl::canUseAsEpilogue(MachineBasicBlock &MBB) const {
++  return MachineFunc->getSubtarget().getFrameLowering()->canUseAsEpilogue(
++             MBB) ||
++         getReturnToCopy(MBB);
++}
++
+ /// Determines if any predecessor of MBB is on the path from block that has use
+ /// or def of CSRs/FI to MBB.
+ /// ReachableByDirty: All blocks reachable from block that has use or def of
+@@ -672,7 +708,7 @@ bool ShrinkWrapImpl::postShrinkWrapping(bool HasCandidate, MachineFunction &MF,
+ 
+   // Make sure if the new restore point is valid as an epilogue, depending on
+   // targets.
+-  if (!TFI->canUseAsEpilogue(*NewRestore)) {
++  if (!canUseAsEpilogue(*NewRestore)) {
+     rollbackRestoreSplit(MF, NewRestore, InitRestore, DirtyPreds, TII);
+     return false;
+   }
+@@ -910,7 +946,7 @@ bool ShrinkWrapImpl::performShrinkWrapping(
+     if (((IsSaveCheap = EntryFreq >= MBFI->getBlockFreq(Save)) &&
+          EntryFreq >= MBFI->getBlockFreq(Restore)) &&
+         ((TargetCanUseSaveAsPrologue = TFI->canUseAsPrologue(*Save)) &&
+-         TFI->canUseAsEpilogue(*Restore)))
++         canUseAsEpilogue(*Restore)))
+       break;
+     LLVM_DEBUG(
+         dbgs() << "New points are too expensive or invalid for the target\n");
+@@ -977,6 +1013,20 @@ bool ShrinkWrapImpl::run(MachineFunction &MF) {
+                     << printMBBReference(*Save) << ' '
+                     << "\nRestore: " << printMBBReference(*Restore) << '\n');
+ 
++  if (MachineBasicBlock *Return = getReturnToCopy(*Restore)) {
++    // The copied code comes before the epilogue, but uses neither callee-saved
++    // registers nor the stack: it's in no region which needs the frame.
++    const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
++    TII.removeBranch(*Restore);
++    for (const MachineInstr &MI : *Return)
++      TII.duplicate(*Restore, Restore->end(), MI);
++    Restore->removeSuccessor(Return);
++    MDT->deleteEdge(Restore, Return);
++    MPDT->deleteEdge(Restore, Return);
++    ++NumReturnsCopied;
++    Changed = true;
++  }
++
+   MachineFrameInfo &MFI = MF.getFrameInfo();
+ 
+   // List of CalleeSavedInfo for registers will be added during prologepilog
+diff --git a/llvm/lib/Target/X86/X86FrameLowering.h b/llvm/lib/Target/X86/X86FrameLowering.h
+index 505aa2a2e76f..296d6fbec738 100644
+--- a/llvm/lib/Target/X86/X86FrameLowering.h
++++ b/llvm/lib/Target/X86/X86FrameLowering.h
+@@ -211,6 +211,12 @@ public:
+   /// it to the Windows x64 unwinder then.
+   bool enableWindowsCFIShrinkWrapping(const MachineFunction &MF) const override;
+ 
++  /// Version 1 of the Windows x64 unwind information doesn't describe
++  /// epilogues. The unwinder recognizes one by its last instruction, a return.
++  bool epilogueNeedsReturn(const MachineFunction &MF) const override {
++    return enableWindowsCFIShrinkWrapping(MF);
++  }
++
+   /// Order the symbols in the local stack.
+   /// We want to place the local stack objects in some sort of sensible order.
+   /// The heuristic we use is to try and pack them according to static number
+diff --git a/llvm/test/CodeGen/X86/win64-shrink-wrap-return-debug-info.ll b/llvm/test/CodeGen/X86/win64-shrink-wrap-return-debug-info.ll
+new file mode 100644
+index 000000000000..8d80bafdbcfb
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-shrink-wrap-return-debug-info.ll
+@@ -0,0 +1,63 @@
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s
++
++; A short return is copied with its debug information. The debug values don't make
++; it too long.
++
++declare i32 @ext(i32)
++
++; CHECK-LABEL: short_return:
++; CHECK:       # %exit
++; CHECK:       #DEBUG_VALUE: short_return:r <- $eax
++; CHECK-NEXT:  .cv_loc 0 1 5 0
++; CHECK-NEXT:  xorl $1, %eax
++; CHECK:       .cv_loc 0 1 6 0
++; CHECK-NEXT:  retq
++; CHECK:       .seh_proc short_return
++; CHECK:       callq ext
++; CHECK:       callq ext
++; CHECK:       #DEBUG_VALUE: short_return:r <- 1
++; CHECK-NEXT:  #DEBUG_VALUE: short_return:r <- 2
++; CHECK-NEXT:  #DEBUG_VALUE: short_return:r <- 3
++; CHECK-NEXT:  #DEBUG_VALUE: short_return:r <- $eax
++; CHECK-NEXT:  .cv_loc 0 1 5 0
++; CHECK-NEXT:  xorl $1, %eax
++; CHECK:       .cv_loc 0 1 6 0
++; CHECK-NEXT:  .seh_startepilogue
++; CHECK:       retq
++; CHECK:       .seh_endproc
++define i32 @short_return(i32 %a, i32 %b) uwtable !dbg !5 {
++entry:
++  %c = icmp slt i32 %a, %b, !dbg !12
++  br i1 %c, label %slow, label %exit, !prof !16, !dbg !12
++slow:
++  %x = call i32 @ext(i32 %a), !dbg !13
++  %y = call i32 @ext(i32 %b), !dbg !13
++  %z = mul i32 %x, %y, !dbg !13
++  br label %exit, !dbg !13
++exit:
++  %r = phi i32 [ %z, %slow ], [ 7, %entry ], !dbg !14
++    #dbg_value(i32 1, !9, !DIExpression(), !14)
++    #dbg_value(i32 2, !9, !DIExpression(), !14)
++    #dbg_value(i32 3, !9, !DIExpression(), !14)
++    #dbg_value(i32 %r, !9, !DIExpression(), !14)
++  %s = xor i32 %r, 1, !dbg !14
++  ret i32 %s, !dbg !15
++}
++
++!llvm.dbg.cu = !{!0}
++!llvm.module.flags = !{!2, !3}
++!0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, isOptimized: true, emissionKind: FullDebug)
++!1 = !DIFile(filename: "t.c", directory: "/")
++!2 = !{i32 2, !"CodeView", i32 1}
++!3 = !{i32 2, !"Debug Info Version", i32 3}
++!4 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
++!5 = distinct !DISubprogram(name: "short_return", file: !1, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !0, retainedNodes: !8)
++!6 = !DISubroutineType(types: !7)
++!7 = !{!4, !4, !4}
++!8 = !{!9}
++!9 = !DILocalVariable(name: "r", scope: !5, file: !1, line: 2, type: !4)
++!12 = !DILocation(line: 3, scope: !5)
++!13 = !DILocation(line: 4, scope: !5)
++!14 = !DILocation(line: 5, scope: !5)
++!15 = !DILocation(line: 6, scope: !5)
++!16 = !{!"branch_weights", i32 1, i32 1000}
+diff --git a/llvm/test/CodeGen/X86/win64-shrink-wrap-return.ll b/llvm/test/CodeGen/X86/win64-shrink-wrap-return.ll
+new file mode 100644
+index 000000000000..7686e527431b
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-shrink-wrap-return.ll
+@@ -0,0 +1,186 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-win64-shrink-wrap -shrink-wrap-max-return-dup-size=6 -verify-machineinstrs | FileCheck %s --check-prefix=LONG
++
++; The Windows x64 unwinder recognizes an epilogue by the return after it. So if
++; the code with the frame is followed by a return without it, a copy of a short
++; return makes shrink wrapping possible.
++
++declare i32 @ext(i32)
++
++; The return and the instruction before it are copied behind the calls.
++define i32 @short_return(i32 %a, i32 %b) uwtable {
++; CHECK-LABEL: short_return:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    cmpl %edx, %ecx
++; CHECK-NEXT:    jge .LBB0_1
++; CHECK-NEXT:  # %bb.2: # %slow
++; CHECK-NEXT:  .seh_proc short_return
++; CHECK-NEXT:    pushq %rsi
++; CHECK-NEXT:    .seh_pushreg %rsi
++; CHECK-NEXT:    pushq %rdi
++; CHECK-NEXT:    .seh_pushreg %rdi
++; CHECK-NEXT:    subq $40, %rsp
++; CHECK-NEXT:    .seh_stackalloc 40
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    movl %edx, %esi
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    movl %eax, %edi
++; CHECK-NEXT:    movl %esi, %ecx
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    imull %edi, %eax
++; CHECK-NEXT:    xorl $1, %eax
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    addq $40, %rsp
++; CHECK-NEXT:    popq %rdi
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB0_1:
++; CHECK-NEXT:    .seh_endproc
++; CHECK-NEXT:    movl $7, %eax
++; CHECK-NEXT:    xorl $1, %eax
++; CHECK-NEXT:    retq
++;
++; LONG-LABEL: short_return:
++; LONG:       # %bb.0: # %entry
++; LONG-NEXT:    cmpl %edx, %ecx
++; LONG-NEXT:    jge .LBB0_1
++; LONG-NEXT:  # %bb.2: # %slow
++; LONG-NEXT:  .seh_proc short_return
++; LONG-NEXT:    pushq %rsi
++; LONG-NEXT:    .seh_pushreg %rsi
++; LONG-NEXT:    pushq %rdi
++; LONG-NEXT:    .seh_pushreg %rdi
++; LONG-NEXT:    subq $40, %rsp
++; LONG-NEXT:    .seh_stackalloc 40
++; LONG-NEXT:    .seh_endprologue
++; LONG-NEXT:    movl %edx, %esi
++; LONG-NEXT:    callq ext
++; LONG-NEXT:    movl %eax, %edi
++; LONG-NEXT:    movl %esi, %ecx
++; LONG-NEXT:    callq ext
++; LONG-NEXT:    imull %edi, %eax
++; LONG-NEXT:    xorl $1, %eax
++; LONG-NEXT:    .seh_startepilogue
++; LONG-NEXT:    addq $40, %rsp
++; LONG-NEXT:    popq %rdi
++; LONG-NEXT:    popq %rsi
++; LONG-NEXT:    .seh_endepilogue
++; LONG-NEXT:    retq
++; LONG-NEXT:  .LBB0_1:
++; LONG-NEXT:    .seh_endproc
++; LONG-NEXT:    movl $7, %eax
++; LONG-NEXT:    xorl $1, %eax
++; LONG-NEXT:    retq
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !1
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = call i32 @ext(i32 %b)
++  %z = mul i32 %x, %y
++  br label %exit
++exit:
++  %r = phi i32 [ %z, %slow ], [ 7, %entry ]
++  %s = xor i32 %r, 1
++  ret i32 %s
++}
++
++; There is too much code before the return.
++define i32 @long_return(i32 %a, i32 %b) uwtable {
++; CHECK-LABEL: long_return:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    pushq %rsi
++; CHECK-NEXT:    .seh_pushreg %rsi
++; CHECK-NEXT:    pushq %rdi
++; CHECK-NEXT:    .seh_pushreg %rdi
++; CHECK-NEXT:    subq $40, %rsp
++; CHECK-NEXT:    .seh_stackalloc 40
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    movl $7, %eax
++; CHECK-NEXT:    cmpl %edx, %ecx
++; CHECK-NEXT:    jl .LBB1_1
++; CHECK-NEXT:  .LBB1_2: # %exit
++; CHECK-NEXT:    movl %eax, %edx
++; CHECK-NEXT:    imull %edx, %edx
++; CHECK-NEXT:    leal 13(%rdx), %ecx
++; CHECK-NEXT:    xorl %eax, %ecx
++; CHECK-NEXT:    imull %edx, %ecx
++; CHECK-NEXT:    movl %ecx, %eax
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    addq $40, %rsp
++; CHECK-NEXT:    popq %rdi
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB1_1: # %slow
++; CHECK-NEXT:    movl %edx, %esi
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    movl %eax, %edi
++; CHECK-NEXT:    movl %esi, %ecx
++; CHECK-NEXT:    callq ext
++; CHECK-NEXT:    imull %edi, %eax
++; CHECK-NEXT:    jmp .LBB1_2
++; CHECK-NEXT:    .seh_endproc
++;
++; LONG-LABEL: long_return:
++; LONG:       # %bb.0: # %entry
++; LONG-NEXT:    movl $7, %eax
++; LONG-NEXT:    cmpl %edx, %ecx
++; LONG-NEXT:    jl .LBB1_1
++; LONG-NEXT:  # %bb.2: # %exit
++; LONG-NEXT:    movl %eax, %edx
++; LONG-NEXT:    imull %edx, %edx
++; LONG-NEXT:    leal 13(%rdx), %ecx
++; LONG-NEXT:    xorl %eax, %ecx
++; LONG-NEXT:    imull %edx, %ecx
++; LONG-NEXT:    movl %ecx, %eax
++; LONG-NEXT:    retq
++; LONG-NEXT:  .LBB1_1: # %slow
++; LONG-NEXT:  .seh_proc long_return
++; LONG-NEXT:    pushq %rsi
++; LONG-NEXT:    .seh_pushreg %rsi
++; LONG-NEXT:    pushq %rdi
++; LONG-NEXT:    .seh_pushreg %rdi
++; LONG-NEXT:    subq $40, %rsp
++; LONG-NEXT:    .seh_stackalloc 40
++; LONG-NEXT:    .seh_endprologue
++; LONG-NEXT:    movl %edx, %esi
++; LONG-NEXT:    callq ext
++; LONG-NEXT:    movl %eax, %edi
++; LONG-NEXT:    movl %esi, %ecx
++; LONG-NEXT:    callq ext
++; LONG-NEXT:    imull %edi, %eax
++; LONG-NEXT:    movl %eax, %edx
++; LONG-NEXT:    imull %edx, %edx
++; LONG-NEXT:    leal 13(%rdx), %ecx
++; LONG-NEXT:    xorl %eax, %ecx
++; LONG-NEXT:    imull %edx, %ecx
++; LONG-NEXT:    movl %ecx, %eax
++; LONG-NEXT:    .seh_startepilogue
++; LONG-NEXT:    addq $40, %rsp
++; LONG-NEXT:    popq %rdi
++; LONG-NEXT:    popq %rsi
++; LONG-NEXT:    .seh_endepilogue
++; LONG-NEXT:    retq
++; LONG-NEXT:    .seh_endproc
++entry:
++  %c = icmp slt i32 %a, %b
++  br i1 %c, label %slow, label %exit, !prof !0
++slow:
++  %x = call i32 @ext(i32 %a)
++  %y = call i32 @ext(i32 %b)
++  %z = mul i32 %x, %y
++  br label %exit
++exit:
++  %r = phi i32 [ %z, %slow ], [ 7, %entry ]
++  %s1 = mul i32 %r, %r
++  %s2 = add i32 %s1, 13
++  %s3 = xor i32 %s2, %r
++  %s4 = mul i32 %s3, %s1
++  ret i32 %s4
++}
++
++!0 = !{!"branch_weights", i32 1, i32 1000}
++!1 = !{!"branch_weights", i32 1000, i32 1}

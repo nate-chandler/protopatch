@@ -1,0 +1,79 @@
+From b29ed7ccd9807ea2f5a32e8306a592d6a94a883e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 18:59:29 -0800
+Subject: [PATCH 3/8] [X86][Win64] Don't pad branches in epilogues
+
+The Windows x64 unwinder recognizes an epilogue by its instructions, up to the
+return or tail call. The padding of -x86-align-branch and
+-x86-branches-within-32B-boundaries can come between them, and what's left of
+the epilogue would then be taken for part of the function's body, and the
+registers already popped would be popped again.
+
+This has no effect on textual assembly, in which only a comment says where not
+to pad (#noautopadding): the assembler pads there if told to align branches.
+---
+ llvm/lib/Target/X86/X86MCInstLower.cpp        |  7 ++++
+ .../X86/win64-seh-epilogue-align-branch.ll    | 36 +++++++++++++++++++
+ 2 files changed, 43 insertions(+)
+ create mode 100644 llvm/test/CodeGen/X86/win64-seh-epilogue-align-branch.ll
+
+diff --git a/llvm/lib/Target/X86/X86MCInstLower.cpp b/llvm/lib/Target/X86/X86MCInstLower.cpp
+index 09017f3e4072..5a93179de860 100644
+--- a/llvm/lib/Target/X86/X86MCInstLower.cpp
++++ b/llvm/lib/Target/X86/X86MCInstLower.cpp
+@@ -2294,6 +2294,13 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
+   const X86RegisterInfo *RI =
+       MF->getSubtarget<X86Subtarget>().getRegisterInfo();
+ 
++  // The Windows x64 unwinder recognizes an epilogue by its instructions, up to
++  // the return or tail call. Nothing may come between them.
++  std::optional<NoAutoPaddingScope> NoPadScope;
++  if (Subtarget->is64Bit() && MF->hasWinCFI() &&
++      (MI->getFlag(MachineInstr::FrameDestroy) || MI->isReturn()))
++    NoPadScope.emplace(*OutStreamer);
++
+   if (MI->getOpcode() == X86::OR64rm) {
+     for (auto &Opd : MI->operands()) {
+       if (Opd.isSymbol() && StringRef(Opd.getSymbolName()) ==
+diff --git a/llvm/test/CodeGen/X86/win64-seh-epilogue-align-branch.ll b/llvm/test/CodeGen/X86/win64-seh-epilogue-align-branch.ll
+new file mode 100644
+index 000000000000..8e05c32f567e
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-seh-epilogue-align-branch.ll
+@@ -0,0 +1,36 @@
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-align-branch-boundary=32 -x86-align-branch=jmp+ret -filetype=obj | llvm-objdump -d --no-show-raw-insn --no-leading-addr - | FileCheck %s
++
++; The Windows x64 unwinder recognizes an epilogue by its instructions, up to the
++; return or tail call. So they aren't aligned with no-ops in between, though the
++; last ones of these functions end at a 32-byte boundary.
++
++declare i32 @ext(i32)
++
++; CHECK-LABEL: <tail_call>:
++; CHECK:         addq $0x20, %rsp
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    jmp
++define i32 @tail_call(i32 %a, i32 %b) uwtable align 32 {
++  %x = call i32 @ext(i32 %a)
++  %y = call i32 @ext(i32 %b)
++  store volatile i32 0, ptr null
++  store volatile i32 0, ptr null
++  store volatile i32 0, ptr null
++  %z = tail call i32 @ext(i32 %y)
++  ret i32 %z
++}
++
++; CHECK-LABEL: <return>:
++; CHECK:         addq $0x28, %rsp
++; CHECK-NEXT:    popq %rdi
++; CHECK-NEXT:    popq %rsi
++; CHECK-NEXT:    retq
++define i32 @return(i32 %a, i32 %b) uwtable align 32 {
++  %x = call i32 @ext(i32 %a)
++  %y = call i32 @ext(i32 %b)
++  store volatile i32 0, ptr null
++  store volatile i32 0, ptr null
++  store volatile i32 0, ptr null
++  %z = add i32 %x, %y
++  ret i32 %z
++}

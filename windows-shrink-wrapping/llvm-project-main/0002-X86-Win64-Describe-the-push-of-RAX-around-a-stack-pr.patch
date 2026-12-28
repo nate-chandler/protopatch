@@ -1,0 +1,170 @@
+From d4017c7ac0ebef5823fca76fe3e67c31d5095c91 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 18:59:28 -0800
+Subject: [PATCH 2/8] [X86][Win64] Describe the push of RAX around a stack
+ probe
+
+If RAX is live into the prologue, it is pushed before __chkstk is called with
+the size of the frame in it, and reloaded afterwards. The push had no unwind
+code: the whole frame was described as allocated after the call, so an unwind
+from the call, or through the guard page fault in it, went wrong. The reload,
+in turn, was inside of the described prologue though the frame is complete
+before it.
+
+Describe the push as an allocation of 8 bytes of its own. Functions with the
+SysV calling convention and variable arguments are affected, for example.
+
+This fixes versions 1 and 2 of the unwind information. Version 3 records the
+start of an instruction, and for the allocation with any stack probe, that's
+the start of the probe's first instruction instead of the subtraction. So an
+unwind from __chkstk is still wrong there, with and without the push.
+---
+ llvm/lib/Target/X86/X86FrameLowering.cpp      | 71 ++++++++++---------
+ .../CodeGen/X86/win64-seh-stack-probe-rax.ll  | 34 +++++++++
+ 2 files changed, 73 insertions(+), 32 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/win64-seh-stack-probe-rax.ll
+
+diff --git a/llvm/lib/Target/X86/X86FrameLowering.cpp b/llvm/lib/Target/X86/X86FrameLowering.cpp
+index 47b50d1ae86b..b55fdee7e3fa 100644
+--- a/llvm/lib/Target/X86/X86FrameLowering.cpp
++++ b/llvm/lib/Target/X86/X86FrameLowering.cpp
+@@ -2215,33 +2215,40 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
+   if (IsWin64Prologue && !IsFunclet && TRI->hasStackRealignment(MF))
+     AlignedNumBytes = alignTo(AlignedNumBytes, MaxAlign);
+ 
++  const bool UseStackProbeCall =
++      AlignedNumBytes >= StackProbeSize && EmitStackProbeCall;
++  // Check whether EAX is livein for this block.
++  const bool isEAXAlive = UseStackProbeCall && isEAXLiveIn(MBB);
++
++  uint64_t SEHAllocBytes = NumBytes;
+   auto EmitSEHStackAlloc = [&]() {
+     BuildMI(MBB, MBBI, DL, TII.get(X86::SEH_StackAlloc))
+-        .addImm(NumBytes)
++        .addImm(SEHAllocBytes)
+         .setMIFlag(MachineInstr::FrameSetup);
+   };
+-  if (NumBytes)
++  if (isEAXAlive && Is64Bit) {
++    // Save RAX. This allocates the first bytes of the frame, before the call to
++    // the stack probe.
++    SEHAllocBytes = 8;
++    EmitSEHBefore(EmitSEHStackAlloc);
++    BuildMI(MBB, MBBI, DL, TII.get(X86::PUSH64r))
++        .addReg(X86::RAX, RegState::Kill)
++        .setMIFlag(MachineInstr::FrameSetup);
++    EmitSEHAfter(EmitSEHStackAlloc);
++    SEHAllocBytes = NumBytes - 8;
++  }
++  if (SEHAllocBytes)
+     EmitSEHBefore(EmitSEHStackAlloc);
+ 
+-  if (AlignedNumBytes >= StackProbeSize && EmitStackProbeCall) {
++  if (UseStackProbeCall) {
+     assert(!X86FI->getUsesRedZone() &&
+            "The Red Zone is not accounted for in stack probes");
+ 
+-    // Check whether EAX is livein for this block.
+-    bool isEAXAlive = isEAXLiveIn(MBB);
+-
+-    if (isEAXAlive) {
+-      if (Is64Bit) {
+-        // Save RAX
+-        BuildMI(MBB, MBBI, DL, TII.get(X86::PUSH64r))
+-            .addReg(X86::RAX, RegState::Kill)
+-            .setMIFlag(MachineInstr::FrameSetup);
+-      } else {
+-        // Save EAX
+-        BuildMI(MBB, MBBI, DL, TII.get(X86::PUSH32r))
+-            .addReg(X86::EAX, RegState::Kill)
+-            .setMIFlag(MachineInstr::FrameSetup);
+-      }
++    if (isEAXAlive && !Is64Bit) {
++      // Save EAX
++      BuildMI(MBB, MBBI, DL, TII.get(X86::PUSH32r))
++          .addReg(X86::EAX, RegState::Kill)
++          .setMIFlag(MachineInstr::FrameSetup);
+     }
+ 
+     if (Is64Bit) {
+@@ -2262,26 +2269,26 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
+ 
+     // Call __chkstk, __chkstk_ms, or __alloca.
+     emitStackProbe(MF, MBB, MBBI, DL, true);
+-
+-    if (isEAXAlive) {
+-      // Restore RAX/EAX
+-      MachineInstr *MI;
+-      if (Is64Bit)
+-        MI = addRegOffset(BuildMI(MF, DL, TII.get(X86::MOV64rm), X86::RAX),
+-                          StackPtr, NumBytes - 8);
+-      else
+-        MI = addRegOffset(BuildMI(MF, DL, TII.get(X86::MOV32rm), X86::EAX),
+-                          StackPtr, NumBytes - 4);
+-      MI->setFlag(MachineInstr::FrameSetup);
+-      MBB.insert(MBBI, MI);
+-    }
+   } else if (NumBytes) {
+     emitSPUpdate(MBB, MBBI, DL, -(int64_t)NumBytes, /*InEpilogue=*/false);
+   }
+ 
+-  if (NumBytes)
++  if (SEHAllocBytes)
+     EmitSEHAfter(EmitSEHStackAlloc);
+ 
++  if (isEAXAlive) {
++    // Restore RAX/EAX
++    MachineInstr *MI;
++    if (Is64Bit)
++      MI = addRegOffset(BuildMI(MF, DL, TII.get(X86::MOV64rm), X86::RAX),
++                        StackPtr, NumBytes - 8);
++    else
++      MI = addRegOffset(BuildMI(MF, DL, TII.get(X86::MOV32rm), X86::EAX),
++                        StackPtr, NumBytes - 4);
++    MI->setFlag(MachineInstr::FrameSetup);
++    MBB.insert(MBBI, MI);
++  }
++
+   int SEHFrameOffset = 0;
+   Register SPOrEstablisher;
+   if (IsFunclet) {
+diff --git a/llvm/test/CodeGen/X86/win64-seh-stack-probe-rax.ll b/llvm/test/CodeGen/X86/win64-seh-stack-probe-rax.ll
+new file mode 100644
+index 000000000000..4bbad76eef3e
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/win64-seh-stack-probe-rax.ll
+@@ -0,0 +1,34 @@
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc | FileCheck %s
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -filetype=obj | llvm-readobj --unwind - | FileCheck %s --check-prefix=UNWIND
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -x86-wineh-unwindv2-force-mode=2 -filetype=obj | llvm-readobj --unwind - | FileCheck %s --check-prefix=UNWIND
++
++; If RAX is live at the start of the prologue, it is saved around the call to the
++; stack probe. The stack pointer changes twice, so there are two unwind codes,
++; each right behind its instruction: a stack overflow in the probe has to be
++; unwound, too. Here, AL holds the number of vector registers with arguments.
++
++declare void @use(ptr)
++declare void @llvm.va_start(ptr)
++
++; CHECK-LABEL: rax_live:
++; CHECK:         pushq %rax
++; CHECK-NEXT:    .seh_stackalloc 8
++; CHECK-NEXT:    movl $6240, %eax
++; CHECK-NEXT:    callq __chkstk
++; CHECK-NEXT:    subq %rax, %rsp
++; CHECK-NEXT:    .seh_stackalloc 6240
++; CHECK-NEXT:    movq 6240(%rsp), %rax
++; CHECK-NEXT:    .seh_endprologue
++define x86_64_sysvcc void @rax_live(i32 %n, ...) uwtable {
++  %list = alloca [24 x i8]
++  %a = alloca [6000 x i8]
++  call void @llvm.va_start(ptr %list)
++  call void @use(ptr %a)
++  call void @use(ptr %list)
++  ret void
++}
++
++; UNWIND:      UnwindCodes [
++; UNWIND:        0x0E: ALLOC_LARGE size=6240
++; UNWIND-NEXT:   0x01: ALLOC_SMALL size=8
++; UNWIND-NEXT: ]

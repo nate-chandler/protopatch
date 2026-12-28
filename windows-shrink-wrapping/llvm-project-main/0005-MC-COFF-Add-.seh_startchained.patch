@@ -1,0 +1,332 @@
+From b5a90dc6f2e0b0ffcceead31d6f8d4346f35a9f8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 18:59:31 -0800
+Subject: [PATCH 5/8] [MC][COFF] Add .seh_startchained
+
+.seh_splitchained splits a region off the end of a function's unwind range,
+from which it has to follow immediately, and which can't end before it.
+
+.seh_startchained <function> starts a region after the .seh_endproc of the
+function, with unwind info chained to the function's. It can be anywhere in
+the section, behind code without unwind information. A .seh_endproc ends it.
+As the function's unwind info has been emitted by then, .seh_handler and
+.seh_handlerdata are errors in such a region.
+
+This is for shrink-wrapped functions, in which some of the code after the
+first epilogue runs with the frame and some without it.
+---
+ llvm/include/llvm/MC/MCStreamer.h             |  5 ++
+ llvm/lib/MC/MCAsmStreamer.cpp                 | 10 +++
+ llvm/lib/MC/MCParser/COFFAsmParser.cpp        | 18 +++-
+ llvm/lib/MC/MCStreamer.cpp                    | 41 +++++++++
+ llvm/test/MC/AsmParser/seh-directive-errors.s | 46 ++++++++++
+ llvm/test/MC/COFF/seh-startchained.s          | 87 +++++++++++++++++++
+ 6 files changed, 206 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/MC/COFF/seh-startchained.s
+
+diff --git a/llvm/include/llvm/MC/MCStreamer.h b/llvm/include/llvm/MC/MCStreamer.h
+index ad1edcad6b9e..c881dce7f7f5 100644
+--- a/llvm/include/llvm/MC/MCStreamer.h
++++ b/llvm/include/llvm/MC/MCStreamer.h
+@@ -1088,6 +1088,11 @@ public:
+   /// point of emitting .xdata, in order to indicate that the frame is active.
+   virtual void emitWinCFIFuncletOrFuncEnd(SMLoc Loc = SMLoc());
+   virtual void emitWinCFISplitChained(SMLoc Loc = SMLoc());
++  /// Starts a region whose unwind information is chained to that of
++  /// \p Function, which has ended already. Unlike the regions of
++  /// emitWinCFISplitChained, it needn't follow the function's other code.
++  virtual void emitWinCFIStartChained(const MCSymbol *Function,
++                                      SMLoc Loc = SMLoc());
+   virtual void emitWinCFIPushReg(MCRegister Register, SMLoc Loc = SMLoc());
+   virtual void emitWinCFIPush2Regs(MCRegister Reg1, MCRegister Reg2,
+                                    SMLoc Loc = SMLoc());
+diff --git a/llvm/lib/MC/MCAsmStreamer.cpp b/llvm/lib/MC/MCAsmStreamer.cpp
+index b3377e474502..1134ead4c56a 100644
+--- a/llvm/lib/MC/MCAsmStreamer.cpp
++++ b/llvm/lib/MC/MCAsmStreamer.cpp
+@@ -532,6 +532,7 @@ public:
+   void emitWinCFIEndProc(SMLoc Loc) override;
+   void emitWinCFIFuncletOrFuncEnd(SMLoc Loc) override;
+   void emitWinCFISplitChained(SMLoc Loc) override;
++  void emitWinCFIStartChained(const MCSymbol *Function, SMLoc Loc) override;
+   void emitWinCFIPushReg(MCRegister Register, SMLoc Loc) override;
+   void emitWinCFIPush2Regs(MCRegister Reg1, MCRegister Reg2,
+                            SMLoc Loc) override;
+@@ -2490,6 +2491,15 @@ void MCAsmStreamer::emitWinCFISplitChained(SMLoc Loc) {
+   EmitEOL();
+ }
+ 
++void MCAsmStreamer::emitWinCFIStartChained(const MCSymbol *Function,
++                                           SMLoc Loc) {
++  MCStreamer::emitWinCFIStartChained(Function, Loc);
++
++  OS << "\t.seh_startchained ";
++  Function->print(OS, MAI);
++  EmitEOL();
++}
++
+ void MCAsmStreamer::emitWinEHHandler(const MCSymbol *Sym, bool Unwind,
+                                      bool Except, SMLoc Loc) {
+   MCStreamer::emitWinEHHandler(Sym, Unwind, Except, Loc);
+diff --git a/llvm/lib/MC/MCParser/COFFAsmParser.cpp b/llvm/lib/MC/MCParser/COFFAsmParser.cpp
+index fe8a15400035..a557f66576c2 100644
+--- a/llvm/lib/MC/MCParser/COFFAsmParser.cpp
++++ b/llvm/lib/MC/MCParser/COFFAsmParser.cpp
+@@ -81,6 +81,8 @@ class COFFAsmParser : public MCAsmParserExtension {
+         ".seh_endfunclet");
+     addDirectiveHandler<&COFFAsmParser::parseSEHDirectiveSplitChained>(
+         ".seh_splitchained");
++    addDirectiveHandler<&COFFAsmParser::parseSEHDirectiveStartChained>(
++        ".seh_startchained");
+     addDirectiveHandler<&COFFAsmParser::parseSEHDirectiveHandler>(
+         ".seh_handler");
+     addDirectiveHandler<&COFFAsmParser::parseSEHDirectiveHandlerData>(
+@@ -141,6 +143,7 @@ class COFFAsmParser : public MCAsmParserExtension {
+   bool parseSEHDirectiveEndProc(StringRef, SMLoc);
+   bool parseSEHDirectiveEndFuncletOrFunc(StringRef, SMLoc);
+   bool parseSEHDirectiveSplitChained(StringRef, SMLoc);
++  bool parseSEHDirectiveStartChained(StringRef, SMLoc);
+   bool parseSEHDirectiveHandler(StringRef, SMLoc);
+   bool parseSEHDirectiveHandlerData(StringRef, SMLoc);
+   bool parseSEHDirectiveAllocStack(StringRef, SMLoc);
+@@ -687,6 +690,19 @@ bool COFFAsmParser::parseSEHDirectiveSplitChained(StringRef, SMLoc Loc) {
+   return false;
+ }
+ 
++bool COFFAsmParser::parseSEHDirectiveStartChained(StringRef, SMLoc Loc) {
++  MCSymbol *Function;
++  if (getParser().parseSymbol(Function))
++    return TokError("expected symbol name");
++
++  if (getLexer().isNot(AsmToken::EndOfStatement))
++    return TokError("unexpected token in directive");
++
++  Lex();
++  getStreamer().emitWinCFIStartChained(Function, Loc);
++  return false;
++}
++
+ bool COFFAsmParser::parseSEHDirectiveHandler(StringRef, SMLoc Loc) {
+   MCSymbol *handler;
+   if (getParser().parseSymbol(handler))
+@@ -713,7 +729,7 @@ bool COFFAsmParser::parseSEHDirectiveHandler(StringRef, SMLoc Loc) {
+ 
+ bool COFFAsmParser::parseSEHDirectiveHandlerData(StringRef, SMLoc Loc) {
+   Lex();
+-  getStreamer().emitWinEHHandlerData();
++  getStreamer().emitWinEHHandlerData(Loc);
+   return false;
+ }
+ 
+diff --git a/llvm/lib/MC/MCStreamer.cpp b/llvm/lib/MC/MCStreamer.cpp
+index c5525968c9ae..913730f30929 100644
+--- a/llvm/lib/MC/MCStreamer.cpp
++++ b/llvm/lib/MC/MCStreamer.cpp
+@@ -915,12 +915,47 @@ void MCStreamer::emitWinCFISplitChained(SMLoc Loc) {
+   CurrentWinFrameInfo->TextSection = getCurrentSectionOnly();
+ }
+ 
++void MCStreamer::emitWinCFIStartChained(const MCSymbol *Function, SMLoc Loc) {
++  if (!Context.getAsmInfo().usesWindowsCFI())
++    return getContext().reportError(
++        Loc, ".seh_* directives are not supported on this target");
++  if (hasActiveWinCFI())
++    return getContext().reportError(
++        Loc, "can't start a chained region (.seh_startchained) before "
++             ".seh_endproc of " +
++                 CurrentWinFrameInfo->Function->getName());
++
++  auto Parent = llvm::find_if(reverse(WinFrameInfos), [&](const auto &Frame) {
++    return Frame->Function == Function && !Frame->ChainedParent;
++  });
++  if (Parent == WinFrameInfos.rend())
++    return getContext().reportError(
++        Loc, "can't start a chained region (.seh_startchained) without a "
++             "preceding .seh_proc of " +
++                 Function->getName());
++
++  auto Frame = std::make_unique<WinEH::FrameInfo>(Function, emitCFILabel(),
++                                                  Parent->get());
++  Frame->TextSection = getCurrentSectionOnly();
++  Frame->FunctionLoc = Loc;
++  CurrentProcWinFrameInfoStartIndex = WinFrameInfos.size();
++  CurrentWinFrameInfo = Frame.get();
++  WinFrameInfos.push_back(std::move(Frame));
++}
++
+ void MCStreamer::emitWinEHHandler(const MCSymbol *Sym, bool Unwind, bool Except,
+                                   SMLoc Loc) {
+   WinEH::FrameInfo *CurFrame = EnsureValidWinFrameInfo(Loc);
+   if (!CurFrame)
+     return;
+ 
++  // The parent's unwind info has been emitted before .seh_startchained.
++  if (WinFrameInfos[CurrentProcWinFrameInfoStartIndex]->ChainedParent)
++    return getContext().reportError(
++        Loc, "can't set a handler (.seh_handler) in a chained region "
++             "(.seh_startchained) after .seh_endproc of " +
++                 CurFrame->Function->getName());
++
+   // Handlers are always associated with the parent frame.
+   CurFrame = CurFrame->ChainedParent ? CurFrame->ChainedParent : CurFrame;
+ 
+@@ -937,6 +972,12 @@ void MCStreamer::emitWinEHHandlerData(SMLoc Loc) {
+   WinEH::FrameInfo *CurFrame = EnsureValidWinFrameInfo(Loc);
+   if (!CurFrame)
+     return;
++
++  if (WinFrameInfos[CurrentProcWinFrameInfoStartIndex]->ChainedParent)
++    return getContext().reportError(
++        Loc, "can't add handler data (.seh_handlerdata) in a chained region "
++             "(.seh_startchained) after .seh_endproc of " +
++                 CurFrame->Function->getName());
+ }
+ 
+ void MCStreamer::emitCGProfileEntry(const MCSymbolRefExpr *From,
+diff --git a/llvm/test/MC/AsmParser/seh-directive-errors.s b/llvm/test/MC/AsmParser/seh-directive-errors.s
+index 70037fb49827..34a6f92a4af4 100644
+--- a/llvm/test/MC/AsmParser/seh-directive-errors.s
++++ b/llvm/test/MC/AsmParser/seh-directive-errors.s
+@@ -199,3 +199,49 @@ l:
+     .seh_endepilogue
+     retq
+     .seh_endproc
++
++startchained:
++    .seh_startchained startchained
++# CHECK: :[[@LINE-1]]:{{[0-9]+}}: error: can't start a chained region (.seh_startchained) without a preceding .seh_proc of startchained
++    .seh_proc startchained
++    .seh_endprologue
++    .seh_startchained startchained
++# CHECK: :[[@LINE-1]]:{{[0-9]+}}: error: can't start a chained region (.seh_startchained) before .seh_endproc of startchained
++    ret
++    .seh_endproc
++    .seh_startchained
++# CHECK: :[[@LINE-1]]:{{[0-9]+}}: error: expected symbol name
++    .seh_startchained startchained k
++# CHECK: :[[@LINE-1]]:{{[0-9]+}}: error: unexpected token in directive
++    .seh_startchained startchained
++    .seh_handler __C_specific_handler, @except
++# CHECK: :[[@LINE-1]]:{{[0-9]+}}: error: can't set a handler (.seh_handler) in a chained region (.seh_startchained) after .seh_endproc of startchained
++    .seh_endprologue
++    ret
++    .seh_handlerdata
++# CHECK: :[[@LINE-1]]:{{[0-9]+}}: error: can't add handler data (.seh_handlerdata) in a chained region (.seh_startchained) after .seh_endproc of startchained
++    .text
++    .seh_endproc
++    .seh_startchained startchained
++    .seh_endprologue
++    ret
++    .seh_splitchained
++    .seh_handler __C_specific_handler, @except
++# CHECK: :[[@LINE-1]]:{{[0-9]+}}: error: can't set a handler (.seh_handler) in a chained region (.seh_startchained) after .seh_endproc of startchained
++    .seh_endprologue
++    ret
++    .seh_endproc
++
++# A region split from the function before its .seh_endproc can have them.
++splitchained:
++    .seh_proc splitchained
++    .seh_endprologue
++    ret
++    .seh_splitchained
++    .seh_handler __C_specific_handler, @except
++    .seh_endprologue
++    ret
++    .seh_handlerdata
++    .long 0
++    .text
++    .seh_endproc
+diff --git a/llvm/test/MC/COFF/seh-startchained.s b/llvm/test/MC/COFF/seh-startchained.s
+new file mode 100644
+index 000000000000..b2e556510c63
+--- /dev/null
++++ b/llvm/test/MC/COFF/seh-startchained.s
+@@ -0,0 +1,87 @@
++// RUN: llvm-mc -triple x86_64-pc-win32 -filetype=obj %s | llvm-readobj --unwind - | FileCheck %s
++// RUN: llvm-mc -triple x86_64-pc-win32 %s | FileCheck %s --check-prefix=ASM
++// RUN: llvm-mc -triple x86_64-pc-win32 %s | llvm-mc -triple x86_64-pc-win32 -filetype=obj | llvm-readobj --unwind - | FileCheck %s
++
++// .seh_startchained starts a region chained to a function which has ended,
++// here after code which has no unwind information as it runs without the
++// function's frame.
++
++// CHECK:      UnwindInformation [
++// CHECK-NEXT:   RuntimeFunction {
++// CHECK-NEXT:     StartAddress: func +0x4 (0x0)
++// CHECK-NEXT:     EndAddress: func +0x12 (0x4)
++// CHECK:          Flags [ (0x0)
++// CHECK:          PrologSize: 5
++// CHECK:          UnwindCodeCount: 2
++// CHECK:        RuntimeFunction {
++// CHECK-NEXT:     StartAddress: func +0x13 (0xC)
++// CHECK-NEXT:     EndAddress: func +0x1E (0x10)
++// CHECK:          Flags [ (0x4)
++// CHECK-NEXT:       ChainInfo (0x4)
++// CHECK-NEXT:     ]
++// CHECK-NEXT:     PrologSize: 0
++// CHECK:          UnwindCodeCount: 0
++// CHECK:          Chained {
++// CHECK-NEXT:       StartAddress: func +0x4
++// CHECK-NEXT:       EndAddress: func +0x12
++// CHECK:        RuntimeFunction {
++// CHECK-NEXT:     StartAddress: func.cold
++// CHECK-NEXT:     EndAddress: func.cold +0x5
++// CHECK:          Flags [ (0x4)
++// CHECK:          Chained {
++// CHECK-NEXT:       StartAddress: func +0x4
++// CHECK-NEXT:       EndAddress: func +0x12
++// A region split from one is chained to the function, too.
++// CHECK:        RuntimeFunction {
++// CHECK-NEXT:     StartAddress: func.cold +0x5
++// CHECK-NEXT:     EndAddress: func.cold +0xA
++// CHECK:          Flags [ (0x4)
++// CHECK:          Chained {
++// CHECK-NEXT:       StartAddress: func +0x4
++// CHECK-NEXT:       EndAddress: func +0x12
++// CHECK-NOT:    RuntimeFunction {
++
++// ASM:      .seh_proc func
++// ASM:      .seh_endproc
++// ASM:      .seh_startchained func
++// ASM-NEXT: .seh_endprologue
++// ASM:      .seh_endproc
++// ASM:      .seh_startchained func
++// ASM:      .seh_splitchained
++// ASM:      .seh_endproc
++
++    .text
++    .def func; .scl 2; .type 32; .endef
++func:
++    testl %ecx, %ecx
++    je .Lexit
++    .seh_proc func
++    pushq %rbx
++    .seh_pushreg %rbx
++    subq $32, %rsp
++    .seh_stackalloc 32
++    .seh_endprologue
++    callq *%rdx
++    jmp .Lmore
++    jmp func.cold
++    .seh_endproc
++.Lexit:
++    retq
++    .seh_startchained func
++    .seh_endprologue
++.Lmore:
++    callq g
++    addq $32, %rsp
++    popq %rbx
++    retq
++    .seh_endproc
++
++    .section .text$cold,"xr"
++func.cold:
++    .seh_startchained func
++    .seh_endprologue
++    callq g
++    .seh_splitchained
++    .seh_endprologue
++    callq g
++    .seh_endproc
