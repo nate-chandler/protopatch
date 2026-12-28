@@ -1,7 +1,7 @@
 From 0787fd3a1ca1f710cb890062a1bb8042bc3d0d2b Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 22:47:31 -0800
-Subject: [PATCH 124/173] [Incremental] Record globally visible operators in
+Subject: [PATCH 124/182] [Incremental] Record globally visible operators in
  hidden types
 
 ---

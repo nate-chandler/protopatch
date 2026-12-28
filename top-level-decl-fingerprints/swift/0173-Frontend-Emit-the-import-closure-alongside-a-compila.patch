@@ -1,7 +1,7 @@
 From d77041f9d0cba39a411a2b218a89581fd275ab51 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Thu, 17 Dec 2026 21:21:58 -0800
-Subject: [PATCH 173/173] [Frontend] Emit the import closure alongside a
+Subject: [PATCH 173/182] [Frontend] Emit the import closure alongside a
  compilation
 
 Let an incremental driver seed a new graph without a separate

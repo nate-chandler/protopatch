@@ -1,0 +1,75 @@
+From ad880bedd02170886071cd37166c25546dc576f9 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 19 Dec 2026 07:05:45 -0800
+Subject: [PATCH 174/182] [Incremental] Check importer invalidation against the
+ saved fingerprint
+
+Losing the graph forces a failed read. After recompilation the driver
+also has a dependency without a fingerprint. A full rebuild drops the
+earlier dependency, so a subsequent edit need not attempt a read.
+
+Check the reason common to each transition and the jobs it starts.
+Seed a fresh client graph without a fingerprint to exercise the case
+where the old diagnostic expectation fails.
+---
+ .../incomplete-module-fingerprints.swift      | 27 +++++++++++++++----
+ 1 file changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/test/InterfaceHash/incomplete-module-fingerprints.swift b/test/InterfaceHash/incomplete-module-fingerprints.swift
+index a108d300da1..25380050577 100644
+--- a/test/InterfaceHash/incomplete-module-fingerprints.swift
++++ b/test/InterfaceHash/incomplete-module-fingerprints.swift
+@@ -20,7 +20,7 @@
+ // RUN: %llvm-bcanalyzer -dump A.swiftmodule > coarse.dump
+ // RUN: not grep '<INCREMENTAL_INFORMATION_BLOCK ' coarse.dump
+ // RUN: %{client} > transition.log 2>&1
+-// RUN: %FileCheck %s --check-prefix=REBUILD < transition.log
++// RUN: %FileCheck %s --check-prefixes=LOSS,REBUILD < transition.log
+ 
+ // Even when both revisions lack the block, changing an unrelated declaration
+ // recompiles each importer. Compare the subsequent warm build with a producer
+@@ -28,8 +28,14 @@
+ // RUN: %{emit} -D NEXT %{missing} > changed.log 2>&1
+ // RUN: %FileCheck %s --check-prefix=MISSING < changed.log
+ // RUN: %{client} > coarse.log 2>&1
+-// RUN: %FileCheck %s --check-prefix=REBUILD < coarse.log
+-// REBUILD: Could not read: Invalidating all nodes
++// RUN: %FileCheck %s --check-prefixes=UNINDEXED,REBUILD < coarse.log
++
++// The first edit makes the driver try to read the previously indexed module.
++// Recompiled clients then record a dependency without a fingerprint. The old
++// fingerprint can also survive until a full rebuild, in which case the driver
++// reports both reasons in either order.
++// LOSS: Could not read: Invalidating all nodes
++// UNINDEXED: No fingerprint in swiftmodule: Invalidating all nodes
+ // REBUILD-DAG: Starting Compiling Caller.swift
+ // REBUILD-DAG: Starting Compiling Other.swift
+ // The driver records the build start in whole seconds. Make the unchanged
+@@ -55,14 +61,25 @@
+ // RUN: %{emit} && %{client}
+ // RUN: %{emit} -disable-incremental-imports
+ // RUN: %{client} > transition.log 2>&1
+-// RUN: %FileCheck %s --check-prefix=REBUILD < transition.log
++// RUN: %FileCheck %s --check-prefixes=LOSS,REBUILD < transition.log
+ // RUN: %{emit} -D NEXT -disable-incremental-imports
+ // RUN: %{client} > changed.log 2>&1
+-// RUN: %FileCheck %s --check-prefix=REBUILD < changed.log
++// RUN: %FileCheck %s --check-prefixes=UNINDEXED,REBUILD < changed.log
+ // RUN: %{older}
+ // RUN: %{client} > warm.log 2>&1
+ // RUN: %{jobs} warm.log | sort | diff ../warm.jobs -
+ 
++// A full rebuild while A has no graph forgets the old fingerprint. Recreate
++// that prior explicitly and check another change to the unindexed module.
++// RUN: rm B-master.priors
++// RUN: %{client}
++// RUN: %{emit} -disable-incremental-imports
++// RUN: %{client} > fresh.log 2>&1
++// RUN: %FileCheck %s --check-prefixes=UNINDEXED,REBUILD --implicit-check-not="Could not read: Invalidating all nodes" < fresh.log
++// RUN: %{older}
++// RUN: %{client} > settled.log 2>&1
++// RUN: not grep 'Starting Compiling' settled.log
++
+ //--- A.swift
+ public func focus() {}
+ #if NEXT

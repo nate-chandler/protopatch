@@ -1,7 +1,7 @@
 From 6f00bfff7781e6e8c4cfaf0f19a2cf65eba1c9fb Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 11:02:18 -0800
-Subject: [PATCH 133/173] [Incremental] Look up nested type contributions
+Subject: [PATCH 133/182] [Incremental] Look up nested type contributions
  without inserting
 
 A hidden nested type may contribute an operator without providing a type name. Reading that optional name must leave the parent entry valid. Keep the hidden operator and the storage of its parent on their respective keys.

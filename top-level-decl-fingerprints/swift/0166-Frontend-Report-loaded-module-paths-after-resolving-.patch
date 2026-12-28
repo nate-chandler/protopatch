@@ -1,7 +1,7 @@
 From d9eed6935f6b75c6f291c9b626f42c63d7388906 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:40 -0800
-Subject: [PATCH 166/173] [Frontend] Report loaded module paths after resolving
+Subject: [PATCH 166/182] [Frontend] Report loaded module paths after resolving
  imports
 
 Give implicit builds the identities of transitive Swift modules and

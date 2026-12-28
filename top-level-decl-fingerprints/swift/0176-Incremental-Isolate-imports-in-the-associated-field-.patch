@@ -1,0 +1,129 @@
+From 73ba6eff4d13a710af17ff09cd00bfddad7235f8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 19 Dec 2026 15:03:47 -0800
+Subject: [PATCH 176/182] [Incremental] Isolate imports in the associated field
+ layout test
+
+Keep the producers and all client jobs on the same private module
+cache. An interface compiled by another test can otherwise change
+debug paths and move local symbols between the incremental build
+and the clean comparison, even for a skipped primary.
+
+Compare objdump diagnostics separately from the full dumps. Save
+failing commands, job arrangements and logs outside the scratch
+directory that lit clears on retry.
+---
+ .../Inputs/compare-batch-edit.py              | 42 ++++++++++++++-----
+ ...ule-imported-associated-field-layout.swift |  6 ++-
+ 2 files changed, 37 insertions(+), 11 deletions(-)
+
+diff --git a/test/InterfaceHash/Inputs/compare-batch-edit.py b/test/InterfaceHash/Inputs/compare-batch-edit.py
+index cd89f4b2861..5e76f0a2b24 100644
+--- a/test/InterfaceHash/Inputs/compare-batch-edit.py
++++ b/test/InterfaceHash/Inputs/compare-batch-edit.py
+@@ -8,6 +8,7 @@ import shlex
+ import shutil
+ import subprocess
+ import sys
++import tempfile
+ 
+ 
+ def digest(data):
+@@ -25,13 +26,18 @@ def check_order(directory, names, mode, args, frontend, driver, *, client_flags=
+     (directory / "map.json").write_text(json.dumps(outputs))
+     commands = []
+ 
+-    def run(label, argv, allow_failure=False):
++    def run(label, argv, allow_failure=False, *, dump=False):
+         result = subprocess.run(argv, cwd=directory, capture_output=True)
+         output = result.stdout + result.stderr
+-        (directory / (label + ".log")).write_bytes(output)
++        (directory / (label + ".log")).write_bytes(result.stdout if dump else output)
+         commands.append({"command": argv, "exit": result.returncode, "log": label + ".log"})
+         if result.returncode and not allow_failure:
+             raise RuntimeError(label + ": " + output.decode(errors="replace"))
++        if dump:
++            if result.stderr:
++                commands[-1]["stderr"] = label + ".log.stderr"
++                (directory / commands[-1]["stderr"]).write_bytes(result.stderr)
++            return result.stdout, result.stderr
+         return output
+ 
+     def emit(label, module, *flags):
+@@ -68,10 +74,11 @@ def check_order(directory, names, mode, args, frontend, driver, *, client_flags=
+         for name in args.observe:
+             obj = Path(name).with_suffix(".o").name
+             product = (directory / obj).read_bytes()
+-            disassembly = run(label + "-" + name, [args.objdump, "-d", "-r", "-t", obj])
+-            sections = run(label + "-sections-" + name, [args.objdump, "-s", obj])
+-            result[name] = {"object": digest(product), "code_symbols_relocations": digest(disassembly),
+-                            "sections": digest(sections)}
++            code, code_err = run(label + "-" + name, [args.objdump, "-d", "-r", "-t", obj], dump=True)
++            sections, sections_err = run(label + "-sections-" + name, [args.objdump, "-s", obj], dump=True)
++            result[name] = {"object": digest(product), "code_symbols_relocations": digest(code),
++                            "sections": digest(sections), "code_symbols_relocations_stderr": digest(code_err),
++                            "sections_stderr": digest(sections_err)}
+         return result
+ 
+     for support in args.support:
+@@ -141,7 +148,9 @@ def check_order(directory, names, mode, args, frontend, driver, *, client_flags=
+         if update_exit or clean_exit:
+             continue
+         keys = ("code_symbols_relocations", "sections")
+-        for key in keys:
++        # Compare diagnostics separately. They cannot establish that the
++        # edit changed the object between independent builds.
++        for key in (*keys, "code_symbols_relocations_stderr", "sections_stderr"):
+             if incremental[name][key] != clean[name][key]:
+                 failures.append(f"{name} differs from the clean build in {key}")
+         must_change = name in args.must_change or (mode == "-O" and name in args.must_change_optimized)
+@@ -151,6 +160,7 @@ def check_order(directory, names, mode, args, frontend, driver, *, client_flags=
+             failures.append(name + " was skipped")
+         if name in args.must_skip and name in updated:
+             failures.append(name + " was recompiled")
++    observations["directory"] = str(directory)
+     observations["differences"] = failures
+     return observations
+ 
+@@ -216,9 +226,21 @@ def main():
+                 entry["debug_jobs"] = layout
+                 results.append(entry)
+     Path("observations.json").write_text(json.dumps(results, indent=2) + "\n")
+-    failures = [f"{r['mode']} {r['order']}: {problem}" for r in results for problem in r["differences"]]
+-    if failures:
+-        raise SystemExit("\n".join(failures))
++    failed = [r for r in results if r["differences"]]
++    if failed:
++        # A lit retry empties %t. Preserve the failing commands, actual job
++        # arrangements and full dumps alongside it before returning.
++        cwd = Path.cwd()
++        saved = Path(tempfile.mkdtemp(prefix=cwd.name + ".failure-", dir=cwd.parent))
++        (saved / "observations.json").write_text(json.dumps(failed, indent=2) + "\n")
++        for entry in failed:
++            directory = Path(entry["directory"])
++            (saved / directory).mkdir()
++            for log in directory.glob("*.log*"):
++                shutil.copyfile(log, saved / log)
++        failures = [f"{r['directory']} {r['mode']} {r['order']}: {problem}"
++                    for r in failed for problem in r["differences"]]
++        raise SystemExit("\n".join([*failures, f"Saved failing comparisons in {saved}"]))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/test/InterfaceHash/cross-module-imported-associated-field-layout.swift b/test/InterfaceHash/cross-module-imported-associated-field-layout.swift
+index 8edd45554e6..6fe510407a6 100644
+--- a/test/InterfaceHash/cross-module-imported-associated-field-layout.swift
++++ b/test/InterfaceHash/cross-module-imported-associated-field-layout.swift
+@@ -3,7 +3,11 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-batch-edit.py --debug-jobs --support G --save-prior-dependencies --producer A --primaries Reader.swift Again.swift Other.swift --observe Reader.swift Again.swift Other.swift --must-change Reader.swift Again.swift --must-compile Reader.swift Again.swift --must-skip Other.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
++// Keep the producer and all client jobs on the same imports. A parallel
++// test can populate the shared cache from an interface, changing the
++// debug information and symbol offsets even in the skipped object.
++// DEFINE: %{cache} = -module-cache-path %t/ModuleCache
++// RUN: %{python} %S/Inputs/compare-batch-edit.py --debug-jobs --support G --save-prior-dependencies --producer A --primaries Reader.swift Again.swift Other.swift --observe Reader.swift Again.swift Other.swift --must-change Reader.swift Again.swift --must-compile Reader.swift Again.swift --must-skip Other.swift --objdump llvm-objdump --frontend %target-swift-frontend %{cache} --driver %target-swiftc_driver %{cache}
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Reader.swift nominal/implementation/1A9KeyStructV/ */parent-Reader.swiftdeps
+ // RUN: %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool --require-use sourceFileProvide/implementation//Again.swift nominal/implementation/1A9KeyStructV/ */parent-Again.swiftdeps
+ 

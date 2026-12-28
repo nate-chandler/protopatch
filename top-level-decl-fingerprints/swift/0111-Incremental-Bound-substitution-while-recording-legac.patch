@@ -1,7 +1,7 @@
 From e17ebea469ff049d4b0db68db8e520c2c1d82fe5 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 21:31:37 -0800
-Subject: [PATCH 111/173] [Incremental] Bound substitution while recording
+Subject: [PATCH 111/182] [Incremental] Bound substitution while recording
  legacy storage
 
 ---

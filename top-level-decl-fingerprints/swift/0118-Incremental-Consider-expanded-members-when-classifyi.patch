@@ -1,7 +1,7 @@
 From 85b9d144a660babfbd8d78cacdb6346efd8e39bf Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 22:44:10 -0800
-Subject: [PATCH 118/173] [Incremental] Consider expanded members when
+Subject: [PATCH 118/182] [Incremental] Consider expanded members when
  classifying extension visibility
 
 ---

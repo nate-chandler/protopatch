@@ -1,7 +1,7 @@
 From d869080295d028bcb2202c7d176b5de61d5da46d Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 00:22:02 -0800
-Subject: [PATCH 147/173] [Incremental] Record the candidates for a refused
+Subject: [PATCH 147/182] [Incremental] Record the candidates for a refused
  conformance lookup
 
 Publish adoption, type witnesses and conditional requirements separately from the full member view. A refused lookup can gain a conformance on the type or a superclass. Keep the resolved dependency for earlier drivers and for clients that also selected a member or witness.

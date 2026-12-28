@@ -1,7 +1,7 @@
 From f9182c5644ddbedbe2fc0f6065280d90e4126712 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:29 -0800
-Subject: [PATCH 158/173] [Incremental] Fingerprint the COFF pragma options an
+Subject: [PATCH 158/182] [Incremental] Fingerprint the COFF pragma options an
  object emits
 
 Use the Clang code generation policy for a client's linker options and preserve the order of their first occurrences. ELF LTO can still emit dependent libraries when Clang autolinking is disabled.

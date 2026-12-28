@@ -1,7 +1,7 @@
 From 41e6f5f4162e6d591a5d3a6d22b69d4d79106f54 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 00:22:02 -0800
-Subject: [PATCH 146/173] [Incremental] Publish the import load policy
+Subject: [PATCH 146/182] [Incremental] Publish the import load policy
  separately from the import list
 
 Allow the driver to distinguish a change in the producer's loading options from the addition of an already visible module. Keep the full import fingerprint for existing consumers.

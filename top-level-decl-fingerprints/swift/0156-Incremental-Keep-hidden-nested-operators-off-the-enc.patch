@@ -1,7 +1,7 @@
 From 04658ac49e16ac0de55eae0c3701cd8242a16c99 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:26 -0800
-Subject: [PATCH 156/173] [Incremental] Keep hidden nested operators off the
+Subject: [PATCH 156/182] [Incremental] Keep hidden nested operators off the
  enclosing type key
 
 ---

@@ -1,7 +1,7 @@
 From 886c09268191908e8720cce7d3b00971360825ac Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 22:43:31 -0800
-Subject: [PATCH 115/173] [Incremental] Test batched clients of a specialized
+Subject: [PATCH 115/182] [Incremental] Test batched clients of a specialized
  superclass
 
 ---

@@ -1,7 +1,7 @@
 From 2a7599965442e97bf9e5bbb647ad788520b90e0a Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:39 -0800
-Subject: [PATCH 165/173] [Incremental] Record emitted link directives for
+Subject: [PATCH 165/182] [Incremental] Record emitted link directives for
  ordinary Darwin objects
 
 An additional source file can repeat an import without changing the

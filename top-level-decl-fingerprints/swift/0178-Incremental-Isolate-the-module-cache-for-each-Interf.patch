@@ -1,0 +1,115 @@
+From b003dd974a61aa4c65f31ecb4cfa61b6d97cca97 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 19 Dec 2026 20:34:09 -0800
+Subject: [PATCH 178/182] [Incremental] Isolate the module cache for each
+ InterfaceHash test
+
+A parallel test can build an SDK module from its interface between the
+baseline and the edit. Seeing a textual import replace a binary one
+then makes the driver rebuild unrelated primaries. Use the same
+test-specific cache for all jobs, including clean comparisons.
+
+Check the independent clients and optimized IR across each re-export
+edit and require the dependent client to start a compile job.
+---
+ .../cross-module-shadowed-type-lookup.swift         |  7 ++++++-
+ .../cross-module-transitive-reexport-lookup.swift   | 13 ++++++++++++-
+ test/InterfaceHash/lit.local.cfg                    | 10 ++++++++++
+ 3 files changed, 28 insertions(+), 2 deletions(-)
+ create mode 100644 test/InterfaceHash/lit.local.cfg
+
+diff --git a/test/InterfaceHash/cross-module-shadowed-type-lookup.swift b/test/InterfaceHash/cross-module-shadowed-type-lookup.swift
+index a23de36bf52..589327018a8 100644
+--- a/test/InterfaceHash/cross-module-shadowed-type-lookup.swift
++++ b/test/InterfaceHash/cross-module-shadowed-type-lookup.swift
+@@ -5,7 +5,7 @@
+ // RUN: %{python} %S/Inputs/meaning-change-output-maps.py
+ // DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
+ // DEFINE: %{A} = %{emit} -module-name A A.swift -o A.swiftmodule
+-// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -driver-show-incremental -I .
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -driver-show-incremental -I . -driver-show-job-lifecycle
+ // DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
+ // DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
+ // DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
+@@ -19,11 +19,16 @@
+ // RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
+ // RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=LARGE
+ // RUN: %{A} && %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{ir} -module-name B B.swift -o - > restored.ll && cmp before.ll restored.ll
+ // RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
+ // RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=SMALL
++// SKIP-NOT: Rebuilding to refresh imported module dependencies
+ // SKIP-NOT: Queuing {{.*}}B.swift
+ // SKIP: Skipping input: {{.*}}B.swift
++// SKIP-NOT: Starting Compiling B.swift
++// QUEUE-NOT: Rebuilding to refresh imported module dependencies
+ // QUEUE: Queuing {{.*}}C.swift
++// QUEUE: Starting Compiling C.swift
+ // SMALL-DAG: ret {{i[0-9]+}} 2
+ // SMALL-DAG: ret {{i[0-9]+}} 3
+ // LARGE-DAG: ret {{i[0-9]+}} 8
+diff --git a/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift b/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
+index 24b52e8db1d..428de252e27 100644
+--- a/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
++++ b/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
+@@ -8,7 +8,7 @@
+ // DEFINE: %{A} = %{emit} -module-name A A.swift -o A.swiftmodule
+ // DEFINE: %{key} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule
+ // DEFINE: %{scope} = %{key} potentialMember/interface/module\ scope\ A/ --fingerprint
+-// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -driver-show-incremental -I .
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -driver-show-incremental -I . -driver-show-job-lifecycle
+ // DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
+ // DEFINE: %{plain} = %{build} -module-name Plain -output-file-map Plain.json Plain.swift
+ // DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
+@@ -33,10 +33,14 @@
+ // object in both directions and C must change its selected overload.
+ // RUN: %{M} -D REACHABLE && %{A}
+ // RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{plain} 2>&1 | %FileCheck %s --check-prefix=PLAIN
++// RUN: %{ir} -module-name B B.swift -o - > child.ll && cmp stable.ll child.ll
+ // RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
+ // RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=GENERIC
+ // RUN: %{M} -D REEXPORT && %{A}
+ // RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
++// RUN: %{plain} 2>&1 | %FileCheck %s --check-prefix=PLAIN
++// RUN: %{ir} -module-name B B.swift -o - > child.ll && cmp stable.ll child.ll
+ // RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
+ // RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=SPECIFIC
+ // RUN: %{A} -D DIRECT && %{scope} > direct.scope && cmp after.scope direct.scope
+@@ -44,13 +48,20 @@
+ // RUN: %{M} && %{A} && %{scope} > restored.scope && cmp before.scope restored.scope
+ // RUN: %{B} 2>&1 | %FileCheck %s --check-prefix=SKIP
+ // RUN: %{plain} 2>&1 | %FileCheck %s --check-prefix=PLAIN
++// RUN: %{ir} -module-name B B.swift -o - > child.ll && cmp stable.ll child.ll
+ // RUN: %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
+ // RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=GENERIC
++// PLAIN-NOT: Rebuilding to refresh imported module dependencies
+ // PLAIN-NOT: Queuing {{.*}}Plain.swift
+ // PLAIN: Skipping input: {{.*}}Plain.swift
++// PLAIN-NOT: Starting Compiling Plain.swift
++// SKIP-NOT: Rebuilding to refresh imported module dependencies
+ // SKIP-NOT: Queuing {{.*}}B.swift
+ // SKIP: Skipping input: {{.*}}B.swift
++// SKIP-NOT: Starting Compiling B.swift
++// QUEUE-NOT: Rebuilding to refresh imported module dependencies
+ // QUEUE: Queuing {{.*}}C.swift
++// QUEUE: Starting Compiling C.swift
+ // GENERIC: ret {{i[0-9]+}} 1
+ // SPECIFIC: ret {{i[0-9]+}} 2
+ 
+diff --git a/test/InterfaceHash/lit.local.cfg b/test/InterfaceHash/lit.local.cfg
+new file mode 100644
+index 00000000000..2a25ea549ee
+--- /dev/null
++++ b/test/InterfaceHash/lit.local.cfg
+@@ -0,0 +1,10 @@
++# An interface cached by another test between two incremental builds
++# can replace a binary import and legitimately invalidate the client.
++# Give the producer, driver and clean comparison the same per-test
++# cache. Keep it under lit's cache root so keep_modulecache still works.
++shared = config.clang_module_cache_path
++private = shared + "/InterfaceHash/%basename_t"
++config.substitutions = [
++    (key, value.replace(shared, private) if isinstance(value, str) else value)
++    for key, value in config.substitutions
++]

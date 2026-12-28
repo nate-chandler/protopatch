@@ -1,7 +1,7 @@
 From 7aac83617c711f48c7e44a663872a077e2fd9e2e Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 00:21:58 -0800
-Subject: [PATCH 139/173] [Incremental] Fingerprint specialized class storage
+Subject: [PATCH 139/182] [Incremental] Fingerprint specialized class storage
  behind opaque witnesses
 
 ---

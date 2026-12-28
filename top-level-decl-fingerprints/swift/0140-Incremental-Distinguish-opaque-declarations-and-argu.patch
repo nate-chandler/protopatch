@@ -1,7 +1,7 @@
 From 32d3fef02e7b808b0c2d34524e8a7305fc8e38db Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 00:21:59 -0800
-Subject: [PATCH 140/173] [Incremental] Distinguish opaque declarations and
+Subject: [PATCH 140/182] [Incremental] Distinguish opaque declarations and
  arguments in type fingerprints
 
 An opaque result in an inlinable body can be specialized with an opened

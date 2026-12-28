@@ -1,7 +1,7 @@
 From 190cb1282840968c979b2fadb0cc94e8facfe2a3 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:17 -0800
-Subject: [PATCH 148/173] [Incremental] Track the type whose inheritance an
+Subject: [PATCH 148/182] [Incremental] Track the type whose inheritance an
  overload queries
 
 A second primary can rank overloads against a refinement chain without

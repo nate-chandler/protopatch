@@ -1,7 +1,7 @@
 From 1eef805d12be26a1c02f761a2a0735098ab27fbf Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 00:22:00 -0800
-Subject: [PATCH 143/173] [Incremental] Publish visible operators of
+Subject: [PATCH 143/182] [Incremental] Publish visible operators of
  function-local types
 
 Enumerate the same local types that serialization indexes. Their operator methods participate in unqualified lookup by a client even though it cannot name the operand type.

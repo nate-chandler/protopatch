@@ -1,7 +1,7 @@
 From 04ccf1358fc79bddbb7978a9ccffb183b99f9ea4 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:22 -0800
-Subject: [PATCH 152/173] [Incremental] Fingerprint the storage of a borrowed
+Subject: [PATCH 152/182] [Incremental] Fingerprint the storage of a borrowed
  referent
 
 A Builtin.Borrow can store a fixed referent inline. Follow its layout, including the addressable-for-dependencies attribute that can switch the borrow to a pointer without changing any stored field.

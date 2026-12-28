@@ -1,0 +1,70 @@
+From 741a69bc052567378f0b820da7667d8b45b5525a Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 19 Dec 2026 10:55:37 -0800
+Subject: [PATCH 175/182] [Incremental] Isolate the module cache in the
+ re-export lookup test
+
+A parallel frontend can populate the shared cache from an interface
+between the initial build and import resolution. This changes the
+import closure independently of the re-export and correctly triggers
+a full rebuild.
+
+Use one cache local to the test for producers, clients and IR checks.
+Check both directions of the edit, including the compile job for the
+affected reader and the skip and unchanged IR for the other reader.
+---
+ .../cross-module-reexport-lookup.swift        | 25 +++++++++++++++----
+ 1 file changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/test/InterfaceHash/cross-module-reexport-lookup.swift b/test/InterfaceHash/cross-module-reexport-lookup.swift
+index 7e916ecae0b..19c36238147 100644
+--- a/test/InterfaceHash/cross-module-reexport-lookup.swift
++++ b/test/InterfaceHash/cross-module-reexport-lookup.swift
+@@ -3,11 +3,18 @@
+ // RUN: split-file %s %t
+ // RUN: cd %t
+ // RUN: %{python} %S/Inputs/meaning-change-output-maps.py
+-// DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
++
++// Only the re-export should change the import closure. Another test can
++// populate the shared cache from an interface between builds, replacing
++// a binary with a textual import and requiring a full rebuild.
++// DEFINE: %{common} = -module-cache-path %t/ModuleCache -parse-as-library -I .
++// DEFINE: %{emit} = %target-swift-frontend %{common} -emit-module -experimental-skip-non-inlinable-function-bodies-without-types
+ // DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
+-// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -module-name C -I . -output-file-map C.json C.swift -driver-show-incremental
+-// DEFINE: %{B} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -module-name B -I . -output-file-map B.json B.swift -driver-show-incremental
+-// DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
++// DEFINE: %{client} = %target-swiftc_driver %{common} -c -incremental -enable-batch-mode -O -driver-show-incremental -driver-show-job-lifecycle
++// DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
++// DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
++// DEFINE: %{ir} = %target-swift-frontend %{common} -emit-ir -O
++
+ // RUN: %{emit} -module-name U -o U.swiftmodule U.swift
+ // RUN: %{emit} -module-name R -o R.swiftmodule R.swift
+ // RUN: %{A} && %{C} && %{B}
+@@ -20,15 +27,23 @@
+ // RUN: %{B} > unused.log 2>&1
+ // RUN: %FileCheck %s --check-prefix=SKIP < unused.log
+ // RUN: %FileCheck %s --check-prefix=QUEUE < used.log
+-// RUN: %{A} && %{C} 2>&1 | %FileCheck %s --check-prefix=QUEUE
++// RUN: %{A} && %{C} > removed.log 2>&1
++// RUN: %FileCheck %s --check-prefix=QUEUE < removed.log
+ // RUN: %{ir} C.swift -o - | %FileCheck %s --check-prefix=GENERIC
++// RUN: %{B} > independent.log 2>&1
++// RUN: %FileCheck %s --check-prefix=SKIP < independent.log
++// RUN: %{ir} -module-name B B.swift -o - > restored.ll && diff before.ll restored.ll
+ // GENERIC-DAG: ret {{i[0-9]+}} 1
+ // GENERIC-DAG: ret {{i[0-9]+}} 3
+ // SPECIFIC-DAG: ret {{i[0-9]+}} 2
+ // SPECIFIC-DAG: ret {{i[0-9]+}} 4
++// QUEUE-NOT: Rebuilding to refresh imported module dependencies
+ // QUEUE: Queuing {{.*}}C.swift
++// QUEUE: Starting Compiling C.swift
++// SKIP-NOT: Rebuilding to refresh imported module dependencies
+ // SKIP-NOT: Queuing {{.*}}B.swift
+ // SKIP: Skipping input: {{.*}}B.swift
++// SKIP-NOT: Starting Compiling B.swift
+ 
+ //--- U.swift
+ @inlinable @inline(__always) public func pick<T>(_ value: T) -> Int { 1 }

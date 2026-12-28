@@ -1,7 +1,7 @@
 From 18b29c5605ff65435c9aea7edaba7c6b2aa4bea2 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 22:37:26 -0800
-Subject: [PATCH 112/173] [Incremental] Record the value types materialized by
+Subject: [PATCH 112/182] [Incremental] Record the value types materialized by
  each primary
 
 ---

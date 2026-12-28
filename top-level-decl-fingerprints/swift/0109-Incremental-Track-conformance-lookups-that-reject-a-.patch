@@ -1,7 +1,7 @@
 From 0126bd4443224f5f8eb7665d35f66761e0401454 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 12:14:10 -0800
-Subject: [PATCH 109/173] [Incremental] Track conformance lookups that reject a
+Subject: [PATCH 109/182] [Incremental] Track conformance lookups that reject a
  candidate
 
 A visible extension can supply a previously missing conformance and make an overload viable. Record that nominal lookup when the conformance request fails, just as a successful lookup records its witness dependency.

@@ -1,7 +1,7 @@
 From f01c66ce036ed4c40640179c9c1a09306a0b9880 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:24 -0800
-Subject: [PATCH 154/173] [Incremental] Include value destruction in inline
+Subject: [PATCH 154/182] [Incremental] Include value destruction in inline
  storage fingerprints
 
 Adding deinit to a hidden noncopyable field changes the destruction of its public container even if all field sizes and offsets are identical. Record the presence of a value destructor alongside the stored representation.

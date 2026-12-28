@@ -1,7 +1,7 @@
 From 4bb7fc6e9f02418d1fd74d8b747fd0c806408eec Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:36 -0800
-Subject: [PATCH 163/173] [Incremental] Use the layouts observed by
+Subject: [PATCH 163/182] [Incremental] Use the layouts observed by
  primary-file IR generation
 
 A non-fixed type can acquire a fixed representation. A caller can then

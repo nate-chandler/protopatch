@@ -1,7 +1,7 @@
 From 359b5d9a8c3eaf22ca74ebb6c1aff4f122074dee Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 00:21:58 -0800
-Subject: [PATCH 137/173] [Tests] Check inference diagnostics for nonlocal
+Subject: [PATCH 137/182] [Tests] Check inference diagnostics for nonlocal
  opaque storage
 
 ---

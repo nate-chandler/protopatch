@@ -1,7 +1,7 @@
 From 198f07598c58af420d07bad891f37ce1aa45c2e7 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:30 -0800
-Subject: [PATCH 159/173] [Incremental] Ignore Swift libraries when objects
+Subject: [PATCH 159/182] [Incremental] Ignore Swift libraries when objects
  omit autolinking
 
 Debugger expressions read libraries from their modules, and Embedded objects omit the Swift link entries entirely. Avoid walking each sibling's imports to fingerprint a sequence that is always empty.

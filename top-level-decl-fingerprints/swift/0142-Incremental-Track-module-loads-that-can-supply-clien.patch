@@ -1,7 +1,7 @@
 From 0435fd6245ca1e9a2d57dfecd62c1d79b515e14e Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 00:22:00 -0800
-Subject: [PATCH 142/173] [Incremental] Track module loads that can supply
+Subject: [PATCH 142/182] [Incremental] Track module loads that can supply
  client-side linker pragmas
 
 A Clang header can emit different directives under the consumer's preprocessor options. On targets that collect these pragmas, track the load graph in each object even when the producer recorded no directive.

@@ -1,0 +1,39 @@
+From dc36bd0726bdc9351906e62d77f2e7c6b2864cd1 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sat, 19 Dec 2026 15:03:47 -0800
+Subject: [PATCH 177/182] [Frontend] Keep debug imports stable across
+ fingerprint publication
+
+Give the producer and both clients a private module cache. A shared
+cache entry for an interface can replace an installed binary between
+the two IR emissions, changing the DIModule include path. Compare the
+complete IR for ordinary and testable imports as before.
+---
+ test/InterfaceHash/publish-module-fingerprint.swift | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/test/InterfaceHash/publish-module-fingerprint.swift b/test/InterfaceHash/publish-module-fingerprint.swift
+index fb8320cbba3..82bff81b956 100644
+--- a/test/InterfaceHash/publish-module-fingerprint.swift
++++ b/test/InterfaceHash/publish-module-fingerprint.swift
+@@ -1,13 +1,17 @@
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// DEFINE: %{emit} = %target-swift-frontend -emit-module -module-name Shapes -parse-as-library -enable-testing
++// Keep the debug paths stable across publication. A parallel test can
++// otherwise populate the shared cache from a textual interface between
++// the two compilations of an unchanged client.
++// DEFINE: %{frontend} = %target-swift-frontend -module-cache-path %t/ModuleCache
++// DEFINE: %{emit} = %{frontend} -emit-module -module-name Shapes -parse-as-library -enable-testing
+ // DEFINE: %{separate} = %{emit} -experimental-skip-non-inlinable-function-bodies-without-types Shapes.swift -o Shapes.swiftmodule
+ // DEFINE: %{publish} = %swift_frontend_plain -swift-dependency-tool -emit-module-fingerprint
+ // DEFINE: %{stamp} = %{publish} -input-filename Shapes.swiftmodule -output-filename stamp
+ // DEFINE: %{embedded} = %llvm-bcanalyzer -dump Shapes.swiftmodule | %{python} %S/Inputs/module-fingerprint.py | sed 's/^/swift-module-fingerprint-v1 ordinary /'
+-// DEFINE: %{client} = %target-swift-frontend -emit-ir -g -module-name Client -I . Client.swift -o client.ll
+-// DEFINE: %{testable} = %target-swift-frontend -emit-ir -g -module-name Tests -I . Tests.swift -o tests.ll
++// DEFINE: %{client} = %{frontend} -emit-ir -g -module-name Client -I . Client.swift -o client.ll
++// DEFINE: %{testable} = %{frontend} -emit-ir -g -module-name Tests -I . Tests.swift -o tests.ll
+ // RUN: %{separate}
+ // RUN: cp Shapes.swiftmodule original
+ // RUN: %{client} && cp client.ll control.ll

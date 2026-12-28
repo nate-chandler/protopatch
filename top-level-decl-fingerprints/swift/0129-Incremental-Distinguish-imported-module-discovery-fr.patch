@@ -1,7 +1,7 @@
 From dbefb42983285f97a58bbaa0225fd7efcd809904 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 00:11:09 -0800
-Subject: [PATCH 129/173] [Incremental] Distinguish imported-module discovery
+Subject: [PATCH 129/182] [Incremental] Distinguish imported-module discovery
  from exported lookup
 
 ---

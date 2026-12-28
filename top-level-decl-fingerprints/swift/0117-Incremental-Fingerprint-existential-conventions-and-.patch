@@ -1,7 +1,7 @@
 From b18ca6c9a4af589e66f03fb4db0b9caa9ced42db Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 22:43:52 -0800
-Subject: [PATCH 117/173] [Incremental] Fingerprint existential conventions and
+Subject: [PATCH 117/182] [Incremental] Fingerprint existential conventions and
  C enum storage
 
 ---

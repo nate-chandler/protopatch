@@ -1,6 +1,6 @@
 upstream: https://github.com/swiftlang/swift.git
 base: 6bbbba45b8b4b40caa76cda0dea8d85b8b96e0d9
 branch: top-level-decl-fingerprints
-head: d77041f9d0cba39a411a2b218a89581fd275ab51
-commits: 173
-exported: 2026-12-19T00:35:44Z
+head: 22385d6b656f170fba4d248e238145c4a880ff22
+commits: 182
+exported: 2026-12-28T17:59:48Z

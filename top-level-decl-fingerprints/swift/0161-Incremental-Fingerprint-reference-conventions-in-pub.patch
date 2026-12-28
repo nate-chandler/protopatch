@@ -1,7 +1,7 @@
 From 49e37d74fffb0acb05a2516cad05ccbc48a46a91 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:33 -0800
-Subject: [PATCH 161/173] [Incremental] Fingerprint reference conventions in
+Subject: [PATCH 161/182] [Incremental] Fingerprint reference conventions in
  public signatures
 
 A caller forwarding a metatype need not name its instance type or ask

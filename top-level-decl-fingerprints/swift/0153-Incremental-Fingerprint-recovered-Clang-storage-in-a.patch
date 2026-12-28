@@ -1,7 +1,7 @@
 From 1d00bdf45d8d418ccdcb268175a058d9213922d2 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:23 -0800
-Subject: [PATCH 153/173] [Incremental] Fingerprint recovered Clang storage in
+Subject: [PATCH 153/182] [Incremental] Fingerprint recovered Clang storage in
  a Swift value
 
 A serialized hidden type describes its storage, calling convention, spare bits, and field layouts even when the client cannot import its C definition. Include this representation when publishing the enclosing type. The test changes the underlying C record with the Swift source held constant and checks the clean code, incremental client, and enclosing representation.

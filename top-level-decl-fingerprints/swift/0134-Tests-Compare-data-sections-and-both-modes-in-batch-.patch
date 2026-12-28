@@ -1,7 +1,7 @@
 From 00efe7e4be8161aeea368ece2f00c0073ed1f9e7 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Tue, 15 Dec 2026 21:10:26 -0800
-Subject: [PATCH 134/173] [Tests] Compare data sections and both modes in batch
+Subject: [PATCH 134/182] [Tests] Compare data sections and both modes in batch
  invalidation tests
 
 Run both primary orders and all six orders of three files. Check skip controls, compare section contents, and emit a merged module when testing full producer bodies. Require real changes to both clients of a forwarded opaque result.

@@ -1,7 +1,7 @@
 From f3fd20d6fcd5bd8288c95f4cdee682167bb98e10 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 22:48:00 -0800
-Subject: [PATCH 126/173] [Incremental] Read Clang pragma records without
+Subject: [PATCH 126/182] [Incremental] Read Clang pragma records without
  loading unrelated declarations
 
 ---

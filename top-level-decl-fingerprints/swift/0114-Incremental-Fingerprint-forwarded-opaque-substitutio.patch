@@ -1,7 +1,7 @@
 From 6f13b39d6fef8faea42ba38c5d0b7c0b87052292 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 22:43:16 -0800
-Subject: [PATCH 114/173] [Incremental] Fingerprint forwarded opaque
+Subject: [PATCH 114/182] [Incremental] Fingerprint forwarded opaque
  substitutions and associated layouts
 
 ---

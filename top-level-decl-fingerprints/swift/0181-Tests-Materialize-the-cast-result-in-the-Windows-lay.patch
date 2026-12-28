@@ -1,0 +1,57 @@
+From 9fcebf87e1cfb262c124fc2443240dfd20230c81 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 18:27:38 -0800
+Subject: [PATCH 181/182] [Tests] Materialize the cast result in the Windows
+ layout test
+
+A metadata-only cast test on Windows doesn't require storage for the
+destination. Exercise the storage dependency by binding a conditional
+cast on that runtime.
+---
+ .../cross-module-batch-cast-layout.swift       | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/test/InterfaceHash/cross-module-batch-cast-layout.swift b/test/InterfaceHash/cross-module-batch-cast-layout.swift
+index 3ed99881266..682550ef45c 100644
+--- a/test/InterfaceHash/cross-module-batch-cast-layout.swift
++++ b/test/InterfaceHash/cross-module-batch-cast-layout.swift
+@@ -5,9 +5,10 @@
+ // RUN: cd %t
+ // RUN: %{python} %S/Inputs/compare-batch-edit.py --producer U --primaries Other.swift Check.swift Pattern.swift --observe Check.swift Pattern.swift --must-compile Check.swift Pattern.swift --must-change Check.swift Pattern.swift --objdump llvm-objdump --frontend %target-swift-frontend --driver %target-swiftc_driver
+ 
+-// A checked cast materializes its destination even if the result type of the
+-// expression is Bool. Using that nominal as a qualifier elsewhere in the
+-// same primary cannot turn its only dependency into a name-only one.
++// Using the cast destination as a qualifier in the same primary cannot turn
++// the cast's dependency into a name-only one. Older runtimes allocate a
++// temporary even for 'is'. On Windows swift_dynamicCastTest only queries
++// metadata, so bind the result there to require observable storage changes.
+ 
+ //--- U.swift
+ public struct Store {
+@@ -27,14 +28,25 @@ public func storeSize() -> Int { MemoryLayout<Store>.size }
+ //--- Check.swift
+ import U
+ public func accept(_ q: Store.Query) {}
++#if os(Windows)
++public func matches(_ value: Any) -> Bool { (value as? Store) != nil }
++#else
+ public func matches(_ value: Any) -> Bool { value is Store }
++#endif
+ 
+ //--- Pattern.swift
+ import U
+ public func take(_ q: Store.Query) {}
+ public func match(_ value: Any) -> Bool {
++  #if os(Windows)
++  switch value as? Store {
++  case .some: return true
++  case .none: return false
++  }
++  #else
+   switch value {
+   case is Store: return true
+   default: return false
+   }
++  #endif
+ }

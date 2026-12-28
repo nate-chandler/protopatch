@@ -1,7 +1,7 @@
 From 69c727424f937f57b953253b32b92886034b5976 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 12:22:02 -0800
-Subject: [PATCH 110/173] [Incremental] Publish the operators indexed by
+Subject: [PATCH 110/182] [Incremental] Publish the operators indexed by
  unqualified lookup
 
 Keep the complete lookup provider for existing consumers. Also fingerprint the operators that can be found by their own spelling in a binary module and record uses of that index. Requirement aliases used to satisfy conformances remain available through their type and the complete provider.

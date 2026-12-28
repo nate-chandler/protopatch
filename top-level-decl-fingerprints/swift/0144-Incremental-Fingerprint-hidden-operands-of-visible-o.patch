@@ -1,7 +1,7 @@
 From 0e772ec4033686562d0719559ed028e330dcae43 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 00:22:01 -0800
-Subject: [PATCH 144/173] [Incremental] Fingerprint hidden operands of visible
+Subject: [PATCH 144/182] [Incremental] Fingerprint hidden operands of visible
  operators
 
 Literal conversion in a client can construct a value whose type is hidden. Include the operand's representation and accessible conformance witnesses in the selected operator and publish its representation key.

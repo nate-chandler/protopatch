@@ -1,7 +1,7 @@
 From 19259ff2a3ce1d157bf429d5927539b4e8449e30 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:35 -0800
-Subject: [PATCH 162/173] [Incremental] Retain layout uses consumed by the SIL
+Subject: [PATCH 162/182] [Incremental] Retain layout uses consumed by the SIL
  optimizer
 
 An optimization can remove the only instruction that needs the

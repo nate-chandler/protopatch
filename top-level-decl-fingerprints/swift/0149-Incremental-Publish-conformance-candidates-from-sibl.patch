@@ -1,7 +1,7 @@
 From 2602eeb64701d2240754016902373bab60210cc7 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:19 -0800
-Subject: [PATCH 149/173] [Incremental] Publish conformance candidates from
+Subject: [PATCH 149/182] [Incremental] Publish conformance candidates from
  sibling extensions
 
 A failed conformance query on a subclass can start succeeding through an

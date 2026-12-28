@@ -1,7 +1,7 @@
 From bde056c3ecc01cda6327991013a918f470b30cca Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 17:55:48 -0800
-Subject: [PATCH 171/173] [Incremental] Check link dependencies independently
+Subject: [PATCH 171/182] [Incremental] Check link dependencies independently
  of the driver queue
 
 Compare both declaration graphs and actual directives, including

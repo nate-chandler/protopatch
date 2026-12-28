@@ -1,7 +1,7 @@
 From e2bf2857cb68bf769225543adf80d723c94d1922 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 23:46:55 -0800
-Subject: [PATCH 127/173] [Incremental] Check the witness layout path in both
+Subject: [PATCH 127/182] [Incremental] Check the witness layout path in both
  dependency graphs
 
 ---

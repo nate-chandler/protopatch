@@ -1,7 +1,7 @@
 From 44828ae25399ae86eee72b6c56465f3e2266349a Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 22:38:51 -0800
-Subject: [PATCH 113/173] [Incremental] Record instance layout for class
+Subject: [PATCH 113/182] [Incremental] Record instance layout for class
  allocations and field projections
 
 ---

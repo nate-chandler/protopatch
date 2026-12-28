@@ -1,7 +1,7 @@
 From 6d836923911567eba6da9bbc268133ecaec9a8cb Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 16 Dec 2026 00:21:58 -0800
-Subject: [PATCH 138/173] [Incremental] Follow associated conformances of
+Subject: [PATCH 138/182] [Incremental] Follow associated conformances of
  opaque result types
 
 ---

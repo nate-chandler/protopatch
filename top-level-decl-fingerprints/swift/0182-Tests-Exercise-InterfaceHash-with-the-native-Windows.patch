@@ -1,0 +1,215 @@
+From 22385d6b656f170fba4d248e238145c4a880ff22 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 18:27:38 -0800
+Subject: [PATCH 182/182] [Tests] Exercise InterfaceHash with the native
+ Windows COFF target
+
+Use the native SDK architecture for the COFF pragma tests on Windows.
+Keep x86_64 for cross compilation. Isolate name lookup from autolink
+dependencies in the lookup tests and quote the scope key portably.
+---
+ test/InterfaceHash/Inputs/compare-clang-link-edits.py    | 9 ++++++---
+ .../cross-module-clang-pragma-autolink.swift             | 6 +++---
+ test/InterfaceHash/cross-module-invisible-names.swift    | 4 +++-
+ .../cross-module-optional-class-witness.swift            | 4 +++-
+ test/InterfaceHash/cross-module-reexport-lookup.swift    | 4 +++-
+ .../cross-module-shadowed-type-lookup.swift              | 4 +++-
+ .../cross-module-transitive-reexport-lookup.swift        | 6 ++++--
+ test/InterfaceHash/lit.local.cfg                         | 7 +++++++
+ test/InterfaceHash/object-autolink-pragma-emission.swift | 4 ++--
+ .../shared-clang-pragma-client-configuration.swift       | 4 ++--
+ test/InterfaceHash/shared-clang-pragma-coff.swift        | 4 ++--
+ 11 files changed, 38 insertions(+), 18 deletions(-)
+
+diff --git a/test/InterfaceHash/Inputs/compare-clang-link-edits.py b/test/InterfaceHash/Inputs/compare-clang-link-edits.py
+index e8280318b70..50635ccbe43 100644
+--- a/test/InterfaceHash/Inputs/compare-clang-link-edits.py
++++ b/test/InterfaceHash/Inputs/compare-clang-link-edits.py
+@@ -10,13 +10,13 @@ import subprocess
+ import sys
+ 
+ 
+-def scenario(mode, edit, names, frontend, driver, readobj, dis, dep_tool, graph):
++def scenario(mode, edit, names, frontend, driver, readobj, dis, dep_tool, graph, coff_target):
+     directory = Path(mode + "-" + edit + "-" + names[0])
+     directory.mkdir()
+     for name in ("Main.swift", "Other.swift", "Leaf.swift", "Vendor.h", "module.modulemap"):
+         shutil.copyfile(name, directory / name)
+     lto = mode.startswith("elf-")
+-    triple = "x86_64-unknown-linux-gnu" if lto else "x86_64-unknown-windows-msvc"
++    triple = "x86_64-unknown-linux-gnu" if lto else coff_target
+     suffix, kind = (".bc", "llvm-bc") if lto else (".obj", "object")
+     outputs = {"": {"swift-dependencies": "Client.priors"}}
+     for name in names:
+@@ -203,9 +203,12 @@ def main():
+     parser.add_argument("dis")
+     parser.add_argument("dep_tool")
+     parser.add_argument("graph")
++    parser.add_argument("--coff-target")
+     parser.add_argument("--edits", nargs="+", default=("producer", "direct", "remove", "header", "new-module-header", "transitive", "bridge"))
+     args = parser.parse_args(sys.argv[1:front])
+-    results = [scenario(args.mode, edit, names, sys.argv[front + 1:drv], sys.argv[drv + 1:], args.readobj, args.dis, args.dep_tool, args.graph)
++    if args.mode == "coff" and not args.coff_target:
++        parser.error("specify --coff-target for COFF")
++    results = [scenario(args.mode, edit, names, sys.argv[front + 1:drv], sys.argv[drv + 1:], args.readobj, args.dis, args.dep_tool, args.graph, args.coff_target)
+                for edit in args.edits for names in (("Main", "Other"), ("Other", "Main"))]
+     Path("observations.json").write_text(json.dumps(results, indent=2) + "\n")
+     errors = [r["edit"] + ": " + msg for r in results for msg in r["differences"]]
+diff --git a/test/InterfaceHash/cross-module-clang-pragma-autolink.swift b/test/InterfaceHash/cross-module-clang-pragma-autolink.swift
+index cd91f32bcd3..9476f5a3f1f 100644
+--- a/test/InterfaceHash/cross-module-clang-pragma-autolink.swift
++++ b/test/InterfaceHash/cross-module-clang-pragma-autolink.swift
+@@ -1,11 +1,11 @@
+-// REQUIRES: CODEGENERATOR=X86
++// REQUIRES: CODEGENERATOR=X86 || OS=windows-msvc
+ // UNSUPPORTED: legacy_swift_driver
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// DEFINE: %{target} = -target x86_64-unknown-windows-msvc -parse-stdlib -I .
++// DEFINE: %{target} = -target %coff-triple -parse-stdlib -I .
+ // DEFINE: %{module} = %target-swift-frontend -emit-module -parse-as-library %{target} -experimental-skip-non-inlinable-function-bodies-without-types -module-name P P.swift -o P.swiftmodule
+-// DEFINE: %{client} = %swiftc_driver -target x86_64-unknown-windows-msvc -Xfrontend -parse-stdlib -parse-as-library -c -I . -incremental -disable-bridging-pch -module-name Client -output-file-map map.json -driver-show-incremental C.swift Other.swift
++// DEFINE: %{client} = %swiftc_driver -target %coff-triple -Xfrontend -parse-stdlib -parse-as-library -c -I . -incremental -disable-bridging-pch -module-name Client -output-file-map map.json -driver-show-incremental C.swift Other.swift
+ // DEFINE: %{directives} = llvm-readobj --coff-directives
+ // RUN: %{module} && %{client} > initial.log 2>&1
+ // RUN: %{directives} C.obj > initial-client && %{directives} Other.obj > initial-other
+diff --git a/test/InterfaceHash/cross-module-invisible-names.swift b/test/InterfaceHash/cross-module-invisible-names.swift
+index 55ddfcba941..cdb2cad13ac 100644
+--- a/test/InterfaceHash/cross-module-invisible-names.swift
++++ b/test/InterfaceHash/cross-module-invisible-names.swift
+@@ -5,7 +5,9 @@
+ // RUN: %{python} %S/Inputs/meaning-change-output-maps.py
+ // DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types
+ // DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
+-// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -module-name C -I . -output-file-map C.json C.swift -driver-show-job-lifecycle
++// Isolate name lookup. COFF also watches import sets for Clang pragmas
++// that can appear only when a header is loaded in the client.
++// DEFINE: %{C} = %target-swiftc_driver -c -parse-as-library -emit-module -incremental -enable-batch-mode -module-name C -I . -output-file-map C.json C.swift -driver-show-job-lifecycle %no-clang-pragma-autolink
+ // DEFINE: %{digest} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule
+ // DEFINE: %{scope} = %{digest} 'potentialMember/interface/module scope A/' --fingerprint
+ // DEFINE: %{imports} = %{digest} 'potentialMember/interface/module imports A/' --fingerprint
+diff --git a/test/InterfaceHash/cross-module-optional-class-witness.swift b/test/InterfaceHash/cross-module-optional-class-witness.swift
+index 72cdfa8b614..79a6c6ce913 100644
+--- a/test/InterfaceHash/cross-module-optional-class-witness.swift
++++ b/test/InterfaceHash/cross-module-optional-class-witness.swift
+@@ -7,7 +7,9 @@
+ // DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -enable-testing -experimental-skip-non-inlinable-function-bodies-without-types -I .
+ // DEFINE: %{kit} = %{emit} -module-name Kit Kit.swift -o Kit.swiftmodule
+ // DEFINE: %{A} = %{emit} -module-name A A.swift -o A.swiftmodule
+-// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -O -incremental -enable-batch-mode -emit-module -driver-show-incremental -I .
++// Isolate name lookup. COFF also watches import sets for Clang pragmas
++// that can appear only when a header is loaded in the client.
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -O -incremental -enable-batch-mode -emit-module -driver-show-incremental -I . %no-clang-pragma-autolink
+ // DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
+ // DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
+ // DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
+diff --git a/test/InterfaceHash/cross-module-reexport-lookup.swift b/test/InterfaceHash/cross-module-reexport-lookup.swift
+index 19c36238147..9fb1087ab17 100644
+--- a/test/InterfaceHash/cross-module-reexport-lookup.swift
++++ b/test/InterfaceHash/cross-module-reexport-lookup.swift
+@@ -10,7 +10,9 @@
+ // DEFINE: %{common} = -module-cache-path %t/ModuleCache -parse-as-library -I .
+ // DEFINE: %{emit} = %target-swift-frontend %{common} -emit-module -experimental-skip-non-inlinable-function-bodies-without-types
+ // DEFINE: %{A} = %{emit} -module-name A -o A.swiftmodule A.swift
+-// DEFINE: %{client} = %target-swiftc_driver %{common} -c -incremental -enable-batch-mode -O -driver-show-incremental -driver-show-job-lifecycle
++// Isolate name lookup. COFF also watches import sets for Clang pragmas
++// that can appear only when a header is loaded in the client.
++// DEFINE: %{client} = %target-swiftc_driver %{common} -c -incremental -enable-batch-mode -O -driver-show-incremental -driver-show-job-lifecycle %no-clang-pragma-autolink
+ // DEFINE: %{C} = %{client} -module-name C -output-file-map C.json C.swift
+ // DEFINE: %{B} = %{client} -module-name B -output-file-map B.json B.swift
+ // DEFINE: %{ir} = %target-swift-frontend %{common} -emit-ir -O
+diff --git a/test/InterfaceHash/cross-module-shadowed-type-lookup.swift b/test/InterfaceHash/cross-module-shadowed-type-lookup.swift
+index 589327018a8..2a9c21693e1 100644
+--- a/test/InterfaceHash/cross-module-shadowed-type-lookup.swift
++++ b/test/InterfaceHash/cross-module-shadowed-type-lookup.swift
+@@ -5,7 +5,9 @@
+ // RUN: %{python} %S/Inputs/meaning-change-output-maps.py
+ // DEFINE: %{emit} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -I .
+ // DEFINE: %{A} = %{emit} -module-name A A.swift -o A.swiftmodule
+-// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -driver-show-incremental -I . -driver-show-job-lifecycle
++// Isolate name lookup. COFF also watches import sets for Clang pragmas
++// that can appear only when a header is loaded in the client.
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -driver-show-incremental -I . -driver-show-job-lifecycle %no-clang-pragma-autolink
+ // DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
+ // DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
+ // DEFINE: %{ir} = %target-swift-frontend -emit-ir -parse-as-library -O -I .
+diff --git a/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift b/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
+index 428de252e27..ce3311bb484 100644
+--- a/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
++++ b/test/InterfaceHash/cross-module-transitive-reexport-lookup.swift
+@@ -7,8 +7,10 @@
+ // DEFINE: %{M} = %{emit} -module-name M M.swift -o M.swiftmodule
+ // DEFINE: %{A} = %{emit} -module-name A A.swift -o A.swiftmodule
+ // DEFINE: %{key} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool A.swiftmodule
+-// DEFINE: %{scope} = %{key} potentialMember/interface/module\ scope\ A/ --fingerprint
+-// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -driver-show-incremental -I . -driver-show-job-lifecycle
++// DEFINE: %{scope} = %{key} "potentialMember/interface/module scope A/" --fingerprint
++// Isolate name lookup. COFF also watches import sets for Clang pragmas
++// that can appear only when a header is loaded in the client.
++// DEFINE: %{build} = %target-swiftc_driver -c -parse-as-library -incremental -enable-batch-mode -O -driver-show-incremental -I . -driver-show-job-lifecycle %no-clang-pragma-autolink
+ // DEFINE: %{B} = %{build} -module-name B -output-file-map B.json B.swift
+ // DEFINE: %{plain} = %{build} -module-name Plain -output-file-map Plain.json Plain.swift
+ // DEFINE: %{C} = %{build} -module-name C -output-file-map C.json C.swift
+diff --git a/test/InterfaceHash/lit.local.cfg b/test/InterfaceHash/lit.local.cfg
+index 2a25ea549ee..c6e803ab34b 100644
+--- a/test/InterfaceHash/lit.local.cfg
++++ b/test/InterfaceHash/lit.local.cfg
+@@ -8,3 +8,10 @@ config.substitutions = [
+     (key, value.replace(shared, private) if isinstance(value, str) else value)
+     for key, value in config.substitutions
+ ]
++
++# Importing a Clang module on Windows can load Swift from the native SDK.
++# Use its architecture there and keep the cross-target tests elsewhere.
++windows = "OS=windows-msvc" in config.available_features
++coff = config.variant_triple if windows else "x86_64-unknown-windows-msvc"
++config.substitutions.append(("%coff-triple", coff))
++config.substitutions.append(("%no-clang-pragma-autolink", "-Xcc -fno-autolink" if windows else ""))
+diff --git a/test/InterfaceHash/object-autolink-pragma-emission.swift b/test/InterfaceHash/object-autolink-pragma-emission.swift
+index 51d0a9b28d9..7633afa0e9c 100644
+--- a/test/InterfaceHash/object-autolink-pragma-emission.swift
++++ b/test/InterfaceHash/object-autolink-pragma-emission.swift
+@@ -1,8 +1,8 @@
+-// REQUIRES: CODEGENERATOR=X86
++// REQUIRES: CODEGENERATOR=X86 || OS=windows-msvc
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// DEFINE: %{compile} = %target-swift-frontend -target x86_64-unknown-windows-msvc -parse-stdlib -parse-as-library -I . -module-name Client -emit-object -primary-file Use.swift Sibling.swift -emit-reference-dependencies-path Client.swiftdeps -o Client.obj
++// DEFINE: %{compile} = %target-swift-frontend -target %coff-triple -parse-stdlib -parse-as-library -I . -module-name Client -emit-object -primary-file Use.swift Sibling.swift -emit-reference-dependencies-path Client.swiftdeps -o Client.obj
+ // DEFINE: %{graph} = %{python} %S/Inputs/module-fingerprint-dependencies.py %swift-dependency-tool Client.swiftdeps "potentialMember/interface/object autolink Client/"
+ // DEFINE: %{directives} = llvm-readobj --coff-directives Client.obj
+ // RUN: %{compile} && %{directives} > single.obj.txt && %{graph} --fingerprint > single.fp
+diff --git a/test/InterfaceHash/shared-clang-pragma-client-configuration.swift b/test/InterfaceHash/shared-clang-pragma-client-configuration.swift
+index a8df08951ba..c00c012844e 100644
+--- a/test/InterfaceHash/shared-clang-pragma-client-configuration.swift
++++ b/test/InterfaceHash/shared-clang-pragma-client-configuration.swift
+@@ -1,9 +1,9 @@
+-// REQUIRES: CODEGENERATOR=X86
++// REQUIRES: CODEGENERATOR=X86 || OS=windows-msvc
+ // UNSUPPORTED: legacy_swift_driver
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-clang-link-edits.py coff llvm-readobj %llvm-dis %swift-dependency-tool %S/Inputs/module-fingerprint-dependencies.py --edits producer-conditional --frontend %target-swift-frontend --driver %swiftc_driver
++// RUN: %{python} %S/Inputs/compare-clang-link-edits.py coff llvm-readobj %llvm-dis %swift-dependency-tool %S/Inputs/module-fingerprint-dependencies.py --edits producer-conditional --coff-target %coff-triple --frontend %target-swift-frontend --driver %swiftc_driver
+ 
+ // A pragma in the shared Clang translation unit affects each primary,
+ // including one last compiled before the import was added.
+diff --git a/test/InterfaceHash/shared-clang-pragma-coff.swift b/test/InterfaceHash/shared-clang-pragma-coff.swift
+index 2a8b0c78eb2..8356fc1baf8 100644
+--- a/test/InterfaceHash/shared-clang-pragma-coff.swift
++++ b/test/InterfaceHash/shared-clang-pragma-coff.swift
+@@ -1,9 +1,9 @@
+-// REQUIRES: CODEGENERATOR=X86
++// REQUIRES: CODEGENERATOR=X86 || OS=windows-msvc
+ // UNSUPPORTED: legacy_swift_driver
+ // RUN: %empty-directory(%t)
+ // RUN: split-file %s %t
+ // RUN: cd %t
+-// RUN: %{python} %S/Inputs/compare-clang-link-edits.py coff llvm-readobj %llvm-dis %swift-dependency-tool %S/Inputs/module-fingerprint-dependencies.py --frontend %target-swift-frontend --driver %swiftc_driver
++// RUN: %{python} %S/Inputs/compare-clang-link-edits.py coff llvm-readobj %llvm-dis %swift-dependency-tool %S/Inputs/module-fingerprint-dependencies.py --coff-target %coff-triple --frontend %target-swift-frontend --driver %swiftc_driver
+ 
+ // A pragma in the shared Clang translation unit affects each primary,
+ // including one last compiled before the import was added.
