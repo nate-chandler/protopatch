@@ -1,7 +1,7 @@
 From 4ed533bf378b6a3926936ff3893d5e40ef50e458 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 11:01:46 -0800
-Subject: [PATCH 47/62] [Incremental] Watch the prebuilt binaries of textual
+Subject: [PATCH 47/64] [Incremental] Watch the prebuilt binaries of textual
  interface readers
 
 Use the scanned module paths for SDK prebuilt caches outside the interface directory. Keep adjacent binary and interface watches per reader, resolve relative interfaces against the driver working directory, and reuse the lookup across primaries. Rebuild older graphs that can lack those watches.

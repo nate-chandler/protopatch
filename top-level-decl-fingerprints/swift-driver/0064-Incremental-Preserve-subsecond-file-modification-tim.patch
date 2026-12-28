@@ -1,0 +1,200 @@
+From a08234242e5aa2552ffe408440cc2cc543aea356 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 23 Dec 2026 18:08:02 -0800
+Subject: [PATCH 64/64] [Incremental] Preserve subsecond file modification
+ times on Windows
+
+Two writes within a second could give the driver identical input
+timestamps and leave a stale object. Read the last write time from a
+handle that follows symbolic links and convert FILETIME ticks without
+rounding through Foundation. Use the same conversion for the system
+clock. Build records still truncate the start time explicitly to
+accommodate filesystems that report whole seconds.
+
+Exercise two distinct writes within one second and check the file time
+against Foundation on Windows as well.
+---
+ .../SwiftDriver/Utilities/DateAdditions.swift | 21 +++++----
+ .../SwiftDriver/Utilities/VirtualPath.swift   | 43 +++++++++++--------
+ .../LastModificationTimeTests.swift           | 29 ++++++++++++-
+ 3 files changed, 65 insertions(+), 28 deletions(-)
+
+diff --git a/Sources/SwiftDriver/Utilities/DateAdditions.swift b/Sources/SwiftDriver/Utilities/DateAdditions.swift
+index 78374c0a..97eec5b9 100644
+--- a/Sources/SwiftDriver/Utilities/DateAdditions.swift
++++ b/Sources/SwiftDriver/Utilities/DateAdditions.swift
+@@ -94,16 +94,21 @@ extension TimePoint: AdditiveArithmetic {
+   }
+ }
+ 
+-extension TimePoint{
++extension TimePoint {
++  #if os(Windows)
++  /// Both the system clock and file times count 100 ns intervals since 1601.
++  init(fileTime: FILETIME) {
++    let ticks = (UInt64(fileTime.dwHighDateTime) << 32) | UInt64(fileTime.dwLowDateTime)
++    let (seconds, remainder) = ticks.quotientAndRemainder(dividingBy: 10_000_000)
++    self.init(seconds: seconds, nanoseconds: UInt32(remainder) * 100)
++  }
++  #endif
++
+   public static func now() -> TimePoint {
+     #if os(Windows)
+-    var ftTime: FILETIME = FILETIME()
+-    GetSystemTimePreciseAsFileTime(&ftTime)
+-
+-    let result: UInt64 = (UInt64(ftTime.dwLowDateTime) << 0)
+-                       + (UInt64(ftTime.dwHighDateTime) << 32)
+-    // Windows ticks in 100 nanosecond intervals.
+-    return .seconds(Int64(result / 10_000_000))
++    var time = FILETIME()
++    GetSystemTimePreciseAsFileTime(&time)
++    return TimePoint(fileTime: time)
+     #else
+     var tv = timeval()
+     gettimeofday(&tv, nil)
+diff --git a/Sources/SwiftDriver/Utilities/VirtualPath.swift b/Sources/SwiftDriver/Utilities/VirtualPath.swift
+index 53b3b5b6..5c1cf987 100644
+--- a/Sources/SwiftDriver/Utilities/VirtualPath.swift
++++ b/Sources/SwiftDriver/Utilities/VirtualPath.swift
+@@ -25,6 +25,8 @@ import Glibc
+ import Musl
+ #elseif canImport(Android)
+ import Android
++#elseif os(Windows)
++import WinSDK
+ #endif
+ 
+ import enum TSCBasic.SystemError
+@@ -736,6 +738,9 @@ enum FileSystemError: Swift.Error {
+   case cannotResolveTempPath(RelativePath)
+   case cannotResolveStandardInput
+   case cannotResolveStandardOutput
++  #if os(Windows)
++  case cannotReadModificationTime(AbsolutePath, DWORD)
++  #endif
+ }
+ 
+ extension TSCBasic.FileSystem {
+@@ -799,8 +804,8 @@ extension TSCBasic.FileSystem {
+   /// - not the symlink itself - is returned.
+   ///
+   /// - Parameter file: The path to a file.
+-  /// - Throws: `SystemError` if the underlying `stat` operation fails.
+-  /// - Returns: A `Date` value containing the last modification time.
++  /// - Throws: An error if the file's attributes cannot be read.
++  /// - Returns: The last modification time in the system clock's epoch.
+   public func lastModificationTime(for file: VirtualPath) throws -> TimePoint {
+     try resolvingVirtualPath(file) { path in
+       #if canImport(Darwin)
+@@ -825,6 +830,23 @@ extension TSCBasic.FileSystem {
+       }
+       return TimePoint(seconds: UInt64(s.st_mtim.tv_sec),
+                        nanoseconds: UInt32(s.st_mtim.tv_nsec))
++      #elseif os(Windows)
++      // Opening the file follows symbolic links. Allow directories as well as
++      // files, and do not interfere with concurrent opens or renames.
++      return try path.pathString.withCString(encodedAs: UTF16.self) { name in
++        let handle: HANDLE = CreateFileW(
++          name, DWORD(FILE_READ_ATTRIBUTES), DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
++          nil, DWORD(OPEN_EXISTING), DWORD(FILE_FLAG_BACKUP_SEMANTICS), nil)
++        guard handle != INVALID_HANDLE_VALUE else {
++          throw FileSystemError.cannotReadModificationTime(path, GetLastError())
++        }
++        defer { CloseHandle(handle) }
++        var written = FILETIME()
++        guard GetFileTime(handle, nil, nil, &written) else {
++          throw FileSystemError.cannotReadModificationTime(path, GetLastError())
++        }
++        return TimePoint(fileTime: written)
++      }
+       #else
+       // `getFileInfo` is going to ask Foundation to stat this path, and
+       // Foundation is always going to use `lstat` to do so. This is going to
+@@ -833,24 +855,7 @@ extension TSCBasic.FileSystem {
+       // that regenerate lots of symlinks but do not otherwise alter the
+       // contents of files - like Bazel - quite happy.
+       let path = try resolveSymlinks(path)
+-      #if os(Windows)
+-      // The NT epoch is 1601, so we need to add a correction factor to bridge
+-      // between Foundation.Date's insistence on using the Mac epoch time of
+-      // 2001 as its reference date.
+-      //
+-      // This factor is a coarse approximation of the difference between
+-      // (Jan 1, 1970 at midnight GMT) and (Jan 1, 1601 at midnight GMT).
+-      //
+-      // DO NOT RELY ON THIS VALUE
+-      //
+-      // This whole thing needs to be replaced by APIs that traffic in values
+-      // derived from uncorrected Windows clocks.
+-      let correction: TimeInterval = 11_644_473_600.0
+-      let unixReferenceDate = try localFileSystem.getFileInfo(path).modTime.timeIntervalSince1970
+-      let interval: TimeInterval = unixReferenceDate + correction
+-      #else
+       let interval: TimeInterval = try localFileSystem.getFileInfo(path).modTime.timeIntervalSince1970
+-      #endif
+       return TimePoint(seconds: UInt64(interval.rounded(.down)), nanoseconds: 0)
+       #endif
+     }
+diff --git a/Tests/SwiftDriverTests/LastModificationTimeTests.swift b/Tests/SwiftDriverTests/LastModificationTimeTests.swift
+index 58858a9d..a3534abd 100644
+--- a/Tests/SwiftDriverTests/LastModificationTimeTests.swift
++++ b/Tests/SwiftDriverTests/LastModificationTimeTests.swift
+@@ -15,6 +15,7 @@
+ import Foundation
+ import TSCBasic
+ import Testing
++import XCTest
+ 
+ @_spi(Testing) import SwiftDriver
+ 
+@@ -22,7 +23,12 @@ import Testing
+   private func foundationModTime(_ path: AbsolutePath) throws -> TimeInterval {
+     let attributes = try FileManager.default.attributesOfItem(atPath: path.pathString)
+     let date = try #require(attributes[.modificationDate] as? Date)
++    #if os(Windows)
++    // TimePoint uses the Windows file time epoch.
++    return date.timeIntervalSince1970 + 11_644_473_600
++    #else
+     return date.timeIntervalSince1970
++    #endif
+   }
+ 
+   private func interval(_ timePoint: TimePoint) -> TimeInterval {
+@@ -32,7 +38,7 @@ import Testing
+   /// The modification time must retain sub-second precision. Truncating to whole seconds makes
+   /// "is this output newer than this input?" checks ambiguous for files written within the same
+   /// second, which caused emit-module jobs to be spuriously rescheduled on non-Darwin platforms.
+-  @Test(.disabled(if: isWindows, "Windows still derives modification times from Foundation with whole-second precision"))
++  @Test
+   func retainsSubSecondPrecision() throws {
+     try withTemporaryDirectory(removeTreeOnDeinit: true) { dir in
+       let file = dir.appending(component: "file.swift")
+@@ -58,6 +64,27 @@ import Testing
+   }
+ }
+ 
++final class IncrementalTimestampTests: XCTestCase {
++  func testTwoWritesInOneSecond() throws {
++    try withTemporaryDirectory(removeTreeOnDeinit: true) { dir in
++      let file = dir.appending(component: "input.swift")
++      func write(_ contents: String, at offset: TimeInterval) throws -> TimePoint {
++        try contents.write(toFile: file.pathString, atomically: false, encoding: .utf8)
++        let date = Date(timeIntervalSince1970: 1_700_000_000 + offset)
++        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.pathString)
++        return try localFileSystem.lastModificationTime(for: .absolute(file))
++      }
++
++      let first = try write("let value = 1", at: 0.25)
++      let second = try write("let value = 2", at: 0.75)
++      XCTAssertEqual(first.seconds, second.seconds)
++      XCTAssertEqual(first.nanoseconds, 250_000_000)
++      XCTAssertEqual(second.nanoseconds, 750_000_000)
++      XCTAssertLessThan(first, second)
++    }
++  }
++}
++
+ private let isWindows: Bool = {
+   #if os(Windows)
+   return true

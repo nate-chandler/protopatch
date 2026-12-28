@@ -1,7 +1,7 @@
 From 2eb3b204bce91884011a4d785313fd356b3d1073 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 11:01:55 -0800
-Subject: [PATCH 56/62] [Incremental] Follow published hidden layouts for
+Subject: [PATCH 56/64] [Incremental] Follow published hidden layouts for
  ordinary primaries
 
 An ordinary primary can reach private storage through its siblings. Follow the individual representations when the binary supplies every one it observed. Explicitly widened imports and incomplete producers keep the module-wide dependency.

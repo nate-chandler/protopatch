@@ -1,7 +1,7 @@
 From db4a8b3f14729f380d5c46f4b7f2a0dbff94dd19 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 11:01:51 -0800
-Subject: [PATCH 53/62] [Tests] Compare incremental and clean clients after a
+Subject: [PATCH 53/64] [Tests] Compare incremental and clean clients after a
  failed import scan
 
 Fail only the full scanner subprocess when a conditional conformance first becomes reachable. Verify real code generation in both batch orders, recovery on the next edit and reuse on the following build.

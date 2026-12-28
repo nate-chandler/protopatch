@@ -1,0 +1,190 @@
+From 1cc496fdba1bc8bd5987ab47343d979d9762ebc5 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 20 Dec 2026 08:34:10 -0800
+Subject: [PATCH 63/64] [Incremental] Refresh published lookup names when a
+ re-export changes
+
+An exported import contributes providers to the serialized dependency
+graph even when no primary uses them. Remember imported binaries whose
+interface providers changed, including additions and removals behind
+another re-export. Check those names against the exported imports of
+the previous module before skipping its emission.
+
+Exercise a disappearing and returning re-export and a new declaration
+through two levels of forwarding. Compare each binary with a clean
+build and keep ordinary imports and unrelated objects out of the job.
+---
+ .../FirstWaveComputer.swift                   |  9 +++--
+ .../IncrementalAutolink.swift                 | 11 ++++--
+ .../ModuleDependencyGraph.swift               | 12 ++++++
+ .../Incremental/ImportedDeclarations/check.py | 38 +++++++++++++++++++
+ .../IncrementalImportedDeclarationTests.swift |  4 ++
+ 5 files changed, 67 insertions(+), 7 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift b/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift
+index d7feaeb4..8c1db014 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/FirstWaveComputer.swift
+@@ -211,12 +211,15 @@ extension IncrementalCompilationState.FirstWaveComputer {
+     }
+ 
+     let changed = moduleDependencyGraph.changedAutolinkModules
+-    if !changed.isEmpty {
++    let providers = moduleDependencyGraph.changedProviderModules
++    if !changed.isEmpty || !providers.isEmpty {
+       guard let output = emitModuleJob.outputs.first(where: { $0.type == .swiftModule }),
+             let bytes = try? fileSystem.readFileContents(output.file),
+-            IncrementalAutolinkFilter.canReusePublishedImports(in: bytes, changed: changed)
++            IncrementalAutolinkFilter.canReusePublishedImports(
++              in: bytes, changed: changed, changedProviders: providers)
+       else {
+-        reporter?.report("Re-emitting module for changed imported autolink records")
++        reporter?.report(changed.isEmpty ? "Re-emitting module for changed re-exported declarations"
++                                         : "Re-emitting module for changed imported autolink records")
+         return false
+       }
+     }
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+index 9e401029..39325ae9 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalAutolink.swift
+@@ -59,8 +59,10 @@ struct IncrementalAutolinkFilter {
+   /// A change behind another Swift module is carried by that module's own
+   /// ordered fingerprint. Check both the published imports and the Swift
+   /// overlays reached indirectly through Clang when no object needs compiling.
+-  static func canReusePublishedImports(in module: ByteString, changed: Set<String>) -> Bool {
+-    var reader = PublishedImports(changed: changed)
++  /// Only exported imports also contribute their lookup index.
++  static func canReusePublishedImports(in module: ByteString, changed: Set<String>,
++                                      changedProviders: Set<String>) -> Bool {
++    var reader = PublishedImports(changed: changed, changedProviders: changedProviders)
+     do {
+       try Bitcode.read(bytes: module, using: &reader)
+       return reader.foundInputs && !reader.needsEmission
+@@ -71,6 +73,7 @@ struct IncrementalAutolinkFilter {
+ 
+   private struct PublishedImports: BitstreamVisitor {
+     let changed: Set<String>
++    let changedProviders: Set<String>
+     var foundInputs = false
+     var insideInputs = false
+     var insideAutolink = false
+@@ -107,7 +110,7 @@ struct IncrementalAutolinkFilter {
+         return
+       }
+       guard insideInputs else { return }
+-      if record.id == 3 { // IMPORTED_HEADER can introduce other modules.
++      if record.id == 3 && !changed.isEmpty { // IMPORTED_HEADER can introduce other modules.
+         needsEmission = true
+         return
+       }
+@@ -120,7 +123,7 @@ struct IncrementalAutolinkFilter {
+       if record.fields[1] == 1, !parts.isEmpty { parts.removeLast() } // Scoped declaration
+       guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty }) else { throw Reader.Invalid.record }
+       let name = parts.map { String(decoding: $0, as: UTF8.self) }.joined(separator: ".")
+-      needsEmission = changed.contains(name)
++      needsEmission = changed.contains(name) || (record.fields[0] == 1 && changedProviders.contains(name))
+     }
+   }
+ 
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 854322cc..017da5b8 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -113,6 +113,9 @@ import struct Foundation.TimeInterval
+   /// Libraries published by these modules changed before this invocation.
+   /// A consumer's filter applies to its objects, not to the module it emits.
+   private(set) var changedAutolinkModules = Set<String>()
++  /// An exported import contributes lookup providers to our binary module
++  /// even when no primary references those names.
++  private(set) var changedProviderModules = Set<String>()
+   // A change to one import can be masked by another import of the same
+   // library. Preserve each object's last emitted fingerprint until the
+   // separate module job has resolved the complete set of imports.
+@@ -997,6 +1000,15 @@ extension ModuleDependencyGraph {
+       from: unserializedDepGraph,
+       dependencySource: source,
+       into: self)
++    // A re-export can gain or lose names without changing its own source
++    // declarations. Check the individual providers as well as the root.
++    if phase == .updatingFromAPrior,
++       case .sourceFileProvide(let owner) = unserializedDepGraph.sourceFileNodePair.interface.key.designator,
++       invalidatedNodes.contents.contains(where: {
++         $0.definitionLocation == .known(source) && $0.key.aspect == .interface
++       }) {
++      changedProviderModules.insert(owner.lookup(in: internedStringTable))
++    }
+     info.reporter?.reportInvalidated(invalidatedNodes, by: fed.externalDependency, why)
+     return invalidatedNodes
+   }
+diff --git a/TestInputs/Incremental/ImportedDeclarations/check.py b/TestInputs/Incremental/ImportedDeclarations/check.py
+index c42ca565..6170ef40 100644
+--- a/TestInputs/Incremental/ImportedDeclarations/check.py
++++ b/TestInputs/Incremental/ImportedDeclarations/check.py
+@@ -2137,6 +2137,43 @@ def published_autolink(args):
+     assert incremental == link(33)
+ 
+ 
++def published_reexport(args):
++    # Facade publishes names from Bridge, even when no source uses them.
++    # Plain has the same import but does not publish those names.
++    work = args.work
++    source(work, "Leaf", "file", "public struct Original {}")
++    source(work, "Bridge", "file", "@_exported import Leaf\npublic struct Middle {}")
++    source(work, "Facade", "file", "@_exported import Bridge\npublic struct Outer {}")
++    source(work, "Client", "file", "@_exported import Facade\npublic struct Public {}")
++    source(work, "Plain", "file", "import Bridge\npublic struct Other {}")
++
++    def compile(module):
++        return build(args.driver, work, module, ["file"])
++
++    for module in ("Leaf", "Bridge", "Facade", "Client", "Plain"):
++        expect(compile(module)[0], ["file"])
++
++    for edit in ("public struct Middle {}", "@_exported import Leaf\npublic struct Middle {}",
++                 "@_exported import Leaf\npublic struct Middle {}\npublic struct Added {}"):
++        source(work, "Bridge", "file", edit)
++        expect(compile("Bridge")[0], ["file"])
++        for module in ("Facade", "Client", "Plain"):
++            jobs, remarks = compile(module)
++            binary = work / (module + ".swiftmodule")
++            incremental = binary.read_bytes()
++            for output in (work / module).iterdir():
++                if output.suffix != ".swift":
++                    output.unlink()
++            binary.unlink()
++            expect(compile(module)[0], ["file"])
++            assert incremental == binary.read_bytes(), (module, edit, remarks)
++            if not args.products_only:
++                expect(jobs, [])
++                emission = "Starting Emitting module for " + module
++                assert (emission in remarks) == (module != "Plain"), remarks
++                assert emission not in compile(module)[1]
++
++
+ def coarse_import(args):
+     work = args.work
+     original = "public func focus() {}\npublic func stable() {}"
+@@ -2186,6 +2223,7 @@ if __name__ == "__main__":
+               "transitive-scan-failure": transitive_conditional_conformance,
+               "testable-implementation-import": testable_implementation_import,
+               "unchanged-import-prescan": unchanged_import_prescan,
++              "published-reexport": published_reexport,
+               "known-import-no-scan": already_reachable_import,
+               "prebuilt-interface-watch": prebuilt_interface_watch,
+               "testable-import-change": import_context_change,
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 4c50c3dc..0d893bc7 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -538,6 +538,10 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+     try check("published-autolink")
+   }
+ 
++  func testReexportedLookupIndexChangesWithoutAnObjectJob() throws {
++    try check("published-reexport")
++  }
++
+   func testLookupAppearanceDisappearanceAndSignature() throws {
+     try check("lookup")
+   }

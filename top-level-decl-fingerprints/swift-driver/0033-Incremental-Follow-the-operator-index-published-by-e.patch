@@ -1,7 +1,7 @@
 From ac11fe8a8bd545571c03275c02aa535be64096aa Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 12:22:55 -0800
-Subject: [PATCH 33/62] [Incremental] Follow the operator index published by
+Subject: [PATCH 33/64] [Incremental] Follow the operator index published by
  each module
 
 Use the named operator provider when a consumer records that lookup and its producer supplies the index. Older producers and source siblings still invalidate unqualified lookups through the full name. Keep calls bound in serialized modules tied to the selected producer.
