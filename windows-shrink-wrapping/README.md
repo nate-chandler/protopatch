@@ -19,7 +19,10 @@ toolchain, with the standard error:
 |---|---|---|---|
 | ARM64 | -0.52% ± 0.16 | -1.02% ± 0.08 | -0.60% |
 | x86-64, first version | -0.16% ± 0.07 | -0.32% ± 0.05 | -0.88% |
-| x86-64, this series | being measured | being measured | -0.98% |
+| x86-64, this series | -0.38% ± 0.14 | -0.40% ± 0.08 | -0.98% |
+
+The debug figure of this series leaves out one very long job whose time depends
+on what runs beside it.
 
 The first x86-64 version could end an epilogue with a direct `jmp` out of its
 record, which Microsoft's text doesn't allow. In this series, every epilogue
