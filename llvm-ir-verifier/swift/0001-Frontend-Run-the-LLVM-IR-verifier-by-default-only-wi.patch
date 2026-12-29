@@ -1,0 +1,56 @@
+From b7bcbd779ecdd5eaef9939d44e16c1ca079ee7c0 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 28 Dec 2026 22:18:07 -0800
+Subject: [PATCH] Frontend: Run the LLVM IR verifier by default only with
+ assertions
+
+The compiler ran the verifier four times for each module of LLVM IR: before
+the optimization passes, after them, and twice in code generation. Clang does
+that by default only if it was built with assertions, and so does Swift with
+the SIL verifier.
+
+Do the same for the LLVM IR verifier. -enable-llvm-verify turns it on in
+other compilers.
+
+In builds of a large app, the verifier took 1.2 to 1.4% of the instructions
+executed by the compiler.
+---
+ include/swift/Option/FrontendOptions.td | 2 ++
+ lib/Frontend/CompilerInvocation.cpp     | 9 +++++++--
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/include/swift/Option/FrontendOptions.td b/include/swift/Option/FrontendOptions.td
+index e21a3d8f1b9..4552091117c 100644
+--- a/include/swift/Option/FrontendOptions.td
++++ b/include/swift/Option/FrontendOptions.td
+@@ -736,6 +736,8 @@ def disable_sil_perf_optzns : Flag<["-"], "disable-sil-perf-optzns">,
+ def disable_swift_specific_llvm_optzns : Flag<["-"], "disable-swift-specific-llvm-optzns">,
+   HelpText<"Don't run Swift specific LLVM optimization passes.">;
+ 
++def enable_llvm_verify : Flag<["-"], "enable-llvm-verify">,
++  HelpText<"Run the LLVM IR verifier, the default in compilers built with assertions.">;
+ def disable_llvm_verify : Flag<["-"], "disable-llvm-verify">,
+   HelpText<"Don't run the LLVM IR verifier.">;
+ 
+diff --git a/lib/Frontend/CompilerInvocation.cpp b/lib/Frontend/CompilerInvocation.cpp
+index fd0d26987a3..0746a46ef2f 100644
+--- a/lib/Frontend/CompilerInvocation.cpp
++++ b/lib/Frontend/CompilerInvocation.cpp
+@@ -4088,8 +4088,13 @@ ParseIRGenArgs(IRGenOptions &Opts, ArgList &Args, DiagnosticEngine &Diags,
+   Opts.DisableLLVMOptzns |= Args.hasArg(OPT_disable_llvm_optzns);
+   Opts.DisableSwiftSpecificLLVMOptzns |=
+       Args.hasArg(OPT_disable_swift_specific_llvm_optzns);
+-  if (Args.hasArg(OPT_disable_llvm_verify))
+-    Opts.Verify = false;
++  // Like Clang, run the LLVM IR verifier by default only in compilers built with
++  // assertions.
++#ifdef NDEBUG
++  Opts.Verify = false;
++#endif
++  Opts.Verify =
++      Args.hasFlag(OPT_enable_llvm_verify, OPT_disable_llvm_verify, Opts.Verify);
+ 
+   Opts.VerifyEach = Args.hasFlag(OPT_enable_llvm_verify_each,
+                                  OPT_disable_llvm_verify_each, Opts.VerifyEach);
+
+base-commit: 6228f6664b2322eb531f7f50b416650618600585
