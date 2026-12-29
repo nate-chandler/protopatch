@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift
+base: 6228f6664b2322eb531f7f50b416650618600585
+branch: module-names/20261228/1
+head: 4a4a6b39009823310a44cb13bbc68ce470bc3a08
+commits: 1
+exported: 2026-12-29T20:57:22Z

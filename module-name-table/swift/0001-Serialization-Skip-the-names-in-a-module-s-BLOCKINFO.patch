@@ -1,0 +1,162 @@
+From 4a4a6b39009823310a44cb13bbc68ce470bc3a08 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 28 Dec 2026 22:17:29 -0800
+Subject: [PATCH] Serialization: Skip the names in a module's BLOCKINFO block
+
+The compiler read this block of each module file it loaded, and dropped the
+result. In Swift's own formats the block has only the names of the blocks and
+records, about 500 of them, for llvm-bcanalyzer. It has no abbreviations, and
+they would not have been used: nothing gave the result to the cursor.
+
+Skip the block instead, as the reader did already where it only validates a
+module. The same goes for the formats of the fine-grained dependencies and of
+the dependency scanner's cache.
+
+In builds of a large app, reading the names took 0.5% of the instructions
+executed by the compiler.
+---
+ lib/AST/FineGrainedDependencyFormat.cpp       | 23 +++++++++----------
+ .../ModuleDependencyCacheSerialization.cpp    |  8 ++++---
+ lib/Serialization/ModuleFileSharedCore.cpp    | 19 ++++++++-------
+ 3 files changed, 25 insertions(+), 25 deletions(-)
+
+diff --git a/lib/AST/FineGrainedDependencyFormat.cpp b/lib/AST/FineGrainedDependencyFormat.cpp
+index d1df1631674..a8e77c47d22 100644
+--- a/lib/AST/FineGrainedDependencyFormat.cpp
++++ b/lib/AST/FineGrainedDependencyFormat.cpp
+@@ -67,7 +67,7 @@ bool Deserializer::readSignature() {
+ }
+ 
+ bool Deserializer::enterTopLevelBlock() {
+-  // Read the BLOCKINFO_BLOCK, which contains metadata used when dumping
++  // Skip the BLOCKINFO_BLOCK, which contains metadata used when dumping
+   // the binary data with llvm-bcanalyzer.
+   {
+     auto next = Cursor.advance();
+@@ -82,8 +82,10 @@ bool Deserializer::enterTopLevelBlock() {
+     if (next->ID != llvm::bitc::BLOCKINFO_BLOCK_ID)
+       return true;
+ 
+-    if (!Cursor.ReadBlockInfoBlock())
++    if (auto err = Cursor.SkipBlock()) {
++      consumeError(std::move(err));
+       return true;
++    }
+   }
+ 
+   // Enters our subblock, which contains the actual dependency information.
+@@ -530,8 +532,8 @@ static bool checkModuleSignature(llvm::BitstreamCursor &cursor,
+   return true;
+ }
+ 
+-static bool enterTopLevelModuleBlock(llvm::BitstreamCursor &cursor, unsigned ID,
+-                                     bool shouldReadBlockInfo = true) {
++static bool enterTopLevelModuleBlock(llvm::BitstreamCursor &cursor,
++                                     unsigned ID) {
+   llvm::Expected<llvm::BitstreamEntry> maybeNext = cursor.advance();
+   if (!maybeNext) {
+     consumeError(maybeNext.takeError());
+@@ -543,14 +545,11 @@ static bool enterTopLevelModuleBlock(llvm::BitstreamCursor &cursor, unsigned ID,
+     return false;
+ 
+   if (next.ID == llvm::bitc::BLOCKINFO_BLOCK_ID) {
+-    if (shouldReadBlockInfo) {
+-      if (!cursor.ReadBlockInfoBlock())
+-        return false;
+-    } else {
+-      if (cursor.SkipBlock())
+-        return false;
++    if (llvm::Error Err = cursor.SkipBlock()) {
++      consumeError(std::move(Err));
++      return false;
+     }
+-    return enterTopLevelModuleBlock(cursor, ID, false);
++    return enterTopLevelModuleBlock(cursor, ID);
+   }
+ 
+   if (next.ID != ID)
+@@ -574,7 +573,7 @@ bool swift::fine_grained_dependencies::
+ bool Deserializer::readFineGrainedDependencyGraphFromSwiftModule(
+     SourceFileDepGraph &g) {
+   if (!checkModuleSignature(Cursor, {0xE2, 0x9C, 0xA8, 0x0E}) ||
+-      !enterTopLevelModuleBlock(Cursor, llvm::bitc::FIRST_APPLICATION_BLOCKID, false)) {
++      !enterTopLevelModuleBlock(Cursor, llvm::bitc::FIRST_APPLICATION_BLOCKID)) {
+     return true;
+   }
+ 
+diff --git a/lib/DependencyScan/ModuleDependencyCacheSerialization.cpp b/lib/DependencyScan/ModuleDependencyCacheSerialization.cpp
+index 440781b14e2..281437b189f 100644
+--- a/lib/DependencyScan/ModuleDependencyCacheSerialization.cpp
++++ b/lib/DependencyScan/ModuleDependencyCacheSerialization.cpp
+@@ -88,10 +88,10 @@ bool ModuleDependenciesCacheDeserializer::readSignature() {
+   return false;
+ }
+ 
+-/// Read in the info block and enter the top-level block which represents the
++/// Skip the info block and enter the top-level block which represents the
+ /// graph
+ bool ModuleDependenciesCacheDeserializer::enterGraphBlock() {
+-  // Read the BLOCKINFO_BLOCK, which contains metadata used when dumping
++  // Skip the BLOCKINFO_BLOCK, which contains metadata used when dumping
+   // the binary data with llvm-bcanalyzer.
+   {
+     auto next = Cursor.advance();
+@@ -106,8 +106,10 @@ bool ModuleDependenciesCacheDeserializer::enterGraphBlock() {
+     if (next->ID != llvm::bitc::BLOCKINFO_BLOCK_ID)
+       return true;
+ 
+-    if (!Cursor.ReadBlockInfoBlock())
++    if (auto err = Cursor.SkipBlock()) {
++      consumeError(std::move(err));
+       return true;
++    }
+   }
+ 
+   // Enters our top-level subblock,
+diff --git a/lib/Serialization/ModuleFileSharedCore.cpp b/lib/Serialization/ModuleFileSharedCore.cpp
+index bd90f9a9fea..b6d6c42ccbe 100644
+--- a/lib/Serialization/ModuleFileSharedCore.cpp
++++ b/lib/Serialization/ModuleFileSharedCore.cpp
+@@ -52,8 +52,7 @@ static bool checkModuleSignature(llvm::BitstreamCursor &cursor,
+ }
+ 
+ static bool enterTopLevelModuleBlock(llvm::BitstreamCursor &cursor,
+-                                     unsigned ID,
+-                                     bool shouldReadBlockInfo = true) {
++                                     unsigned ID) {
+   Expected<llvm::BitstreamEntry> maybeNext = cursor.advance();
+   if (!maybeNext) {
+     // FIXME this drops the error on the floor.
+@@ -66,14 +65,14 @@ static bool enterTopLevelModuleBlock(llvm::BitstreamCursor &cursor,
+     return false;
+ 
+   if (next.ID == llvm::bitc::BLOCKINFO_BLOCK_ID) {
+-    if (shouldReadBlockInfo) {
+-      if (!cursor.ReadBlockInfoBlock())
+-        return false;
+-    } else {
+-      if (cursor.SkipBlock())
+-        return false;
++    // This block has only the names of the blocks and records, for
++    // llvm-bcanalyzer. Swift modules don't put abbreviations into it.
++    if (llvm::Error Err = cursor.SkipBlock()) {
++      // FIXME this drops the error on the floor.
++      consumeError(std::move(Err));
++      return false;
+     }
+-    return enterTopLevelModuleBlock(cursor, ID, false);
++    return enterTopLevelModuleBlock(cursor, ID);
+   }
+ 
+   if (next.ID != ID)
+@@ -733,7 +732,7 @@ ValidationInfo serialization::validateSerializedAST(
+   SmallVector<uint64_t, 32> scratch;
+ 
+   if (!checkModuleSignature(cursor, SWIFTMODULE_SIGNATURE) ||
+-      !enterTopLevelModuleBlock(cursor, MODULE_BLOCK_ID, false))
++      !enterTopLevelModuleBlock(cursor, MODULE_BLOCK_ID))
+     return result;
+ 
+   llvm::BitstreamEntry topLevelEntry;
+
+base-commit: 6228f6664b2322eb531f7f50b416650618600585
