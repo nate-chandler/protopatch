@@ -1,0 +1,345 @@
+From a4935a4857d128b4043bdfbfa38c238a6a4adb41 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 11:26:03 -0800
+Subject: [PATCH] [LazyCallGraph] Don't renumber the rest of the graph for each
+ new RefSCC
+
+LazyCallGraph keeps the index of every RefSCC in the postorder sequence in
+a map. Splitting a function whose parts don't refer back to it inserts a
+RefSCC before the function's own, which moves every RefSCC after that place
+by one, and each of them was looked up in the map to say so.
+
+CoroSplit does this once for each coroutine of a module, so the cost is
+quadratic: coroutines times functions. Building a large app with many Swift
+async functions, 208,000 of 211,000 coroutine splits inserted a RefSCC and
+renumbered 28,700 others each on average. That was 0.5% (AArch64) to 0.7%
+(x86-64) of all instructions which the build's compilers executed.
+
+Count the positions of the RefSCCs before some place in the sequence from
+its start, as before, and those of the RefSCCs after it from its end.
+Inserting or removing RefSCCs at that place changes no other position, and
+moving the place takes time linear in the distance. The passes walk the
+graph in postorder, so over a walk the place moves along the sequence once,
+and the renumbering costs no more than the walk itself. Merging RefSCCs and
+splitting one, which renumbered the rest of the sequence as well, use the
+same function.
+
+The postorder sequence is the same as before in all cases, and so is what
+the passes do. verify() now checks the positions, and the new test updates
+the graph before, at and after the place of the last update.
+---
+ llvm/include/llvm/Analysis/LazyCallGraph.h    | 33 ++++++-
+ llvm/lib/Analysis/LazyCallGraph.cpp           | 68 ++++++++-----
+ llvm/unittests/Analysis/LazyCallGraphTest.cpp | 99 +++++++++++++++++++
+ 3 files changed, 173 insertions(+), 27 deletions(-)
+
+diff --git a/llvm/include/llvm/Analysis/LazyCallGraph.h b/llvm/include/llvm/Analysis/LazyCallGraph.h
+index adab5e8a0cee..adc933279bd6 100644
+--- a/llvm/include/llvm/Analysis/LazyCallGraph.h
++++ b/llvm/include/llvm/Analysis/LazyCallGraph.h
+@@ -909,7 +909,7 @@ public:
+ 
+     void increment() {
+       assert(RC && "Cannot increment the end iterator!");
+-      RC = getRC(*G, G->RefSCCIndices.find(RC)->second + 1);
++      RC = getRC(*G, G->getRefSCCIndex(*RC) + 1);
+     }
+ 
+   public:
+@@ -1143,10 +1143,21 @@ private:
+   /// This list is lazily formed the first time we walk the graph.
+   SmallVector<RefSCC *, 16> PostOrderRefSCCs;
+ 
+-  /// A map from RefSCC to the index for it in the postorder sequence of
+-  /// RefSCCs.
++  /// A map from RefSCC to its position in the postorder sequence of RefSCCs.
++  /// Use \c getRefSCCIndex to get the index.
++  ///
++  /// The positions of the first \c NumRefSCCsCountedFromStart RefSCCs are their
++  /// indices. Those of the rest are negative and counted back from the end: the
++  /// last RefSCC's is -1. Inserting or removing RefSCCs at the boundary between
++  /// the two groups changes no other RefSCC's position. A walk over the graph
++  /// which splits functions moves the boundary along with it, rather than
++  /// renumbering the whole rest of the graph for each of them.
+   DenseMap<RefSCC *, int> RefSCCIndices;
+ 
++  /// The number of RefSCCs, at the start of the postorder sequence, whose
++  /// positions are counted from its start.
++  int NumRefSCCsCountedFromStart = 0;
++
+   /// Defined functions that are also known library functions which the
+   /// optimizer can reason about and therefore might introduce calls to out of
+   /// thin air.
+@@ -1205,10 +1216,22 @@ private:
+   int getRefSCCIndex(RefSCC &RC) {
+     auto IndexIt = RefSCCIndices.find(&RC);
+     assert(IndexIt != RefSCCIndices.end() && "RefSCC doesn't have an index!");
+-    assert(PostOrderRefSCCs[IndexIt->second] == &RC &&
++    int Index = IndexIt->second;
++    if (Index < 0)
++      Index += PostOrderRefSCCs.size();
++    assert(PostOrderRefSCCs[Index] == &RC &&
+            "Index does not point back at RC!");
+-    return IndexIt->second;
++    return Index;
+   }
++
++  /// Move the boundary between the RefSCCs whose positions are counted from the
++  /// start of the postorder sequence and those counted from its end, so that
++  /// there are \p Num of the former. The cost is linear in the distance.
++  void setNumRefSCCsCountedFromStart(int Num);
++
++  /// Replace the \p NumRemoved RefSCCs from \p Index on in the postorder
++  /// sequence with \p NewRCs, and keep the positions of all others up to date.
++  void replaceRefSCCs(int Index, int NumRemoved, ArrayRef<RefSCC *> NewRCs);
+ };
+ 
+ inline LazyCallGraph::Edge::Edge() = default;
+diff --git a/llvm/lib/Analysis/LazyCallGraph.cpp b/llvm/lib/Analysis/LazyCallGraph.cpp
+index d428a55b6c06..b140d257453f 100644
+--- a/llvm/lib/Analysis/LazyCallGraph.cpp
++++ b/llvm/lib/Analysis/LazyCallGraph.cpp
+@@ -10,7 +10,6 @@
+ 
+ #include "llvm/ADT/ArrayRef.h"
+ #include "llvm/ADT/STLExtras.h"
+-#include "llvm/ADT/Sequence.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/iterator_range.h"
+@@ -213,6 +212,14 @@ LazyCallGraph::LazyCallGraph(LazyCallGraph &&G)
+ 
+ #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+ void LazyCallGraph::verify() {
++  // Check that our indices map correctly.
++  for (auto [I, RC] : enumerate(PostOrderRefSCCs)) {
++    assert(getRefSCCIndex(*RC) == (int)I && "Wrong index for a RefSCC!");
++    assert((RefSCCIndices.find(RC)->second >= 0) ==
++               ((int)I < NumRefSCCsCountedFromStart) &&
++           "RefSCC's position is counted from the wrong end!");
++  }
++
+   for (RefSCC &RC : postorder_ref_sccs()) {
+     RC.verify();
+   }
+@@ -1017,11 +1024,15 @@ LazyCallGraph::RefSCC::insertIncomingRefEdge(Node &SourceN, Node &TargetN) {
+   llvm::scope_exit VerifyOnExit([&]() { verify(); });
+ #endif
+ 
+-  int SourceIdx = G->RefSCCIndices[&SourceC];
+-  int TargetIdx = G->RefSCCIndices[this];
++  int SourceIdx = G->getRefSCCIndex(SourceC);
++  int TargetIdx = G->getRefSCCIndex(*this);
+   assert(SourceIdx < TargetIdx &&
+          "Postorder list doesn't see edge as incoming!");
+ 
++  // The generic helper below reads and writes the indices of the RefSCCs from
++  // the source to the target, so have their positions counted from the start.
++  G->setNumRefSCCsCountedFromStart(TargetIdx + 1);
++
+   // Compute the RefSCCs which (transitively) reach the source. We do this by
+   // working backwards from the source using the parent set in each RefSCC,
+   // skipping any RefSCCs that don't fall in the postorder range. This has the
+@@ -1125,11 +1136,8 @@ LazyCallGraph::RefSCC::insertIncomingRefEdge(Node &SourceN, Node &TargetN) {
+   // Remove the merged away RefSCCs from the post order sequence.
+   for (RefSCC *RC : MergeRange)
+     G->RefSCCIndices.erase(RC);
+-  int IndexOffset = MergeRange.end() - MergeRange.begin();
+-  auto EraseEnd =
+-      G->PostOrderRefSCCs.erase(MergeRange.begin(), MergeRange.end());
+-  for (RefSCC *RC : make_range(EraseEnd, G->PostOrderRefSCCs.end()))
+-    G->RefSCCIndices[RC] -= IndexOffset;
++  G->replaceRefSCCs(MergeRange.begin() - G->PostOrderRefSCCs.begin(),
++                    MergeRange.end() - MergeRange.begin(), {});
+ 
+   // At this point we have a merged RefSCC with a post-order SCCs list, just
+   // connect the nodes to form the new edge.
+@@ -1349,12 +1357,7 @@ LazyCallGraph::RefSCC::removeInternalRefEdges(
+   // FIXME: It'd be nice to change the APIs so that we returned an iterator
+   // range over the global postorder sequence and generally use that sequence
+   // rather than building a separate result vector here.
+-  int Idx = G->getRefSCCIndex(*this);
+-  G->PostOrderRefSCCs.erase(G->PostOrderRefSCCs.begin() + Idx);
+-  G->PostOrderRefSCCs.insert(G->PostOrderRefSCCs.begin() + Idx, Result.begin(),
+-                             Result.end());
+-  for (int I : seq<int>(Idx, G->PostOrderRefSCCs.size()))
+-    G->RefSCCIndices[G->PostOrderRefSCCs[I]] = I;
++  G->replaceRefSCCs(G->getRefSCCIndex(*this), /*NumRemoved=*/1, Result);
+ 
+   for (SCC *C : SCCs) {
+     // We store the SCC number in the node's low-link field above.
+@@ -1685,10 +1688,7 @@ void LazyCallGraph::addSplitFunction(Function &OriginalFunction,
+     NewC = createSCC(*NewRC, SmallVector<Node *, 1>({&NewN}));
+     NewRC->SCCIndices[NewC] = 0;
+     NewRC->SCCs.push_back(NewC);
+-    auto OriginalRCIndex = RefSCCIndices.find(OriginalRC)->second;
+-    PostOrderRefSCCs.insert(PostOrderRefSCCs.begin() + OriginalRCIndex, NewRC);
+-    for (int I = OriginalRCIndex, Size = PostOrderRefSCCs.size(); I < Size; ++I)
+-      RefSCCIndices[PostOrderRefSCCs[I]] = I;
++    replaceRefSCCs(getRefSCCIndex(*OriginalRC), /*NumRemoved=*/0, NewRC);
+   }
+ 
+   SCCMap[&NewN] = NewC;
+@@ -1753,10 +1753,7 @@ void LazyCallGraph::addSplitRefRecursiveFunctions(
+     // The new RefSCC goes before the original function's RefSCC in postorder
+     // since there are only edges from the original function's RefSCC to the new
+     // RefSCC.
+-    auto OriginalRCIndex = RefSCCIndices.find(OriginalRC)->second;
+-    PostOrderRefSCCs.insert(PostOrderRefSCCs.begin() + OriginalRCIndex, NewRC);
+-    for (int I = OriginalRCIndex, Size = PostOrderRefSCCs.size(); I < Size; ++I)
+-      RefSCCIndices[PostOrderRefSCCs[I]] = I;
++    replaceRefSCCs(getRefSCCIndex(*OriginalRC), /*NumRemoved=*/0, NewRC);
+   }
+ 
+   for (Function *NewFunction : NewFunctions) {
+@@ -1795,6 +1792,32 @@ LazyCallGraph::Node &LazyCallGraph::insertInto(Function &F, Node *&MappedN) {
+   return *new (MappedN = BPA.Allocate()) Node(*this, F);
+ }
+ 
++void LazyCallGraph::setNumRefSCCsCountedFromStart(int Num) {
++  int Size = PostOrderRefSCCs.size();
++  assert(Num >= 0 && Num <= Size && "Not a position in the sequence!");
++  for (int I = NumRefSCCsCountedFromStart; I < Num; ++I)
++    RefSCCIndices.find(PostOrderRefSCCs[I])->second = I;
++  for (int I = Num; I < NumRefSCCsCountedFromStart; ++I)
++    RefSCCIndices.find(PostOrderRefSCCs[I])->second = I - Size;
++  NumRefSCCsCountedFromStart = Num;
++}
++
++void LazyCallGraph::replaceRefSCCs(int Index, int NumRemoved,
++                                   ArrayRef<RefSCC *> NewRCs) {
++  // The positions of the RefSCCs before the removed ones are now counted from
++  // the start, and those of the RefSCCs after them from the end, so they stay
++  // the same whatever is between them.
++  setNumRefSCCsCountedFromStart(Index + NumRemoved);
++
++  auto Begin = PostOrderRefSCCs.begin() + Index;
++  PostOrderRefSCCs.insert(PostOrderRefSCCs.erase(Begin, Begin + NumRemoved),
++                          NewRCs.begin(), NewRCs.end());
++
++  NumRefSCCsCountedFromStart = Index;
++  for (RefSCC *RC : NewRCs)
++    RefSCCIndices[RC] = NumRefSCCsCountedFromStart++;
++}
++
+ void LazyCallGraph::updateGraphPtrs() {
+   // Walk the node map to update their graph pointers. While this iterates in
+   // an unstable order, the order has no effect, so it remains correct.
+@@ -1973,6 +1996,7 @@ void LazyCallGraph::buildRefSCCs() {
+         (void)Inserted;
+         assert(Inserted && "Cannot already have this RefSCC in the index map!");
+         PostOrderRefSCCs.push_back(NewRC);
++        ++NumRefSCCsCountedFromStart;
+ #ifdef EXPENSIVE_CHECKS
+         NewRC->verify();
+ #endif
+diff --git a/llvm/unittests/Analysis/LazyCallGraphTest.cpp b/llvm/unittests/Analysis/LazyCallGraphTest.cpp
+index 3d39d0f371bc..2d026967b7c0 100644
+--- a/llvm/unittests/Analysis/LazyCallGraphTest.cpp
++++ b/llvm/unittests/Analysis/LazyCallGraphTest.cpp
+@@ -3088,4 +3088,103 @@ TEST(LazyCallGraphTest, AddSplitFunctions6) {
+   EXPECT_EQ(RC2, CG.lookupRefSCC(FN));
+   EXPECT_EQ(CG.postorder_ref_scc_end(), I);
+ }
++
++// Inserting and removing RefSCCs has to leave every other RefSCC's place in the
++// postorder sequence intact, whichever part of the sequence was updated before.
++TEST(LazyCallGraphTest, RefSCCOrderAfterUpdatesAnywhere) {
++  LLVMContext Context;
++  // A chain of functions, each of which references the one before it.
++  std::string Assembly = "define void @f0() {\n"
++                         "  ret void\n"
++                         "}\n";
++  for (int I = 1; I < 8; ++I)
++    Assembly += "define ptr @f" + std::to_string(I) +
++                "() {\n"
++                "  ret ptr @f" +
++                std::to_string(I - 1) +
++                "\n"
++                "}\n";
++  std::unique_ptr<Module> M = parseAssembly(Context, Assembly.c_str());
++  LazyCallGraph CG = buildCG(*M);
++  CG.buildRefSCCs();
++
++  // The RefSCCs in postorder, each by the names of its functions.
++  auto GetOrder = [&] {
++#ifndef NDEBUG
++    CG.verify();
++#endif
++    std::vector<std::string> Order;
++    for (LazyCallGraph::RefSCC &RC : CG.postorder_ref_sccs()) {
++      std::vector<std::string> Names;
++      for (LazyCallGraph::SCC &C : RC)
++        for (LazyCallGraph::Node &N : C)
++          Names.push_back(N.getFunction().getName().str());
++      llvm::sort(Names);
++      raw_string_ostream OS(Order.emplace_back());
++      interleave(Names, OS, " ");
++    }
++    return Order;
++  };
++  auto Split = [&](StringRef Name, ArrayRef<StringRef> NewNames) {
++    Function &F = lookupFunction(*M, Name);
++    SmallVector<Function *, 2> NewFunctions;
++    for (StringRef NewName : NewNames) {
++      auto *G = Function::Create(F.getFunctionType(), F.getLinkage(),
++                                 F.getAddressSpace(), NewName, F.getParent());
++      new UnreachableInst(Context, BasicBlock::Create(Context, "", G));
++      (void)CastInst::CreatePointerCast(G, PointerType::getUnqual(Context), "",
++                                        F.getEntryBlock().begin());
++      NewFunctions.push_back(G);
++    }
++    CG.addSplitRefRecursiveFunctions(F, NewFunctions);
++  };
++  auto GetNode = [&](StringRef Name) -> LazyCallGraph::Node & {
++    return *CG.lookup(lookupFunction(*M, Name));
++  };
++  using Order = std::vector<std::string>;
++
++  EXPECT_EQ(Order({"f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"}),
++            GetOrder());
++
++  // Split functions in the middle, after that, before that, and at both ends.
++  Split("f3", {"a"});
++  EXPECT_EQ(Order({"f0", "f1", "f2", "a", "f3", "f4", "f5", "f6", "f7"}),
++            GetOrder());
++  Split("f5", {"b1", "b2"});
++  Split("f5", {"c"});
++  EXPECT_EQ(Order({"f0", "f1", "f2", "a", "f3", "f4", "b1 b2", "c", "f5", "f6",
++                   "f7"}),
++            GetOrder());
++  Split("f1", {"d"});
++  Split("f7", {"e"});
++  Split("f0", {"g"});
++  EXPECT_EQ(Order({"g", "f0", "d", "f1", "f2", "a", "f3", "f4", "b1 b2", "c",
++                   "f5", "f6", "e", "f7"}),
++            GetOrder());
++
++  // The last update was at the start. Merge RefSCCs which are after it, and
++  // then split the result again.
++  LazyCallGraph::RefSCC *RC = CG.lookupRefSCC(GetNode("f5"));
++  EXPECT_EQ(3u, RC->insertIncomingRefEdge(GetNode("f2"), GetNode("f5")).size());
++  EXPECT_EQ(Order({"g", "f0", "d", "f1", "a", "b1 b2", "c", "f2 f3 f4 f5", "f6",
++                   "e", "f7"}),
++            GetOrder());
++  EXPECT_EQ(
++      4u,
++      RC->removeInternalRefEdges({{&GetNode("f2"), &GetNode("f5")}}).size());
++  EXPECT_EQ(Order({"g", "f0", "d", "f1", "a", "b1 b2", "c", "f2", "f3", "f4",
++                   "f5", "f6", "e", "f7"}),
++            GetOrder());
++
++  // Now with updates after the RefSCCs which are merged, and in their middle.
++  Split("f7", {"h"});
++  RC = CG.lookupRefSCC(GetNode("f3"));
++  EXPECT_EQ(1u, RC->insertIncomingRefEdge(GetNode("f2"), GetNode("f3")).size());
++  Split("f4", {"i"});
++  RC = CG.lookupRefSCC(GetNode("f6"));
++  EXPECT_EQ(3u, RC->insertIncomingRefEdge(GetNode("f2"), GetNode("f6")).size());
++  EXPECT_EQ(Order({"g", "f0", "d", "f1", "a", "b1 b2", "c", "i",
++                   "f2 f3 f4 f5 f6", "e", "h", "f7"}),
++            GetOrder());
++}
+ }
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
