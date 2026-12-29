@@ -1,0 +1,148 @@
+From b9bf99ca8b61e313da40417793f68b793b75aefb Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 12:41:17 -0800
+Subject: [PATCH] [Hashing] Hash one or two words inline in hash_combine
+
+Since #194567 hash_combine stores its arguments in a buffer and calls
+xxh3_64bits in the support library. For one or two words that takes about
+as many instructions as hashing them. Compute the hash inline if the size
+of the buffer, which is known at compile time, is 4, 8 or 16. The result is
+the same as before.
+
+#194567 mentions that inlining the path for 0 to 16 bytes at every caller
+didn't improve CTMark. Here no tests of the length are inlined, and all
+other sizes still call the library. It helps the Swift compiler, which
+looks up keys of one or two pointers in the DenseMaps of its request
+evaluator all the time: three quarters of the 26 billion calls it makes
+while building a large app have 8 or 16 bytes. Compiling files of that app
+with optimization takes 0.6% fewer instructions with this change, and the
+compiler's text grows by 0.15%.
+---
+ llvm/include/llvm/ADT/Hashing.h       |  9 ++++++-
+ llvm/include/llvm/Support/xxhash.h    | 38 +++++++++++++++++++++++++++
+ llvm/unittests/Support/xxhashTest.cpp | 19 ++++++++++++++
+ 3 files changed, 65 insertions(+), 1 deletion(-)
+
+diff --git a/llvm/include/llvm/ADT/Hashing.h b/llvm/include/llvm/ADT/Hashing.h
+index 050278a03650..2f5bd147c876 100644
+--- a/llvm/include/llvm/ADT/Hashing.h
++++ b/llvm/include/llvm/ADT/Hashing.h
+@@ -169,6 +169,13 @@ inline hash_code combine_bytes(const char *data, size_t len) {
+          get_execution_seed();
+ }
+ 
++/// Like the function above, for a buffer whose size is a constant. One or two
++/// words are hashed inline, with the same result.
++template <size_t Len> inline hash_code combine_bytes(const char *data) {
++  return xxh3_64bits<Len>(reinterpret_cast<const uint8_t *>(data)) ^
++         get_execution_seed();
++}
++
+ /// Trait to indicate whether a type's bits can be hashed directly.
+ ///
+ /// A type trait which is true if we want to combine values for hashing by
+@@ -316,7 +323,7 @@ template <typename... Ts> hash_code hash_combine(const Ts &...args) {
+   std::array<char, std::max<size_t>(1, Total)> buf;
+   [[maybe_unused]] size_t off = 0;
+   (hashing::detail::store_hashable_data(buf.data(), off, args), ...);
+-  return hashing::detail::combine_bytes(buf.data(), Total);
++  return hashing::detail::combine_bytes<Total>(buf.data());
+ }
+ 
+ // Implementation details for implementations of hash_value overloads provided
+diff --git a/llvm/include/llvm/Support/xxhash.h b/llvm/include/llvm/Support/xxhash.h
+index b03aaa1e907b..e12880123f62 100644
+--- a/llvm/include/llvm/Support/xxhash.h
++++ b/llvm/include/llvm/Support/xxhash.h
+@@ -35,7 +35,9 @@
+ #ifndef LLVM_SUPPORT_XXHASH_H
+ #define LLVM_SUPPORT_XXHASH_H
+ 
++#include "llvm/ADT/bit.h"
+ #include "llvm/Support/Compiler.h"
++#include "llvm/Support/Endian.h"
+ #include <cstddef>
+ #include <cstdint>
+ 
+@@ -45,6 +47,42 @@ namespace llvm {
+ /// llvm/ADT/ArrayRef.h and llvm/ADT/StringRef.h.
+ LLVM_ABI uint64_t xxh3_64bits(const uint8_t *data, size_t len);
+ 
++/// Returns xxh3_64bits(data, Len) for a length known at compile time.
++///
++/// Hashing one or two words takes about as much code as calling the function
++/// above, so it is done inline. This is the code of XXH3_len_4to8_64b and
++/// XXH3_len_9to16_64b in xxhash.cpp without a seed; the constants are what is
++/// left of the default secret. The other short lengths are rare and need more
++/// code, since the words to read overlap.
++template <size_t Len> inline uint64_t xxh3_64bits(const uint8_t *data) {
++  using namespace support;
++  if constexpr (Len == 4 || Len == 8) {
++    constexpr uint64_t PrimeMX2 = 0x9FB21C651E98DF25;
++    uint64_t Acc = uint64_t(endian::read32le(data)) << 32 |
++                   endian::read32le(data + Len - 4);
++    Acc ^= 0xC73AB174C5ECD5A2;
++    Acc ^= rotl(Acc, 49) ^ rotl(Acc, 24);
++    Acc *= PrimeMX2;
++    Acc ^= (Acc >> 35) + Len;
++    Acc *= PrimeMX2;
++    return Acc ^ (Acc >> 28);
++  }
++#ifdef __SIZEOF_INT128__
++  if constexpr (Len == 16) {
++    constexpr uint64_t PrimeMX1 = 0x165667919E3779F9;
++    uint64_t Lo = endian::read64le(data) ^ 0x6782737BEA4239B9;
++    uint64_t Hi = endian::read64le(data + 8) ^ 0xAF56BC3B0996523A;
++    __uint128_t Product = __uint128_t(Lo) * Hi;
++    uint64_t Acc =
++        Len + byteswap(Lo) + Hi + (uint64_t(Product) ^ uint64_t(Product >> 64));
++    Acc ^= Acc >> 37;
++    Acc *= PrimeMX1;
++    return Acc ^ (Acc >> 32);
++  }
++#endif
++  return xxh3_64bits(data, Len);
++}
++
+ /*-**********************************************************************
+  *  XXH3 128-bit variant
+  ************************************************************************/
+diff --git a/llvm/unittests/Support/xxhashTest.cpp b/llvm/unittests/Support/xxhashTest.cpp
+index 6097f0525e2b..ad9e81e1b225 100644
+--- a/llvm/unittests/Support/xxhashTest.cpp
++++ b/llvm/unittests/Support/xxhashTest.cpp
+@@ -9,6 +9,7 @@
+ #include "llvm/Support/xxhash.h"
+ #include "llvm/ADT/ArrayRef.h"
+ #include "gtest/gtest.h"
++#include <utility>
+ 
+ using namespace llvm;
+ 
+@@ -75,6 +76,24 @@ TEST(xxhashTest, xxh3) {
+ #undef F
+ }
+ 
++template <size_t... Len>
++static void checkConstantLengths(const uint8_t *Data,
++                                 std::index_sequence<Len...>) {
++  auto Check = [Data](size_t Length, uint64_t Hash) {
++    EXPECT_EQ(xxh3_64bits(Data, Length), Hash) << "length " << Length;
++  };
++  (Check(Len, xxh3_64bits<Len>(Data)), ...);
++}
++
++// Short inputs of a constant length are hashed inline. The result has to be the
++// same as that of the function in the library.
++TEST(xxhashTest, xxh3_64bits_constant_length) {
++  uint8_t Data[256 + 40];
++  fillTestBuffer(Data, sizeof(Data));
++  for (size_t Offset = 0; Offset != 256; ++Offset)
++    checkConstantLengths(Data + Offset, std::make_index_sequence<40>());
++}
++
+ TEST(xxhashTest, xxh3_128bits) {
+ #define SANITY_BUFFER_SIZE 2367
+   uint8_t sanityBuffer[SANITY_BUFFER_SIZE];
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
