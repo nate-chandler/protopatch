@@ -1,0 +1,109 @@
+From e31d2c1faae24b06eb3b803cc86cdff8ea6fdad9 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 28 Dec 2026 22:18:07 -0800
+Subject: [PATCH] Parse: Check for ASCII identifiers without decoding them
+
+The mangler asks for each identifier whether it must be escaped, and the
+importer asks for each name whether it is valid with backticks. Both decoded
+the name as UTF-8 and compared each character with a list of ranges.
+
+Nearly all names are ASCII identifiers. Look for those first, with Clang's
+table of characters.
+---
+ lib/Parse/Lexer.cpp            | 18 ++++++++++++++++-
+ unittests/Parse/LexerTests.cpp | 35 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/lib/Parse/Lexer.cpp b/lib/Parse/Lexer.cpp
+index b3016b41c4d..4c0fc74de5b 100644
+--- a/lib/Parse/Lexer.cpp
++++ b/lib/Parse/Lexer.cpp
+@@ -665,8 +665,22 @@ static bool isEscapedIdentifierEntirelyWhitespace(StringRef string) {
+   return p == end;
+ }
+ 
++/// Returns true if the given string is an identifier with only ASCII
++/// characters. Nearly all identifiers are, and to find out, their characters
++/// don't have to be decoded.
++static bool isASCIIIdentifier(StringRef string) {
++  if (string.empty() || !clang::isAsciiIdentifierStart(string.front()))
++    return false;
++  for (char c : string.drop_front()) {
++    if (!clang::isAsciiIdentifierContinue(c, /*dollar*/true))
++      return false;
++  }
++  return true;
++}
++
+ bool Lexer::isIdentifier(StringRef string) {
+   if (string.empty()) return false;
++  if (isASCIIIdentifier(string)) return true;
+   char const *p = string.data(), *end = string.end();
+   if (!advanceIfValidStartOfIdentifier(p, end))
+     return false;
+@@ -675,7 +689,7 @@ bool Lexer::isIdentifier(StringRef string) {
+ }
+ 
+ bool Lexer::identifierMustAlwaysBeEscaped(StringRef str) {
+-  if (str.empty())
++  if (str.empty() || isASCIIIdentifier(str))
+     return false;
+ 
+   bool mustEscape =
+@@ -692,6 +706,8 @@ bool Lexer::identifierMustAlwaysBeEscaped(StringRef str) {
+ bool Lexer::isValidAsEscapedIdentifier(StringRef string) {
+   if (string.empty())
+     return false;
++  if (isASCIIIdentifier(string))
++    return true;
+   char const *p = string.data(), *end = string.end();
+   if (!advanceIfValidEscapedIdentifier(p, end))
+     return false;
+diff --git a/unittests/Parse/LexerTests.cpp b/unittests/Parse/LexerTests.cpp
+index 996578042ac..e4f8856ece4 100644
+--- a/unittests/Parse/LexerTests.cpp
++++ b/unittests/Parse/LexerTests.cpp
+@@ -82,6 +82,41 @@ TEST_F(LexerTest, TokenizeWithComments) {
+             Toks[0].getLoc().getAdvancedLoc(8));
+ }
+ 
++TEST_F(LexerTest, IdentifierChecks) {
++  struct {
++    StringRef Name;
++    bool IsIdentifier, MustBeEscaped, IsValidEscaped;
++  } Cases[] = {
++      {"", false, false, false},
++      {"a", true, false, true},
++      {"_a1", true, false, true},
++      {"a$b", true, false, true},
++      {"$", false, true, true},
++      {"$a", false, false, true},
++      {"1a", false, true, true},
++      {"a b", false, true, true},
++      {"a-b", false, true, true},
++      {" ", false, true, false},
++      {"+", false, false, true},
++      {"a`b", false, true, false},
++      {"a\\b", false, true, false},
++      {"a\nb", false, true, false},
++      {"\xC3\xA9t\xC3\xA9", true, false, true},         // été
++      {"caf\xC3\xA9", true, false, true},               // café
++      {"e\xCC\x81", true, false, true},                 // e, U+0301
++      {"\xCC\x81" "e", false, true, true},              // U+0301, e
++      {"a\xC2\xA0" "b", false, true, false},            // U+00A0
++      {"a\xC3", false, true, false},                    // not UTF-8
++  };
++  for (auto &Case : Cases) {
++    EXPECT_EQ(Case.IsIdentifier, Lexer::isIdentifier(Case.Name)) << Case.Name.str();
++    EXPECT_EQ(Case.MustBeEscaped,
++              Lexer::identifierMustAlwaysBeEscaped(Case.Name)) << Case.Name.str();
++    EXPECT_EQ(Case.IsValidEscaped,
++              Lexer::isValidAsEscapedIdentifier(Case.Name)) << Case.Name.str();
++  }
++}
++
+ TEST_F(LexerTest, EOFTokenLengthIsZero) {
+   const char *Source = "meow";
+   std::vector<tok> ExpectedTokens{ tok::identifier, tok::eof };
+
+base-commit: 6228f6664b2322eb531f7f50b416650618600585
