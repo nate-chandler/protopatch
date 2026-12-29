@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift
+base: 6228f6664b2322eb531f7f50b416650618600585
+branch: class-casts/20261228/1
+head: b94abef829a965bc7852a793d47022316e326960
+commits: 1
+exported: 2026-12-29T01:26:07Z

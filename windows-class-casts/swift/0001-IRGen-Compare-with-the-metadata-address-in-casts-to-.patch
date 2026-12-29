@@ -1,0 +1,151 @@
+From b94abef829a965bc7852a793d47022316e326960 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 11:00:05 -0800
+Subject: [PATCH] IRGen: Compare with the metadata address in casts to final
+ classes on Windows
+
+A cast to a final class compares the isa pointer of the object with the
+address of the class metadata. On Windows, where class metadata is
+initialized lazily, it called the metadata accessor to get that address.
+Accessors are not inlined, so each such cast costs a call.
+
+The call isn't needed. The runtime initializes metadata in place unless the
+class has resilient ancestry, and such classes don't get here. Other
+platforms rely on that already, for classes with a generic superclass, whose
+metadata is initialized at run time there too. And the comparison doesn't
+need the metadata to be initialized: if the object is an instance of the
+class, it is.
+
+Keep calling the accessor for a class in another DLL, which might not export
+the address of the metadata.
+
+The Swift parts of the optimizer cast instructions to their classes all the
+time: on Windows, 3 to 4% of the instructions executed by the compiler were
+in metadata accessors.
+---
+ lib/IRGen/GenCast.cpp                  | 15 ++++-
+ test/IRGen/windows-fast-class-cast.sil | 87 ++++++++++++++++++++++++++
+ 2 files changed, 100 insertions(+), 2 deletions(-)
+ create mode 100644 test/IRGen/windows-fast-class-cast.sil
+
+diff --git a/lib/IRGen/GenCast.cpp b/lib/IRGen/GenCast.cpp
+index 09314e01e31..7c06d44df0b 100644
+--- a/lib/IRGen/GenCast.cpp
++++ b/lib/IRGen/GenCast.cpp
+@@ -1282,8 +1282,19 @@ llvm::Value *irgen::emitFastClassCastIfPossible(
+   }
+ 
+   // Get the metadata pointer of the destination class type.
+-  llvm::Value *destMetadata = IGF.IGM.getAddrOfTypeMetadata(targetFormalType);
+-  if (IGF.IGM.IRGen.Opts.LazyInitializeClassMetadata) {
++  llvm::Constant *metadataAddr =
++      IGF.IGM.getAddrOfTypeMetadata(targetFormalType);
++  llvm::Value *destMetadata = metadataAddr;
++
++  // Metadata which is initialized lazily is still at a fixed address: with the
++  // ancestry checked above, the runtime never relocates it. And if the object
++  // is an instance of the class, somebody has initialized it already. Only for
++  // a class in another DLL, which might not export the address, ask the
++  // metadata accessor.
++  auto *metadataGlobal = dyn_cast<llvm::GlobalValue>(
++      metadataAddr->stripInBoundsConstantOffsets());
++  if (IGF.IGM.IRGen.Opts.LazyInitializeClassMetadata &&
++      (!metadataGlobal || metadataGlobal->hasDLLImportStorageClass())) {
+     llvm::Function *accessor =
+         IGF.IGM.getAddrOfTypeMetadataAccessFunction(targetFormalType,
+                                                     NotForDefinition);
+diff --git a/test/IRGen/windows-fast-class-cast.sil b/test/IRGen/windows-fast-class-cast.sil
+new file mode 100644
+index 00000000000..b17529fdb4f
+--- /dev/null
++++ b/test/IRGen/windows-fast-class-cast.sil
+@@ -0,0 +1,87 @@
++// A cast to a final class compares the isa pointer with the address of the
++// class metadata. On Windows, class metadata is initialized lazily, but in
++// place, so this needs no call of the metadata accessor there either, unless
++// the class is in another DLL.
++
++// RUN: %empty-directory(%t)
++// RUN: %empty-directory(%t/static)
++// RUN: %empty-directory(%t/dynamic)
++// RUN: split-file %s %t
++
++// RUN: %swift -target x86_64-unknown-windows-msvc -parse-stdlib -parse-as-library -emit-module -static -module-name Classes -o %t/static/Classes.swiftmodule %t/Classes.swift
++// RUN: %swift -target x86_64-unknown-windows-msvc -parse-stdlib -parse-as-library -emit-module -module-name Classes -o %t/dynamic/Classes.swiftmodule %t/Classes.swift
++
++// RUN: %swift -target x86_64-unknown-windows-msvc -parse-stdlib -module-name main -I %t/static -emit-ir %t/main.sil | %FileCheck %t/main.sil --check-prefixes=CHECK,STATIC
++// RUN: %swift -target x86_64-unknown-windows-msvc -parse-stdlib -module-name main -I %t/dynamic -emit-ir %t/main.sil | %FileCheck %t/main.sil --check-prefixes=CHECK,DYNAMIC
++
++// REQUIRES: CODEGENERATOR=X86
++
++//--- Classes.swift
++open class Base {
++  public init() {}
++}
++
++public final class Final: Base {}
++
++//--- main.sil
++sil_stage canonical
++
++import Builtin
++import Classes
++
++class LocalBase {}
++
++final class LocalFinal : LocalBase {}
++
++sil_vtable LocalBase {}
++sil_vtable LocalFinal {}
++
++// STATIC:  @"$s7Classes5FinalCN" = external global
++// DYNAMIC: @"$s7Classes5FinalCN" = external dllimport global
++
++// CHECK-LABEL: define {{.*}} @cast_to_class_of_this_module(
++// CHECK-NOT:     call
++// CHECK:         [[ISA:%.*]] = load ptr, ptr %0
++// CHECK-NOT:     call
++// CHECK:         icmp ne ptr {{.*}}@"$s4main10LocalFinalCMf"{{.*}}, [[ISA]]
++// CHECK-NOT:     call
++// CHECK:       }
++sil @cast_to_class_of_this_module : $@convention(thin) (@guaranteed LocalBase) -> Builtin.Int1 {
++bb0(%0 : $LocalBase):
++  checked_cast_br LocalBase in %0 : $LocalBase to LocalFinal, bb1, bb2
++
++bb1(%2 : $LocalFinal):
++  %3 = integer_literal $Builtin.Int1, -1
++  br bb3(%3 : $Builtin.Int1)
++
++bb2:
++  %5 = integer_literal $Builtin.Int1, 0
++  br bb3(%5 : $Builtin.Int1)
++
++bb3(%7 : $Builtin.Int1):
++  return %7 : $Builtin.Int1
++}
++
++// CHECK-LABEL:   define {{.*}} @cast_to_class_of_other_module(
++// STATIC-NOT:      call
++// STATIC:          icmp ne ptr @"$s7Classes5FinalCN", {{%.*}}
++// STATIC-NOT:      call
++// DYNAMIC:         [[RESPONSE:%.*]] = call swiftcc %swift.metadata_response @"$s7Classes5FinalCMa"(
++// DYNAMIC:         [[METADATA:%.*]] = extractvalue %swift.metadata_response [[RESPONSE]], 0
++// DYNAMIC:         icmp ne ptr [[METADATA]], {{%.*}}
++// CHECK:         }
++sil @cast_to_class_of_other_module : $@convention(thin) (@guaranteed Base) -> Builtin.Int1 {
++bb0(%0 : $Base):
++  checked_cast_br Base in %0 : $Base to Final, bb1, bb2
++
++bb1(%2 : $Final):
++  %3 = integer_literal $Builtin.Int1, -1
++  br bb3(%3 : $Builtin.Int1)
++
++bb2:
++  %5 = integer_literal $Builtin.Int1, 0
++  br bb3(%5 : $Builtin.Int1)
++
++bb3(%7 : $Builtin.Int1):
++  return %7 : $Builtin.Int1
++}
+
+base-commit: 6228f6664b2322eb531f7f50b416650618600585
