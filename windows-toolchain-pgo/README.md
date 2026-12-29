@@ -16,11 +16,14 @@ each command run with every toolchain within seconds. The first two rows are
 against compilers without PGO, the others against compilers with IR-level PGO
 unless they say otherwise. Where the objects were compared they were the same
 from every toolchain, except from those which also shrink-wrap the app's ARM64
-code.
+code and from the one with `windows-class-casts`, which changes Swift code.
 
 Copies of one toolchain differ as well, so a single pair of toolchains tells
 differences only above about 0.5 to 1% on ARM64 and 0.2% on x86-64. Results
-marked * come from three copies of each toolchain, which tell about 0.2%.
+marked * come from three copies of each toolchain, which tell about 0.2%. Those
+marked ** too; they are against PGO with the SIL name hashed once, and their
+debug figures leave out one very long job whose time depends on what runs beside
+it.
 
 | Experiment | ARM64 debug | ARM64 release | x86-64 debug | x86-64 release | Outcome | Patches |
 |---|---|---|---|---|---|---|
@@ -28,9 +31,16 @@ marked * come from three copies of each toolchain, which tell about 0.2%.
 | Hash a SIL name once | -2.1% (Swift jobs) | -17.9% | not measured | -13.7% | keep | `sil-lookup-hash` |
 | The same, with PGO | -1.5% | -20.0% | -1.6% | -15.2% | keep | `sil-lookup-hash` |
 | Layout by block counts | -2.7%* | -2.5%* | -1.3 to -1.6% | -1.9%* | keep | `coff-block-counts` |
-| Rarely run blocks placed apart, on the block counts | -0.5%* | -0.9%* | -0.4% | +0.3%* | keep on ARM64, not on x86-64 | `coff-block-parts-order` |
+| Rarely run blocks placed apart, on the block counts | -0.5%* | -0.9%* | -0.4% | +0.3%* | keep; on x86-64 only with the next row | `coff-block-parts-order` |
 | Alignment of hot code, on the row above | none | not measured | -0.2% | -0.8%* | keep on x86-64 | `hot-code-alignment` |
-| Shrink wrapping | -0.5%* | -1.0%* | -0.2%* | -0.3%* | keep on ARM64, open on x86-64 | `windows-shrink-wrapping` |
+| Alignment, on the block counts alone | not measured | not measured | -0.3%* | -0.2%* | less than the two rows above together: -0.6%*, -0.6%* | `hot-code-alignment` |
+| Shrink wrapping | -0.5%* | -1.0%* | -0.4%** | -0.4%** | keep | `windows-shrink-wrapping` |
+| Clang's lookup tables merged later | -3.2%** | -1.2%** | -3.9%** | -2.0%** | keep | `clang-deferred-merge` |
+| Casts to final Swift classes without a call | -0.3%** | -1.6%** | -0.2%** | -1.9%** | keep | `windows-class-casts` |
+| Keys of the Swift compiler's requests hashed inline | -0.8%** | -0.5%** | -1.1%** | -0.7%** | keep | `request-hashing` |
+| Call graph not renumbered for each coroutine | one long job halved, others -0.3%** | 0.0%** | one long job halved, others -0.1%** | 0.0%** | keep | `coroutine-split-call-graph` |
+| Register pressure limits from a table, a backport | -0.2%** | -0.5%** | -0.1%** | -0.4%** | small gain | `register-pressure-limits` |
+| Compilers built for newer processors: ARMv8.2, x86-64-v2 | +0.1%** | +0.1%** | -0.1%** | +0.2%** | no use | none: a compiler option |
 | Two slow paths split off by hand, on all rows marked keep | -0.1%*, no gain shown | -0.4%* | not measured | not measured | small gain on ARM64 | `slow-path-splitting` |
 | Cost of the first use of a saved register | -0.1%*, no gain shown | +0.4%* | -0.3% | +0.2%* | no use | option `regalloc-csr-first-time-cost=16384` |
 | Training on rebuilds too | +0.1%*, no gain shown | +0.6%* | -0.3% | -0.2% | no use on ARM64, little on x86-64 | none: a profile |
@@ -51,6 +61,7 @@ The compile commands of the release build were not run with these:
 | Path cloning, on the block counts | -0.1% | not measured | closed | `path-cloning-block-counts` |
 | Block counts for earlier passes | -0.1% modelled | -0.1% modelled | stopped | `early-block-counts` |
 | Hot and cold data apart | under 0.1% estimated | under 0.1% estimated | not built | none |
+| Memory in 64 KB pages | at most -0.3% estimated | at most -0.5% estimated | not built | none |
 | Slow paths split off by the compiler, everywhere | at most -3.0% modelled | at most -1.8% modelled | not built, open | none; two by hand: above |
 
 The changes marked "keep", the register cost and the training on rebuilds in
