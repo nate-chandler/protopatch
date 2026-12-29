@@ -1,0 +1,41 @@
+From 99aac5bb67e6f72beabf97c4f22e90a24a881bcb Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Sun, 27 Dec 2026 11:46:08 -0800
+Subject: [PATCH] Evaluator: Hash the inputs of a request only once (NFC)
+
+The hash of a SimpleRequest combined the ID of the request's type with the
+hash of its inputs, so even a request with one pointer was hashed in two
+steps. The type isn't needed there: the evaluator's caches have a table
+per request type, and AnyRequest adds the ID itself.
+
+Hash the inputs only, and hash a single pointer inline with hash_value().
+hash_combine() stores it in a buffer and calls xxh3_64bits().
+---
+ include/swift/AST/SimpleRequest.h | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/include/swift/AST/SimpleRequest.h b/include/swift/AST/SimpleRequest.h
+index e8243351693..9c0e1ee5d21 100644
+--- a/include/swift/AST/SimpleRequest.h
++++ b/include/swift/AST/SimpleRequest.h
+@@ -334,10 +334,16 @@ public:
+     return !(lhs == rhs);
+   }
+ 
++  /// Hashes the inputs only. The evaluator's caches have a table per request
++  /// type, and \c AnyRequest adds the type to this hash.
+   friend llvm::hash_code hash_value(const SimpleRequest &request) {
+-    using llvm::hash_combine;
++    using llvm::hash_value;
+ 
+-    return hash_combine(TypeID<Derived>::value, request.storage);
++    // The input of the most frequent requests is one pointer. Hash it inline.
++    if constexpr (sizeof...(Inputs) == 1 && (std::is_pointer_v<Inputs> && ...))
++      return hash_value(std::get<0>(request.storage));
++    else
++      return hash_value(request.storage);
+   }
+ 
+   friend void simple_display(llvm::raw_ostream &out,
+
+base-commit: 3e5bd8df1d29f4494e1a08c68824536216327372
