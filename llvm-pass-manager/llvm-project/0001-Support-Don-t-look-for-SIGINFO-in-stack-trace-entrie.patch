@@ -1,0 +1,73 @@
+From 93963585aacfbf170487f535d86f75f742a7d6f5 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 29 Dec 2026 08:50:51 -0800
+Subject: [PATCH 1/2] [Support] Don't look for SIGINFO in stack trace entries
+ on Windows
+
+Each time a PrettyStackTraceEntry is made or destroyed, it checks whether
+someone asked for a stack trace with SIGINFO or SIGUSR1. Windows has no such
+signal, and SetInfoSignalFunction does nothing there, so the check never finds
+anything. It was most of the work of an entry, though: a second thread-local
+variable and an atomic counter. Compilers make billions of entries in the build
+of a large app: for each run of a pass in LLVM, for each function pass and
+request in Swift.
+---
+ llvm/lib/Support/PrettyStackTrace.cpp | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/llvm/lib/Support/PrettyStackTrace.cpp b/llvm/lib/Support/PrettyStackTrace.cpp
+index eff99473b205..364144d5f294 100644
+--- a/llvm/lib/Support/PrettyStackTrace.cpp
++++ b/llvm/lib/Support/PrettyStackTrace.cpp
+@@ -52,6 +52,16 @@ static const char *BugReportMsg =
+ // thread-local variable.
+ static LLVM_THREAD_LOCAL PrettyStackTraceEntry *PrettyStackTraceHead = nullptr;
+ 
++// Windows has no signal to ask for a stack trace (see
++// sys::SetInfoSignalFunction), so don't look for one each time an entry is made
++// or destroyed. Compilers do that billions of times in a large build.
++#ifndef _WIN32
++#define ENABLE_SIGINFO_BACKTRACES 1
++#else
++#define ENABLE_SIGINFO_BACKTRACES 0
++#endif
++
++#if ENABLE_SIGINFO_BACKTRACES
+ // The use of 'volatile' here is to ensure that any particular thread always
+ // reloads the value of the counter. The 'std::atomic' allows us to specify that
+ // this variable is accessed in an unsychronized way (it's not actually
+@@ -66,6 +76,7 @@ static LLVM_THREAD_LOCAL PrettyStackTraceEntry *PrettyStackTraceHead = nullptr;
+ // but the program won't crash.
+ static volatile std::atomic<unsigned> GlobalSigInfoGenerationCounter = 1;
+ static LLVM_THREAD_LOCAL unsigned ThreadLocalSigInfoGenerationCounter = 0;
++#endif // ENABLE_SIGINFO_BACKTRACES
+ 
+ namespace llvm {
+ PrettyStackTraceEntry *ReverseStackTrace(PrettyStackTraceEntry *Head) {
+@@ -204,6 +215,7 @@ static void CrashHandler(void *) {
+ }
+ 
+ static void printForSigInfoIfNeeded() {
++#if ENABLE_SIGINFO_BACKTRACES
+   unsigned CurrentSigInfoGeneration =
+       GlobalSigInfoGenerationCounter.load(std::memory_order_relaxed);
+   if (ThreadLocalSigInfoGenerationCounter == 0 ||
+@@ -213,6 +225,7 @@ static void printForSigInfoIfNeeded() {
+ 
+   PrintCurStackTrace(errs());
+   ThreadLocalSigInfoGenerationCounter = CurrentSigInfoGeneration;
++#endif
+ }
+ 
+ #endif // ENABLE_BACKTRACES
+@@ -297,7 +310,7 @@ void llvm::EnablePrettyStackTrace() {
+ }
+ 
+ void llvm::EnablePrettyStackTraceOnSigInfoForThisThread(bool ShouldEnable) {
+-#if ENABLE_BACKTRACES
++#if ENABLE_BACKTRACES && ENABLE_SIGINFO_BACKTRACES
+   if (!ShouldEnable) {
+     ThreadLocalSigInfoGenerationCounter = 0;
+     return;
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81

@@ -1,0 +1,61 @@
+From 46d45f9de5937f0a359aa094d66070cbd00c2bae Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 29 Dec 2026 08:50:51 -0800
+Subject: [PATCH 2/2] [IR] Skip timers and time traces in the legacy pass
+ manager when off
+
+FPPassManager::runOnFunction asked for a pass timer and began a time trace
+scope for each pass, which found out each time that neither is enabled. Look at
+the flags first.
+---
+ llvm/lib/IR/LegacyPassManager.cpp | 8 ++++++--
+ llvm/lib/IR/PassTimingInfo.cpp    | 3 +++
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/llvm/lib/IR/LegacyPassManager.cpp b/llvm/lib/IR/LegacyPassManager.cpp
+index 48310f048f11..000c8815e310 100644
+--- a/llvm/lib/IR/LegacyPassManager.cpp
++++ b/llvm/lib/IR/LegacyPassManager.cpp
+@@ -30,6 +30,7 @@
+ #include "llvm/Support/TimeProfiler.h"
+ #include "llvm/Support/Timer.h"
+ #include "llvm/Support/raw_ostream.h"
++#include <optional>
+ 
+ using namespace llvm;
+ 
+@@ -1368,6 +1369,7 @@ bool FPPassManager::runOnFunction(Function &F) {
+   // Store name outside of loop to avoid redundant calls.
+   const StringRef Name = F.getName();
+   llvm::TimeTraceScope FunctionScope("OptFunction", Name);
++  const bool IsTimeTracing = timeTraceProfilerEnabled();
+   SmallString<0> BeforeStr, AfterStr;
+   for (unsigned Index = 0; Index < getNumContainedPasses(); ++Index) {
+     FunctionPass *FP = getContainedPass(Index);
+@@ -1375,8 +1377,10 @@ bool FPPassManager::runOnFunction(Function &F) {
+ 
+     // Call getPassName only when required. The call itself is fairly cheap, but
+     // still virtual and repeated calling adds unnecessary overhead.
+-    llvm::TimeTraceScope PassScope(
+-        "RunPass", [FP]() { return std::string(FP->getPassName()); });
++    std::optional<llvm::TimeTraceScope> PassScope;
++    if (LLVM_UNLIKELY(IsTimeTracing))
++      PassScope.emplace("RunPass",
++                        [FP]() { return std::string(FP->getPassName()); });
+ 
+     dumpPassInfo(FP, EXECUTION_MSG, ON_FUNCTION_MSG, Name);
+     dumpRequiredSet(FP);
+diff --git a/llvm/lib/IR/PassTimingInfo.cpp b/llvm/lib/IR/PassTimingInfo.cpp
+index 487cef0bce12..0627f3715136 100644
+--- a/llvm/lib/IR/PassTimingInfo.cpp
++++ b/llvm/lib/IR/PassTimingInfo.cpp
+@@ -140,6 +140,9 @@ PassTimingInfo *PassTimingInfo::TheTimeInfo;
+ } // namespace
+ 
+ Timer *llvm::getPassTimer(Pass *P) {
++  // The pass managers ask for a timer each time they run a pass.
++  if (LLVM_LIKELY(!TimePassesIsEnabled && !legacy::PassTimingInfo::TheTimeInfo))
++    return nullptr;
+   legacy::PassTimingInfo::init();
+   if (legacy::PassTimingInfo::TheTimeInfo)
+     return legacy::PassTimingInfo::TheTimeInfo->getPassTimer(P, P);

@@ -1,0 +1,6 @@
+upstream: git@github.com:swiftlang/llvm-project.git
+base: 8827b53b453233b7a3ba735654585ec6cd704b81
+branch: pretty-stack-trace/20261229/1
+head: 46d45f9de5937f0a359aa094d66070cbd00c2bae
+commits: 2
+exported: 2026-12-30T08:14:10Z
