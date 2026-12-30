@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift.git
+base: 3e5bd8df1d29f4494e1a08c68824536216327372
+branch: sil-pass-manager/20261229/1
+head: f773db698119cfe80acce65989fc1040a8d61081
+commits: 1
+exported: 2026-12-30T08:14:22Z

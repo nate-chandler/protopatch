@@ -1,0 +1,323 @@
+From f773db698119cfe80acce65989fc1040a8d61081 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 29 Dec 2026 08:48:40 -0800
+Subject: [PATCH] SILOptimizer: Look at the debug options for passes only if
+ any is set
+
+The pass manager checked more than 20 command line options before and after
+each run of a function pass: which passes to print, verify, disable, break
+before or measure. It also read the clock twice, for options which print the
+run time. Function passes run hundreds of millions of times in the build of a
+large app, and most runs have little to do.
+
+Find out once, when the pass manager is made, whether any of those options is
+set, and leave everything that serves them out if not. The same goes for the
+check before each sub-pass, which is inline now.
+
+No functional change.
+---
+ .../SILOptimizer/PassManager/PassManager.h    |  19 ++-
+ .../SILOptimizer/Utils/OptimizerStatsUtils.h  |   4 +
+ lib/SILOptimizer/PassManager/PassManager.cpp  | 128 ++++++++++++------
+ .../Utils/OptimizerStatsUtils.cpp             |   8 +-
+ 4 files changed, 115 insertions(+), 44 deletions(-)
+
+diff --git a/include/swift/SILOptimizer/PassManager/PassManager.h b/include/swift/SILOptimizer/PassManager/PassManager.h
+index 75cf80e7bc7..1216a7ae514 100644
+--- a/include/swift/SILOptimizer/PassManager/PassManager.h
++++ b/include/swift/SILOptimizer/PassManager/PassManager.h
+@@ -226,6 +226,12 @@ class SILPassManager {
+   /// OptimizationMode::NoOptimization.
+   bool isMandatory = false;
+ 
++  /// True if an option is set which prints, verifies, measures, breaks before,
++  /// disables or limits the number of passes or sub-passes. Function passes run
++  /// so often that it costs noticeable time to look at all those options before
++  /// and after each run.
++  bool isDebuggingPasses = false;
++
+   /// The notification handler for this specific SILPassManager.
+   ///
+   /// This is not owned by the pass manager, it is owned by the SILModule which
+@@ -409,7 +415,13 @@ public:
+ 
+   using Transformee = llvm::PointerUnion<SILValue, SILInstruction *>;
+   bool continueWithNextSubpassRun(std::optional<Transformee> forTransformee,
+-                                  SILFunction *function, SILTransform *trans);
++                                  SILFunction *function, SILTransform *trans) {
++    if (LLVM_LIKELY(!isDebuggingPasses)) {
++      ++numSubpassesRun;
++      return true;
++    }
++    return debugNextSubpassRun(forTransformee, function, trans);
++  }
+ 
+   static bool isPassDisabled(StringRef passName);
+   static bool isInstructionPassDisabled(StringRef instName);
+@@ -493,6 +505,11 @@ private:
+   std::chrono::nanoseconds runTransformBody(SILTransform *T,
+                                             llvm::function_ref<void()> run);
+ 
++  /// The slow path of continueWithNextSubpassRun, for \c isDebuggingPasses.
++  bool debugNextSubpassRun(std::optional<llvm::PointerUnion<
++                               SILValue, SILInstruction *>> forTransformee,
++                           SILFunction *function, SILTransform *trans);
++
+   /// Run the \p TransIdx'th pass on the function \p F.
+   void runPassOnFunction(unsigned TransIdx, SILFunction *F);
+ 
+diff --git a/include/swift/SILOptimizer/Utils/OptimizerStatsUtils.h b/include/swift/SILOptimizer/Utils/OptimizerStatsUtils.h
+index 3ace393bb31..154ddae8b1f 100644
+--- a/include/swift/SILOptimizer/Utils/OptimizerStatsUtils.h
++++ b/include/swift/SILOptimizer/Utils/OptimizerStatsUtils.h
+@@ -21,6 +21,10 @@ class SILModule;
+ class SILTransform;
+ class SILPassManager;
+ 
++/// Returns true if an option is set for which the functions below collect
++/// statistics. Otherwise they do nothing.
++bool isCollectingSILModuleStats();
++
+ /// Updates SILModule stats before executing the transform \p Transform.
+ ///
+ /// \param M SILModule to be processed
+diff --git a/lib/SILOptimizer/PassManager/PassManager.cpp b/lib/SILOptimizer/PassManager/PassManager.cpp
+index 3c93139be2b..14144a59366 100644
+--- a/lib/SILOptimizer/PassManager/PassManager.cpp
++++ b/lib/SILOptimizer/PassManager/PassManager.cpp
+@@ -449,6 +449,30 @@ void swift::executePassPipelinePlan(SILModule *SM,
+   (void)evaluateOrFatal(evaluator, ExecuteSILPipelineRequest{desc});
+ }
+ 
++/// Returns true if an option is set which looks at single passes or sub-passes,
++/// except for those which limit their number.
++static bool hasOptionsForSinglePasses() {
++  // Printing.
++  if (SILPrintAll || SILPrintPassName || SILPrintPassTime || SILPrintLast ||
++      SILPrintEverySubpass || !SILPrintPassMD5.empty() ||
++      !functionSelectionEmpty() || !SILPrintBefore.empty() ||
++      !SILPrintAfter.empty() || !SILPrintAround.empty() ||
++      !SILViewDom.empty() || !SILViewDomOnly.empty())
++    return true;
++
++  // Verification.
++  if (SILForceVerifyAll || !SILForceVerifyAroundPass.empty() ||
++      !SILVerifyBeforePass.empty() || !SILVerifyAfterPass.empty() ||
++      !SILVerifyAroundPass.empty())
++    return true;
++
++  // Everything else.
++  return SILOptProfileRepeat != 1 || !SILDisablePass.empty() ||
++         !SILBreakOnFun.empty() || !SILBreakOnPass.empty() ||
++         !SILBreakBeforePassCount.empty() || SILStatsSubpass ||
++         isCollectingSILModuleStats();
++}
++
+ SILPassManager::SILPassManager(SILModule *M, bool isMandatory,
+                                irgen::IRGenModule *IRMod)
+     : Mod(M), IRMod(IRMod), irgen(nullptr),
+@@ -484,6 +508,10 @@ SILPassManager::SILPassManager(SILModule *M, bool isMandatory,
+     parseBreakBeforePassCount(SILBreakBeforePassCount);
+   }
+ 
++  isDebuggingPasses = maxNumPassesToRun != UINT_MAX ||
++                      maxNumSubpassesToRun != UINT_MAX ||
++                      hasOptionsForSinglePasses();
++
+   for (SILAnalysis *A : Analyses) {
+     A->initialize(this);
+   }
+@@ -553,7 +581,7 @@ getTransformeeName(std::optional<SILPassManager::Transformee> transformee) {
+   }
+ }
+ 
+-bool SILPassManager::continueWithNextSubpassRun(
++bool SILPassManager::debugNextSubpassRun(
+     std::optional<Transformee> origTransformee, SILFunction *function,
+     SILTransform *trans) {
+   // Rewrite .some(nullptr) as .none.
+@@ -800,7 +828,7 @@ void SILPassManager::verifyAfterPass(SILTransform *T,
+   if (getOptions().VerifyAll && changed) {
+     for (SILFunction *F : Functions)
+       verifyFunction(F, /*allAnalyses=*/false);
+-  } else if (verifyAfter(T)) {
++  } else if (isDebuggingPasses && verifyAfter(T)) {
+     for (SILFunction *F : Functions)
+       verifyFunction(F, /*allAnalyses=*/true);
+   }
+@@ -833,27 +861,38 @@ void SILPassManager::runPassOnFunction(unsigned TransIdx, SILFunction *F) {
+     return;
+   }
+ 
+-  if (isDisabled(SFT, F)) {
+-    if (SILPrintPassName)
+-      dumpPassInfo("(Disabled)", TransIdx, F);
+-    return;
+-  }
++  if (isDebuggingPasses) {
++    if (isDisabled(SFT, F)) {
++      if (SILPrintPassName)
++        dumpPassInfo("(Disabled)", TransIdx, F);
++      return;
++    }
+ 
+-  updateSILModuleStatsBeforeTransform(F->getModule(), SFT, *this, NumPassesRun);
++    updateSILModuleStatsBeforeTransform(F->getModule(), SFT, *this,
++                                        NumPassesRun);
++  }
+ 
+   CurrentPassHasInvalidated = false;
+   currentPassDependsOnCalleeBodies = false;
+   numSubpassesRun = 0;
+ 
+-  if (verifyBefore(SFT))
+-    verifyFunction(F, /*allAnalyses=*/true);
++  if (isDebuggingPasses) {
++    if (verifyBefore(SFT))
++      verifyFunction(F, /*allAnalyses=*/true);
+ 
+-  if (SILPrintPassName)
+-    dumpPassInfo("Run", TransIdx, F);
++    if (SILPrintPassName)
++      dumpPassInfo("Run", TransIdx, F);
+ 
+-  beforePassOnFunction(TransIdx, F);
++    beforePassOnFunction(TransIdx, F);
++  }
+ 
+-  llvm::sys::TimePoint<> startTime = std::chrono::system_clock::now();
++  // Only options read the run time of a pass.
++  auto getTime = [&]() -> llvm::sys::TimePoint<> {
++    if (!isDebuggingPasses)
++      return {};
++    return std::chrono::system_clock::now();
++  };
++  llvm::sys::TimePoint<> startTime = getTime();
+   std::chrono::nanoseconds duration(0);
+ 
+   enum {
+@@ -877,7 +916,7 @@ void SILPassManager::runPassOnFunction(unsigned TransIdx, SILFunction *F) {
+ 
+     if (CurrentPassHasInvalidated) {
+       // Pause time measurement while invalidating analysis and restoring the snapshot.
+-      duration += (std::chrono::system_clock::now() - startTime);
++      duration += (getTime() - startTime);
+ 
+       if (runIdx < numRepeats - 1) {
+         invalidateAnalysis(F, SILAnalysis::InvalidationKind::Everything);
+@@ -885,31 +924,36 @@ void SILPassManager::runPassOnFunction(unsigned TransIdx, SILFunction *F) {
+       }
+       
+       // Continue time measurement (including flushing deleted instructions).
+-      startTime = std::chrono::system_clock::now();
++      startTime = getTime();
+     } else {
+       if (Mod->hasInstructionsScheduledForDeletion()) {
+         // Last chance for invalidating analysis if the pass forgot to call invalidateAnalysis.
+         invalidateAnalysis(F, SILAnalysis::InvalidationKind::FunctionBody);
+       }
+     }
+-    Mod->flushDeletedInsts();
++    if (Mod->hasInstructionsScheduledForDeletion())
++      Mod->flushDeletedInsts();
+   }
+ 
+-  duration += (std::chrono::system_clock::now() - startTime);
+-  totalPassRuntime += duration;
+-  printPassTime(SFT, duration, F);
+-  printPassMD5(TransIdx, F, [&](llvm::raw_ostream &os) { F->print(os); });
++  if (isDebuggingPasses) {
++    duration += (getTime() - startTime);
++    totalPassRuntime += duration;
++    printPassTime(SFT, duration, F);
++    printPassMD5(TransIdx, F, [&](llvm::raw_ostream &os) { F->print(os); });
++  }
+ 
+   if (numRepeats > 1)
+     F->deleteSnapshot(SnapshotID);
+ 
+   assert(analysesUnlocked() && "Expected all analyses to be unlocked!");
+ 
+-  // If this pass invalidated anything, print and verify.
+-  afterPassOnFunction(TransIdx, F);
++  if (isDebuggingPasses) {
++    // If this pass invalidated anything, print and verify.
++    afterPassOnFunction(TransIdx, F);
+ 
+-  updateSILModuleStatsAfterTransform(F->getModule(), SFT, *this, NumPassesRun,
+-                                     duration.count());
++    updateSILModuleStatsAfterTransform(F->getModule(), SFT, *this,
++                                       NumPassesRun, duration.count());
++  }
+ 
+   // Remember if this pass didn't change anything.
+   if (!CurrentPassHasInvalidated && !currentPassDependsOnCalleeBodies)
+@@ -917,22 +961,24 @@ void SILPassManager::runPassOnFunction(unsigned TransIdx, SILFunction *F) {
+ 
+   verifyAfterPass(SFT, F);
+ 
+-  // View the dominator tree at the specified pass count.
+-  auto viewDomAtPassCount = [&](StringRef option, bool shortNames) {
+-    unsigned passCount;
+-    if (option.getAsInteger(10, passCount))
+-      return;
+-    if (NumPassesRun == passCount) {
+-      if (shortNames)
+-        F->viewDomTreeOnly();
+-      else
+-        F->viewDomTree();
+-    }
+-  };
+-  if (!SILViewDom.empty())
+-    viewDomAtPassCount(SILViewDom, /*shortNames=*/false);
+-  else if (!SILViewDomOnly.empty())
+-    viewDomAtPassCount(SILViewDomOnly, /*shortNames=*/true);
++  if (isDebuggingPasses) {
++    // View the dominator tree at the specified pass count.
++    auto viewDomAtPassCount = [&](StringRef option, bool shortNames) {
++      unsigned passCount;
++      if (option.getAsInteger(10, passCount))
++        return;
++      if (NumPassesRun == passCount) {
++        if (shortNames)
++          F->viewDomTreeOnly();
++        else
++          F->viewDomTree();
++      }
++    };
++    if (!SILViewDom.empty())
++      viewDomAtPassCount(SILViewDom, /*shortNames=*/false);
++    else if (!SILViewDomOnly.empty())
++      viewDomAtPassCount(SILViewDomOnly, /*shortNames=*/true);
++  }
+ 
+   ++NumPassesRun;
+ }
+diff --git a/lib/SILOptimizer/Utils/OptimizerStatsUtils.cpp b/lib/SILOptimizer/Utils/OptimizerStatsUtils.cpp
+index c2d0030fee6..87f16c5e5ea 100644
+--- a/lib/SILOptimizer/Utils/OptimizerStatsUtils.cpp
++++ b/lib/SILOptimizer/Utils/OptimizerStatsUtils.cpp
+@@ -1379,6 +1379,11 @@ void OptimizerStatsAnalysis::endSubpass(TransformationContext &Ctx) {
+   CurrentSubpass = {};
+ }
+ 
++bool swift::isCollectingSILModuleStats() {
++  return SILStatsModules || SILStatsFunctions || SILStatsDumpAll ||
++         shouldTrackDebugVariables();
++}
++
+ /// Updates SILModule stats after finishing executing the
+ /// transform \p Transform.
+ ///
+@@ -1389,8 +1394,7 @@ void swift::updateSILModuleStatsAfterTransform(SILModule &M,
+                                                SILTransform *Transform,
+                                                SILPassManager &PM,
+                                                int PassNumber, int Duration) {
+-  if (!SILStatsModules && !SILStatsFunctions && !shouldTrackDebugVariables()
+-      && !SILStatsDumpAll)
++  if (!isCollectingSILModuleStats())
+     return;
+   TransformationContext Ctx(M, PM, Transform, PassNumber, Duration);
+   OptimizerStatsAnalysis *Stats = PM.getAnalysis<OptimizerStatsAnalysis>();
+
+base-commit: 3e5bd8df1d29f4494e1a08c68824536216327372
