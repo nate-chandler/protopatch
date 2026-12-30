@@ -1,0 +1,244 @@
+From d896b600db7b9598d50ca29b0bdff231aae6be0d Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 29 Dec 2026 10:05:12 -0800
+Subject: [PATCH] AST: Find the AST context of a declaration context without
+ walking up
+
+DeclContext::getASTContext() walked up to the module, two parents on
+average, and looked at the kind of each. Nearly every accessor in Decl.cpp
+calls it to get at the request evaluator: in a debug and a release build of
+a large app, the compiler made 11.7 billion calls, 0.6 to 0.8% of the
+instructions it executed.
+
+A declaration that is a context stored its parent twice, in Decl::Context
+and in the DeclContext. Keep the parent only in the DeclContext, and the AST
+context in Decl::Context, as modules did already. Then a context that is a
+declaration has the AST context at hand, and files, closures and
+initializers find it at the next declaration up. No object grows.
+
+setDeclContext() had to update both copies of the parent. Now there is only
+one.
+---
+ include/swift/AST/Decl.h           | 28 ++++++++---
+ lib/AST/Decl.cpp                   | 10 ++--
+ lib/AST/DeclContext.cpp            | 16 +++++-
+ unittests/AST/CMakeLists.txt       |  1 +
+ unittests/AST/DeclContextTests.cpp | 79 ++++++++++++++++++++++++++++++
+ 5 files changed, 124 insertions(+), 10 deletions(-)
+ create mode 100644 unittests/AST/DeclContextTests.cpp
+
+diff --git a/include/swift/AST/Decl.h b/include/swift/AST/Decl.h
+index 622c34be17d..0984518a44d 100644
+--- a/include/swift/AST/Decl.h
++++ b/include/swift/AST/Decl.h
+@@ -912,6 +912,7 @@ protected:
+   /// member context.
+   Decl *NextDecl = nullptr;
+   
++  friend class DeclContext;
+   friend class DeclIterator;
+   friend class IterableDeclContext;
+   friend class MemberLookupTable;
+@@ -923,6 +924,10 @@ protected:
+   friend class SPIGroupsRequest;
+ 
+ private:
++  /// The context this declaration is in, or the AST context if the declaration
++  /// is a context itself. Such a declaration has its parent in its DeclContext,
++  /// so there is no need to store it here as well, and
++  /// DeclContext::getASTContext() needn't walk up to the module.
+   llvm::PointerUnion<DeclContext *, ASTContext *> Context;
+ 
+   Decl(const Decl&) = delete;
+@@ -989,6 +994,10 @@ protected:
+     Bits.Decl.NoSPIGroups = false;
+     Bits.Decl.IsUnsafeComputed = false;
+     Bits.Decl.IsUnsafe = false;
++
++    if (auto *dc = context.dyn_cast<DeclContext *>())
++      if (DeclContext::classof(this))
++        Context = &dc->getASTContext();
+   }
+ 
+   /// Get the Clang node associated with this declaration.
+@@ -1033,12 +1042,7 @@ public:
+   bool canHaveComment() const;
+ 
+   LLVM_READONLY
+-  DeclContext *getDeclContext() const {
+-    if (auto dc = Context.dyn_cast<DeclContext *>())
+-      return dc;
+-
+-    return getDeclContextForModule();
+-  }
++  DeclContext *getDeclContext() const;
+   void setDeclContext(DeclContext *DC);
+ 
+   /// Retrieve the innermost declaration context corresponding to this
+@@ -10766,6 +10770,18 @@ inline DeclContext *DeclContext::castDeclToDeclContext(const Decl *D) {
+   }
+ }
+ 
++inline DeclContext *Decl::getDeclContext() const {
++  if (isa<DeclContext *>(Context))
++    return cast<DeclContext *>(Context);
++
++  // This declaration is a context and has its parent there. A module has no
++  // parent and is its own context.
++  auto *self = DeclContext::castDeclToDeclContext(this);
++  if (auto *parent = self->getParent())
++    return parent;
++  return self;
++}
++
+ inline EnumElementDecl *EnumDecl::getUniqueElement(bool hasValue) const {
+   EnumElementDecl *result = nullptr;
+   bool found = false;
+diff --git a/lib/AST/Decl.cpp b/lib/AST/Decl.cpp
+index 71fef68b9d7..187e426f19b 100644
+--- a/lib/AST/Decl.cpp
++++ b/lib/AST/Decl.cpp
+@@ -1079,10 +1079,14 @@ void Decl::setInvalid() {
+ }
+ 
+ void Decl::setDeclContext(DeclContext *DC) { 
+-  Context = DC;
+-  // If this Decl is also a DeclContext, we need to update its parent too.
+-  if (auto *thisDC = dyn_cast<DeclContext>(this))
++  // If this Decl is also a DeclContext, its parent is only there, and the
++  // AST context stays the same.
++  if (auto *thisDC = dyn_cast<DeclContext>(this)) {
++    assert(&DC->getASTContext() == &getASTContext());
+     thisDC->setParent(DC);
++    return;
++  }
++  Context = DC;
+ }
+ 
+ bool Decl::isUserAccessible() const {
+diff --git a/lib/AST/DeclContext.cpp b/lib/AST/DeclContext.cpp
+index 6ecf24febb9..ccdc7966354 100644
+--- a/lib/AST/DeclContext.cpp
++++ b/lib/AST/DeclContext.cpp
+@@ -46,7 +46,21 @@ STATISTIC(NumUnloadedLazyIterableDeclContexts,
+           "# of serialized iterable declaration contexts never loaded");
+ 
+ ASTContext &DeclContext::getASTContext() const {
+-  return getParentModule()->getASTContext();
++  // Any declaration that is a context has the AST context at hand. The other
++  // contexts are at most a few steps below one.
++  const DeclContext *DC = this;
++  const Decl *D;
++  while (!(D = DC->getAsDecl())) {
++    if (auto *pkg = DC->getPackageContext())
++      DC = &pkg->getSourceModule();
++    else
++      DC = DC->getParent();
++  }
++
++  auto *ctx = cast<ASTContext *>(D->Context);
++  assert(ctx == cast<ASTContext *>(getParentModule()->Context) &&
++         "not the AST context of the module");
++  return *ctx;
+ }
+ 
+ GenericTypeDecl *DeclContext::getSelfTypeDecl() const {
+diff --git a/unittests/AST/CMakeLists.txt b/unittests/AST/CMakeLists.txt
+index 271d7ca34f4..e0c071b712c 100644
+--- a/unittests/AST/CMakeLists.txt
++++ b/unittests/AST/CMakeLists.txt
+@@ -5,6 +5,7 @@ add_swift_unittest(SwiftASTTests
+   AvailabilityContextTests.cpp
+   AvailabilityDomainTests.cpp
+   IndexSubsetTests.cpp
++  DeclContextTests.cpp
+   DiagnosticBehaviorTests.cpp
+   DiagnosticConsumerTests.cpp
+   DiagnosticGroupsTests.cpp
+diff --git a/unittests/AST/DeclContextTests.cpp b/unittests/AST/DeclContextTests.cpp
+new file mode 100644
+index 00000000000..784eeb3fadb
+--- /dev/null
++++ b/unittests/AST/DeclContextTests.cpp
+@@ -0,0 +1,79 @@
++//===--- DeclContextTests.cpp - Tests for declaration contexts ------------===//
++//
++// This source file is part of the Swift.org open source project
++//
++// Copyright (c) 2026 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0 with Runtime Library Exception
++//
++// See https://swift.org/LICENSE.txt for license information
++// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
++//
++//===----------------------------------------------------------------------===//
++
++#include "TestContext.h"
++#include "swift/AST/Decl.h"
++#include "swift/AST/DeclContext.h"
++#include "swift/AST/FileUnit.h"
++#include "swift/AST/Module.h"
++#include "gtest/gtest.h"
++
++using namespace swift;
++using namespace swift::unittest;
++
++/// Checks what \p D says about where it is, as a declaration and, if it is one,
++/// as a context.
++static void expectContext(const Decl *D, const DeclContext *parent,
++                          const ASTContext &ctx) {
++  EXPECT_EQ(D->getDeclContext(), parent);
++  EXPECT_EQ(&D->getASTContext(), &ctx);
++  if (auto *DC = dyn_cast<DeclContext>(D)) {
++    EXPECT_EQ(DC->getParent(), parent);
++    EXPECT_EQ(&DC->getASTContext(), &ctx);
++  }
++}
++
++TEST(DeclContext, ModuleIsItsOwnContext) {
++  TestContext C;
++  auto *file = C.makeNominal<StructDecl>("S")->getDeclContext();
++  ASSERT_TRUE(isa<FileUnit>(file));
++  EXPECT_EQ(&file->getASTContext(), &C.Ctx);
++
++  auto *module = file->getParentModule();
++  EXPECT_EQ(module->getDeclContext(), static_cast<DeclContext *>(module));
++  EXPECT_EQ(module->getParent(), nullptr);
++  EXPECT_EQ(&module->getASTContext(), &C.Ctx);
++  EXPECT_EQ(&static_cast<DeclContext *>(module)->getASTContext(), &C.Ctx);
++}
++
++TEST(DeclContext, ChangeContext) {
++  TestContext C;
++  auto *outer = C.makeNominal<StructDecl>("Outer");
++  auto *inner = C.makeNominal<EnumDecl>("Inner");
++  auto *file = outer->getDeclContext();
++  auto *var = new (C.Ctx) VarDecl(
++      /*isStatic*/ false, VarDecl::Introducer::Let, SourceLoc(),
++      C.Ctx.getIdentifier("v"), file);
++  expectContext(outer, file, C.Ctx);
++  expectContext(inner, file, C.Ctx);
++  expectContext(var, file, C.Ctx);
++
++  // Both a declaration that is a context and one that isn't.
++  inner->setDeclContext(outer);
++  var->setDeclContext(inner);
++  expectContext(inner, outer, C.Ctx);
++  expectContext(var, inner, C.Ctx);
++  EXPECT_TRUE(var->getDeclContext()->isChildContextOf(outer));
++
++  inner->setDeclContext(file);
++  expectContext(inner, file, C.Ctx);
++  expectContext(var, inner, C.Ctx);
++  EXPECT_FALSE(var->getDeclContext()->isChildContextOf(outer));
++}
++
++TEST(DeclContext, SeveralASTContexts) {
++  TestContext C1, C2;
++  auto *first = C1.makeNominal<StructDecl>("S");
++  auto *second = C2.makeNominal<StructDecl>("S");
++  expectContext(first, first->getParent(), C1.Ctx);
++  expectContext(second, second->getParent(), C2.Ctx);
++}
+
+base-commit: 3e5bd8df1d29f4494e1a08c68824536216327372
