@@ -23,7 +23,8 @@ differences only above about 0.5 to 1% on ARM64 and 0.2% on x86-64. Results
 marked * come from three copies of each toolchain, which tell about 0.2%. Those
 marked ** too; they are against PGO with the SIL name hashed once, and their
 debug figures leave out one very long job whose time depends on what runs beside
-it.
+it. Those marked *** are like **, but against the second combined toolchain below;
+their x86-64 debug figures are uncertain by about 1%.
 
 | Experiment | ARM64 debug | ARM64 release | x86-64 debug | x86-64 release | Outcome | Patches |
 |---|---|---|---|---|---|---|
@@ -44,6 +45,15 @@ it.
 | Two slow paths split off by hand, on all rows marked keep | -0.1%*, no gain shown | -0.4%* | not measured | not measured | small gain on ARM64 | `slow-path-splitting` |
 | Cost of the first use of a saved register | -0.1%*, no gain shown | +0.4%* | -0.3% | +0.2%* | no use | option `regalloc-csr-first-time-cost=16384` |
 | Training on rebuilds too | +0.1%*, no gain shown | +0.6%* | -0.3% | -0.2% | no use on ARM64, little on x86-64 | none: a profile |
+
+| LLVM's IR verifier off in release compilers, with the next two rows | -3.0%*** | -1.6%*** | -3.5%*** | -1.9%*** | open: a choice, see there | `llvm-ir-verifier` |
+| Names in module files not read | 0.0%*** | -0.1%*** | -0.1%*** | -0.2%*** | next to nothing | `module-name-table` |
+| Faster check for ASCII identifiers | +0.2%*** | +0.1%*** | 0.0%*** | -0.1%*** | no use | `identifier-checks` |
+| Cheaper SIL verification | -0.5%*** | -0.8%*** | -0.2%*** | -0.5%*** | small gain | `sil-verifier` |
+| SIL pass manager without debug checks | -0.3%*** | -0.5%*** | -0.5%*** | -0.2%*** | small gain | `sil-pass-manager` |
+| LLVM pass manager without timers and signal checks | -0.1%*** | -0.1%*** | -0.4%*** | -0.1%*** | no gain shown | `llvm-pass-manager` |
+| Source locations compared without a lookup | -0.1%*** | -0.1%*** | +0.4%*** | +0.3%*** | no use | `source-location-order` |
+| AST context found without a walk | +0.9%*** | +0.6%*** | +0.7%*** | +0.3%*** | open: measured with a profile that doesn't fit | `ast-context-lookup` |
 
 The compile commands of the release build were not run with these:
 
@@ -79,6 +89,26 @@ still in it:
 Most of the gain in release builds comes from `sil-lookup-hash`. It saves more
 wall time than processor time, because the jobs it helps most are the ones the
 end of the build waits for.
+
+A second combined toolchain has the rows marked "keep", the two slow paths
+split by hand and the register pressure limits, and was trained anew. It leaves
+out the register cost, the training on rebuilds, and the PGO of the runtime.
+Against compilers without PGO, three copies of each for the processor time and
+two builds of each for the wall time:
+
+| | ARM64 | x86-64 |
+|---|---|---|
+| Processor time, debug build | -26% | -25% |
+| Processor time, release build | -39% | -36% |
+| Wall time, clean debug build with tests | -26% | -16% |
+| Wall time, clean release build | -46% | -40% |
+
+More than a third of the debug build on x86-64 is a step that lists the app's
+tests, which the compilers don't affect.
+
+The rows marked *** except `identifier-checks`, all together on top of it: -2.9%
+(debug) and -2.3% (release) on ARM64, -3.9% and -2.8% on x86-64. Most of that is
+`llvm-ir-verifier`. A toolchain with them is being trained anew.
 
 Compilers with assertions gain as much from a profile recorded with them:
 wall time of a clean debug and release build -24% and -21% on ARM64, -14% and
