@@ -1,0 +1,244 @@
+From 989b775880cb7fcd313a4ca0100aa1848d44135b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 29 Dec 2026 08:49:16 -0800
+Subject: [PATCH] Basic: Compare locations in the same buffer without looking
+ it up
+
+`SourceManager::isBefore` and `isAtOrBefore` looked up the buffers of both
+locations before they compared them. The lookup checks the last buffer first,
+but it still has to see whether there are new buffers, and to read that
+buffer's range through two pointers. Looking up scopes by their location
+compares billions of times in the build of a large app, nearly always inside
+one buffer.
+
+Remember the range of the last buffer that was looked up. If both locations are
+in it, compare them at once, inline. Adding a buffer forgets the range, because
+the new buffer may cover the same source as an older one.
+
+No functional change.
+---
+ include/swift/Basic/SourceManager.h   | 46 +++++++++++++++++++++++--
+ lib/Basic/SourceLoc.cpp               | 33 +++++++-----------
+ unittests/Basic/SourceManagerTest.cpp | 48 +++++++++++++++++++++++++++
+ 3 files changed, 103 insertions(+), 24 deletions(-)
+
+diff --git a/include/swift/Basic/SourceManager.h b/include/swift/Basic/SourceManager.h
+index 0802ad7223f..51a516e04e2 100644
+--- a/include/swift/Basic/SourceManager.h
++++ b/include/swift/Basic/SourceManager.h
+@@ -203,7 +203,31 @@ private:
+ 
+     /// The last buffer we looked in. This acts as a one-element MRU cache for
+     /// lookups based on source locations.
+-    std::optional<unsigned> lastBufferID;
++    unsigned lastBufferID = 0;
++
++    /// The start and the end of that buffer, null if there is none.
++    const char *lastBufferStart = nullptr;
++    const char *lastBufferEnd = nullptr;
++
++    void setLastBuffer(unsigned bufferID, const llvm::MemoryBuffer *buffer) {
++      lastBufferID = bufferID;
++      lastBufferStart = buffer->getBufferStart();
++      lastBufferEnd = buffer->getBufferEnd();
++    }
++
++    void forgetLastBuffer() {
++      lastBufferID = 0;
++      lastBufferStart = lastBufferEnd = nullptr;
++    }
++
++    /// Whether the given valid location is in the last buffer we looked in.
++    bool isInLastBuffer(SourceLoc loc) const {
++      auto less_equal = std::less_equal<const char *>();
++      // Use <= for the end so that a pointer to the null at the end of the
++      // buffer is included as part of the buffer.
++      return less_equal(lastBufferStart, loc.getPointer()) &&
++             less_equal(loc.getPointer(), lastBufferEnd);
++    }
+   };
+ 
+   /// The cache that's used to quickly map a source location to a particular
+@@ -212,6 +236,10 @@ private:
+ 
+   std::optional<unsigned> findBufferContainingLocInternal(SourceLoc Loc) const;
+ 
++  /// Implements \c isBefore and \c isAtOrBefore for any two locations.
++  bool isBeforeInSource(SourceLoc first, SourceLoc second,
++                        bool allowEqual) const;
++
+ public:
+   SourceManager(llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS =
+                     llvm::vfs::createPhysicalFileSystem())
+@@ -308,13 +336,25 @@ public:
+   /// accounting for the possibility that first and second are in different
+   /// source buffers that are conceptually within the same source file,
+   /// due to macro expansion.
+-  bool isBefore(SourceLoc first, SourceLoc second) const;
++  bool isBefore(SourceLoc first, SourceLoc second) const {
++    // Nearly all comparisons are between locations in the same buffer as those
++    // of the comparison before.
++    if (LLVM_LIKELY(LocCache.isInLastBuffer(first) &&
++                    LocCache.isInLastBuffer(second)))
++      return isBeforeInBuffer(first, second);
++    return isBeforeInSource(first, second, /*allowEqual=*/false);
++  }
+ 
+   /// Returns true if \c first is at or before \c second in the same source
+   /// file, accounting for the possibility that first and second are in
+   /// different source buffers that are conceptually within the same source
+   /// file, due to macro expansion.
+-  bool isAtOrBefore(SourceLoc first, SourceLoc second) const;
++  bool isAtOrBefore(SourceLoc first, SourceLoc second) const {
++    if (LLVM_LIKELY(LocCache.isInLastBuffer(first) &&
++                    LocCache.isInLastBuffer(second)))
++      return !isBeforeInBuffer(second, first);
++    return isBeforeInSource(first, second, /*allowEqual=*/true);
++  }
+ 
+   /// Returns true if \c LHS is before \c RHS in the same source buffer.
+   bool isBeforeInBuffer(SourceLoc LHS, SourceLoc RHS) const {
+diff --git a/lib/Basic/SourceLoc.cpp b/lib/Basic/SourceLoc.cpp
+index 23363593e3a..d481ab9931f 100644
+--- a/lib/Basic/SourceLoc.cpp
++++ b/lib/Basic/SourceLoc.cpp
+@@ -131,6 +131,9 @@ SourceManager::addNewSourceBuffer(std::unique_ptr<llvm::MemoryBuffer> Buffer) {
+   StringRef BufIdentifier = Buffer->getBufferIdentifier();
+   auto ID = LLVMSourceMgr.AddNewSourceBuffer(std::move(Buffer), llvm::SMLoc());
+   BufIdentIDMap[BufIdentifier] = ID;
++
++  // Forget the last buffer we looked at; the new one might replace it.
++  LocCache.forgetLastBuffer();
+   return ID;
+ }
+ 
+@@ -525,6 +528,10 @@ std::optional<unsigned>
+ SourceManager::findBufferContainingLocInternal(SourceLoc Loc) const {
+   ASSERT(Loc.isValid());
+ 
++  // Check the last buffer we looked in.
++  if (LocCache.isInLastBuffer(Loc))
++    return LocCache.lastBufferID;
++
+   // If the cache is out-of-date, update it now.
+   unsigned numBuffers = LLVMSourceMgr.getNumBuffers();
+   if (numBuffers != LocCache.numBuffersOriginal) {
+@@ -539,9 +546,6 @@ SourceManager::findBufferContainingLocInternal(SourceLoc Loc) const {
+     mergeUnique(LocCache.sortedBuffers, addedBuffers, rangeLess,
+                 BufferIDSameRange{this});
+     LocCache.numBuffersOriginal = numBuffers;
+-
+-    // Forget the last buffer we looked at; it might have been replaced.
+-    LocCache.lastBufferID = std::nullopt;
+   }
+ 
+   // Determine whether the source location we're looking for is within the
+@@ -556,12 +560,6 @@ SourceManager::findBufferContainingLocInternal(SourceLoc Loc) const {
+            less_equal(Loc.getPointer(), buffer->getBufferEnd());
+   };
+ 
+-  // Check the last buffer we looked in.
+-  if (auto lastBufferID = LocCache.lastBufferID) {
+-    if (isInBuffer(*lastBufferID))
+-      return *lastBufferID;
+-  }
+-
+   // Search the sorted list of buffer IDs.
+   auto found = std::lower_bound(LocCache.sortedBuffers.begin(),
+                                 LocCache.sortedBuffers.end(), Loc,
+@@ -574,7 +572,7 @@ SourceManager::findBufferContainingLocInternal(SourceLoc Loc) const {
+ 
+   // Cache the buffer ID we just found, because the next location is likely to
+   // be close by.
+-  LocCache.lastBufferID = *found;
++  LocCache.setLastBuffer(*found, LLVMSourceMgr.getMemoryBuffer(*found));
+   return *found;
+ }
+ 
+@@ -845,9 +843,10 @@ ArrayRef<unsigned> SourceManager::getAncestors(
+ 
+ /// Determine whether the first source location precedes the second, accounting
+ /// for macro expansions.
+-static bool isBeforeInSource(
+-    const SourceManager &sourceMgr, SourceLoc firstLoc, SourceLoc secondLoc,
+-    bool allowEqual) {
++bool SourceManager::isBeforeInSource(SourceLoc firstLoc, SourceLoc secondLoc,
++                                     bool allowEqual) const {
++  const SourceManager &sourceMgr = *this;
++
+   // If the two locations are in the same source buffer, compare their pointers.
+   unsigned firstBufferID = sourceMgr.findBufferContainingLoc(firstLoc);
+   unsigned secondBufferID = sourceMgr.findBufferContainingLoc(secondLoc);
+@@ -888,14 +887,6 @@ static bool isBeforeInSource(
+     (allowEqual && firstLocInLCA == secondLocInLCA);
+ }
+ 
+-bool SourceManager::isBefore(SourceLoc first, SourceLoc second) const {
+-  return isBeforeInSource(*this, first, second, /*allowEqual=*/false);
+-}
+-
+-bool SourceManager::isAtOrBefore(SourceLoc first, SourceLoc second) const {
+-  return isBeforeInSource(*this, first, second, /*allowEqual=*/true);
+-}
+-
+ bool SourceManager::containsTokenLoc(SourceRange range, SourceLoc loc) const {
+   return isAtOrBefore(range.Start, loc) && isAtOrBefore(loc, range.End);
+ }
+diff --git a/unittests/Basic/SourceManagerTest.cpp b/unittests/Basic/SourceManagerTest.cpp
+index 8f756e716db..35a0a2b3809 100644
+--- a/unittests/Basic/SourceManagerTest.cpp
++++ b/unittests/Basic/SourceManagerTest.cpp
+@@ -195,3 +195,51 @@ TEST(SourceManager, FindBufferContainingLocPrefersLatestAlias) {
+               IDs[i]);
+   }
+ }
++
++TEST(SourceManager, IsBeforeUsesTheRightBuffer) {
++  SourceManager SM;
++  auto First = tokenize(SM, "aaa bbb ccc ddd");
++
++  auto checkOrder = [&](const std::vector<SourceLoc> &Locs) {
++    for (unsigned i = 0, e = Locs.size(); i != e; ++i) {
++      for (unsigned j = 0; j != e; ++j) {
++        EXPECT_EQ(SM.isBefore(Locs[i], Locs[j]), i < j);
++        EXPECT_EQ(SM.isAtOrBefore(Locs[i], Locs[j]), i <= j);
++      }
++    }
++  };
++  checkOrder(First);
++
++  // The end of a buffer is part of it.
++  const MemoryBuffer *Buf = SM.getLLVMSourceMgr().getMemoryBuffer(
++      SM.findBufferContainingLoc(First[0]));
++  auto End = SourceLoc::getFromPointer(Buf->getBufferEnd());
++  EXPECT_TRUE(SM.isBefore(First[3], End));
++  EXPECT_TRUE(SM.isAtOrBefore(End, End));
++  EXPECT_FALSE(SM.isBefore(End, End));
++
++  // Go back and forth between buffers, with a new one in between.
++  auto Second = tokenize(SM, "eee fff ggg");
++  checkOrder(Second);
++  checkOrder(First);
++  auto Third = tokenize(SM, "hhh iii");
++  checkOrder(First);
++  checkOrder(Third);
++  checkOrder(Second);
++
++  // A macro expansion in the first buffer comes where the macro was.
++  GeneratedSourceInfo Info;
++  Info.kind = GeneratedSourceInfo::ExpressionMacroExpansion;
++  Info.originalSourceRange = CharSourceRange(First[1], 3);
++  Info.generatedSourceRange = CharSourceRange(
++      Third[0], SM.getLLVMSourceMgr()
++                    .getMemoryBuffer(SM.findBufferContainingLoc(Third[0]))
++                    ->getBufferSize());
++  SM.setGeneratedSourceInfo(SM.findBufferContainingLoc(Third[0]), Info);
++  EXPECT_TRUE(SM.isBefore(First[0], Third[1]));
++  EXPECT_FALSE(SM.isBefore(Third[1], First[0]));
++  EXPECT_TRUE(SM.isBefore(Third[1], First[2]));
++  EXPECT_FALSE(SM.isAtOrBefore(First[2], Third[0]));
++  checkOrder(First);
++  checkOrder(Third);
++}
+
+base-commit: 3e5bd8df1d29f4494e1a08c68824536216327372
