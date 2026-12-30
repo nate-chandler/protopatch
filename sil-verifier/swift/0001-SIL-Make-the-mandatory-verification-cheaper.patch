@@ -1,0 +1,299 @@
+From 4e58353db3e1edb55fcb10bc3f40a4d0903f8452 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 29 Dec 2026 08:56:13 -0800
+Subject: [PATCH] SIL: Make the mandatory verification cheaper
+
+The mandatory verification also runs in compilers built without assertions, so
+it is part of every compilation. Do the same checks with less work:
+
+* Compare with the classes of the four instructions which have their own checks
+  instead of casting every instruction to a protocol, which has to look up the
+  conformance at runtime.
+* Whether an instruction has to conform to ForwardingInstruction only depends on
+  its kind, so check it once for every kind.
+* Don't gather the uses of values without ownership: they have no lifetime, and
+  any use accepts them.
+* Compute the ownership of an operand once instead of up to five times.
+---
+ .../Sources/SIL/Utilities/Verification.swift  | 52 ++++++++++++-----
+ include/swift/SIL/SILBridging.h               |  4 ++
+ lib/SIL/Utils/SILBridging.cpp                 | 15 +++++
+ lib/SIL/Verifier/SILOwnershipVerifier.cpp     | 58 ++++++++++++++-----
+ 4 files changed, 100 insertions(+), 29 deletions(-)
+
+diff --git a/SwiftCompilerSources/Sources/SIL/Utilities/Verification.swift b/SwiftCompilerSources/Sources/SIL/Utilities/Verification.swift
+index b2142101ced..da81c5eda54 100644
+--- a/SwiftCompilerSources/Sources/SIL/Utilities/Verification.swift
++++ b/SwiftCompilerSources/Sources/SIL/Utilities/Verification.swift
+@@ -13,7 +13,7 @@
+ import SILBridging
+ 
+ /// To add verification for a specific instruction, let the instruction class conform to
+-/// this protocol and implement the `verify` method.
++/// this protocol, implement the `verify` method, and call it in `Instruction.verifySpecificInstruction`.
+ private protocol VerifiableInstruction : Instruction {
+   func verify(_ context: VerificationContext)
+ }
+@@ -54,16 +54,20 @@ extension Function {
+       for inst in block.instructions {
+ 
+         inst.checkForwardingConformance()
+-        inst.checkGuaranteedResults()
+-        if hasOwnership {
+-          for result in inst.results {
++        for result in inst.results {
++          let ownership = result.ownership
++          if ownership == .none {
++            // The value has no lifetime, and any use accepts it.
++            continue
++          }
++          if ownership == .guaranteed {
++            inst.checkGuaranteedResult(result)
++          }
++          if hasOwnership {
+             result.verifyOwnership()
+           }
+         }
+-
+-        if let verifiableInst = inst as? VerifiableInstruction {
+-          verifiableInst.verify(context)
+-        }
++        inst.verifySpecificInstruction(context)
+       }
+       verifyInstructionIndices(in: block, context)
+     }
+@@ -124,7 +128,28 @@ private extension Value {
+ }
+ 
+ private extension Instruction {
++  /// Calls `verify` of the instructions which conform to `VerifiableInstruction`.
++  ///
++  /// This is done for every instruction of every function. Comparing with a few classes is much
++  /// cheaper than a cast to the protocol, which has to look up the conformance at runtime.
++  func verifySpecificInstruction(_ context: VerificationContext) {
++    switch self {
++    case let borrowedFrom as BorrowedFromInst:     borrowedFrom.verify(context)
++    case let loadBorrow as LoadBorrowInst:         loadBorrow.verify(context)
++    case let beginAccess as BeginAccessInst:       beginAccess.verify(context)
++    case let vectorBaseAddr as VectorBaseAddrInst: vectorBaseAddr.verify(context)
++    default:                                       break
++    }
++  }
++
++  /// Checks that exactly the instructions which forward ownership conform to `ForwardingInstruction`.
++  ///
++  /// The result only depends on the kind of the instruction. Therefore it's sufficient to check one
++  /// instruction of each kind.
+   func checkForwardingConformance() {
++    if BridgedVerifier.isForwardingConformanceChecked(bridged) {
++      return
++    }
+     if bridged.shouldBeForwarding() {
+       require(self is ForwardingInstruction,
+               "instruction \(self)\nshould conform to ForwardingInstruction",
+@@ -136,12 +161,11 @@ private extension Instruction {
+     }
+   }
+ 
+-  func checkGuaranteedResults() {
+-    for result in results where result.ownership == .guaranteed {
+-      require(BeginBorrowValue(result) != nil || self is ForwardingInstruction,
+-              "\(result) must either be a BeginBorrowValue or a ForwardingInstruction",
+-              atInstruction: self)
+-    }
++  func checkGuaranteedResult(_ result: Value) {
++    // `checkForwardingConformance` makes sure that this is the same as `self is ForwardingInstruction`.
++    require(bridged.shouldBeForwarding() || BeginBorrowValue(result) != nil,
++            "\(result) must either be a BeginBorrowValue or a ForwardingInstruction",
++            atInstruction: self)
+   }
+ }
+ 
+diff --git a/include/swift/SIL/SILBridging.h b/include/swift/SIL/SILBridging.h
+index 8d7fc3ac731..df1393a0908 100644
+--- a/include/swift/SIL/SILBridging.h
++++ b/include/swift/SIL/SILBridging.h
+@@ -1872,6 +1872,10 @@ struct BridgedVerifier {
+   static void verifierError(BridgedStringRef message,
+                             BridgedValue atValue);
+   static void verifyOwnership(BridgedValue value);
++
++  /// Returns false when called for the first instruction of a kind, and true for all further
++  /// instructions of that kind.
++  static bool isForwardingConformanceChecked(BridgedInstruction inst);
+ };
+ 
+ struct BridgedUtilities {
+diff --git a/lib/SIL/Utils/SILBridging.cpp b/lib/SIL/Utils/SILBridging.cpp
+index 672bf28808a..a15174e5762 100644
+--- a/lib/SIL/Utils/SILBridging.cpp
++++ b/lib/SIL/Utils/SILBridging.cpp
+@@ -33,6 +33,7 @@
+ #include "swift/SIL/SILNode.h"
+ #include "swift/SIL/Test.h"
+ #include "swift/SIL/TypeSubstCloner.h"
++#include <atomic>
+ #include <cstring>
+ #include <stdio.h>
+ #include <string>
+@@ -1187,3 +1188,17 @@ void BridgedVerifier::verifierError(BridgedStringRef message,
+ void BridgedVerifier::verifyOwnership(BridgedValue value) {
+   SILValue(value.getSILValue()).verifyOwnership();
+ }
++
++bool BridgedVerifier::isForwardingConformanceChecked(BridgedInstruction inst) {
++  // Atomic, because several compiler instances can run in different threads of a
++  // process. It doesn't matter if two of them check the same kind.
++  static std::atomic<bool>
++      isChecked[(unsigned)SILNodeKind::Last_SILNode + 1];
++
++  std::atomic<bool> &kindIsChecked =
++      isChecked[(unsigned)inst.unbridged()->getKind()];
++  if (kindIsChecked.load(std::memory_order_relaxed))
++    return true;
++  kindIsChecked.store(true, std::memory_order_relaxed);
++  return false;
++}
+diff --git a/lib/SIL/Verifier/SILOwnershipVerifier.cpp b/lib/SIL/Verifier/SILOwnershipVerifier.cpp
+index ae27408d0df..ae26134a5b4 100644
+--- a/lib/SIL/Verifier/SILOwnershipVerifier.cpp
++++ b/lib/SIL/Verifier/SILOwnershipVerifier.cpp
+@@ -99,7 +99,8 @@ private:
+   }
+ 
+   bool checkUses();
+-  bool isCompatibleDefUse(Operand *op, ValueOwnershipKind ownershipKind);
++  bool isCompatibleDefUse(Operand *op, OperandOwnership operandOwnership,
++                          ValueOwnershipKind ownershipKind);
+ 
+   bool gatherUsers(SmallVectorImpl<Operand *> &lifetimeEndingUsers,
+                    SmallVectorImpl<Operand *> &extendLifetimeUses,
+@@ -163,17 +164,37 @@ bool SILValueOwnershipChecker::check() {
+   return result.value();
+ }
+ 
++/// The same as Operand::satisfiesConstraints, for an already computed \p
++/// operandOwnership. Computing it is expensive for some instructions.
++static bool satisfiesConstraints(Operand *op,
++                                 OperandOwnership operandOwnership) {
++  ValueOwnershipKind kind = op->get()->getOwnershipKind();
++  if (!operandOwnership.getOwnershipConstraint().satisfiesConstraint(kind))
++    return false;
++
++  return kind != OwnershipKind::Unowned ||
++         canAcceptUnownedValue(operandOwnership);
++}
++
++/// The same as Operand::isLifetimeEnding, for an already computed \p
++/// operandOwnership.
++static bool isLifetimeEnding(Operand *op, OperandOwnership operandOwnership) {
++  return operandOwnership.getOwnershipConstraint().isLifetimeEnding() &&
++         op->get()->getOwnershipKind() != OwnershipKind::None;
++}
++
+ bool SILValueOwnershipChecker::isCompatibleDefUse(
+-    Operand *op, ValueOwnershipKind ownershipKind) {
++    Operand *op, OperandOwnership operandOwnership,
++    ValueOwnershipKind ownershipKind) {
+   auto *user = op->getUser();
+ 
+   // If our ownership kind doesn't match, track that we found an error, emit
+   // an error message optionally and then continue.
+-  if (op->satisfiesConstraints()) {
++  if (satisfiesConstraints(op, operandOwnership)) {
+     return true;
+   }
+ 
+-  auto constraint = op->getOwnershipConstraint();
++  auto constraint = operandOwnership.getOwnershipConstraint();
+   printError([&]() {
+     llvm::errs() << "Have operand with incompatible ownership?!\n"
+                  << "Value: " << op->get() << "User: " << *user
+@@ -205,21 +226,22 @@ bool SILValueOwnershipChecker::gatherNonGuaranteedUsers(
+ 
+     // For example, type dependent operands are non-use. It is not interesting
+     // from an ownership perspective.
+-    if (op->getOperandOwnership() == OperandOwnership::NonUse ||
+-        op->getOperandOwnership() == OperandOwnership::DebugUse)
++    OperandOwnership operandOwnership = op->getOperandOwnership();
++    if (operandOwnership == OperandOwnership::NonUse ||
++        operandOwnership == OperandOwnership::DebugUse)
+       continue;
+ 
+     // First check if this recursive use is compatible with our values ownership
+     // kind. If not, flag the error and continue so that we can report more
+     // errors.
+-    if (!isCompatibleDefUse(op, ownershipKind)) {
++    if (!isCompatibleDefUse(op, operandOwnership, ownershipKind)) {
+       foundError = true;
+       continue;
+     }
+ 
+     // First do a quick check if we have a consuming use. If so, stash the value
+     // and continue.
+-    if (op->isLifetimeEnding()) {
++    if (isLifetimeEnding(op, operandOwnership)) {
+       LLVM_DEBUG(llvm::dbgs() << "Lifetime Ending User: " << *user);
+       lifetimeEndingUsers.push_back(op);
+       continue;
+@@ -240,7 +262,7 @@ bool SILValueOwnershipChecker::gatherNonGuaranteedUsers(
+     // of a borrow or mutate accessor with an owned self, a mark_dependence
+     // [nonescaping] address, or a value_to_address. Add the uses of the
+     // interior pointer as implicit regular users.
+-    if (op->getOperandOwnership() == OperandOwnership::AnyInteriorPointer) {
++    if (operandOwnership == OperandOwnership::AnyInteriorPointer) {
+       auto interiorPointerOperand = InteriorPointerOperand::get(op);
+       assert(interiorPointerOperand.kind ==
+                  InteriorPointerOperandKind::BorrowMutateAccessor ||
+@@ -341,20 +363,21 @@ bool SILValueOwnershipChecker::gatherUsers(
+ 
+     // For example, type dependent operands are non-use. It is not interesting
+     // from an ownership perspective.
+-    if (op->getOperandOwnership() == OperandOwnership::NonUse ||
+-        op->getOperandOwnership() == OperandOwnership::DebugUse)
++    OperandOwnership operandOwnership = op->getOperandOwnership();
++    if (operandOwnership == OperandOwnership::NonUse ||
++        operandOwnership == OperandOwnership::DebugUse)
+       continue;
+ 
+     // First check if this recursive use is compatible with our values
+     // ownership kind. If not, flag the error and continue so that we can
+     // report more errors.
+-    if (!isCompatibleDefUse(op, OwnershipKind::Guaranteed)) {
++    if (!isCompatibleDefUse(op, operandOwnership, OwnershipKind::Guaranteed)) {
+       foundError = true;
+       continue;
+     }
+ 
+     if (PhiOperand(op) &&
+-        op->getOperandOwnership() == OperandOwnership::GuaranteedForwarding) {
++        operandOwnership == OperandOwnership::GuaranteedForwarding) {
+       LLVM_DEBUG(llvm::dbgs() << "Regular User: " << *user);
+       nonLifetimeEndingUsers.push_back(op);
+       continue;
+@@ -368,9 +391,9 @@ bool SILValueOwnershipChecker::gatherUsers(
+     // Example: A guaranteed parameter of a co-routine.
+ 
+     // Now check if we have a non guaranteed forwarding inst...
+-    if (op->getOperandOwnership() != OperandOwnership::GuaranteedForwarding) {
++    if (operandOwnership != OperandOwnership::GuaranteedForwarding) {
+       // First check if we are visiting an operand that is a consuming use...
+-      if (op->isLifetimeEnding()) {
++      if (isLifetimeEnding(op, operandOwnership)) {
+         // If its underlying value is our original value, then this is a true
+         // lifetime ending use. Otherwise, we have a guaranteed value that has
+         // an end_borrow on a forwarded value which is not supported in any
+@@ -967,6 +990,11 @@ void SILValue::verifyOwnership() const {
+   if (isa<SILUndef>(*this))
+     return;
+ 
++  // Without ownership the value has no lifetime, and OwnershipKind::None
++  // satisfies the constraints of all uses.
++  if ((*this)->getOwnershipKind() == OwnershipKind::None)
++    return;
++
+   // Make sure that we are not a value of an instruction in a SILGlobalVariable
+   // block.
+   if (auto *definingInst = getDefiningInstruction()) {
+
+base-commit: 3e5bd8df1d29f4494e1a08c68824536216327372

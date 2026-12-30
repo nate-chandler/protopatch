@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift.git
+base: 3e5bd8df1d29f4494e1a08c68824536216327372
+branch: sil-verifier/20261229/1
+head: 4e58353db3e1edb55fcb10bc3f40a4d0903f8452
+commits: 1
+exported: 2026-12-30T08:14:27Z
