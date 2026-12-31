@@ -1,0 +1,142 @@
+From b3d5e1cc6137756abf4ff096461588a4df7c1477 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 17:31:20 -0800
+Subject: [PATCH 72/72] [Driver] Mark Unicode response files for Microsoft's
+ librarian
+
+link.exe /LIB reads an unmarked file using the local code page.
+Prefix a UTF-8 BOM when its response contains non-ASCII text.
+Keep the direct argument path and other response readers unchanged.
+
+Exercise short, forced and over-limit archives on Windows, including
+lld-link, command reporting, saved bytes and temporary file cleanup.
+---
+ .../SwiftDriver/Execution/ArgsResolver.swift  | 10 ++-
+ TestInputs/WindowsResponseFiles/check.py      | 64 +++++++++++++------
+ .../WindowsResponseFileTests.swift            |  4 ++
+ 3 files changed, 57 insertions(+), 21 deletions(-)
+
+diff --git a/Sources/SwiftDriver/Execution/ArgsResolver.swift b/Sources/SwiftDriver/Execution/ArgsResolver.swift
+index f45d7498..4b550d38 100644
+--- a/Sources/SwiftDriver/Execution/ArgsResolver.swift
++++ b/Sources/SwiftDriver/Execution/ArgsResolver.swift
+@@ -331,7 +331,7 @@ public final class ArgsResolver {
+       assert(!forceResponseFiles || job.supportsResponseFiles,
+              "Platform does not support response files for job: \(job)")
+       let name = "arguments-\(UUID().uuidString).resp"
+-      let contents = resolvedArguments.dropFirst(2).map { argument in
++      var contents = resolvedArguments.dropFirst(2).map { argument in
+         #if os(Windows)
+         if argument.isEmpty && job.kind.isSwiftFrontend { return "\"\"" }
+         #else
+@@ -348,6 +348,14 @@ public final class ArgsResolver {
+         resolvedArguments = [resolvedArguments[0], resolvedArguments[1], "@\(path.pathString)"]
+         return true
+       }
++
++      // Without a BOM, Microsoft's librarian reads non-ASCII bytes in
++      // the local code page. Keep lld-link's /LIB files unchanged.
++      if job.kind == .link, resolvedArguments[1] == "/LIB",
++         job.tool.basename.lowercased() == "link.exe",
++         contents.utf8.contains(where: { $0 >= 0x80 }) {
++        contents.insert("\u{FEFF}", at: contents.startIndex)
++      }
+       #endif
+       let directory = try lock.withLock { try unsafeTemporaryDirectory() }
+       if let path = directory.appending(component: name).absolutePath {
+diff --git a/TestInputs/WindowsResponseFiles/check.py b/TestInputs/WindowsResponseFiles/check.py
+index e578f7a2..148dd6dc 100644
+--- a/TestInputs/WindowsResponseFiles/check.py
++++ b/TestInputs/WindowsResponseFiles/check.py
+@@ -202,32 +202,56 @@ def static_library():
+     obj_size = obj.stat().st_size
+     output = Path("Probe.lib")
+     name = scenario[len("static-"):]
+-    if name == "long":
+-        # Expand a driver input file to get past CreateProcessW's limit.
++    lld = name.startswith("lld-")
++    long = name.endswith("long")
++    forced = name.endswith("forced")
++    inputs = ["Input.obj" if name == "plain" else "café.obj"]
++    if long:
++        # Expand a UTF-8 driver input file past CreateProcessW's limit.
+         inputs = [f"file{i:03d}-" + "a" * 120 + ".obj" for i in range(250)]
++        if name != "long":
++            inputs[-1] = "café.obj"
+         for path in inputs:
+             shutil.copyfile(obj, path)
+-        assert len(" ".join(inputs)) > 32000
+-        Path("objects.rsp").write_text("\n".join(inputs))
++        assert len(" ".join(inputs)) > 32767
++        Path("objects.rsp").write_text("\n".join(inputs), encoding="utf-8")
+         arg = "@objects.rsp"
+-    elif name == "unicode":
+-        arg = "café.obj"
+-        obj.rename(arg)
+     else:
+-        assert name == "plain"
+-        arg = str(obj)
+-    args = [swiftc, "-v", "-emit-library", "-static", "-module-name", "Probe",
+-            arg, "-o", str(output)]
+-    p = subprocess.run(args, capture_output=True, env=env, timeout=90)
+-    text = (p.stdout + p.stderr).decode(errors="replace")
+-    print(text, flush=True)
+-    assert p.returncode == 0, (args, p.returncode, text[-1000:])
+-    assert re.search(r'(?i)(?:^|[/\\])link[.]exe"? /LIB ', text), text[:500]
++        arg, = inputs
++        if arg != str(obj):
++            obj.rename(arg)
++    args = ["-emit-library", "-static", "-module-name", "Probe", arg, "-o", str(output)]
++    if lld:
++        args.append("-use-ld=lld")
++    if forced:
++        args.append(force)
++
++    tool = "lld-link" if lld else "link"
++    for flag in ["-v", "-###"]:
++        out, _ = run(flag, *args)
++        assert re.search(r'(?i)(?:^|[/\\])' + tool + r'[.]exe"? /LIB ', out), out[:500]
++        assert "arguments-" not in out and inputs[-1] in out, out[-500:]
++        assert not responses(), responses()
+     archive = output.read_bytes()
+-    assert archive.startswith(b"!<arch>\n") and len(archive) > obj_size
+-    if name == "long":
+-        assert len(archive) > len(inputs) * obj_size
+-    assert not responses(), responses()
++    assert archive.startswith(b"!<arch>\n") and len(archive) > len(inputs) * obj_size
++    output.unlink()
++    _, err = run("-parseable-output", *args)
++    began, = (m for m in messages(err) if m["kind"] == "began")
++    argv = began["command_arguments"]
++    assert argv[0] == "/LIB" and argv[-len(inputs):] == inputs, argv[-5:]
++    assert output.is_file() and not responses(), responses()
++
++    # Distinguish direct and indirect launches without depending on the
++    # rendered command. Ignore saved frontend commands in the same directory.
++    run("-save-temps", *args)
++    saved = [path.read_bytes() for path in responses()]
++    files = [data for data in saved if b"/NOLOGO" in data]
++    if not forced and not long:
++        assert not files, files
++        return
++    data, = files
++    assert data.startswith(b"\xef\xbb\xbf") == (not lld and name != "long")
++    assert inputs[-1] in data.decode("utf-8-sig")
+ 
+ 
+ if scenario.startswith("static-"):
+diff --git a/Tests/SwiftDriverTests/WindowsResponseFileTests.swift b/Tests/SwiftDriverTests/WindowsResponseFileTests.swift
+index e013dfbf..2c7c932e 100644
+--- a/Tests/SwiftDriverTests/WindowsResponseFileTests.swift
++++ b/Tests/SwiftDriverTests/WindowsResponseFileTests.swift
+@@ -122,6 +122,10 @@ final class WindowsResponseFileTests: XCTestCase {
+   func testStaticLibrary() throws { try check("static-plain") }
+   func testStaticLibraryUnicodePath() throws { try check("static-unicode") }
+   func testStaticLibraryLongCommand() throws { try check("static-long") }
++  func testStaticLibraryForcedUnicodePath() throws { try check("static-forced") }
++  func testStaticLibraryLongUnicodePath() throws { try check("static-unicode-long") }
++  func testLLDForcedUnicodePath() throws { try check("static-lld-forced") }
++  func testLLDLongUnicodePath() throws { try check("static-lld-long") }
+   func testInstalledSwiftPM() throws { try check("package") }
+   func testCancellation() throws { try check("cancel") }
+   #endif

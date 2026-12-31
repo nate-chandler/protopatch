@@ -1,7 +1,7 @@
 From b0973ff6d7849889fa6b34e62cc5469265375750 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 30 Dec 2026 17:03:29 -0800
-Subject: [PATCH 70/71] [Driver] Escape GNU frontend response file arguments
+Subject: [PATCH 70/72] [Driver] Escape GNU frontend response file arguments
  for LLVM
 
 The frontend consumes backslashes even inside single quotes. Quote

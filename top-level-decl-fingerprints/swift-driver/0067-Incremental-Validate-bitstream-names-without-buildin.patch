@@ -1,7 +1,7 @@
 From 029f7d9fca55346df3e2f6b96ea9103e270e6708 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 28 Dec 2026 12:08:48 -0800
-Subject: [PATCH 67/71] [Incremental] Validate bitstream names without building
+Subject: [PATCH 67/72] [Incremental] Validate bitstream names without building
  unused string tables
 
 The driver needs global abbreviations to read later blocks. Its

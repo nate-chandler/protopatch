@@ -1,7 +1,7 @@
 From b2d7867e1a5f335f897e0e82fb76784aef3cb7c1 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 11:01:49 -0800
-Subject: [PATCH 49/71] [Incremental] Track the resolved identity of imported
+Subject: [PATCH 49/72] [Incremental] Track the resolved identity of imported
  Swift binaries
 
 ---

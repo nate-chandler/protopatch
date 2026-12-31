@@ -1,7 +1,7 @@
 From f3b4c0d7d16419c86a5dbe4a2027f83e2e91a37e Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 11:01:39 -0800
-Subject: [PATCH 44/71] [Incremental] Reuse known dependencies when an import
+Subject: [PATCH 44/72] [Incremental] Reuse known dependencies when an import
  is added
 
 Read direct imports from indexed Swift modules and retain them with the previous build's dependency closure. An added ordinary import of an already reachable module can reuse that closure. Ask the scanner when a route disappears or the producer's loading policy changes.

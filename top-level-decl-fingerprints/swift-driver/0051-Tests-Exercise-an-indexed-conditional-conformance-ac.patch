@@ -1,7 +1,7 @@
 From f48176423be36a497694e0c2bdf31e4ce21d82b8 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 11:01:50 -0800
-Subject: [PATCH 51/71] [Tests] Exercise an indexed conditional conformance
+Subject: [PATCH 51/72] [Tests] Exercise an indexed conditional conformance
  across two imports
 
 Make the conformance arrive and depart solely through internal imports in other modules. Compare both batch orders with clean optimized clients and require the unrelated primary to skip.

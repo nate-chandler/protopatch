@@ -1,7 +1,7 @@
 From c93c2334aace0c74d183d651b6768fa3aaac121a Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 11:01:44 -0800
-Subject: [PATCH 46/71] [Tests] Compare imported declaration edits against a
+Subject: [PATCH 46/72] [Tests] Compare imported declaration edits against a
  clean client
 
 ---

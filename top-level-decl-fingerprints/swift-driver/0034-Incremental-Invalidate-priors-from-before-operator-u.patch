@@ -1,7 +1,7 @@
 From 6af37ff384274c71f22124ab2e7a9ffc56e407fc Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 22:37:38 -0800
-Subject: [PATCH 34/71] [Incremental] Invalidate priors from before operator
+Subject: [PATCH 34/72] [Incremental] Invalidate priors from before operator
  use filtering
 
 ---

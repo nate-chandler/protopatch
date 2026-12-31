@@ -1,7 +1,7 @@
 From 0c00938aa55c6258e52320aa3a6248f540397fcb Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Tue, 15 Dec 2026 23:02:59 -0800
-Subject: [PATCH 61/71] [Incremental] Check the complete queue for conformance
+Subject: [PATCH 61/72] [Incremental] Check the complete queue for conformance
  addition and removal
 
 Both readers can consult Int conformances. Pin the queue on both

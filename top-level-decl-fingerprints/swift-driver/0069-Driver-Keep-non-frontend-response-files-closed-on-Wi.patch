@@ -1,7 +1,7 @@
 From 3bbe7e9892e8d6bcbd1faf44187cb5d6f8bed927 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Wed, 30 Dec 2026 11:43:13 -0800
-Subject: [PATCH 69/71] [Driver] Keep non-frontend response files closed on
+Subject: [PATCH 69/72] [Driver] Keep non-frontend response files closed on
  Windows
 
 Microsoft link.exe /LIB cannot reopen a file held for deletion by

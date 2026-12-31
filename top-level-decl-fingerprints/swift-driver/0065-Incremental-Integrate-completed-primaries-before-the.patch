@@ -1,7 +1,7 @@
 From 2d8dfc7b922301b86c01242d0adb71ebe00b20ea Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 28 Dec 2026 12:02:13 -0800
-Subject: [PATCH 65/71] [Incremental] Integrate completed primaries before the
+Subject: [PATCH 65/72] [Incremental] Integrate completed primaries before the
  import snapshot arrives
 
 A full build needs every primary. Do not serialize the work of

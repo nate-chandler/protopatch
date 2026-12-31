@@ -1,7 +1,7 @@
 From 313d4d84d07f76d1984fd74a684a231f864c6df1 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 23:03:50 -0800
-Subject: [PATCH 37/71] [Incremental] Check each fingerprint after
+Subject: [PATCH 37/72] [Incremental] Check each fingerprint after
  round-tripping a saved dependency graph
 
 ---

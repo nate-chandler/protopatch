@@ -1,7 +1,7 @@
 From be959fe337a93c3fec86405e64482c1054e6c5f8 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Tue, 15 Dec 2026 23:02:58 -0800
-Subject: [PATCH 58/71] [Incremental] Refresh reachability when an unindexed
+Subject: [PATCH 58/72] [Incremental] Refresh reachability when an unindexed
  dependency changes
 
 A binary without an index, a textual module or a header can drop an

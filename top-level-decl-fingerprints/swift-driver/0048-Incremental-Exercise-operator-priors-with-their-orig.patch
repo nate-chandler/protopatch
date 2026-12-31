@@ -1,7 +1,7 @@
 From 7386d580c6b8c4fdbe0b71104f28f07b57b5bedf Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 11:01:48 -0800
-Subject: [PATCH 48/71] [Incremental] Exercise operator priors with their
+Subject: [PATCH 48/72] [Incremental] Exercise operator priors with their
  original writer
 
 ---

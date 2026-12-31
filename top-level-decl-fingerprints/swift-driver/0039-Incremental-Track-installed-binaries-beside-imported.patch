@@ -1,7 +1,7 @@
 From d0c3326dc8564229330497bd0c7bddd077a7bd3f Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 23:59:37 -0800
-Subject: [PATCH 39/71] [Incremental] Track installed binaries beside imported
+Subject: [PATCH 39/72] [Incremental] Track installed binaries beside imported
  module interfaces
 
 ---
