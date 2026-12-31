@@ -1,7 +1,7 @@
 From 4aa10fa86027efae253d8ae10e6f085af32de603 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Tue, 15 Dec 2026 23:02:59 -0800
-Subject: [PATCH 59/64] [Incremental] Cover changes hidden by an unchanged
+Subject: [PATCH 59/71] [Incremental] Cover changes hidden by an unchanged
  import set
 
 Require the sibling lookup to reflect the newly visible Clang

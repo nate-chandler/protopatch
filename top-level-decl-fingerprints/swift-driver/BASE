@@ -1,6 +1,6 @@
 upstream: git@github.com:swiftlang/swift-driver.git
 base: 053868d430deb3862c403a430c745bf5a0dd3f0c
 branch: top-level-decl-fingerprints
-head: a08234242e5aa2552ffe408440cc2cc543aea356
-commits: 64
-exported: 2026-12-28T17:59:51Z
+head: 2c47811582218eb05c88b79306d1f573d0d60483
+commits: 71
+exported: 2026-12-31T01:21:19Z

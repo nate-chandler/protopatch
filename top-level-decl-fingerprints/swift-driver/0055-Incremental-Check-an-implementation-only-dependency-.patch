@@ -1,7 +1,7 @@
 From 9bdccf787cc9667e3cee9b52fd17b42fbeb9b856 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 11:01:53 -0800
-Subject: [PATCH 55/64] [Incremental] Check an implementation-only dependency
+Subject: [PATCH 55/71] [Incremental] Check an implementation-only dependency
  of a testable import
 
 ---

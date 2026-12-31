@@ -1,0 +1,564 @@
+From bf7ee6d3c9001aaf04d9a4fdbe6b278f9dd22130 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 04:51:26 -0800
+Subject: [PATCH 68/71] [Driver] Use response files by default on Windows
+
+Long Windows commands cost time even when creating a suspended
+frontend. Keep the tool and dispatch mode on the command line and
+pass the remaining arguments in a file for tools that support it.
+
+Report the resolved arguments independently of the launch command.
+Use delete-on-close for temporary response files in the Windows CLI
+so terminating the driver also cleans them up. Keep -save-temps,
+explicit resolver overrides and the existing policy on other hosts.
+---
+ Sources/SwiftDriver/Driver/Driver.swift       |  11 ++
+ .../SwiftDriver/Execution/ArgsResolver.swift  | 102 ++++++++++--
+ .../ToolingInterface/SimpleExecutor.swift     |   6 +-
+ .../MultiJobExecutor.swift                    |  22 ++-
+ .../SwiftDriverExecutor.swift                 |   6 +-
+ TestInputs/WindowsResponseFiles/check.py      | 152 ++++++++++++++++++
+ Tests/SwiftDriverTests/OutputJobTests.swift   |   6 +-
+ .../WindowsResponseFileTests.swift            | 108 +++++++++++++
+ 8 files changed, 394 insertions(+), 19 deletions(-)
+ create mode 100644 TestInputs/WindowsResponseFiles/check.py
+ create mode 100644 Tests/SwiftDriverTests/WindowsResponseFileTests.swift
+
+diff --git a/Sources/SwiftDriver/Driver/Driver.swift b/Sources/SwiftDriver/Driver/Driver.swift
+index fd7c01a3..2f19f5c1 100644
+--- a/Sources/SwiftDriver/Driver/Driver.swift
++++ b/Sources/SwiftDriver/Driver/Driver.swift
+@@ -1033,6 +1033,11 @@ public struct Driver {
+     self.optionTable = OptionTable()
+     self.parsedOptions = try optionTable.parse(Array(args), for: self.driverKind, delayThrows: true)
+     self.showJobLifecycle = parsedOptions.contains(.driverShowJobLifecycle)
++    #if os(Windows)
++    if !integratedDriver && type(of: fileSystem) == type(of: localFileSystem) {
++      executor.resolver.setDeleteResponseFilesOnClose(!parsedOptions.contains(.saveTemps))
++    }
++    #endif
+ 
+     // Determine the compilation mode.
+     self.compilerMode = try Self.computeCompilerMode(&parsedOptions, driverKind: driverKind, diagnosticsEngine: diagnosticEngine)
+@@ -2013,7 +2018,13 @@ extension Driver {
+     }
+ 
+     let forceResponseFiles = parsedOptions.contains(.driverForceResponseFiles)
++    #if os(Windows)
++    // Printing and checking whether we can exec must not create another
++    // response file. The executor owns the file used for the actual launch.
++    let useResponseFiles: ResponseFileHandling = .disabled
++    #else
+     let useResponseFiles: ResponseFileHandling = forceResponseFiles ? .forced : .heuristic
++    #endif
+ 
+     // If we're only supposed to print the jobs, do so now.
+     if parsedOptions.contains(.driverPrintJobs) {
+diff --git a/Sources/SwiftDriver/Execution/ArgsResolver.swift b/Sources/SwiftDriver/Execution/ArgsResolver.swift
+index f1df059a..918cb4fa 100644
+--- a/Sources/SwiftDriver/Execution/ArgsResolver.swift
++++ b/Sources/SwiftDriver/Execution/ArgsResolver.swift
+@@ -14,6 +14,9 @@
+ 
+ import class Foundation.NSLock
+ import struct Foundation.UUID
++#if os(Windows)
++import WinSDK
++#endif
+ 
+ import func TSCBasic.withTemporaryDirectory
+ import protocol TSCBasic.FileSystem
+@@ -47,7 +50,61 @@ public final class ArgsResolver {
+   // FIXME: We probably need a dedicated type for this...
+   private var temporaryDirectory: VirtualPath?
+ 
++  #if os(Windows)
++  // SwiftPM can be built against the previous driver and load this DLL.
++  // Keep the resolver's one reference here. Growing the instance would
++  // overrun the space reserved for it by an existing client.
++  private final class TemporaryFileState {
++    let lock = NSLock()
++    var deleteOnClose = false
++    private var handles: [HANDLE] = []
++
++    private enum ResponseFileError: Swift.Error {
++      case create(AbsolutePath, DWORD)
++      case write(AbsolutePath, DWORD)
++    }
++
++    func write(_ path: AbsolutePath, contents: String) throws {
++      let handle: HANDLE = path.pathString.withCString(encodedAs: UTF16.self) { name in
++        CreateFileW(name, DWORD(GENERIC_WRITE), DWORD(FILE_SHARE_READ | FILE_SHARE_DELETE),
++                    nil, DWORD(CREATE_NEW), DWORD(FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE), nil)
++      }
++      guard handle != INVALID_HANDLE_VALUE else {
++        throw ResponseFileError.create(path, GetLastError())
++      }
++
++      var text = contents
++      try text.withUTF8 { bytes in
++        var written: DWORD = 0
++        guard let size = DWORD(exactly: bytes.count),
++              WriteFile(handle, bytes.baseAddress, size, &written, nil), written == size else {
++          let error = GetLastError()
++          CloseHandle(handle)
++          throw ResponseFileError.write(path, error)
++        }
++      }
++      lock.withLock { handles.append(handle) }
++    }
++
++    func close() {
++      lock.withLock {
++        for handle in handles { CloseHandle(handle) }
++        handles.removeAll()
++      }
++    }
++
++    deinit { close() }
++  }
++
++  private let files = TemporaryFileState()
++  private var lock: NSLock { files.lock }
++
++  func setDeleteResponseFilesOnClose(_ enabled: Bool) {
++    files.deleteOnClose = enabled
++  }
++  #else
+   private let lock = NSLock()
++  #endif
+ 
+   /// Creates a resolver.
+   ///
+@@ -240,20 +297,38 @@ public final class ArgsResolver {
+     }
+ 
+     let forceResponseFiles = useResponseFiles == .forced
+-    if forceResponseFiles ||
+-      (job.supportsResponseFiles && !commandLineFitsWithinSystemLimits(path: resolvedArguments[0], args: resolvedArguments)) {
++    #if os(Windows)
++    // Even creating a suspended process with a long command is expensive.
++    // Leave the tool and its mode outside the file for dispatch.
++    guard resolvedArguments.count >= 2 else { return false }
++    let useFile = job.supportsResponseFiles && resolvedArguments.count > 2
++    #else
++    let useFile = job.supportsResponseFiles &&
++      !commandLineFitsWithinSystemLimits(path: resolvedArguments[0], args: resolvedArguments)
++    #endif
++    if forceResponseFiles || useFile {
+       assert(!forceResponseFiles || job.supportsResponseFiles,
+              "Platform does not support response files for job: \(job)")
+-      let uuid = UUID().uuidString
+-      let responseFilePath = try lock.withLock {
+-        try unsafeTemporaryDirectory()
+-      }.appending(component: "arguments-\(uuid).resp")
+-
+-      // FIXME: Need a way to support this for distributed build systems...
+-      if let absPath = responseFilePath.absolutePath {
+-        let argumentBytes = ByteString(resolvedArguments[2...].map { $0.spm_shellEscaped() }.joined(separator: "\n").utf8)
+-        try fileSystem.writeFileContents(absPath, bytes: argumentBytes)
+-        resolvedArguments = [resolvedArguments[0], resolvedArguments[1], "@\(absPath.pathString)"]
++      let name = "arguments-\(UUID().uuidString).resp"
++      let contents = resolvedArguments.dropFirst(2).map { argument in
++        #if os(Windows)
++        if argument.isEmpty { return "\"\"" }
++        #endif
++        return argument.spm_shellEscaped()
++      }.joined(separator: "\n")
++      #if os(Windows)
++      if files.deleteOnClose {
++        // Do not leave a temporary directory behind if the driver is killed.
++        let path = try fileSystem.tempDirectory.appending(component: name)
++        try files.write(path, contents: contents)
++        resolvedArguments = [resolvedArguments[0], resolvedArguments[1], "@\(path.pathString)"]
++        return true
++      }
++      #endif
++      let directory = try lock.withLock { try unsafeTemporaryDirectory() }
++      if let path = directory.appending(component: name).absolutePath {
++        try fileSystem.writeFileContents(path, bytes: ByteString(contents.utf8))
++        resolvedArguments = [resolvedArguments[0], resolvedArguments[1], "@\(path.pathString)"]
+       }
+ 
+       return true
+@@ -269,6 +344,9 @@ public final class ArgsResolver {
+ 
+   /// Remove the temporary directory from disk, if there is one.
+   public func removeTemporaryDirectory() throws {
++    #if os(Windows)
++    files.close()
++    #endif
+     // Only try to remove if we have an absolute path.
+     if let absPath = lock.withLock({ temporaryDirectory })?.absolutePath {
+       try fileSystem.removeFileTree(absPath)
+diff --git a/Sources/SwiftDriver/ToolingInterface/SimpleExecutor.swift b/Sources/SwiftDriver/ToolingInterface/SimpleExecutor.swift
+index adad5c6a..daf3e44b 100644
+--- a/Sources/SwiftDriver/ToolingInterface/SimpleExecutor.swift
++++ b/Sources/SwiftDriver/ToolingInterface/SimpleExecutor.swift
+@@ -96,7 +96,11 @@ import typealias TSCBasic.ProcessEnvironmentBlock
+   }
+ 
+   public func description(of job: Job, forceResponseFiles: Bool) throws -> String {
+-    let useResponseFiles : ResponseFileHandling = forceResponseFiles ? .forced : .heuristic
++    #if os(Windows)
++    let useResponseFiles: ResponseFileHandling = .disabled
++    #else
++    let useResponseFiles: ResponseFileHandling = forceResponseFiles ? .forced : .heuristic
++    #endif
+     let (args, usedResponseFile) = try resolver.resolveArgumentList(for: job, useResponseFiles: useResponseFiles)
+     var result = args.map { $0.spm_shellEscaped() }.joined(separator: " ")
+     if usedResponseFile {
+diff --git a/Sources/SwiftDriverExecution/MultiJobExecutor.swift b/Sources/SwiftDriverExecution/MultiJobExecutor.swift
+index eb2d697f..948fdb04 100644
+--- a/Sources/SwiftDriverExecution/MultiJobExecutor.swift
++++ b/Sources/SwiftDriverExecution/MultiJobExecutor.swift
+@@ -593,9 +593,23 @@ class ExecuteJobRule: LLBuildRule {
+     var pendingFinish = false
+     var pid = 0
+     do {
+-      let arguments: [String] = try resolver.resolveArgumentList(for: job,
+-                                                                 useResponseFiles: context.forceResponseFiles ? .forced : .heuristic)
+-
++      let handling: ResponseFileHandling = context.forceResponseFiles ? .forced : .heuristic
++      #if os(Windows)
++      // Launch the short command, but report the resolved arguments to
++      // verbose and parseable output, even after the response file is gone.
++      let arguments, reportedArguments: [String]
++      switch try resolver.resolveArgumentList(for: job, useResponseFiles: handling) as ResolvedCommandLine {
++      case .plain(let command):
++        arguments = command
++        reportedArguments = command
++      case .usingResponseFile(let command, let contents):
++        arguments = command
++        reportedArguments = contents
++      }
++      #else
++      let arguments: [String] = try resolver.resolveArgumentList(for: job, useResponseFiles: handling)
++      let reportedArguments = arguments
++      #endif
+ 
+       let process : ProcessProtocol
+       // If the input comes from standard input, forward the driver's input to the compile job.
+@@ -619,7 +633,7 @@ class ExecuteJobRule: LLBuildRule {
+ 
+       // Inform the delegate.
+       context.delegateQueue.sync {
+-        context.executorDelegate.jobStarted(job: job, arguments: arguments, pid: pid)
++        context.executorDelegate.jobStarted(job: job, arguments: reportedArguments, pid: pid)
+       }
+       pendingFinish = true
+ 
+diff --git a/Sources/SwiftDriverExecution/SwiftDriverExecutor.swift b/Sources/SwiftDriverExecution/SwiftDriverExecutor.swift
+index 19c00ccb..c8db413b 100644
+--- a/Sources/SwiftDriverExecution/SwiftDriverExecutor.swift
++++ b/Sources/SwiftDriverExecution/SwiftDriverExecutor.swift
+@@ -115,7 +115,11 @@ public final class SwiftDriverExecutor: DriverExecutor {
+   }
+ 
+   public func description(of job: Job, forceResponseFiles: Bool) throws -> String {
+-    let useResponseFiles : ResponseFileHandling = forceResponseFiles ? .forced : .heuristic
++    #if os(Windows)
++    let useResponseFiles: ResponseFileHandling = .disabled
++    #else
++    let useResponseFiles: ResponseFileHandling = forceResponseFiles ? .forced : .heuristic
++    #endif
+     let (args, usedResponseFile) = try resolver.resolveArgumentList(for: job, useResponseFiles: useResponseFiles)
+     var result = args.map { $0.spm_shellEscaped() }.joined(separator: " ")
+ 
+diff --git a/TestInputs/WindowsResponseFiles/check.py b/TestInputs/WindowsResponseFiles/check.py
+new file mode 100644
+index 00000000..663d8b5f
+--- /dev/null
++++ b/TestInputs/WindowsResponseFiles/check.py
+@@ -0,0 +1,152 @@
++"""Run one driver integration check in an isolated working directory."""
++import json
++import os
++from pathlib import Path
++import re
++import subprocess
++import sys
++import time
++
++swiftc, scenario, root = sys.argv[1:]
++os.chdir(root)
++windows = sys.platform == "win32"
++tmp = Path.cwd() / "driver temp"
++tmp.mkdir()
++env = dict(os.environ, TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp))
++source = Path("a café.swift")
++source.write_bytes(b"")
++force = "-driver-force-response-files"
++
++
++def run(*args, success=True, tool=swiftc):
++    p = subprocess.run([tool, *args], capture_output=True, env=env, timeout=90)
++    if (p.returncode == 0) != success:
++        raise RuntimeError((args, p.returncode, p.stderr.decode(errors="replace")))
++    return p.stdout.decode(), p.stderr.decode()
++
++
++def messages(raw):
++    data = raw.replace("\r\n", "\n").encode()
++    while data:
++        length, _, data = data.partition(b"\n")
++        if length.isdigit():
++            n = int(length)
++            assert data[n:n+1] == b"\n"
++            yield json.loads(data[:n])
++            data = data[n+1:]
++
++
++def responses():
++    return list(tmp.rglob("arguments-*.resp"))
++
++
++def reports():
++    args = ["-parse", "-module-name", "Transport", str(source)]
++    for flags in [[], [force]] if windows else [[]]:
++        for flag in ["-###", "-v"]:
++            out, _ = run(flag, *flags, *args)
++            assert "arguments-" not in out and str(source) in out and "-parse" in out, out
++            assert not responses(), responses()
++        _, err = run("-parseable-output", *flags, *args)
++        began, = (m for m in messages(err) if m["kind"] == "began")
++        argv = began["command_arguments"]
++        assert "-parse" in argv and str(source) in argv, argv
++        assert not responses(), responses()
++
++
++def cleanup():
++    # Exercise a child job even on hosts that can exec a single parse in place.
++    for valid in [True, False]:
++        if not valid:
++            source.write_text("struct {")
++        for flags in [[], [force]]:
++            run("-parse", "-module-name", "Cleanup", *flags, str(source), success=valid)
++            assert not responses(), responses()
++    # A positive control catches tests looking in the wrong temporary directory.
++    source.write_bytes(b"")
++    run("-save-temps", "-parse", "-module-name", "Cleanup", str(source))
++    assert bool(responses()) == windows, responses()
++    if not windows:
++        run("-save-temps", "-parse", "-module-name", "Cleanup", force, str(source))
++        assert responses()
++
++
++def cancel():
++    # Hold stdin open so a successful parser cannot race the cancellation.
++    # The driver forwards stdin synchronously before it reports the job.
++    with subprocess.Popen([swiftc, "-parse", "-parseable-output", force, "-"],
++                          stdin=subprocess.PIPE, env=env) as p:
++        try:
++            deadline = time.monotonic() + 30
++            while not responses() and p.poll() is None and time.monotonic() < deadline:
++                time.sleep(.01)
++            time.sleep(.25)
++            assert responses() and p.poll() is None
++        finally:
++            p.kill()
++            p.stdin.close()
++            p.wait(timeout=10)
++    deadline = time.monotonic() + 10
++    while responses() and time.monotonic() < deadline:
++        time.sleep(.05)
++    assert not responses(), responses()
++
++
++def cache():
++    # The scanner supplies the CAS input tree. Replay the exact frontend command
++    # directly even on a host where the driver always writes a response file.
++    out = Path("Cache.o")
++    flags = ["-c", str(source), "-o", str(out), "-module-name", "Cache", "-parse-stdlib",
++             "-Xfrontend", "-disable-implicit-string-processing-module-import",
++             "-Xfrontend", "-disable-implicit-concurrency-module-import",
++             "-explicit-module-build", "-module-cache-path", str(Path.cwd()/"modules"),
++             "-cache-compile-job", "-Rcache-compile-job", "-cas-path", str(Path.cwd()/"cas")]
++    _, err = run("-parseable-output", *flags)
++    records = [m for m in messages(err) if m["name"] == "compile"]
++    began, finished = records
++    key = re.search(r"cache miss .*key '([^']+)'", finished["output"]).group(1)
++    product = out.read_bytes()
++    assert product
++    for tool, args in [(began["command_executable"], began["command_arguments"]), (swiftc, [force, *flags])]:
++        out.unlink()
++        _, err = run(*args, tool=tool)
++        assert "cache hit" in err and "key '" + key + "'" in err, err
++        assert out.read_bytes() == product
++    print("cache hit", key)
++
++
++def incremental():
++    out = Path("Test.o")
++    mapping = {"": {"swift-dependencies": "master.swiftdeps"},
++               str(source): {"object": str(out), "swift-dependencies": "Test.swiftdeps"}}
++    Path("map.json").write_text(json.dumps(mapping))
++    for index, flags in enumerate([[], [force], [], [force]]):
++        if index == 3:
++            source.write_text("public struct Added {}")
++        _, err = run("-c", "-incremental", "-parseable-output", "-module-name", "Test",
++                     "-output-file-map", "map.json", *flags, str(source))
++        started = [m for m in messages(err) if m["name"] == "compile" and m["kind"] == "began"]
++        assert len(started) == int(index in (0, 3)), err
++        assert out.stat().st_size
++        if index == 0:
++            stamp = out.stat().st_mtime_ns
++        if index in (1, 2):
++            assert out.stat().st_mtime_ns == stamp
++
++
++def package():
++    # A prebuilt client may be loading a newer driver library. Exercise
++    # planning as well as the driver launched for a real frontend job.
++    Path("Package.swift").write_text(
++        '// swift-tools-version: 6.2\nimport PackageDescription\n'
++        'let package = Package(name: "Probe", targets: [.target(name: "Probe")])\n')
++    sources = Path("Sources/Probe")
++    sources.mkdir(parents=True)
++    (sources/"Input.swift").write_text("public func use() {}\n")
++    env["SWIFT_EXEC"] = swiftc
++    run("--scratch-path", "out", "--cache-path", str(Path.cwd()/"cache"),
++        tool="swift-build.exe")
++    assert any(Path("out").rglob("Probe.swiftmodule"))
++
++
++{"reports": reports, "cleanup": cleanup, "cancel": cancel, "package": package, "cache": cache, "incremental": incremental}[scenario]()
+diff --git a/Tests/SwiftDriverTests/OutputJobTests.swift b/Tests/SwiftDriverTests/OutputJobTests.swift
+index bebe9bf8..7327433e 100644
+--- a/Tests/SwiftDriverTests/OutputJobTests.swift
++++ b/Tests/SwiftDriverTests/OutputJobTests.swift
+@@ -852,7 +852,7 @@ import Testing
+       #expect(contents.contains(subsequence: ["-module-name", "foo"]))
+     }
+ 
+-    // No response file
++    // The default policy for a short command depends on the host.
+     do {
+       var driver = try TestDriver(args: ["swift"] + ["foo.swift"])
+       let jobs = try await driver.planBuild()
+@@ -861,7 +861,11 @@ import Testing
+       let interpretJob = jobs[0]
+       let resolver = try ArgsResolver(fileSystem: localFileSystem)
+       let resolvedArgs: [String] = try resolver.resolveArgumentList(for: interpretJob)
++      #if os(Windows)
++      #expect(resolvedArgs.count == 3 && resolvedArgs.last?.first == "@")
++      #else
+       #expect(!resolvedArgs.contains { $0.hasPrefix("@") })
++      #endif
+     }
+   }
+ 
+diff --git a/Tests/SwiftDriverTests/WindowsResponseFileTests.swift b/Tests/SwiftDriverTests/WindowsResponseFileTests.swift
+new file mode 100644
+index 00000000..9c355ad5
+--- /dev/null
++++ b/Tests/SwiftDriverTests/WindowsResponseFileTests.swift
+@@ -0,0 +1,108 @@
++//===----------------------------------------------------------------------===//
++//
++// This source file is part of the Swift open source project
++//
++// Copyright (c) 2026 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0
++//
++// See LICENSE.txt for license information
++// See CONTRIBUTORS.txt for the list of Swift project authors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++//===----------------------------------------------------------------------===//
++
++import Foundation
++@_spi(Testing) import SwiftDriver
++import TSCBasic
++import XCTest
++
++final class WindowsResponseFileTests: XCTestCase {
++  func testHostPolicyAndOverrides() throws {
++    try withTemporaryDirectory { root in
++      let resolver = try ArgsResolver(fileSystem: localFileSystem, temporaryDirectory: .absolute(root))
++      let tool = ResolvedTool(path: root.appending(component: "tool"), supportsResponseFiles: true)
++      for target in ["aarch64-unknown-windows-msvc", "x86_64-unknown-linux-gnu", "arm64-apple-macosx"] {
++        let args = ["-frontend", "-parse", "-target", target, "a file.swift"]
++        var job = Job(moduleName: "Test", kind: .compile, tool: tool,
++                      commandLine: args.map { .flag($0) }, inputs: [], primaryInputs: [], outputs: [])
++        let (actual, used) = try resolver.resolveArgumentList(for: job)
++        #if os(Windows)
++        XCTAssertTrue(used)
++        XCTAssertEqual(actual.count, 3)
++        XCTAssertTrue(actual.last!.hasPrefix("@"))
++        #else
++        XCTAssertFalse(used)
++        XCTAssertEqual(Array(actual.dropFirst()), args)
++        #endif
++        let direct: [String] = try resolver.resolveArgumentList(for: job, useResponseFiles: .disabled)
++        XCTAssertEqual(Array(direct.dropFirst()), args)
++        let (_, forced) = try resolver.resolveArgumentList(for: job, useResponseFiles: .forced)
++        XCTAssertTrue(forced)
++        job.supportsResponseFiles = false
++        let (_, unsupported) = try resolver.resolveArgumentList(for: job)
++        XCTAssertFalse(unsupported)
++      }
++    }
++  }
++
++  func testArgumentRoundTrip() throws {
++    try withTemporaryDirectory { root in
++      let resolver = try ArgsResolver(fileSystem: localFileSystem, temporaryDirectory: .absolute(root))
++      #if os(Windows)
++      let frontend = try XCTUnwrap(TSCBasic.Process.findExecutable("swift-frontend.exe"))
++      #else
++      let frontend = try XCTUnwrap(TSCBasic.Process.findExecutable("swift-frontend"))
++      #endif
++      let tool = ResolvedTool(path: frontend, supportsResponseFiles: true)
++      // Pass a path as data so even characters disallowed in filenames can be tested.
++      #if os(Windows)
++      let sdk = #"C:\café 世界\space here\\\"quoted"\\ "#
++      let resource = #"C:\path with spaces\trailing\\"#
++      #else
++      let sdk = #"/tmp/café 世界/with "quotes""#
++      let resource = "/tmp/another space"
++      #endif
++      let args = ["-frontend", "-print-target-info", "-sdk", sdk, "-resource-dir", resource]
++      let job = Job(moduleName: "Test", kind: .printTargetInfo, tool: tool,
++                    commandLine: args.map { .flag($0) }, inputs: [], primaryInputs: [], outputs: [])
++      let argv: [String] = try resolver.resolveArgumentList(for: job, useResponseFiles: .forced)
++      let output = try TSCBasic.Process.checkNonZeroExit(arguments: argv)
++      let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
++      let paths = try XCTUnwrap(json["paths"] as? [String: Any])
++      XCTAssertEqual(paths["sdkPath"] as? String, sdk)
++      XCTAssertEqual(paths["runtimeResourcePath"] as? String, resource)
++    }
++  }
++
++  private func check(_ scenario: String) throws {
++    let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++      .deletingLastPathComponent().deletingLastPathComponent()
++      .appendingPathComponent("TestInputs/WindowsResponseFiles/check.py")
++    try withTemporaryDirectory { directory in
++      #if os(macOS)
++      let swiftc = try makeDriverSymlinks(in: directory).swiftc
++      #elseif os(Windows)
++      let swiftc = try XCTUnwrap(TSCBasic.Process.findExecutable("swiftc.exe"))
++      #else
++      let swiftc = try XCTUnwrap(TSCBasic.Process.findExecutable("swiftc"))
++      #endif
++      #if os(Windows)
++      let python = "python.exe"
++      #else
++      let python = "python3"
++      #endif
++      _ = try TSCBasic.Process.checkNonZeroExit(
++        arguments: [python, fixture.path, swiftc.pathString, scenario, directory.pathString])
++    }
++  }
++
++  func testReports() throws { try check("reports") }
++  func testCleanup() throws { try check("cleanup") }
++  func testCompileCacheKeys() throws { try check("cache") }
++  func testIncrementalTransportChange() throws { try check("incremental") }
++  #if os(Windows)
++  func testInstalledSwiftPM() throws { try check("package") }
++  func testCancellation() throws { try check("cancel") }
++  #endif
++}

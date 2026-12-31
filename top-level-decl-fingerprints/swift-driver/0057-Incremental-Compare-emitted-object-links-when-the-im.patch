@@ -1,7 +1,7 @@
 From d0971e4cc96bf9742be6bd3e01edb86696ae10e4 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Tue, 15 Dec 2026 23:02:58 -0800
-Subject: [PATCH 57/64] [Incremental] Compare emitted object links when the
+Subject: [PATCH 57/71] [Incremental] Compare emitted object links when the
  import closure changes
 
 Compare terminal object link dependencies with the next compiler job for a local source edit or a binary import change. Keep declaration edges on the normal traversal. Check the full order of implicit libraries, explicit library removal and the unaffected sibling of a restored conformance.

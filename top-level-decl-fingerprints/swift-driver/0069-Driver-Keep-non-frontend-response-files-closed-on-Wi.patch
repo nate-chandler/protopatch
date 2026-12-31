@@ -1,0 +1,215 @@
+From 3bbe7e9892e8d6bcbd1faf44187cb5d6f8bed927 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 11:43:13 -0800
+Subject: [PATCH 69/71] [Driver] Keep non-frontend response files closed on
+ Windows
+
+Microsoft link.exe /LIB cannot reopen a file held for deletion by
+the driver. Short paths with non-ASCII characters also rely on
+passing the arguments directly to the librarian.
+
+Limit the new Windows default and delete-on-close to Swift frontend
+jobs. Keep the existing size limit and forced mode for other tools,
+and let the driver clean up their closed files after the job exits.
+
+Exercise the default librarian with ordinary and Unicode paths and
+an argument list too long for CreateProcessW.
+---
+ Sources/SwiftDriver/Driver/Driver.swift       | 19 ++++---
+ .../SwiftDriver/Execution/ArgsResolver.swift  | 12 ++--
+ TestInputs/WindowsResponseFiles/check.py      | 55 ++++++++++++++++++-
+ .../WindowsResponseFileTests.swift            | 17 ++++++
+ 4 files changed, 90 insertions(+), 13 deletions(-)
+
+diff --git a/Sources/SwiftDriver/Driver/Driver.swift b/Sources/SwiftDriver/Driver/Driver.swift
+index 2f19f5c1..cfaa5dcc 100644
+--- a/Sources/SwiftDriver/Driver/Driver.swift
++++ b/Sources/SwiftDriver/Driver/Driver.swift
+@@ -2019,8 +2019,7 @@ extension Driver {
+ 
+     let forceResponseFiles = parsedOptions.contains(.driverForceResponseFiles)
+     #if os(Windows)
+-    // Printing and checking whether we can exec must not create another
+-    // response file. The executor owns the file used for the actual launch.
++    // Print the real arguments even when the launch uses a response file.
+     let useResponseFiles: ResponseFileHandling = .disabled
+     #else
+     let useResponseFiles: ResponseFileHandling = forceResponseFiles ? .forced : .heuristic
+@@ -2087,7 +2086,7 @@ extension Driver {
+       assert(inPlaceJobs.count == 1,
+              "Cannot execute multiple jobs in-place")
+       inPlaceJob = inPlaceJobs.first
+-    } else if jobs.count == 1, try canExecInPlace(onlyJob: jobs[0], useResponseFiles: useResponseFiles) {
++    } else if jobs.count == 1, try canExecInPlace(onlyJob: jobs[0], forceResponseFiles: forceResponseFiles) {
+       inPlaceJob = jobs[0]
+       childJobs = []
+     } else {
+@@ -2143,7 +2142,7 @@ extension Driver {
+   /// This is only allowed when the driver has nothing left to do: no
+   /// parseable output, no build record, no unused-option warnings, and no
+   /// temporary files to remove.
+-  private func canExecInPlace(onlyJob job: Job, useResponseFiles: ResponseFileHandling) throws -> Bool {
++  private func canExecInPlace(onlyJob job: Job, forceResponseFiles: Bool) throws -> Bool {
+     if parsedOptions.hasArgument(.parseableOutput) || buildRecordInfo != nil ||
+         parsedOptions.hasArgument(.driverWarnUnusedOptions) {
+       return false
+@@ -2151,9 +2150,15 @@ extension Driver {
+     if parsedOptions.hasArgument(.saveTemps) {
+       return true
+     }
+-    // Resolve the job as executing it will, which creates the temporary
+-    // directory if the job writes a temporary file or a response file.
+-    let _: [String] = try executor.resolver.resolveArgumentList(for: job, useResponseFiles: useResponseFiles)
++    // A closed response file needs the driver's cleanup after the child exits.
++    // Windows frontend files are deleted on close, even when exec exits.
++    let policy: ResponseFileHandling
++    #if os(Windows)
++    policy = job.kind.isSwiftFrontend ? .disabled : (forceResponseFiles ? .forced : .heuristic)
++    #else
++    policy = forceResponseFiles ? .forced : .heuristic
++    #endif
++    let _: [String] = try executor.resolver.resolveArgumentList(for: job, useResponseFiles: policy)
+     return !executor.resolver.hasTemporaryDirectory
+   }
+ 
+diff --git a/Sources/SwiftDriver/Execution/ArgsResolver.swift b/Sources/SwiftDriver/Execution/ArgsResolver.swift
+index 918cb4fa..30f9e171 100644
+--- a/Sources/SwiftDriver/Execution/ArgsResolver.swift
++++ b/Sources/SwiftDriver/Execution/ArgsResolver.swift
+@@ -301,23 +301,25 @@ public final class ArgsResolver {
+     // Even creating a suspended process with a long command is expensive.
+     // Leave the tool and its mode outside the file for dispatch.
+     guard resolvedArguments.count >= 2 else { return false }
+-    let useFile = job.supportsResponseFiles && resolvedArguments.count > 2
++    let preferFile = job.kind.isSwiftFrontend && resolvedArguments.count > 2
+     #else
+-    let useFile = job.supportsResponseFiles &&
+-      !commandLineFitsWithinSystemLimits(path: resolvedArguments[0], args: resolvedArguments)
++    let preferFile = false
+     #endif
++    let useFile = job.supportsResponseFiles &&
++      (preferFile || !commandLineFitsWithinSystemLimits(path: resolvedArguments[0], args: resolvedArguments))
+     if forceResponseFiles || useFile {
+       assert(!forceResponseFiles || job.supportsResponseFiles,
+              "Platform does not support response files for job: \(job)")
+       let name = "arguments-\(UUID().uuidString).resp"
+       let contents = resolvedArguments.dropFirst(2).map { argument in
+         #if os(Windows)
+-        if argument.isEmpty { return "\"\"" }
++        if argument.isEmpty && job.kind.isSwiftFrontend { return "\"\"" }
+         #endif
+         return argument.spm_shellEscaped()
+       }.joined(separator: "\n")
+       #if os(Windows)
+-      if files.deleteOnClose {
++      // Other tools, including link.exe /LIB, may not share delete access.
++      if job.kind.isSwiftFrontend && files.deleteOnClose {
+         // Do not leave a temporary directory behind if the driver is killed.
+         let path = try fileSystem.tempDirectory.appending(component: name)
+         try files.write(path, contents: contents)
+diff --git a/TestInputs/WindowsResponseFiles/check.py b/TestInputs/WindowsResponseFiles/check.py
+index 663d8b5f..e74099fa 100644
+--- a/TestInputs/WindowsResponseFiles/check.py
++++ b/TestInputs/WindowsResponseFiles/check.py
+@@ -2,7 +2,9 @@
+ import json
+ import os
+ from pathlib import Path
++import platform
+ import re
++import shutil
+ import subprocess
+ import sys
+ import time
+@@ -149,4 +151,55 @@ def package():
+     assert any(Path("out").rglob("Probe.swiftmodule"))
+ 
+ 
+-{"reports": reports, "cleanup": cleanup, "cancel": cancel, "package": package, "cache": cache, "incremental": incremental}[scenario]()
++def static_library():
++    # The default Windows librarian is Microsoft's link.exe /LIB. It has its
++    # own response reader. Test a plain invocation and both sides of the limit.
++    # Outside a developer command prompt, locate the native MSVC tools.
++    if not shutil.which("link.exe"):
++        vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
++        vs = subprocess.check_output([vswhere, "-latest", "-products", "*", "-utf8",
++                                      "-property", "installationPath"], encoding="utf8").strip()
++        vc = Path(vs) / "VC"
++        version = (vc / "Auxiliary/Build/Microsoft.VCToolsVersion.default.txt").read_text().strip()
++        arch = "arm64" if platform.machine().lower() == "arm64" else "x64"
++        tools = vc / "Tools/MSVC" / version / "bin" / ("Host" + arch) / arch
++        assert (tools / "link.exe").is_file(), tools
++        env["PATH"] = str(tools) + os.pathsep + env["PATH"]
++
++    obj = Path("Input.obj")
++    run("-parse-as-library", "-module-name", "Probe", "-c", str(source), "-o", str(obj))
++    obj_size = obj.stat().st_size
++    output = Path("Probe.lib")
++    name = scenario[len("static-"):]
++    if name == "long":
++        # Expand a driver input file to get past CreateProcessW's limit.
++        inputs = [f"file{i:03d}-" + "a" * 120 + ".obj" for i in range(250)]
++        for path in inputs:
++            shutil.copyfile(obj, path)
++        assert len(" ".join(inputs)) > 32000
++        Path("objects.rsp").write_text("\n".join(inputs))
++        arg = "@objects.rsp"
++    elif name == "unicode":
++        arg = "café.obj"
++        obj.rename(arg)
++    else:
++        assert name == "plain"
++        arg = str(obj)
++    args = [swiftc, "-v", "-emit-library", "-static", "-module-name", "Probe",
++            arg, "-o", str(output)]
++    p = subprocess.run(args, capture_output=True, env=env, timeout=90)
++    text = (p.stdout + p.stderr).decode(errors="replace")
++    print(text, flush=True)
++    assert p.returncode == 0, (args, p.returncode, text[-1000:])
++    assert re.search(r'(?i)(?:^|[/\\])link[.]exe"? /LIB ', text), text[:500]
++    archive = output.read_bytes()
++    assert archive.startswith(b"!<arch>\n") and len(archive) > obj_size
++    if name == "long":
++        assert len(archive) > len(inputs) * obj_size
++    assert not responses(), responses()
++
++
++if scenario.startswith("static-"):
++    static_library()
++else:
++    {"reports": reports, "cleanup": cleanup, "cancel": cancel, "package": package, "cache": cache, "incremental": incremental}[scenario]()
+diff --git a/Tests/SwiftDriverTests/WindowsResponseFileTests.swift b/Tests/SwiftDriverTests/WindowsResponseFileTests.swift
+index 9c355ad5..c69b215b 100644
+--- a/Tests/SwiftDriverTests/WindowsResponseFileTests.swift
++++ b/Tests/SwiftDriverTests/WindowsResponseFileTests.swift
+@@ -22,6 +22,20 @@ final class WindowsResponseFileTests: XCTestCase {
+     try withTemporaryDirectory { root in
+       let resolver = try ArgsResolver(fileSystem: localFileSystem, temporaryDirectory: .absolute(root))
+       let tool = ResolvedTool(path: root.appending(component: "tool"), supportsResponseFiles: true)
++      let link = Job(moduleName: "Test", kind: .link, tool: tool,
++                     commandLine: [.flag("/LIB"), .flag("a.obj")],
++                     inputs: [], primaryInputs: [], outputs: [])
++      let (_, shortLink) = try resolver.resolveArgumentList(for: link)
++      XCTAssertFalse(shortLink)
++      let (_, forcedLink) = try resolver.resolveArgumentList(for: link, useResponseFiles: .forced)
++      XCTAssertTrue(forcedLink)
++      #if os(Windows)
++      var long = link
++      long.commandLine.append(.flag(String(repeating: "a", count: 32_000)))
++      let (_, longLink) = try resolver.resolveArgumentList(for: long)
++      XCTAssertTrue(longLink)
++      #endif
++
+       for target in ["aarch64-unknown-windows-msvc", "x86_64-unknown-linux-gnu", "arm64-apple-macosx"] {
+         let args = ["-frontend", "-parse", "-target", target, "a file.swift"]
+         var job = Job(moduleName: "Test", kind: .compile, tool: tool,
+@@ -102,6 +116,9 @@ final class WindowsResponseFileTests: XCTestCase {
+   func testCompileCacheKeys() throws { try check("cache") }
+   func testIncrementalTransportChange() throws { try check("incremental") }
+   #if os(Windows)
++  func testStaticLibrary() throws { try check("static-plain") }
++  func testStaticLibraryUnicodePath() throws { try check("static-unicode") }
++  func testStaticLibraryLongCommand() throws { try check("static-long") }
+   func testInstalledSwiftPM() throws { try check("package") }
+   func testCancellation() throws { try check("cancel") }
+   #endif

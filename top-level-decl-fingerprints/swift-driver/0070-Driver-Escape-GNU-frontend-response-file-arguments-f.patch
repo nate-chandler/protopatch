@@ -1,0 +1,147 @@
+From b0973ff6d7849889fa6b34e62cc5469265375750 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 17:03:29 -0800
+Subject: [PATCH 70/71] [Driver] Escape GNU frontend response file arguments
+ for LLVM
+
+The frontend consumes backslashes even inside single quotes. Quote
+arguments that need it and escape double quotes and backslashes inside
+them. Keep shell command descriptions, non-frontend jobs and Windows
+response files on their existing paths.
+
+Exercise a real source path with a literal backslash, replay the
+reported commands, and round-trip quotes and a trailing backslash
+through the frontend.
+---
+ .../SwiftDriver/Execution/ArgsResolver.swift  | 22 +++++++++++++
+ TestInputs/WindowsResponseFiles/check.py      | 33 ++++++++++++++++++-
+ .../WindowsResponseFileTests.swift            |  7 ++--
+ 3 files changed, 59 insertions(+), 3 deletions(-)
+
+diff --git a/Sources/SwiftDriver/Execution/ArgsResolver.swift b/Sources/SwiftDriver/Execution/ArgsResolver.swift
+index 30f9e171..f45d7498 100644
+--- a/Sources/SwiftDriver/Execution/ArgsResolver.swift
++++ b/Sources/SwiftDriver/Execution/ArgsResolver.swift
+@@ -291,6 +291,26 @@ public final class ArgsResolver {
+     }
+   }
+ 
++  #if !os(Windows)
++  /// LLVM's TokenizeGNUCommandLine treats backslashes as escapes even in
++  /// single quotes. Shell quoting alone would lose a literal backslash.
++  static func escapeGNUArgument(_ argument: String) -> String {
++    let needsQuotes = argument.isEmpty || argument.utf8.contains { byte in
++      byte <= UInt8(ascii: " ") || byte == UInt8(ascii: "'") ||
++        byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "\\")
++    }
++    guard needsQuotes else { return argument }
++
++    var result = "\""
++    for scalar in argument.unicodeScalars {
++      if scalar == "\\" || scalar == "\"" { result.append("\\") }
++      result.unicodeScalars.append(scalar)
++    }
++    result.append("\"")
++    return result
++  }
++  #endif
++
+   private func createResponseFileIfNeeded(for job: Job, resolvedArguments: inout [String], useResponseFiles: ResponseFileHandling) throws -> Bool {
+     guard useResponseFiles != .disabled else {
+       return false
+@@ -314,6 +334,8 @@ public final class ArgsResolver {
+       let contents = resolvedArguments.dropFirst(2).map { argument in
+         #if os(Windows)
+         if argument.isEmpty && job.kind.isSwiftFrontend { return "\"\"" }
++        #else
++        if job.kind.isSwiftFrontend { return Self.escapeGNUArgument(argument) }
+         #endif
+         return argument.spm_shellEscaped()
+       }.joined(separator: "\n")
+diff --git a/TestInputs/WindowsResponseFiles/check.py b/TestInputs/WindowsResponseFiles/check.py
+index e74099fa..775ae24f 100644
+--- a/TestInputs/WindowsResponseFiles/check.py
++++ b/TestInputs/WindowsResponseFiles/check.py
+@@ -4,6 +4,7 @@ import os
+ from pathlib import Path
+ import platform
+ import re
++import shlex
+ import shutil
+ import subprocess
+ import sys
+@@ -16,6 +17,8 @@ tmp = Path.cwd() / "driver temp"
+ tmp.mkdir()
+ env = dict(os.environ, TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp))
+ source = Path("a café.swift")
++if scenario == "gnu":
++    source = Path(r"Café A\B.swift")
+ source.write_bytes(b"")
+ force = "-driver-force-response-files"
+ 
+@@ -56,6 +59,34 @@ def reports():
+         assert not responses(), responses()
+ 
+ 
++def gnu_reports():
++    # The driver prints shell commands, but the frontend reads GNU response
++    # files. Both must name the same file even when it contains a backslash.
++    args = ["-parse", "-module-name", "Transport", str(source)]
++    direct, _ = run("-###", *args)
++    command = shlex.split(direct)
++    assert str(source) in command, command
++    forced, _ = run("-###", force, *args)
++    invocation, expanded = forced.split(" # ", 1)
++    assert shlex.split(expanded) == command[1:], forced
++    assert shlex.split(invocation)[-1].startswith("@"), invocation
++    verbose, _ = run("-v", *args)
++    assert str(source) in shlex.split(verbose), verbose
++    verbose, _ = run("-v", force, *args)
++    assert shlex.split(verbose)[-1].startswith("@"), verbose
++
++    for flags in [[], [force]]:
++        _, err = run("-parseable-output", "-save-temps", *flags, *args)
++        began, = (m for m in messages(err) if m["kind"] == "began")
++        assert began["inputs"] == [str(source)], began
++        argv = began["command_arguments"]
++        if flags:
++            assert len(argv) == 2 and argv[0] == "-frontend" and argv[1].startswith("@"), argv
++        else:
++            assert str(source) in argv, argv
++        run(*argv, tool=began["command_executable"])
++
++
+ def cleanup():
+     # Exercise a child job even on hosts that can exec a single parse in place.
+     for valid in [True, False]:
+@@ -202,4 +233,4 @@ def static_library():
+ if scenario.startswith("static-"):
+     static_library()
+ else:
+-    {"reports": reports, "cleanup": cleanup, "cancel": cancel, "package": package, "cache": cache, "incremental": incremental}[scenario]()
++    {"reports": reports, "gnu": gnu_reports, "cleanup": cleanup, "cancel": cancel, "package": package, "cache": cache, "incremental": incremental}[scenario]()
+diff --git a/Tests/SwiftDriverTests/WindowsResponseFileTests.swift b/Tests/SwiftDriverTests/WindowsResponseFileTests.swift
+index c69b215b..e013dfbf 100644
+--- a/Tests/SwiftDriverTests/WindowsResponseFileTests.swift
++++ b/Tests/SwiftDriverTests/WindowsResponseFileTests.swift
+@@ -74,8 +74,8 @@ final class WindowsResponseFileTests: XCTestCase {
+       let sdk = #"C:\café 世界\space here\\\"quoted"\\ "#
+       let resource = #"C:\path with spaces\trailing\\"#
+       #else
+-      let sdk = #"/tmp/café 世界/with "quotes""#
+-      let resource = "/tmp/another space"
++      let sdk = #"/tmp/café 世界/A\B 'single' "double" \"quoted\""#
++      let resource = "/tmp/another space\\"
+       #endif
+       let args = ["-frontend", "-print-target-info", "-sdk", sdk, "-resource-dir", resource]
+       let job = Job(moduleName: "Test", kind: .printTargetInfo, tool: tool,
+@@ -112,6 +112,9 @@ final class WindowsResponseFileTests: XCTestCase {
+   }
+ 
+   func testReports() throws { try check("reports") }
++  #if !os(Windows)
++  func testGNUResponseFileReports() throws { try check("gnu") }
++  #endif
+   func testCleanup() throws { try check("cleanup") }
+   func testCompileCacheKeys() throws { try check("cache") }
+   func testIncrementalTransportChange() throws { try check("incremental") }

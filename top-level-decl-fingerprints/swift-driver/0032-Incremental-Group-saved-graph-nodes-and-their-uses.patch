@@ -1,7 +1,7 @@
 From a40fcef021609e4b6354d680840e180ee35e9f18 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 12:01:44 -0800
-Subject: [PATCH 32/64] [Incremental] Group saved graph nodes and their uses
+Subject: [PATCH 32/71] [Incremental] Group saved graph nodes and their uses
 
 Serialize the definitions at a location together and the users of each dependency key as a list of node ordinals. The reader resolves each source path once and records the edges directly in its node index. Preserve unresolved and unused imported definitions so a subsequent lookup can acquire a new dependency. Bump the format version so the first build replaces the old records.
 ---

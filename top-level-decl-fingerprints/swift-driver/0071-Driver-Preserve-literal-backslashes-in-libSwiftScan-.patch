@@ -1,0 +1,54 @@
+From 2c47811582218eb05c88b79306d1f573d0d60483 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 17:03:38 -0800
+Subject: [PATCH 71/71] [Driver] Preserve literal backslashes in libSwiftScan
+ arguments
+
+In-process scanning also uses LLVM command line tokenization. Use
+the same GNU encoder as the frontend response writer so an explicit
+build can find a source whose name contains a backslash.
+
+Check the cache miss, direct frontend replay and forced response file
+hit on that input, including the cache key and object bytes.
+---
+ .../ModuleDependencyScanning.swift                  | 13 ++++++++-----
+ TestInputs/WindowsResponseFiles/check.py            |  2 +-
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift b/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
+index 3f35bc9e..7e840d63 100644
+--- a/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
++++ b/Sources/SwiftDriver/ExplicitModuleBuilds/ModuleDependencyScanning.swift
+@@ -509,11 +509,14 @@ public extension Driver {
+ 
+   static func itemizedJobCommand(of job: Job, useResponseFiles: ResponseFileHandling,
+                                  using resolver: ArgsResolver) throws -> [String] {
+-    // Because the command-line passed to libSwiftScan does not go through the shell
+-    // we must ensure that we generate a shell-escaped string for all arguments/flags that may
+-    // potentially need it.
+-    return try resolver.resolveArgumentList(for: job,
+-                                            useResponseFiles: useResponseFiles).0.map { $0.spm_shellEscaped() }
++    // libSwiftScan tokenizes each argument with the host's LLVM command
++    // line parser, even when the driver passes the command in process.
++    let arguments = try resolver.resolveArgumentList(for: job, useResponseFiles: useResponseFiles).0
++    #if os(Windows)
++    return arguments.map { $0.spm_shellEscaped() }
++    #else
++    return arguments.map(ArgsResolver.escapeGNUArgument)
++    #endif
+   }
+ 
+   static func getRootPath(of toolchain: Toolchain, env: ProcessEnvironmentBlock)
+diff --git a/TestInputs/WindowsResponseFiles/check.py b/TestInputs/WindowsResponseFiles/check.py
+index 775ae24f..e578f7a2 100644
+--- a/TestInputs/WindowsResponseFiles/check.py
++++ b/TestInputs/WindowsResponseFiles/check.py
+@@ -17,7 +17,7 @@ tmp = Path.cwd() / "driver temp"
+ tmp.mkdir()
+ env = dict(os.environ, TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp))
+ source = Path("a café.swift")
+-if scenario == "gnu":
++if not windows and scenario in ("gnu", "cache"):
+     source = Path(r"Café A\B.swift")
+ source.write_bytes(b"")
+ force = "-driver-force-response-files"

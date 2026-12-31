@@ -1,7 +1,7 @@
 From 48cd92130fa45e5628398ded58ca35754a2ca3a3 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 11:01:52 -0800
-Subject: [PATCH 54/64] [Incremental] Compare the explicit plan with the saved
+Subject: [PATCH 54/71] [Incremental] Compare the explicit plan with the saved
  import closure
 
 ---

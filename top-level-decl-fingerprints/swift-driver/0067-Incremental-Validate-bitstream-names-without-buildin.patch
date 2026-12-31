@@ -1,0 +1,124 @@
+From 029f7d9fca55346df3e2f6b96ea9103e270e6708 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 28 Dec 2026 12:08:48 -0800
+Subject: [PATCH 67/71] [Incremental] Validate bitstream names without building
+ unused string tables
+
+The driver needs global abbreviations to read later blocks. Its
+visitors never use the descriptive block and record names. Consume
+and check their operands in place, throwing for an invalid byte
+instead of trapping on a narrowing conversion.
+
+With 452 BLOCKINFO reads per clean ADK2 invocation, three alternating
+arm64 macOS trials reduced median driver instructions in those blocks
+from 1.506 to 0.277 billion, and overall from 10.503 to 9.250 billion.
+---
+ .../Bitcode/BitstreamReader.swift             | 40 +++++++++----------
+ .../IncrementalBitstreamTests.swift           | 34 ++++++++++++++++
+ 2 files changed, 53 insertions(+), 21 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/Bitcode/BitstreamReader.swift b/Sources/SwiftDriver/IncrementalCompilation/Bitcode/BitstreamReader.swift
+index aa09367a..c5f98cf9 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/Bitcode/BitstreamReader.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/Bitcode/BitstreamReader.swift
+@@ -50,7 +50,6 @@ internal struct BitstreamReader {
+   }
+ 
+   var cursor: Bits.Cursor
+-  var blockInfo: [UInt64: BlockInfo] = [:]
+   var globalAbbrevs: [UInt64: [Bitstream.Abbreviation]] = [:]
+ 
+   init(buffer: ByteString) {
+@@ -230,30 +229,29 @@ internal struct BitstreamReader {
+       case Bitstream.AbbreviationID.unabbreviatedRecord.rawValue:
+         let code = try cursor.readVBR(6)
+         let numOps = try cursor.readVBR(6)
+-        var operands = [UInt64]()
+-        for _ in 0..<numOps {
+-          operands.append(try cursor.readVBR(6))
+-        }
+-
+         switch code {
+         case UInt64(Bitstream.BlockInfoCode.setBID.rawValue):
+-          guard operands.count == 1 else { throw Error.invalidBlockInfoRecord(recordID: code) }
+-          currentBlockID = operands.first
+-        case UInt64(Bitstream.BlockInfoCode.blockName.rawValue):
+-          guard let blockID = currentBlockID else {
+-            throw Error.missingSETBID
+-          }
+-          if blockInfo[blockID] == nil { blockInfo[blockID] = BlockInfo() }
+-          blockInfo[blockID]!.name = String(bytes: operands.map { UInt8($0) }, encoding: .utf8) ?? "<invalid>"
+-        case UInt64(Bitstream.BlockInfoCode.setRecordName.rawValue):
+-          guard let blockID = currentBlockID else {
+-            throw Error.missingSETBID
++          guard numOps == 1 else { throw Error.invalidBlockInfoRecord(recordID: code) }
++          currentBlockID = try cursor.readVBR(6)
++
++        case UInt64(Bitstream.BlockInfoCode.blockName.rawValue),
++             UInt64(Bitstream.BlockInfoCode.setRecordName.rawValue):
++          guard currentBlockID != nil else { throw Error.missingSETBID }
++          // Only the abbreviations are needed to decode later blocks.
++          // Validate the debug names in place instead of building a
++          // dictionary of strings for every imported module.
++          var bytes = numOps
++          if code == UInt64(Bitstream.BlockInfoCode.setRecordName.rawValue) {
++            guard bytes > 0 else { throw Error.invalidBlockInfoRecord(recordID: code) }
++            _ = try cursor.readVBR(6) // Record ID, not a byte.
++            bytes -= 1
+           }
+-          if blockInfo[blockID] == nil { blockInfo[blockID] = BlockInfo() }
+-          guard let recordID = operands.first else {
+-            throw Error.invalidBlockInfoRecord(recordID: code)
++          for _ in 0..<bytes {
++            guard try cursor.readVBR(6) <= 255 else {
++              throw Error.invalidBlockInfoRecord(recordID: code)
++            }
+           }
+-          blockInfo[blockID]!.recordNames[recordID] = String(bytes: operands.dropFirst().map { UInt8($0) }, encoding: .utf8) ?? "<invalid>"
++
+         default:
+           throw Error.invalidBlockInfoRecord(recordID: code)
+         }
+diff --git a/Tests/SwiftDriverTests/IncrementalBitstreamTests.swift b/Tests/SwiftDriverTests/IncrementalBitstreamTests.swift
+index ccd60ee6..b60d2f06 100644
+--- a/Tests/SwiftDriverTests/IncrementalBitstreamTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalBitstreamTests.swift
+@@ -35,4 +35,38 @@ final class IncrementalBitstreamTests: XCTestCase {
+       }
+     }
+   }
++
++  func testBlockInformation() throws {
++    // Readers only use the abbreviations, but skipping the descriptive
++    // names must still check the block ID, record ID and byte values.
++    struct Visitor: BitstreamVisitor {
++      func validate(signature: Bitcode.Signature) {}
++      func shouldEnterBlock(id: UInt64) -> Bool { false }
++      func didExitBlock() {}
++      func visit(record: BitcodeElement.Record) {}
++    }
++
++    func read(_ byte: UInt32, block: Bool = true, record: Bool = true) throws {
++      let stream = BitstreamWriter(data: [68, 69, 80, 83])
++      stream.writeBlockInfoBlock {
++        if block {
++          stream.writeRecord(Bitstream.BlockInfoCode.setBID) { $0.append(UInt32(8)) }
++        }
++        stream.writeRecord(Bitstream.BlockInfoCode.blockName) { $0.append("Graph") }
++        stream.writeRecord(Bitstream.BlockInfoCode.setRecordName) {
++          if record {
++            $0.append(UInt32(4096))
++            $0.append(byte)
++          }
++        }
++      }
++      var visitor = Visitor()
++      try Bitcode.read(bytes: ByteString(stream.data), using: &visitor)
++    }
++
++    try read(65)
++    XCTAssertThrowsError(try read(65, block: false))
++    XCTAssertThrowsError(try read(65, record: false))
++    XCTAssertThrowsError(try read(256))
++  }
+ }

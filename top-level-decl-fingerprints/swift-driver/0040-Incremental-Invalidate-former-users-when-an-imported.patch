@@ -1,7 +1,7 @@
 From b87d19da43ea759a69b8a26f0773609912431474 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Mon, 14 Dec 2026 00:09:09 -0800
-Subject: [PATCH 40/64] [Incremental] Invalidate former users when an imported
+Subject: [PATCH 40/71] [Incremental] Invalidate former users when an imported
  module leaves the graph
 
 ---

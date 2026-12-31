@@ -1,0 +1,271 @@
+From 2d8dfc7b922301b86c01242d0adb71ebe00b20ea Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Mon, 28 Dec 2026 12:02:13 -0800
+Subject: [PATCH 65/71] [Incremental] Integrate completed primaries before the
+ import snapshot arrives
+
+A full build needs every primary. Do not serialize the work of
+integrating them behind module emission. An early reader already
+watches the interface and adjacent binary. When the snapshot arrives,
+add the same reader to any other selected prebuilt binary, using the
+same watch restoration logic as normal integration.
+
+On a clean ADK2 build with 140 primaries, three alternating trials on
+arm64 macOS reduced the median time between the last frontend exit
+and driver exit from 691 ms to 153 ms. All 156 imported graphs were
+still read. Test the job order directly and check the prebuilt watch
+with a reader on either side of the snapshot.
+---
+ ...IncrementalCompilationProtectedState.swift | 24 +++-------
+ .../ModuleDependencyGraph.swift               | 48 +++++++++++++++++--
+ .../Integrator.swift                          | 27 ++---------
+ .../IncrementalBasicTests.swift               | 30 ++++++++++++
+ .../IncrementalImportedDeclarationTests.swift | 18 +++++--
+ 5 files changed, 99 insertions(+), 48 deletions(-)
+
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift
+index d7578e6b..4d2dbd0b 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/IncrementalCompilationProtectedState.swift
+@@ -45,7 +45,6 @@ extension IncrementalCompilationState {
+     fileprivate let reporter: Reporter?
+ 
+     private var importSnapshot: VirtualPath?
+-    private var waitingForImports = [SwiftSourceFile]()
+ 
+     init(skippedCompileJobs: [TypedVirtualPath: Job],
+          _ moduleDependencyGraph: ModuleDependencyGraph,
+@@ -111,17 +110,11 @@ extension IncrementalCompilationState.ProtectedState {
+   /// After `job` finished find out which inputs must compiled that were not known to need compilation before
+   fileprivate mutating func collectInputsInvalidatedByRunning(_ job: Job)-> Set<SwiftSourceFile> {
+     mutationSafetyPrecondition()
+-    if let path = importSnapshot {
+-      // A completed primary can refer to an interface whose binary lives
+-      // in a separate prebuilt cache. Integrate these files only after the
+-      // graph knows the selected binary. All inputs are already mandatory.
+-      if job.kind == .compile {
+-        waitingForImports.append(contentsOf: job.primaryInputs.compactMap { SwiftSourceFile(ifSource: $0) })
+-      }
+-      if job.outputs.contains(where: { $0.file == path }) {
+-        finishInitialImports()
+-      }
+-      return []
++    // On a clean build all primaries are mandatory. Start integrating
++    // their swiftdeps as soon as each compile finishes, even if the
++    // snapshot producer is still running.
++    if let path = importSnapshot, job.outputs.contains(where: { $0.file == path }) {
++      finishInitialImports()
+     }
+     if job.kind == .emitModule {
+       let output = job.outputs.first { $0.type == .swiftModule }
+@@ -201,11 +194,8 @@ extension IncrementalCompilationState.ProtectedState {
+     mutationSafetyPrecondition()
+     assert(skippedCompileJobs.isEmpty)
+     importSnapshot = nil
+-    moduleDependencyGraph.importClosure = driver.initialImportClosure(from: path, for: moduleDependencyGraph)
+-    for primary in waitingForImports {
+-      _ = collectInputsInvalidated(byCompiling: primary)
+-    }
+-    waitingForImports.removeAll()
++    let closure = driver.initialImportClosure(from: path, for: moduleDependencyGraph)
++    moduleDependencyGraph.installInitialImportClosure(closure)
+   }
+ 
+   mutating func writeGraph(to path: VirtualPath,
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+index 017da5b8..12a1e611 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift
+@@ -76,7 +76,7 @@ import struct Foundation.TimeInterval
+   var importClosure: ImportClosure? {
+     didSet { interfaceBinaries.removeAll() }
+   }
+-  private var interfaceBinaries = [InternedString: [ExternalDependency]]()
++  private var interfaceBinaries = [DependencyKey: [ExternalDependency]]()
+   // A frontend watches its own spelling. Definitions read through two
+   // spellings of one binary must nevertheless have a single location.
+   private var moduleAliases = [InternedString: InternedString]()
+@@ -391,9 +391,10 @@ extension ModuleDependencyGraph {
+   /// A source that reads an SDK interface can use its validated binary from
+   /// a separate prebuilt cache. Keep the interface watch and attach the same
+   /// readers to the scanned binary and to any installed adjacent companion.
+-  func binaryCompanions(of interface: ExternalDependency) -> [ExternalDependency] {
+-    guard interface.fileNameString.hasSuffix(".swiftinterface") else { return [] }
+-    if let found = interfaceBinaries[interface.fileName] { return found }
++  func binaryCompanions(of key: DependencyKey) -> [ExternalDependency] {
++    guard let interface = key.designator.externalDependency,
++          interface.fileNameString.hasSuffix(".swiftinterface") else { return [] }
++    if let found = interfaceBinaries[key] { return found }
+     guard let candidate = ExternalDependency.binaryPath(forInterface: interface.fileNameString),
+           let cwd = info.workingDirectory,
+           let path = try? AbsolutePath(validating: info.reverseMapPath(candidate), relativeTo: cwd)
+@@ -409,10 +410,47 @@ extension ModuleDependencyGraph {
+     let companions = binaries.sorted().map {
+       ExternalDependency(fileName: $0.pathString.intern(in: internedStringTable), internedStringTable)
+     }
+-    interfaceBinaries[interface.fileName] = companions
++    interfaceBinaries[key] = companions
+     return companions
+   }
+ 
++  /// The snapshot only affects the choice of binary for a textual
++  /// interface. Readers integrated before it arrived already watch the
++  /// interface and any adjacent companion. Complete those same edges with
++  /// any non-adjacent binaries selected by the frontend.
++  func installInitialImportClosure(_ closure: ImportClosure?) {
++    mutationSafetyPrecondition()
++    assert(creationPhase.isBuilding)
++    guard let closure else { return }
++    let early = interfaceBinaries
++    importClosure = closure
++    for (key, previous) in early {
++      for binary in binaryCompanions(of: key) where !previous.contains(binary) {
++        for use in nodeFinder.usesByDef[key, default: []] {
++          // Every primary is mandatory on this build.
++          _ = recordBinaryUse(binary, by: use)
++        }
++      }
++    }
++  }
++
++  func recordBinaryUse(_ binary: ExternalDependency, by use: Node) -> DirectlyInvalidatedNodeSet {
++    let key = DependencyKey(aspect: .interface, designator: .externalDepend(binary))
++    let isNewUse = nodeFinder.record(def: key, use: use)
++    return recordExternalUse(FingerprintedExternalDependency(binary, nil), isNewUse: isNewUse)
++  }
++
++  func recordExternalUse(
++    _ dependency: FingerprintedExternalDependency, isNewUse: Bool
++  ) -> DirectlyInvalidatedNodeSet {
++    // A retired module can still have an arc in the graph. A fresh
++    // frontend use must restore its file watch even for an existing arc.
++    guard isNewUse || !fingerprintedExternalDependencies.contains(dependency) else {
++      return DirectlyInvalidatedNodeSet()
++    }
++    return findNodesInvalidated(by: ExternalIntegrand(dependency, in: self))
++  }
++
+   func isEmptyConformanceView(_ key: DependencyKey, _ fingerprint: InternedString?) -> Bool {
+     switch (key.designator, key.aspect) {
+     case (.potentialMember, .implementation):
+diff --git a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+index f4dcb30b..444be88d 100644
+--- a/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
++++ b/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraphParts/Integrator.swift
+@@ -325,32 +325,13 @@ extension ModuleDependencyGraph.Integrator {
+                                                    use: moduleUseNode)
+       guard let externalDependency = def.key.designator.externalDependency else { return }
+ 
+-      recordInvalidations(
+-        from: FingerprintedExternalDependency(externalDependency, def.fingerprint),
+-        isNewUse: isNewUse)
+-      for binary in destination.binaryCompanions(of: externalDependency) {
+-        let key = DependencyKey(aspect: .interface, designator: .externalDepend(binary))
+-        let newBinaryUse = destination.nodeFinder.record(def: key, use: moduleUseNode)
+-        recordInvalidations(from: FingerprintedExternalDependency(binary, nil), isNewUse: newBinaryUse)
++      let external = FingerprintedExternalDependency(externalDependency, def.fingerprint)
++      recordUsesOfSomeExternal(destination.recordExternalUse(external, isNewUse: isNewUse))
++      for binary in destination.binaryCompanions(of: def.key) {
++        recordUsesOfSomeExternal(destination.recordBinaryUse(binary, by: moduleUseNode))
+       }
+     }
+   }
+-
+-  // A `moduleGraphUseNode` is used by an externalDependency key being integrated.
+-  // Remember the dependency for later processing in externalDependencies, and
+-  // also return it in results.
+-  // Also the use node has changed.
+-  private mutating func recordInvalidations(
+-    from externalDependency: FingerprintedExternalDependency, isNewUse: Bool
+-  ) {
+-    // Retiring an imported module removes its watch, but a saved graph may
+-    // still contain this source's old arc. A fresh frontend use restores the
+-    // watch even when the same primary imports the module again.
+-    guard isNewUse || !destination.fingerprintedExternalDependencies.contains(externalDependency) else { return }
+-    let integrand = ModuleDependencyGraph.ExternalIntegrand(externalDependency, in: destination)
+-    let invalidated = destination.findNodesInvalidated(by: integrand)
+-    recordUsesOfSomeExternal(invalidated)
+-  }
+ }
+ 
+ // MARK: - Results {
+diff --git a/Tests/SwiftDriverTests/IncrementalBasicTests.swift b/Tests/SwiftDriverTests/IncrementalBasicTests.swift
+index b48120f4..970e36bf 100644
+--- a/Tests/SwiftDriverTests/IncrementalBasicTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalBasicTests.swift
+@@ -32,6 +32,36 @@ struct IncrementalBasicTests: DiagVerifiable {
+     try await h.runIncrementalPipeline(checkDiagnostics: false)
+   }
+ 
++  @Test func integrateBeforeImportSnapshot() async throws {
++    let h = try IncrementalTestHarness()
++    let flags = [
++      "-experimental-emit-module-separately", "-emit-module",
++      "-emit-module-path", h.derivedDataPath.appending(component: "theModule.swiftmodule").pathString,
++      "-emit-executable", "-driver-batch-count", "1",
++    ]
++    // Produce real swiftdeps, then plan the same clean build without its priors.
++    // Complete the batch first without running or timing the module job.
++    try await h.buildInitialState(extraArguments: flags)
++    try localFileSystem.removeFileTree(h.priorsPath)
++    var driver = try TestDriver(args: h.commonArgs + flags + h.sdkArgumentsForTesting)
++    _ = try await driver.planBuild()
++    let state = try #require(driver.incrementalCompilationState)
++    let emit = try #require(state.mandatoryJobsInOrder.first { $0.kind == .emitModule })
++    guard emit.outputs.contains(where: { $0.type == .jsonDependencies }) else {
++      return  // Older frontends do not produce a snapshot.
++    }
++    let batch = try #require(state.mandatoryJobsInOrder.first { $0.kind == .compile })
++    try driver.withModuleDependencyGraph { graph in
++      #expect(graph.allNodes.isEmpty)
++    }
++    let discovered = try state.collectJobsDiscoveredToBeNeededAfterFinishing(job: batch)
++    #expect(discovered?.isEmpty != false)
++    try driver.withModuleDependencyGraph { graph in
++      #expect(graph.contains(sourceBasenameWithoutExt: "main"))
++      #expect(graph.contains(sourceBasenameWithoutExt: "other"))
++    }
++  }
++
+   @Test func dependencyDotFiles() async throws {
+     let h = try IncrementalTestHarness()
+     h.expectNoDotFiles()
+diff --git a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+index 0d893bc7..855a7ba0 100644
+--- a/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
++++ b/Tests/SwiftDriverTests/IncrementalImportedDeclarationTests.swift
+@@ -684,6 +684,14 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+   }
+ 
+   func testTextualInterfaceReadersWatchTheScannedAndAdjacentBinaries() throws {
++    try checkInterfaceReaders(snapshotAfterFirst: false)
++  }
++
++  func testCompletedInterfaceReaderAcquiresPrebuiltBinaryFromSnapshot() throws {
++    try checkInterfaceReaders(snapshotAfterFirst: true)
++  }
++
++  private func checkInterfaceReaders(snapshotAfterFirst: Bool) throws {
+     try withTemporaryDirectory { directory in
+       let diagnostics = DiagnosticsEngine()
+       let outputs = OutputFileMap.mock(maxIndex: 2)
+@@ -697,12 +705,16 @@ final class IncrementalImportedDeclarationTests: XCTestCase {
+       let adjacent = sdk.appending(component: "target.swiftmodule")
+       let prebuilt = directory.appending(components: "Prebuilt", "Leaf.swiftmodule")
+       try localFileSystem.writeFileContents(adjacent, bytes: ByteString([]))
+-      graph.blockingConcurrentAccessOrMutation {
+-        graph.importClosure = .init(modules: [.init(kind: .binary, name: "Leaf", path: prebuilt)],
+-                                    sourceImports: ["Leaf"])
++      func installSnapshot() {
++        graph.blockingConcurrentAccessOrMutation {
++          graph.installInitialImportClosure(
++            .init(modules: [.init(kind: .binary, name: "Leaf", path: prebuilt)], sourceImports: ["Leaf"]))
++        }
+       }
+       let spelling = "SDK/Leaf.swiftmodule/target.private.swiftinterface"
++      if !snapshotAfterFirst { installSnapshot() }
+       graph.simulateLoad(0, [.externalDepend: [spelling + "->"]])
++      if snapshotAfterFirst { installSnapshot() }
+       graph.simulateLoad(1, [.externalDepend: [spelling + "->"]])
+       graph.simulateLoad(2, [.topLevel: ["unused"]])
+       graph.blockingConcurrentAccessOrMutation {

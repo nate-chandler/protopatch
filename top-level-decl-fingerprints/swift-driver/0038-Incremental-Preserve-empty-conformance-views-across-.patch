@@ -1,7 +1,7 @@
 From 91b0358e9b1d53c24e4ef1495bc125bff2f02f8a Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 13 Dec 2026 23:47:24 -0800
-Subject: [PATCH 38/64] [Incremental] Preserve empty conformance views across
+Subject: [PATCH 38/71] [Incremental] Preserve empty conformance views across
  extension edits
 
 ---

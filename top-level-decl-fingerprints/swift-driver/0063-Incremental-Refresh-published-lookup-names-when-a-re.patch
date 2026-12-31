@@ -1,7 +1,7 @@
 From 1cc496fdba1bc8bd5987ab47343d979d9762ebc5 Mon Sep 17 00:00:00 2001
 From: Nate Chandler <nate.chandler@thebrowser.company>
 Date: Sun, 20 Dec 2026 08:34:10 -0800
-Subject: [PATCH 63/64] [Incremental] Refresh published lookup names when a
+Subject: [PATCH 63/71] [Incremental] Refresh published lookup names when a
  re-export changes
 
 An exported import contributes providers to the serialized dependency
