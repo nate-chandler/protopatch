@@ -74,6 +74,8 @@ The compile commands of the release build were not run with these:
 | Contextual PGO: a profile for each path of calls | not estimated as a whole | not estimated | not built: the profile of one compile takes up to gigabytes; for code generation, where it would fit, at most -0.04% | none |
 | Code prefetched where a profile says so | at most -0.1% modelled | the processor ignores it | written and tested, not measured: see there | `code-prefetch` |
 | Function order for the start of a process, for code that rarely runs | 0.0%/-0.1% (debug/release) | not measured | no gain | `startup-function-order` |
+| Targets of indirect calls that the profile runtime lost | +0.1%/0.0% (debug/release) | -0.2%/0.0% | a fix without a gain shown | `indirect-call-targets` |
+| Import hints, for the start of a process | -0.1%/-0.1% | -0.2%/0.0% | small gain, by the cycles of a start | `coff-import-hints` |
 | Vtable profiles: compare the vtable, not the function | at most -0.06% estimated | at most -0.08% estimated | not built | none |
 | BOLT for Windows images, on the block counts | -0.15 to -0.3% estimated | -0.15 to -0.3% estimated | not built: too much work for that | none |
 | Hot and cold data apart | under 0.1% estimated | under 0.1% estimated | not built | none |
