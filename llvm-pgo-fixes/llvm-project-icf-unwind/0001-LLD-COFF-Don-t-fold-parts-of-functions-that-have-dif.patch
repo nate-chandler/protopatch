@@ -1,0 +1,234 @@
+From a86f9eeafc72657c13a0dd2de32a9ec9228ce4fb Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:08:19 -0800
+Subject: [PATCH] [LLD][COFF] Don't fold parts of functions that have different
+ frames
+
+Code of a function can be in a section of its own which is associated with
+the function's, for example cold code that the compiler split off. The .pdata
+and .xdata sections of such a part are associated with the function, too.
+/opt:icf compares the associated sections of two sections, so it never looked
+at the unwind information of a part: two parts with the same code were folded
+even if they run with different frames. That's possible if they don't return,
+like a call of abort(). The image has two entries for the same range then,
+and the unwinder uses the wrong one for one of the functions.
+
+Find the .pdata sections that describe a part, and only fold two parts if
+theirs are the same.
+---
+ lld/COFF/ICF.cpp                       |  57 +++++++++++++-
+ lld/test/COFF/icf-associative-unwind.s | 100 +++++++++++++++++++++++++
+ 2 files changed, 156 insertions(+), 1 deletion(-)
+ create mode 100644 lld/test/COFF/icf-associative-unwind.s
+
+diff --git a/lld/COFF/ICF.cpp b/lld/COFF/ICF.cpp
+index 69d339e3fc7c..705410513621 100644
+--- a/lld/COFF/ICF.cpp
++++ b/lld/COFF/ICF.cpp
+@@ -22,6 +22,8 @@
+ #include "Chunks.h"
+ #include "Symbols.h"
+ #include "lld/Common/Timer.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/SmallVector.h"
+ #include "llvm/Support/Parallel.h"
+ #include "llvm/Support/TimeProfiler.h"
+ #include "llvm/Support/xxhash.h"
+@@ -43,6 +45,9 @@ private:
+ 
+   bool assocEquals(const SectionChunk *a, const SectionChunk *b);
+ 
++  void findPartUnwindInfo();
++  bool partUnwindInfoEquals(const SectionChunk *a, const SectionChunk *b);
++
+   bool equalsConstant(const SectionChunk *a, const SectionChunk *b);
+   bool equalsVariable(const SectionChunk *a, const SectionChunk *b);
+ 
+@@ -56,6 +61,13 @@ private:
+   void forEachClass(std::function<void(size_t, size_t)> fn);
+ 
+   std::vector<SectionChunk *> chunks;
++
++  // For the parts of functions which have a section of their own, that is
++  // associated with the function's: their .pdata sections.
++  llvm::DenseMap<const SectionChunk *,
++                 llvm::SmallVector<const SectionChunk *, 1>>
++      partUnwindInfo;
++
+   int cnt = 0;
+   std::atomic<bool> repeat = {false};
+ 
+@@ -143,6 +155,47 @@ bool ICF::assocEquals(const SectionChunk *a, const SectionChunk *b) {
+                     });
+ }
+ 
++// A part of a function that has a section of its own, like cold code that was
++// split off, is associated with the function, and so are the .pdata and .xdata
++// sections of both. They aren't children of the part, since associated sections
++// have none. Find them by what they describe.
++void ICF::findPartUnwindInfo() {
++  for (Chunk *c : ctx.driver.getChunks()) {
++    auto *sc = dyn_cast<SectionChunk>(c);
++    if (!sc || !sc->live)
++      continue;
++    for (const SectionChunk &child : sc->children()) {
++      if (child.getSectionName().split('$').first != ".pdata")
++        continue;
++      for (Symbol *b : child.symbols()) {
++        auto *sym = dyn_cast_or_null<DefinedRegular>(b);
++        if (!sym || sym->getChunk() == sc ||
++            !(sym->getChunk()->getOutputCharacteristics() &
++              llvm::COFF::IMAGE_SCN_MEM_EXECUTE))
++          continue;
++        auto &infos = partUnwindInfo[sym->getChunk()];
++        if (infos.empty() || infos.back() != &child)
++          infos.push_back(&child);
++      }
++    }
++  }
++}
++
++// Returns true if two parts of functions have the same unwind information. The
++// same code can run with different frames, if it doesn't return.
++bool ICF::partUnwindInfoEquals(const SectionChunk *a, const SectionChunk *b) {
++  if (partUnwindInfo.empty())
++    return true;
++  auto ia = partUnwindInfo.find(a), ib = partUnwindInfo.find(b);
++  if (ia == partUnwindInfo.end() || ib == partUnwindInfo.end())
++    return ia == ib;
++  return std::equal(ia->second.begin(), ia->second.end(), ib->second.begin(),
++                    ib->second.end(),
++                    [&](const SectionChunk *pa, const SectionChunk *pb) {
++                      return pa->eqClass[cnt % 2] == pb->eqClass[cnt % 2];
++                    });
++}
++
+ // Compare "non-moving" part of two sections, namely everything
+ // except relocation targets.
+ bool ICF::equalsConstant(const SectionChunk *a, const SectionChunk *b) {
+@@ -201,7 +254,7 @@ bool ICF::equalsVariable(const SectionChunk *a, const SectionChunk *b) {
+ 
+   return std::equal(a->getRelocs().begin(), a->getRelocs().end(),
+                     b->getRelocs().begin(), eq) &&
+-         assocEquals(a, b);
++         assocEquals(a, b) && partUnwindInfoEquals(a, b);
+ }
+ 
+ // Find the first Chunk after Begin that has a different class from Begin.
+@@ -258,6 +311,8 @@ void ICF::run() {
+   llvm::TimeTraceScope timeScope("ICF");
+   ScopedTimer t(ctx.icfTimer);
+ 
++  findPartUnwindInfo();
++
+   // Collect only mergeable sections and group by hash value.
+   uint32_t nextId = 1;
+   for (Chunk *c : ctx.driver.getChunks()) {
+diff --git a/lld/test/COFF/icf-associative-unwind.s b/lld/test/COFF/icf-associative-unwind.s
+new file mode 100644
+index 000000000000..e224defa7f3f
+--- /dev/null
++++ b/lld/test/COFF/icf-associative-unwind.s
+@@ -0,0 +1,100 @@
++# REQUIRES: x86
++# RUN: llvm-mc -filetype=obj -triple=x86_64-windows-msvc %s -o %t.obj
++# RUN: lld-link /dll /noentry /export:one /export:two /export:three /opt:ref,icf /out:%t.dll %t.obj
++# RUN: llvm-readobj --unwind %t.dll | FileCheck %s
++
++## Each function has a part in a section of its own, as if the compiler had split
++## off cold code, and the three parts have the same code. Those of one and three
++## have the same frame, too, and are folded. The frame of two is larger, so its
++## part has to stay, or there would be two entries for the same code which
++## disagree.
++
++# CHECK-COUNT-3: StartAddress: (0x{{[0-9A-F]+}}0)
++# CHECK:         StartAddress: (0x[[#%X,PART:]])
++# CHECK-NEXT:    EndAddress: (0x[[#%X,END:]])
++# CHECK:           ALLOC_SMALL size=40
++# CHECK:         StartAddress: (0x[[#%X,END]])
++# CHECK:           ALLOC_SMALL size=48
++# CHECK-NEXT:      PUSH_NONVOL reg=RSI
++# CHECK-NOT:     StartAddress
++
++	.section	.text,"xr",discard,one
++	.globl	one
++	.p2align	4
++one:
++	.seh_proc one
++	subq	$40, %rsp
++	.seh_stackalloc 40
++	.seh_endprologue
++	testl	%ecx, %ecx
++	jne	one.cold
++	movl	$1, %eax
++	addq	$40, %rsp
++	retq
++	.seh_endproc
++
++	.section	.text$split,"xr",associative,one
++one.cold:
++	.seh_proc one.cold
++	.seh_stackalloc 40
++	.seh_endprologue
++	callq	die
++	int3
++	.seh_endproc
++
++	.section	.text,"xr",discard,two
++	.globl	two
++	.p2align	4
++two:
++	.seh_proc two
++	pushq	%rsi
++	.seh_pushreg %rsi
++	subq	$48, %rsp
++	.seh_stackalloc 48
++	.seh_endprologue
++	testl	%ecx, %ecx
++	jne	two.cold
++	movl	$2, %eax
++	addq	$48, %rsp
++	popq	%rsi
++	retq
++	.seh_endproc
++
++	.section	.text$split,"xr",associative,two
++two.cold:
++	.seh_proc two.cold
++	.seh_pushreg %rsi
++	.seh_stackalloc 48
++	.seh_endprologue
++	callq	die
++	int3
++	.seh_endproc
++
++	.section	.text,"xr",discard,three
++	.globl	three
++	.p2align	4
++three:
++	.seh_proc three
++	subq	$40, %rsp
++	.seh_stackalloc 40
++	.seh_endprologue
++	testl	%ecx, %ecx
++	jne	three.cold
++	movl	$3, %eax
++	addq	$40, %rsp
++	retq
++	.seh_endproc
++
++	.section	.text$split,"xr",associative,three
++three.cold:
++	.seh_proc three.cold
++	.seh_stackalloc 40
++	.seh_endprologue
++	callq	die
++	int3
++	.seh_endproc
++
++	.section	.text,"xr",discard,die
++	.globl	die
++die:
++	int3
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
