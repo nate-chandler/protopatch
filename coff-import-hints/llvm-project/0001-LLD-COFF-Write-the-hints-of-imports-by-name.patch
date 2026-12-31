@@ -1,0 +1,167 @@
+From 57ea0e34a5dfe8bd33bf3b7d2e80024dde7979d9 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 22:38:31 -0800
+Subject: [PATCH] [LLD][COFF] Write the hints of imports by name
+
+A program imports a function of a DLL by name and with a hint, which is the
+place of the name in the DLL's sorted table of names. The loader looks there
+first and searches the table only if it finds another name. Import libraries
+from lld had no hints: they were zero, or the ordinal if /export or the .def
+file gave one, so nearly every import was searched for.
+
+The exports are sorted by then as the table will be, so count the ones that
+have a name. link.exe writes these hints too.
+
+A program with 2,000 to 6,000 imports from DLLs with long and similar C++ or
+Swift names, such as clang or swift-frontend with LLVM as a DLL, starts
+measurably faster.
+---
+ lld/COFF/Driver.cpp                       |  4 ++
+ lld/test/COFF/implib-hints.s              | 61 +++++++++++++++++++++++
+ llvm/include/llvm/Object/COFFImportFile.h |  6 +++
+ llvm/lib/Object/COFFImportFile.cpp        |  9 +++-
+ 4 files changed, 78 insertions(+), 2 deletions(-)
+ create mode 100644 lld/test/COFF/implib-hints.s
+
+diff --git a/lld/COFF/Driver.cpp b/lld/COFF/Driver.cpp
+index 6583e43271ad..8b1be62e3677 100644
+--- a/lld/COFF/Driver.cpp
++++ b/lld/COFF/Driver.cpp
+@@ -1081,6 +1081,8 @@ void LinkerDriver::createImportLibrary(bool asLib) {
+ 
+   auto getExports = [](SymbolTable &symtab,
+                        std::vector<COFFShortExport> &exports) {
++    // The exports are sorted, and the table of names has the same order.
++    uint16_t hint = 0;
+     for (Export &e1 : symtab.exports) {
+       COFFShortExport e2;
+       e2.Name = std::string(e1.name);
+@@ -1090,6 +1092,8 @@ void LinkerDriver::createImportLibrary(bool asLib) {
+       e2.ImportName = std::string(e1.importName);
+       e2.Ordinal = e1.ordinal;
+       e2.Noname = e1.noname;
++      if (!e1.noname)
++        e2.Hint = hint++;
+       e2.Data = e1.data;
+       e2.Private = e1.isPrivate;
+       e2.Constant = e1.constant;
+diff --git a/lld/test/COFF/implib-hints.s b/lld/test/COFF/implib-hints.s
+new file mode 100644
+index 000000000000..a22e37f7eb63
+--- /dev/null
++++ b/lld/test/COFF/implib-hints.s
+@@ -0,0 +1,61 @@
++# REQUIRES: x86
++
++## The hint of an import by name is the place of the name in the DLL's sorted
++## table of names, not the ordinal, and exports without a name don't count.
++
++# RUN: split-file %s %t.dir && cd %t.dir
++# RUN: llvm-mc -filetype=obj -triple=x86_64-windows-msvc lib.s -o lib.obj
++# RUN: llvm-mc -filetype=obj -triple=x86_64-windows-msvc main.s -o main.obj
++# RUN: lld-link -dll -noentry lib.obj -out:lib.dll -implib:lib.lib -export:zeta -export:mid -export:alpha -export:bare,@7,NONAME -export:renamed=mid,@3
++# RUN: llvm-readobj --coff-exports lib.dll | FileCheck --check-prefix=EXPORTS %s
++# RUN: lld-link main.obj lib.lib -entry:main -subsystem:console -out:main.exe
++# RUN: llvm-readobj --coff-imports main.exe | FileCheck --check-prefix=IMPORTS %s
++
++## The same for an import library that is made from a .def file alone.
++# RUN: lld-link -machine:x64 -def:lib.def -out:lib-def.dll -implib:lib-def.lib
++# RUN: lld-link main.obj lib-def.lib -entry:main -subsystem:console -out:main-def.exe
++# RUN: llvm-readobj --coff-imports main-def.exe | FileCheck --check-prefix=IMPORTS %s
++
++# EXPORTS:      Ordinal: 3
++# EXPORTS-NEXT: Name: renamed
++# EXPORTS:      Ordinal: 7
++# EXPORTS-NEXT: Name:{{ *$}}
++# EXPORTS:      Ordinal: 8
++# EXPORTS-NEXT: Name: alpha
++# EXPORTS:      Ordinal: 9
++# EXPORTS-NEXT: Name: mid
++# EXPORTS:      Ordinal: 10
++# EXPORTS-NEXT: Name: zeta
++
++# IMPORTS-DAG: Symbol: alpha (0)
++# IMPORTS-DAG: Symbol: mid (1)
++# IMPORTS-DAG: Symbol: renamed (2)
++# IMPORTS-DAG: Symbol: zeta (3)
++# IMPORTS-DAG: Symbol: (7)
++
++#--- lib.s
++.globl zeta, mid, alpha, bare
++zeta:
++mid:
++alpha:
++bare:
++  ret
++
++#--- lib.def
++LIBRARY lib.dll
++EXPORTS
++  zeta
++  mid
++  alpha
++  bare @7 NONAME
++  renamed=mid @3
++
++#--- main.s
++.globl main
++main:
++  callq *__imp_zeta(%rip)
++  callq *__imp_mid(%rip)
++  callq *__imp_alpha(%rip)
++  callq *__imp_bare(%rip)
++  callq *__imp_renamed(%rip)
++  ret
+diff --git a/llvm/include/llvm/Object/COFFImportFile.h b/llvm/include/llvm/Object/COFFImportFile.h
+index f5b516f406e7..194adced6a20 100644
+--- a/llvm/include/llvm/Object/COFFImportFile.h
++++ b/llvm/include/llvm/Object/COFFImportFile.h
+@@ -24,6 +24,7 @@
+ #include "llvm/Support/Compiler.h"
+ #include "llvm/Support/MemoryBufferRef.h"
+ #include "llvm/Support/raw_ostream.h"
++#include <optional>
+ 
+ namespace llvm {
+ namespace object {
+@@ -110,6 +111,11 @@ struct COFFShortExport {
+   std::string ExportAs;
+ 
+   uint16_t Ordinal = 0;
++
++  /// The index of the name in the DLL's table of export names, if it is known.
++  /// The loader looks there first, before it searches the table.
++  std::optional<uint16_t> Hint;
++
+   bool Noname = false;
+   bool Data = false;
+   bool Private = false;
+diff --git a/llvm/lib/Object/COFFImportFile.cpp b/llvm/lib/Object/COFFImportFile.cpp
+index 5ef5ea310766..eded76584376 100644
+--- a/llvm/lib/Object/COFFImportFile.cpp
++++ b/llvm/lib/Object/COFFImportFile.cpp
+@@ -689,6 +689,11 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
+       ImportType ImpType;
+       const COFFShortExport *Export;
+     };
++    // The same field holds the ordinal of an import by ordinal and the hint of
++    // an import by name.
++    auto getOrdinalOrHint = [](const COFFShortExport &E) {
++      return E.Noname ? E.Ordinal : E.Hint.value_or(E.Ordinal);
++    };
+     SmallVector<Deferred, 0> Renames;
+     for (const COFFShortExport &E : Exp) {
+       if (E.Private)
+@@ -771,8 +776,8 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
+       }
+ 
+       RegularImports[applyNameType(NameType, Name)] = Name;
+-      Members.push_back(OF.createShortImport(Name, E.Ordinal, ImportType,
+-                                             NameType, ExportName, M));
++      Members.push_back(OF.createShortImport(
++          Name, getOrdinalOrHint(E), ImportType, NameType, ExportName, M));
+     }
+     for (const auto &D : Renames) {
+       auto It = RegularImports.find(D.Export->ImportName);
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
