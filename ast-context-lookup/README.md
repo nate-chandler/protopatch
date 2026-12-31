@@ -9,27 +9,31 @@ A declaration that is a context stored its parent twice. The patch keeps it once
 and uses the free field for the AST context, as modules did already. No object
 grows.
 
-Status: not decided. It measured slower, but the comparison isn't fair: the
-profile was recorded without the patch, so the functions that the patch changes
-(about 2.7% of all counts) were built without one. It has to be measured again
-with a profile of its own. On a Mac, in compilers without PGO, it executes
-0.2% (optimized) and 0.3% (`-Onone`) fewer instructions.
+Status: a small gain, keep.
 
-Compile commands of a large app's builds on Windows, processor
-time against the same toolchain without the patch, three copies of each, with
-the standard error:
+Compile commands of a large app's builds on Windows, processor time against the
+same toolchain without the patch, three copies of each, with the standard error:
 
-| | ARM64 | x86-64 |
-|---|---|---|
-| Release build | +0.55% ± 0.20 | +0.32% ± 0.10 |
-| Debug build | +0.92% ± 0.13 | +0.69% ± 0.18 |
+| | ARM64 | ARM64, copies in the other order | x86-64 |
+|---|---|---|---|
+| Debug build | -0.41% ± 0.05 | -0.45% ± 0.15 | -0.59% ± 0.08 |
+| Release build | -0.33% ± 0.12 | -0.15% ± 0.13 | -0.46% ± 0.03 |
 
-The debug figures leave out one very long job whose time depends on what runs
-beside it. On x86-64 they are less certain than their error says: in that run,
-clang's jobs differed by up to 1.5% between toolchains with the same clang. The
-release figures don't have that problem.
+The C++ jobs, whose compiler is the same in both toolchains, show what else
+differs between the copies: on ARM64, those that were copied to the disk first
+were up to 0.3% faster. So the two orders have to be averaged there: -0.4% in
+debug and -0.2% in release builds. On x86-64 the C++ jobs differed by -0.19% ±
+0.17 and -0.11% ± 0.17.
 
-All object files of the app are the same with and without the patch.
+An earlier measurement had it slower by 0.3% to 0.9%. That comparison wasn't
+fair: the profile had been recorded without the patch, so the functions that the
+patch changes (about 2.7% of all counts) were built without one. For the figures
+above both toolchains were built with one profile, merged from a recording with
+the patch and one without it.
+
+All object files of the app are the same with and without the patch. On a Mac,
+in compilers without PGO, it executes 0.2% (optimized) and 0.3% (`-Onone`) fewer
+instructions.
 
 Tested: the unit tests of AST, Sema, Basic and Parse, and 13,519 lit tests with
 assertions. The one that fails for a reason other than a plugin or library that
