@@ -1,6 +1,6 @@
 # llvm-pgo-fixes
 
-Three independent LLVM fixes found while building the Windows toolchain with
+Four independent LLVM fixes found while building the Windows toolchain with
 PGO. Each is one commit on swiftlang/llvm-project at `8827b53b4532`.
 
 - `llvm-project-branch-relaxation`: when a branch between two sections is out
@@ -13,3 +13,10 @@ PGO. Each is one commit on swiftlang/llvm-project at `8827b53b4532`.
 - `llvm-project-epilogue-tail-merge`: don't merge tails inside a Windows
   epilogue, which left it without an end ("Missing .seh_endepilogue"). No
   test. Upstream's llvm/llvm-project#250376 has since fixed a related case.
+- `llvm-project-icf-unwind`: lld-link's `/opt:icf` folds equal cold parts of
+  functions with different stack frames, so that one range has two unwind
+  entries which disagree. Needed for the block splitting prototypes here
+  (`coff-machine-function-splitting`, `coff-basic-block-sections`); 36 ranges in
+  three images of a compiler had it. Harmless until something unwinds through a
+  call that doesn't return. With a test; lld's COFF tests give the same results
+  as before.
