@@ -73,6 +73,9 @@ The compile commands of the release build were not run with these:
 | Block counts for earlier passes | -0.1% modelled | -0.1% modelled | stopped | `early-block-counts` |
 | Contextual PGO: a profile for each path of calls | not estimated as a whole | not estimated | not built: the profile of one compile takes up to gigabytes; for code generation, where it would fit, at most -0.04% | none |
 | Code prefetched where a profile says so | at most -0.1% modelled | the processor ignores it | written and tested, not measured: see there | `code-prefetch` |
+| Function order for the start of a process, for code that rarely runs | 0.0%/-0.1% (debug/release) | not measured | no gain | `startup-function-order` |
+| Vtable profiles: compare the vtable, not the function | at most -0.06% estimated | at most -0.08% estimated | not built | none |
+| BOLT for Windows images, on the block counts | -0.15 to -0.3% estimated | -0.15 to -0.3% estimated | not built: too much work for that | none |
 | Hot and cold data apart | under 0.1% estimated | under 0.1% estimated | not built | none |
 | Memory in 64 KB pages | at most -0.3% estimated | at most -0.5% estimated | not built | none |
 
