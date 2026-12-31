@@ -1,0 +1,3089 @@
+From bfba7c4dc182257336f9dd117f980659a68fc499 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 29 Dec 2026 22:01:45 -0800
+Subject: [PATCH 2/2] [CodeGen] Add a pass that moves slow paths into functions
+ of their own
+
+Many small functions do their usual work without a call and with few
+registers, but call something on a path that is rarely taken: a cache is
+filled, a buffer grows. All calls pay for the stack frame and the saved
+registers of that path. Shrink wrapping doesn't help if values are live
+across the call, or if both paths share the code that follows.
+
+With -split-slow-paths, functions with a profile are split: a path that
+needs a frame and is rarely taken goes to a function of its own, together
+with a copy of all code that can run after it, and is entered with a tail
+call. What is left of the function needs no frame.
+
+This is unlike CodeExtractor (and with it hot/cold splitting and partial
+inlining), which calls the extracted region and continues after it: the
+caller of a region needs a frame itself, and gets the region's results
+through memory.
+
+The pass is off by default. It supports AArch64 and x86-64.
+---
+ llvm/include/llvm/CodeGen/Passes.h            |    4 +
+ llvm/include/llvm/InitializePasses.h          |    1 +
+ llvm/lib/CodeGen/CMakeLists.txt               |    1 +
+ llvm/lib/CodeGen/CodeGen.cpp                  |    1 +
+ llvm/lib/CodeGen/SlowPathSplitting.cpp        | 1494 +++++++++++++++++
+ llvm/lib/CodeGen/TargetPassConfig.cpp         |    7 +
+ .../CodeGen/AArch64/slow-path-splitting.ll    |  244 +++
+ .../Generic/slow-path-splitting-attributes.ll |  160 ++
+ .../Generic/slow-path-splitting-debug-info.ll |   99 ++
+ .../Generic/slow-path-splitting-loops.ll      |  121 ++
+ .../slow-path-splitting-restrictions.ll       |  463 +++++
+ .../CodeGen/WinCFGuard/slow-path-splitting.ll |   77 +
+ llvm/test/CodeGen/X86/slow-path-splitting.ll  |  260 +++
+ 13 files changed, 2932 insertions(+)
+ create mode 100644 llvm/lib/CodeGen/SlowPathSplitting.cpp
+ create mode 100644 llvm/test/CodeGen/AArch64/slow-path-splitting.ll
+ create mode 100644 llvm/test/CodeGen/Generic/slow-path-splitting-attributes.ll
+ create mode 100644 llvm/test/CodeGen/Generic/slow-path-splitting-debug-info.ll
+ create mode 100644 llvm/test/CodeGen/Generic/slow-path-splitting-loops.ll
+ create mode 100644 llvm/test/CodeGen/Generic/slow-path-splitting-restrictions.ll
+ create mode 100644 llvm/test/CodeGen/WinCFGuard/slow-path-splitting.ll
+ create mode 100644 llvm/test/CodeGen/X86/slow-path-splitting.ll
+
+diff --git a/llvm/include/llvm/CodeGen/Passes.h b/llvm/include/llvm/CodeGen/Passes.h
+index d48e1770a4d8..7b621b18d23e 100644
+--- a/llvm/include/llvm/CodeGen/Passes.h
++++ b/llvm/include/llvm/CodeGen/Passes.h
+@@ -627,6 +627,10 @@ LLVM_ABI ModulePass *createJMCInstrumenterPass();
+ /// This pass converts conditional moves to conditional jumps when profitable.
+ LLVM_ABI FunctionPass *createSelectOptimizePass();
+ 
++/// This pass moves slow paths which need a stack frame out of functions whose
++/// usual path needs none.
++LLVM_ABI ModulePass *createSlowPathSplittingPass();
++
+ LLVM_ABI FunctionPass *createInlineAsmPreparePass();
+ 
+ /// Creates Windows Secure Hot Patch pass. \see WindowsSecureHotPatching.cpp
+diff --git a/llvm/include/llvm/InitializePasses.h b/llvm/include/llvm/InitializePasses.h
+index a04bf13015e0..f311507c0195 100644
+--- a/llvm/include/llvm/InitializePasses.h
++++ b/llvm/include/llvm/InitializePasses.h
+@@ -310,6 +310,7 @@ LLVM_ABI void initializeSingleLoopExtractorPass(PassRegistry &);
+ LLVM_ABI void initializeSinkingLegacyPassPass(PassRegistry &);
+ LLVM_ABI void initializeSjLjEHPreparePass(PassRegistry &);
+ LLVM_ABI void initializeSlotIndexesWrapperPassPass(PassRegistry &);
++LLVM_ABI void initializeSlowPathSplittingPass(PassRegistry &);
+ LLVM_ABI void initializeSpeculativeExecutionLegacyPassPass(PassRegistry &);
+ LLVM_ABI void initializeSpillPlacementWrapperLegacyPass(PassRegistry &);
+ LLVM_ABI void initializeStackColoringLegacyPass(PassRegistry &);
+diff --git a/llvm/lib/CodeGen/CMakeLists.txt b/llvm/lib/CodeGen/CMakeLists.txt
+index d190ea82f77e..25f02c6e86d7 100644
+--- a/llvm/lib/CodeGen/CMakeLists.txt
++++ b/llvm/lib/CodeGen/CMakeLists.txt
+@@ -224,6 +224,7 @@ add_llvm_component_library(LLVMCodeGen
+   ShrinkWrap.cpp
+   SjLjEHPrepare.cpp
+   SlotIndexes.cpp
++  SlowPathSplitting.cpp
+   SpillPlacement.cpp
+   SplitKit.cpp
+   StackColoring.cpp
+diff --git a/llvm/lib/CodeGen/CodeGen.cpp b/llvm/lib/CodeGen/CodeGen.cpp
+index e0ed5731144b..f6a7534fd848 100644
+--- a/llvm/lib/CodeGen/CodeGen.cpp
++++ b/llvm/lib/CodeGen/CodeGen.cpp
+@@ -147,6 +147,7 @@ void llvm::initializeCodeGen(PassRegistry &Registry) {
+   initializeShrinkWrapLegacyPass(Registry);
+   initializeSjLjEHPreparePass(Registry);
+   initializeSlotIndexesWrapperPassPass(Registry);
++  initializeSlowPathSplittingPass(Registry);
+   initializeStackColoringLegacyPass(Registry);
+   initializeStackFrameLayoutAnalysisLegacyPass(Registry);
+   initializeStackMapLivenessPass(Registry);
+diff --git a/llvm/lib/CodeGen/SlowPathSplitting.cpp b/llvm/lib/CodeGen/SlowPathSplitting.cpp
+new file mode 100644
+index 000000000000..761c2ac77772
+--- /dev/null
++++ b/llvm/lib/CodeGen/SlowPathSplitting.cpp
+@@ -0,0 +1,1494 @@
++//===- SlowPathSplitting.cpp - Move slow paths into functions of their own ===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Many small functions do their usual work without a call and with few
++// registers, but call something on a path that is rarely taken: a cache is
++// filled, a buffer grows. That path needs a stack frame and callee-saved
++// registers, and because the prologue is at the start of the function, every
++// call pays for them:
++//
++//   f(a, b):                              f(a, b):
++//     save registers                        if (likely) {
++//     if (!likely)                            fast(a);
++//       slow(a);                    =>        rest(b);
++//     else                                    return;
++//       fast(a);                            }
++//     rest(b);                              tailcall f.slow(a, b);
++//     restore registers                   f.slow(a, b):
++//     return                                save registers
++//                                           slow(a);
++//                                           rest(b);
++//                                           restore registers
++//                                           return
++//
++// Shrink wrapping can't do this in general: values that are live across the
++// call are in callee-saved registers from the function's start on, and both
++// paths share the code that follows. Here, the slow path gets a copy of
++// everything that can run after it, and ends the function by itself. The new
++// function is entered with a tail call, and gets what it needs as arguments.
++//
++// The pass runs right before the passes that prepare for instruction selection,
++// so that nothing puts the parts together again. It works on functions with a
++// profile only, and what it does depends on nothing but the IR and its profile.
++//
++//===----------------------------------------------------------------------===//
++
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/DepthFirstIterator.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/PostOrderIterator.h"
++#include "llvm/ADT/SetVector.h"
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/Statistic.h"
++#include "llvm/Analysis/BlockFrequencyInfo.h"
++#include "llvm/Analysis/BranchProbabilityInfo.h"
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/ProfileSummaryInfo.h"
++#include "llvm/CodeGen/Analysis.h"
++#include "llvm/CodeGen/Passes.h"
++#include "llvm/CodeGen/TargetLowering.h"
++#include "llvm/CodeGen/TargetPassConfig.h"
++#include "llvm/CodeGen/TargetSubtargetInfo.h"
++#include "llvm/IR/DebugInfoMetadata.h"
++#include "llvm/IR/DebugProgramInstruction.h"
++#include "llvm/IR/Dominators.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/IntrinsicInst.h"
++#include "llvm/IR/Module.h"
++#include "llvm/InitializePasses.h"
++#include "llvm/Pass.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/Debug.h"
++#include "llvm/Support/Format.h"
++#include "llvm/Target/TargetMachine.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
++#include "llvm/Transforms/Utils/Cloning.h"
++#include "llvm/Transforms/Utils/Local.h"
++#include "llvm/Transforms/Utils/SSAUpdater.h"
++#include "llvm/Transforms/Utils/ValueMapper.h"
++
++using namespace llvm;
++
++#define DEBUG_TYPE "slow-path-splitting"
++
++STATISTIC(NumFunctionsSplit, "Number of functions split");
++STATISTIC(NumSlowPaths, "Number of slow paths moved to functions of their own");
++
++static cl::opt<double> MaxSlowProbability(
++    "slow-path-splitting-max-probability", cl::init(0.5), cl::Hidden,
++    cl::desc("Split a function only if at most this fraction of its calls "
++             "takes a slow path"));
++
++static cl::opt<double> SlowBlockProbability(
++    "slow-path-splitting-block-probability", cl::init(0.6), cl::Hidden,
++    cl::desc("Make a block part of the slow path if at least this fraction of "
++             "the calls that reach it need a stack frame later"));
++
++static cl::opt<unsigned> MaxSlowPaths(
++    "slow-path-splitting-max-paths", cl::init(4), cl::Hidden,
++    cl::desc("Maximum number of slow paths to split off a function"));
++
++static cl::opt<unsigned>
++    MaxBlocks("slow-path-splitting-max-blocks", cl::init(2000), cl::Hidden,
++              cl::desc("Don't look at functions with more blocks than this"));
++
++static cl::opt<unsigned> MaxWork(
++    "slow-path-splitting-max-work", cl::init(1000000), cl::Hidden,
++    cl::desc("Give up on a function if following its control flow takes more "
++             "steps than this"));
++
++static cl::opt<double> MinGain(
++    "slow-path-splitting-min-gain", cl::init(1.0), cl::Hidden,
++    cl::desc("Split a function only if this is expected to save at least this "
++             "many instructions per call"));
++
++static cl::opt<unsigned> CopyCutoff(
++    "slow-path-splitting-copy-cutoff", cl::init(999900), cl::Hidden,
++    cl::desc("Split a function only if the instructions saved for each one "
++             "copied are more than the count of a block that is cold at this "
++             "cutoff (in millionths of all counts)"));
++
++static cl::opt<unsigned> ExtraRegisters(
++    "slow-path-splitting-extra-registers", cl::init(2), cl::Hidden,
++    cl::desc("How many values the fast path may have in addition to the "
++             "registers that needn't be saved (some never get a register)"));
++
++static cl::opt<bool> WithoutProfile(
++    "slow-path-splitting-without-profile", cl::init(false), cl::Hidden,
++    cl::desc("Split functions without a profile, too (for testing)"));
++
++namespace {
++
++/// What the calling convention offers.
++struct Registers {
++  /// Registers that needn't be saved.
++  unsigned FreeInt, FreeFP;
++  /// Registers for arguments. If they are shared, an argument takes a register
++  /// of both kinds.
++  unsigned ArgInt, ArgFP;
++  bool Shared;
++  /// Whether vectors are passed in registers, not by address.
++  bool VectorArgs;
++  /// Registers for the result: fewer than some calling conventions have.
++  unsigned RetInt, RetFP;
++  /// Registers that one instruction saves.
++  unsigned SavesPerInstruction;
++  /// Whether a call with arguments on the stack is a jump only if it has to be.
++  bool StackNeedsMustTail;
++  /// Whether the check of an indirect call's target is a call itself.
++  bool GuardIsCall = false;
++};
++
++struct SlowPath {
++  BasicBlock *Start = nullptr;
++  /// The fraction of the function's calls that take this path.
++  double Probability = 0;
++  /// The values it needs, and how they are passed: an argument for each
++  /// parameter of the new function, null if it isn't needed.
++  SmallVector<Value *, 8> Arguments;
++  /// Values that are computed again from the arguments.
++  SmallVector<Instruction *, 4> Recomputed;
++  /// Whether some of them stay on the stack, where this function gets them.
++  bool UsesStack = false;
++  unsigned Size = 0;
++  Function *New = nullptr;
++};
++
++class SlowPathSplitter {
++  Function &F;
++  const Registers Regs;
++  const TargetLowering &TLI;
++  ProfileSummaryInfo &PSI;
++  DominatorTree DT;
++  LoopInfo LI;
++  BranchProbabilityInfo BPI;
++
++  using ValueSet = SmallSetVector<Value *, 8>;
++  SmallVector<BasicBlock *, 32> RPO;
++  DenseMap<BasicBlock *, unsigned> Index;
++  DenseMap<BasicBlock *, ValueSet> LiveIn;
++  SmallPtrSet<BasicBlock *, 16> NeedsFrame;
++  /// For each block, the probability that a call which has got there takes
++  /// (from then on) a slow path.
++  DenseMap<BasicBlock *, double> SlowFrom;
++  /// For each block of the fast path, how often it runs for a call that has not
++  /// left the fast path before.
++  DenseMap<BasicBlock *, double> FastFrequency;
++  SmallSetVector<BasicBlock *, 16> Fast;
++  SmallVector<SlowPath, 4> Paths;
++  /// How many edges walk() has replaced.
++  uint64_t Work = 0;
++
++public:
++  SlowPathSplitter(Function &F, const Registers &Regs,
++                   const TargetLowering &TLI, ProfileSummaryInfo &PSI)
++      : F(F), Regs(Regs), TLI(TLI), PSI(PSI) {}
++
++  bool run();
++
++private:
++  bool reject(StringRef Why) {
++    LLVM_DEBUG(dbgs() << "SPS: no " << F.getEntryCount().value_or(0) << " "
++                      << F.getName() << ": " << Why << "\n");
++    return false;
++  }
++  bool countRegisters(Type *Ty, unsigned &Int, unsigned &FP) const;
++  bool isReturnedInRegisters(Type *Ty) const;
++  std::optional<bool> isIntRegister(Type *Ty) const;
++  bool blockNeedsFrame(const BasicBlock &BB) const;
++  bool instructionNeedsFrame(const Instruction &I) const;
++  bool isTailCall(const CallInst &CI) const;
++  void computeLiveness();
++  bool walk(function_ref<bool(BasicBlock *)> IsInside,
++            DenseMap<BasicBlock *, double> *Reaches,
++            DenseMap<BasicBlock *, double> *Frequency);
++  double frequencyFromFastPath(BasicBlock *BB);
++  bool findFastPath();
++  bool fitsRegisters(BasicBlock *BB);
++  bool findArguments(SlowPath &P);
++  unsigned savedRegisters() const;
++  void createSlowFunction(SlowPath &P, StringRef Name);
++  void describeVariables(SlowPath &P, const MapVector<Value *, Value *> &Passed,
++                         ValueToValueMapTy &VMap);
++  void leaveThroughSlowFunction(SlowPath &P);
++};
++
++} // namespace
++
++/// Count the registers in which values of this type are passed, returned and
++/// kept. Return false if it isn't as simple as that.
++bool SlowPathSplitter::countRegisters(Type *Ty, unsigned &Int,
++                                      unsigned &FP) const {
++  LLVMContext &Ctx = F.getContext();
++  if (Ty->isVoidTy())
++    return true;
++  if (Ty->isScalableTy())
++    return false;
++  SmallVector<EVT, 4> VTs;
++  ComputeValueVTs(TLI, F.getDataLayout(), Ty, VTs);
++  for (EVT VT : VTs) {
++    CallingConv::ID CC = F.getCallingConv();
++    MVT RegVT = TLI.getRegisterTypeForCallingConv(Ctx, CC, VT);
++    unsigned N = TLI.getNumRegistersForCallingConv(Ctx, CC, VT);
++    if (RegVT.isScalarInteger())
++      Int += N;
++    else if (RegVT == MVT::f32 || RegVT == MVT::f64 ||
++             (RegVT.isFixedLengthVector() &&
++              RegVT.getVectorElementType() != MVT::i1))
++      FP += N;
++    else
++      return false;
++  }
++  return true;
++}
++
++/// Whether registers are enough for a result of this type. Otherwise the caller
++/// passes an address for it, and such a call can't be a jump.
++bool SlowPathSplitter::isReturnedInRegisters(Type *Ty) const {
++  unsigned Int = 0, FP = 0;
++  return countRegisters(Ty, Int, FP) && Int <= Regs.RetInt && FP <= Regs.RetFP;
++}
++
++/// If a value of this type is passed and kept in one register: whether in an
++/// integer register.
++std::optional<bool> SlowPathSplitter::isIntRegister(Type *Ty) const {
++  if (Ty->isPointerTy() ? Ty->getPointerAddressSpace() != 0
++                        : !Ty->isIntegerTy() && !Ty->isFloatTy() &&
++                              !Ty->isDoubleTy() && !isa<FixedVectorType>(Ty))
++    return std::nullopt;
++  if (Ty->isVectorTy() && F.getDataLayout().getTypeSizeInBits(Ty) > 128)
++    return std::nullopt;
++  unsigned Int = 0, FP = 0;
++  if (!countRegisters(Ty, Int, FP) || Int + FP != 1)
++    return std::nullopt;
++  return Int == 1;
++}
++
++namespace {
++
++/// What is known of an attribute of a function, of its result or of a
++/// parameter.
++enum class AttributeKind {
++  /// How code is generated, or how a value is passed. The new functions need
++  /// the same.
++  Kept,
++  /// A hint, or a fact about what the function does or about a value. It may
++  /// follow from the checks before a slow path or be about parameters that the
++  /// new function hasn't got, and then isn't true for it.
++  Dropped,
++  /// Everything else. A function with such an attribute isn't split.
++  Unknown
++};
++
++} // namespace
++
++static AttributeKind classifyFnAttr(Attribute A) {
++  if (A.isStringAttribute()) {
++    StringRef Name = A.getKindAsString();
++    if (is_contained({"alloc-family", "alloc-variant-zeroed"}, Name))
++      return AttributeKind::Dropped;
++    if (Name.starts_with("no-builtin") ||
++        is_contained({"aarch64-jump-table-hardening",
++                      "approx-func-fp-math",
++                      "branch-protection-pauth-lr",
++                      "branch-target-enforcement",
++                      "denormal-fp-math",
++                      "denormal-fp-math-f32",
++                      "disable-tail-calls",
++                      "frame-pointer",
++                      "guarded-control-stack",
++                      "implicit-section-name",
++                      "indirect-tls-seg-refs",
++                      "less-precise-fpmad",
++                      "min-legal-vector-width",
++                      "no-infs-fp-math",
++                      "no-inline-line-tables",
++                      "no-jump-tables",
++                      "no-nans-fp-math",
++                      "no-realign-stack",
++                      "no-signed-zeros-fp-math",
++                      "no-stack-arg-probe",
++                      "no-trapping-math",
++                      "nooutline",
++                      "prefer-vector-width",
++                      "probe-stack",
++                      "profile-sample-accurate",
++                      "ptrauth-auth-traps",
++                      "ptrauth-calls",
++                      "ptrauth-indirect-gotos",
++                      "ptrauth-returns",
++                      "reciprocal-estimates",
++                      "sample-profile-suffix-elision-policy",
++                      "sign-return-address",
++                      "sign-return-address-key",
++                      "stack-probe-size",
++                      "stack-protector-buffer-size",
++                      "stackrealign",
++                      "target-cpu",
++                      "target-features",
++                      "trap-func-name",
++                      "tune-cpu",
++                      "unsafe-fp-math",
++                      "use-sample-profile",
++                      "use-soft-float",
++                      "warn-stack-size",
++                      "zero-call-used-regs"},
++                     Name))
++      return AttributeKind::Kept;
++    return AttributeKind::Unknown;
++  }
++  switch (A.getKindAsEnum()) {
++  case Attribute::Cold:
++  case Attribute::DenormalFPEnv:
++  case Attribute::DisableSanitizerInstrumentation:
++  case Attribute::FnRetThunkExtern:
++  case Attribute::NoCfCheck:
++  case Attribute::NoImplicitFloat:
++  case Attribute::NoInline:
++  case Attribute::NonLazyBind:
++  case Attribute::NoOutline:
++  case Attribute::NoProfile:
++  case Attribute::NoRedZone:
++  case Attribute::NoSanitizeBounds:
++  case Attribute::NoSanitizeCoverage:
++  case Attribute::NoUnwind: // True for any part of an execution.
++  case Attribute::NullPointerIsValid:
++  case Attribute::OptForFuzzing:
++  case Attribute::SafeStack:
++  case Attribute::SanitizeAddress:
++  case Attribute::SanitizeAllocToken:
++  case Attribute::SanitizeHWAddress:
++  case Attribute::SanitizeMemory:
++  case Attribute::SanitizeMemTag:
++  case Attribute::SanitizeNumericalStability:
++  case Attribute::SanitizeRealtime:
++  case Attribute::SanitizeRealtimeBlocking:
++  case Attribute::SanitizeThread:
++  case Attribute::SanitizeType:
++  case Attribute::ShadowCallStack:
++  case Attribute::SkipProfile:
++  case Attribute::SpeculativeLoadHardening:
++  case Attribute::StackAlignment:
++  case Attribute::StackProtect:
++  case Attribute::StackProtectReq:
++  case Attribute::StackProtectStrong:
++  case Attribute::UWTable:
++  case Attribute::VScaleRange:
++    return AttributeKind::Kept;
++  case Attribute::AllocKind:
++  case Attribute::AllocSize:
++  case Attribute::AlwaysInline:
++  case Attribute::Flatten:
++  case Attribute::Hot:
++  case Attribute::InlineHint:
++  case Attribute::Memory:
++  case Attribute::MustProgress:
++  case Attribute::NoCallback:
++  case Attribute::NoDivergenceSource:
++  case Attribute::NoFree:
++  case Attribute::NoRecurse:
++  case Attribute::NoSync:
++  case Attribute::Speculatable:
++  case Attribute::WillReturn:
++    return AttributeKind::Dropped;
++  default:
++    return AttributeKind::Unknown;
++  }
++}
++
++/// The same for a result or a parameter.
++static AttributeKind classifyValueAttr(Attribute A) {
++  if (A.isStringAttribute())
++    return AttributeKind::Unknown;
++  switch (A.getKindAsEnum()) {
++  case Attribute::InReg:
++  case Attribute::NoExt:
++  case Attribute::SExt:
++  case Attribute::StructRet:
++  case Attribute::ZExt:
++    return AttributeKind::Kept;
++  case Attribute::Alignment:
++  case Attribute::AllocAlign:
++  case Attribute::AllocatedPointer:
++  case Attribute::Captures:
++  case Attribute::DeadOnReturn:
++  case Attribute::DeadOnUnwind:
++  case Attribute::Dereferenceable:
++  case Attribute::DereferenceableOrNull:
++  case Attribute::Initializes:
++  case Attribute::NoAlias:
++  case Attribute::NoFPClass:
++  case Attribute::NoFree:
++  case Attribute::NonNull:
++  case Attribute::NoUndef:
++  case Attribute::Range:
++  case Attribute::ReadNone:
++  case Attribute::ReadOnly:
++  case Attribute::Returned:
++  case Attribute::Writable:
++  case Attribute::WriteOnly:
++    return AttributeKind::Dropped;
++  default:
++    // Among them are parameters in special registers, and those of which the
++    // called function gets a copy.
++    return AttributeKind::Unknown;
++  }
++}
++
++static bool isOrdinaryValue(AttributeSet Set) {
++  return all_of(Set, [](Attribute A) {
++    return classifyValueAttr(A) != AttributeKind::Unknown;
++  });
++}
++
++static const Value *getUnderlyingAlloca(const Value *V) {
++  return dyn_cast<AllocaInst>(V->stripInBoundsOffsets());
++}
++
++/// Return true if \p CI can end the function as a jump.
++bool SlowPathSplitter::isTailCall(const CallInst &CI) const {
++  if (CI.isMustTailCall())
++    return true;
++  if (!CI.isTailCall() || CI.isInlineAsm() || CI.hasOperandBundles() ||
++      CI.getCallingConv() != F.getCallingConv() ||
++      CI.getFunctionType()->isVarArg())
++    return false;
++  if (Regs.GuardIsCall && CI.isIndirectCall() && !CI.hasFnAttr("guard_nocf"))
++    return false;
++  if (!isReturnedInRegisters(CI.getType()))
++    return false;
++  const Function *Callee = CI.getCalledFunction();
++  unsigned Int = 0, FP = 0;
++  for (const Use &A : CI.args()) {
++    unsigned ArgNo = CI.getArgOperandNo(&A);
++    if (!isOrdinaryValue(CI.getAttributes().getParamAttrs(ArgNo)) ||
++        (Callee &&
++         !isOrdinaryValue(Callee->getAttributes().getParamAttrs(ArgNo))))
++      return false;
++    std::optional<bool> IsInt = isIntRegister(A->getType());
++    if (!IsInt || (A->getType()->isVectorTy() && !Regs.VectorArgs))
++      return false;
++    ++(*IsInt || Regs.Shared ? Int : FP);
++  }
++  if (Int > Regs.ArgInt || FP > Regs.ArgFP)
++    return false;
++  // A function that returns through memory has to return the address, too.
++  for (const Argument &A : F.args())
++    if (A.hasStructRetAttr() &&
++        (CI.arg_size() <= A.getArgNo() ||
++         CI.getArgOperand(A.getArgNo()) != &A ||
++         !CI.paramHasAttr(A.getArgNo(), Attribute::StructRet)))
++      return false;
++  // Only a return may follow, in this block or in the next.
++  const Value *Result = &CI;
++  const BasicBlock *BB = CI.getParent();
++  BasicBlock::const_iterator It = std::next(CI.getIterator());
++  while (true) {
++    for (; It->isDebugOrPseudoInst() || It->isLifetimeStartOrEnd(); ++It)
++      ;
++    if (auto *RI = dyn_cast<ReturnInst>(It))
++      return !RI->getReturnValue() || RI->getReturnValue() == Result ||
++             isa<UndefValue>(RI->getReturnValue());
++    auto *BI = dyn_cast<UncondBrInst>(It);
++    if (!BI || BB != CI.getParent())
++      return false;
++    BB = BI->getSuccessor(0);
++    for (const PHINode &PN : BB->phis())
++      if (PN.getIncomingValueForBlock(CI.getParent()) == &CI)
++        Result = &PN;
++    It = BB->getFirstNonPHIIt();
++  }
++}
++
++bool SlowPathSplitter::instructionNeedsFrame(const Instruction &I) const {
++  if (I.isDebugOrPseudoInst() || I.isLifetimeStartOrEnd())
++    return false;
++  if (auto *AI = dyn_cast<AllocaInst>(&I))
++    return !AI->isStaticAlloca();
++  for (const Use &U : I.operands())
++    if (U->getType()->isPointerTy() && getUnderlyingAlloca(U))
++      return true;
++  if (auto *MI = dyn_cast<MemIntrinsic>(&I)) {
++    // Short ones are expanded in place.
++    auto *Length = dyn_cast<ConstantInt>(MI->getLength());
++    return !Length || Length->getValue().ugt(64);
++  }
++  if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
++    switch (II->getIntrinsicID()) {
++    case Intrinsic::abs:
++    case Intrinsic::assume:
++    case Intrinsic::bitreverse:
++    case Intrinsic::bswap:
++    case Intrinsic::ctlz:
++    case Intrinsic::ctpop:
++    case Intrinsic::cttz:
++    case Intrinsic::debugtrap:
++    case Intrinsic::expect:
++    case Intrinsic::experimental_noalias_scope_decl:
++    case Intrinsic::fabs:
++    case Intrinsic::fshl:
++    case Intrinsic::fshr:
++    case Intrinsic::invariant_end:
++    case Intrinsic::invariant_start:
++    case Intrinsic::launder_invariant_group:
++    case Intrinsic::strip_invariant_group:
++    case Intrinsic::prefetch:
++    case Intrinsic::ptrmask:
++    case Intrinsic::sadd_sat:
++    case Intrinsic::sadd_with_overflow:
++    case Intrinsic::scmp:
++    case Intrinsic::smax:
++    case Intrinsic::smin:
++    case Intrinsic::smul_with_overflow:
++    case Intrinsic::sqrt:
++    case Intrinsic::ssub_sat:
++    case Intrinsic::ssub_with_overflow:
++    case Intrinsic::trap:
++    case Intrinsic::uadd_sat:
++    case Intrinsic::uadd_with_overflow:
++    case Intrinsic::ubsantrap:
++    case Intrinsic::ucmp:
++    case Intrinsic::umax:
++    case Intrinsic::umin:
++    case Intrinsic::umul_with_overflow:
++    case Intrinsic::usub_sat:
++    case Intrinsic::usub_with_overflow:
++    case Intrinsic::vector_reduce_add:
++    case Intrinsic::vector_reduce_and:
++    case Intrinsic::vector_reduce_or:
++    case Intrinsic::vector_reduce_xor:
++    case Intrinsic::vector_reduce_smax:
++    case Intrinsic::vector_reduce_smin:
++    case Intrinsic::vector_reduce_umax:
++    case Intrinsic::vector_reduce_umin:
++      return false;
++    default:
++      return true;
++    }
++  }
++  if (auto *CI = dyn_cast<CallInst>(&I))
++    return !isTailCall(*CI);
++  // What may become a call of a library function.
++  if (I.getOpcode() == Instruction::FRem)
++    return true;
++  auto Wide = [](Type *Ty) {
++    return Ty->isIntOrIntVectorTy()
++               ? Ty->getScalarSizeInBits() > 64
++               : Ty->isFPOrFPVectorTy() && !Ty->getScalarType()->isFloatTy() &&
++                     !Ty->getScalarType()->isDoubleTy();
++  };
++  if (I.isBinaryOp() || I.isCast() || isa<FCmpInst>(I) ||
++      isa<FPMathOperator>(I))
++    if (Wide(I.getType()) || Wide(I.getOperand(0)->getType()))
++      return !(I.getType()->isIntegerTy() && !I.isIntDivRem() &&
++               I.getOpcode() != Instruction::Mul &&
++               !I.getOperand(0)->getType()->isFPOrFPVectorTy());
++  return false;
++}
++
++bool SlowPathSplitter::blockNeedsFrame(const BasicBlock &BB) const {
++  return any_of(BB,
++                [&](const Instruction &I) { return instructionNeedsFrame(I); });
++}
++
++/// Values which each block needs from before it. Its PHI nodes are not among
++/// them, nor what they get from the predecessors.
++void SlowPathSplitter::computeLiveness() {
++  SmallVector<BasicBlock *, 16> Worklist;
++  auto Add = [&](Value *V, BasicBlock *Def) {
++    for (User *U : V->users()) {
++      auto *I = cast<Instruction>(U);
++      if (I->isLifetimeStartOrEnd())
++        continue;
++      if (auto *PN = dyn_cast<PHINode>(I)) {
++        for (unsigned Idx = 0; Idx != PN->getNumIncomingValues(); ++Idx)
++          if (PN->getIncomingValue(Idx) == V)
++            Worklist.push_back(PN->getIncomingBlock(Idx));
++      } else
++        Worklist.push_back(I->getParent());
++    }
++    while (!Worklist.empty()) {
++      BasicBlock *BB = Worklist.pop_back_val();
++      if (BB == Def || !DT.isReachableFromEntry(BB) || !LiveIn[BB].insert(V))
++        continue;
++      append_range(Worklist, predecessors(BB));
++    }
++  };
++  for (Argument &A : F.args())
++    Add(&A, nullptr);
++  for (BasicBlock &BB : F)
++    for (Instruction &I : BB)
++      if (!isa<AllocaInst>(I) || !cast<AllocaInst>(I).isStaticAlloca())
++        Add(&I, &BB);
++}
++
++/// Whether the target can probably make \p V a part of its user.
++static bool isFolded(const Value *V, const Instruction *User) {
++  auto *I = dyn_cast<Instruction>(V);
++  if (!I)
++    return false;
++  if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
++    if (!isa<LoadInst>(User) &&
++        !(isa<StoreInst>(User) &&
++          cast<StoreInst>(User)->getPointerOperand() == V))
++      return false;
++    return GEP->hasAllConstantIndices() ||
++           (GEP->getNumIndices() == 1 && GEP->hasOneUse());
++  }
++  if (isa<CmpInst>(I))
++    return I->hasOneUse() && I->getParent() == User->getParent() &&
++           (isa<CondBrInst>(User) || isa<SelectInst>(User));
++  if (isa<TruncInst>(I))
++    return true;
++  return false;
++}
++
++/// Whether the values that are live at once in \p BB fit the registers that
++/// needn't be saved.
++bool SlowPathSplitter::fitsRegisters(BasicBlock *BB) {
++  const DataLayout &DL = F.getDataLayout();
++  SmallPtrSet<Value *, 16> Live;
++  int Int = 0, FP = 0;
++  auto Count = [&](Value *V, int Sign) {
++    Type *Ty = V->getType();
++    if (Ty->isVoidTy() || Ty->isTokenTy() || Ty->isLabelTy())
++      return;
++    std::optional<bool> IsInt = isIntRegister(Ty);
++    if (!IsInt) {
++      unsigned N = divideCeil(DL.getTypeSizeInBits(Ty).getKnownMinValue(),
++                              Ty->isVectorTy() ? 128 : 64);
++      (Ty->isVectorTy() ? FP : Int) += Sign * int(N);
++      return;
++    }
++    (*IsInt ? Int : FP) += Sign;
++  };
++  std::function<void(Value *, const Instruction *)> Use =
++      [&](Value *V, const Instruction *User) {
++        if (!isa<Argument>(V) && !isa<Instruction>(V))
++          return;
++        if (User && isFolded(V, User)) {
++          for (Value *Op : cast<Instruction>(V)->operands())
++            Use(Op, cast<Instruction>(V));
++          return;
++        }
++        if (Live.insert(V).second)
++          Count(V, 1);
++      };
++  for (BasicBlock *Succ : successors(BB)) {
++    for (Value *V : LiveIn[Succ])
++      Use(V, nullptr);
++    for (PHINode &PN : Succ->phis())
++      Use(PN.getIncomingValueForBlock(BB), nullptr);
++  }
++  int MaxInt = Regs.FreeInt + ExtraRegisters, MaxFP = Regs.FreeFP;
++  if (Int > MaxInt || FP > MaxFP)
++    return false;
++  for (Instruction &I : reverse(*BB)) {
++    if (Live.erase(&I))
++      Count(&I, -1);
++    if (isa<PHINode>(I) || I.isDebugOrPseudoInst())
++      continue;
++    // The result of an instruction whose user includes it isn't in a register.
++    if (I.hasOneUse() && isa<Instruction>(I.user_back()) &&
++        isFolded(&I, cast<Instruction>(I.user_back())))
++      continue;
++    for (Value *Op : I.operands())
++      Use(Op, &I);
++    if (Int > MaxInt || FP > MaxFP)
++      return false;
++  }
++  return true;
++}
++
++/// Follow a call from block to block: for each block inside, compute the
++/// probability that the way leads from it to a block that needs a frame, and
++/// how often it runs before the way leaves the blocks inside.
++///
++/// Both are systems of linear equations. This solves them by taking out one
++/// block after the other, the last in reverse post-order first: what leads to
++/// it then leads to its successors. In most functions, all of these that are
++/// left are heads of loops around it, so there are few. The probability that a
++/// block doesn't lead to itself is added up from the others, not subtracted, so
++/// the result is as good for a loop with a billion iterations as for one with
++/// two.
++///
++/// Return false if this takes too long, which it does if most blocks of a large
++/// function lead to most others.
++bool SlowPathSplitter::walk(function_ref<bool(BasicBlock *)> IsInside,
++                            DenseMap<BasicBlock *, double> *Reaches,
++                            DenseMap<BasicBlock *, double> *Frequency) {
++  struct Node {
++    bool Inside = false;
++    /// Where the way goes on: with blocks inside, or with one that needs a
++    /// frame, or elsewhere.
++    SmallMapVector<unsigned, double, 4> Next;
++    double Frame = 0, Other = 0;
++    SmallSetVector<unsigned, 4> Preds;
++    /// The edges from earlier blocks when this one was taken out, and the
++    /// probability to go on from here to another block.
++    SmallVector<std::pair<unsigned, double>, 4> From;
++    double Leaves = 1;
++  };
++  SmallVector<Node, 0> Nodes(RPO.size());
++  for (auto [N, BB] : zip_equal(Nodes, RPO))
++    N.Inside = IsInside(BB);
++  for (auto [I, BB] : enumerate(RPO)) {
++    Node &N = Nodes[I];
++    if (!N.Inside)
++      continue;
++    for (auto [SuccNo, Succ] : enumerate(successors(BB))) {
++      BranchProbability BP = BPI.getEdgeProbability(BB, SuccNo);
++      double P = double(BP.getNumerator()) / BP.getDenominator();
++      unsigned S = Index.lookup(Succ);
++      if (Nodes[S].Inside) {
++        N.Next[S] += P;
++        Nodes[S].Preds.insert(I);
++      } else
++        (NeedsFrame.contains(Succ) ? N.Frame : N.Other) += P;
++    }
++  }
++
++  for (unsigned I = Nodes.size(); I-- != 0;) {
++    Node &N = Nodes[I];
++    if (!N.Inside)
++      continue;
++    N.Next.erase(I);
++    double Leaves = N.Frame + N.Other;
++    for (auto [S, P] : N.Next)
++      Leaves += P;
++    if (Leaves > 0) {
++      N.Leaves = Leaves;
++      N.Frame /= Leaves;
++      N.Other /= Leaves;
++      for (auto &[S, P] : N.Next)
++        P /= Leaves;
++    } else
++      // It returns, or is a loop without an end.
++      N.Other = 1;
++    for (unsigned Pred : N.Preds) {
++      // Later ones aren't there any more.
++      if (Pred >= I)
++        continue;
++      Work += N.Next.size() + 1;
++      if (Work > MaxWork)
++        return false;
++      Node &M = Nodes[Pred];
++      double Q = M.Next.lookup(I);
++      M.Next.erase(I);
++      N.From.push_back({Pred, Q});
++      M.Frame += Q * N.Frame;
++      M.Other += Q * N.Other;
++      for (auto [S, P] : N.Next) {
++        M.Next[S] += Q * P;
++        Nodes[S].Preds.insert(Pred);
++      }
++    }
++  }
++
++  // What is left for each block are edges to earlier ones.
++  for (auto [N, BB] : zip_equal(Nodes, RPO)) {
++    if (!N.Inside)
++      continue;
++    if (Reaches) {
++      double P = N.Frame;
++      for (auto [S, Q] : N.Next)
++        P += Q * Reaches->lookup(RPO[S]);
++      (*Reaches)[BB] = P;
++    }
++    if (Frequency) {
++      double Sum = BB == RPO.front();
++      for (auto [Pred, Q] : N.From)
++        Sum += Q * Frequency->lookup(RPO[Pred]);
++      (*Frequency)[BB] = Sum / N.Leaves;
++    }
++  }
++  return true;
++}
++
++/// How often \p BB is entered from the fast path.
++double SlowPathSplitter::frequencyFromFastPath(BasicBlock *BB) {
++  double Sum = 0;
++  SmallPtrSet<BasicBlock *, 8> Seen;
++  for (BasicBlock *Pred : predecessors(BB))
++    if (Fast.contains(Pred) && Seen.insert(Pred).second) {
++      // Of all edges between the two.
++      BranchProbability BP = BPI.getEdgeProbability(Pred, BB);
++      Sum += FastFrequency[Pred] * BP.getNumerator() / BP.getDenominator();
++    }
++  return Sum;
++}
++
++/// Find the blocks of the fast path and those at which slow paths start.
++bool SlowPathSplitter::findFastPath() {
++  BasicBlock *Entry = &F.getEntryBlock();
++
++  SmallPtrSet<BasicBlock *, 16> Forced;
++  SmallPtrSet<BasicBlock *, 32> Checked;
++  SmallSetVector<BasicBlock *, 8> Starts;
++  bool Changed = true;
++  while (true) {
++    // How likely a block leads to one that needs a frame.
++    if (Changed) {
++      SlowFrom.clear();
++      for (BasicBlock *BB : NeedsFrame)
++        SlowFrom[BB] = 1;
++      if (!walk([&](BasicBlock *BB) { return !NeedsFrame.contains(BB); },
++                &SlowFrom, /*Frequency=*/nullptr))
++        return reject("the control flow is too complicated");
++    }
++    if (SlowFrom[Entry] > MaxSlowProbability)
++      return reject("the slow path is not slow");
++
++    auto IsSlow = [&](BasicBlock *BB) {
++      return SlowFrom[BB] >= SlowBlockProbability || Forced.contains(BB);
++    };
++    Fast.clear();
++    Starts.clear();
++    Fast.insert(Entry);
++    for (unsigned I = 0; I != Fast.size(); ++I)
++      for (BasicBlock *Succ : successors(Fast[I]))
++        if (IsSlow(Succ))
++          Starts.insert(Succ);
++        else
++          Fast.insert(Succ);
++
++    // A block that is short of registers needs them saved.
++    Changed = false;
++    for (BasicBlock *BB : Fast)
++      if (Checked.insert(BB).second && !fitsRegisters(BB)) {
++        if (BB == Entry)
++          return reject("the entry needs too many registers");
++        NeedsFrame.insert(BB);
++        Changed = true;
++      }
++    if (Changed)
++      continue;
++    if (Starts.size() > 16 * MaxSlowPaths)
++      return reject("too many slow paths");
++
++    FastFrequency.clear();
++    if (!walk([&](BasicBlock *BB) { return Fast.contains(BB); },
++              /*Reaches=*/nullptr, &FastFrequency))
++      return reject("the control flow is too complicated");
++
++    if (Starts.size() <= MaxSlowPaths)
++      break;
++    // Too many: let some of them start at a common dominator, where this makes
++    // the least calls slow that needn't be.
++    BasicBlock *Best = nullptr;
++    double BestLoss = 0;
++    for (BasicBlock *BB : Fast) {
++      if (BB == Entry)
++        continue;
++      unsigned N = count_if(
++          Starts, [&](BasicBlock *Start) { return DT.dominates(BB, Start); });
++      if (N < 2)
++        continue;
++      double Loss = FastFrequency[BB] * (1 - SlowFrom[BB]) / (N - 1);
++      if (!Best || Loss < BestLoss) {
++        Best = BB;
++        BestLoss = Loss;
++      }
++    }
++    if (!Best)
++      return reject("too many slow paths");
++    Forced.insert(Best);
++  }
++
++  for (BasicBlock *Start : Starts) {
++    SlowPath P;
++    P.Start = Start;
++    P.Probability = frequencyFromFastPath(Start);
++    Paths.push_back(std::move(P));
++  }
++  return true;
++}
++
++/// Choose the arguments of the slow path's function.
++bool SlowPathSplitter::findArguments(SlowPath &P) {
++  ValueSet Needed;
++  for (PHINode &PN : P.Start->phis()) {
++    // The new function has stack objects of its own, at other addresses.
++    for (unsigned I = 0; I != PN.getNumIncomingValues(); ++I)
++      if (Fast.contains(PN.getIncomingBlock(I)) &&
++          PN.getType()->isPointerTy() &&
++          getUnderlyingAlloca(PN.getIncomingValue(I)))
++        return reject("the slow path gets the address of a stack object");
++    Needed.insert(&PN);
++  }
++  Needed.insert_range(LiveIn[P.Start]);
++  for (Argument &A : F.args())
++    if (A.hasStructRetAttr())
++      Needed.insert(&A);
++  for (Value *V : Needed)
++    if (std::optional<bool> IsInt = isIntRegister(V->getType());
++        !IsInt || (V->getType()->isVectorTy() && !Regs.VectorArgs))
++      return reject("a value can't be passed in a register");
++
++  // Compute cheap ones again if this needs nothing else.
++  bool Changed = true;
++  while (Changed) {
++    Changed = false;
++    for (Value *V : Needed) {
++      auto *I = dyn_cast<Instruction>(V);
++      if (!I || isa<PHINode>(I) ||
++          !(isa<CastInst>(I) || isa<CmpInst>(I) ||
++            (isa<GetElementPtrInst>(I) &&
++             cast<GetElementPtrInst>(I)->getNumIndices() == 1) ||
++            (I->isBinaryOp() && !I->isIntDivRem() &&
++             I->getType()->isIntegerTy())))
++        continue;
++      if (!all_of(I->operands(), [&](Value *Op) {
++            return isa<Constant>(Op) || Needed.contains(Op);
++          }))
++        continue;
++      P.Recomputed.push_back(I);
++      Needed.remove(V);
++      Changed = true;
++      break;
++    }
++  }
++  // Its operands are arguments or computed again after it was removed.
++  std::reverse(P.Recomputed.begin(), P.Recomputed.end());
++
++  // Arguments of this function stay where they are.
++  auto IsInt = [&](Value *V) {
++    return Regs.Shared || *isIntRegister(V->getType());
++  };
++  unsigned FirstOnStack = 0, Int = 0, FP = 0;
++  for (Argument &A : F.args()) {
++    if (!isIntRegister(A.getType()))
++      break;
++    if (IsInt(&A) ? Int == Regs.ArgInt : FP == Regs.ArgFP)
++      break;
++    ++(IsInt(&A) ? Int : FP);
++    ++FirstOnStack;
++  }
++  P.Arguments.assign(F.arg_size(), nullptr);
++  for (Value *V : Needed)
++    if (auto *A = dyn_cast<Argument>(V)) {
++      P.Arguments[A->getArgNo()] = A;
++      P.UsesStack |= A->getArgNo() >= FirstOnStack;
++    }
++  if (!P.UsesStack)
++    P.Arguments.truncate(FirstOnStack);
++  // Both functions need the same prototype then. If an argument is passed by
++  // address, the call needs memory for it even if nobody reads it.
++  bool SameTypes = P.UsesStack && Regs.StackNeedsMustTail;
++  if (SameTypes && !all_of(F.args(), [&](Argument &A) {
++        return isIntRegister(A.getType()) &&
++               (Regs.VectorArgs || !A.getType()->isVectorTy());
++      }))
++    return reject("a parameter isn't passed in one register or stack slot");
++  for (Value *V : Needed) {
++    if (isa<Argument>(V))
++      continue;
++    bool Found = false;
++    for (unsigned I = 0; I != FirstOnStack && !Found; ++I)
++      if (!P.Arguments[I] && IsInt(F.getArg(I)) == IsInt(V) &&
++          (!SameTypes || F.getArg(I)->getType() == V->getType())) {
++        P.Arguments[I] = V;
++        Found = true;
++      }
++    if (!Found && P.UsesStack)
++      return reject("too many values for the slow path");
++    if (!Found)
++      P.Arguments.push_back(V);
++  }
++  if (!P.UsesStack) {
++    while (!P.Arguments.empty() && !P.Arguments.back())
++      P.Arguments.pop_back();
++    Int = FP = 0;
++    for (unsigned I = 0; I != P.Arguments.size(); ++I)
++      ++(IsInt(P.Arguments[I] ? P.Arguments[I] : F.getArg(I)) ? Int : FP);
++    if (Int > Regs.ArgInt || FP > Regs.ArgFP)
++      return reject("too many values for the slow path: " +
++                    std::to_string(Int + FP));
++  }
++
++  // What is copied.
++  SmallSetVector<BasicBlock *, 16> Blocks;
++  Blocks.insert(P.Start);
++  for (unsigned I = 0; I != Blocks.size(); ++I) {
++    Blocks.insert_range(successors(Blocks[I]));
++    P.Size += Blocks[I]->size();
++    if (Blocks[I]->getTerminatingMustTailCall())
++      return reject("musttail call in the slow path");
++  }
++  return true;
++}
++
++/// Estimate how many registers the function saves now: those of the values that
++/// are live across a call.
++unsigned SlowPathSplitter::savedRegisters() const {
++  unsigned Max = 0;
++  for (BasicBlock *BB : RPO) {
++    if (!NeedsFrame.contains(BB))
++      continue;
++    SmallPtrSet<const Value *, 16> Live;
++    for (BasicBlock *Succ : successors(BB))
++      if (auto It = LiveIn.find(Succ); It != LiveIn.end())
++        Live.insert_range(It->second);
++    for (Instruction &I : reverse(*BB)) {
++      Live.erase(&I);
++      if (isa<CallInst>(I) && instructionNeedsFrame(I))
++        Max = std::max<unsigned>(Max, Live.size());
++      if (!isa<PHINode>(I))
++        for (Value *Op : I.operands())
++          if (isa<Argument>(Op) || isa<Instruction>(Op))
++            Live.insert(Op);
++    }
++  }
++  return std::min(Max, 8u);
++}
++
++/// Remove the stack objects that only the other part of the function uses.
++static void removeUnusedAllocas(Function &F) {
++  SmallVector<AllocaInst *, 8> Allocas;
++  for (Instruction &I : F.getEntryBlock())
++    if (auto *AI = dyn_cast<AllocaInst>(&I))
++      Allocas.push_back(AI);
++  for (AllocaInst *AI : Allocas) {
++    if (!all_of(AI->users(), [](User *U) {
++          return cast<Instruction>(U)->isLifetimeStartOrEnd();
++        }))
++      continue;
++    while (!AI->use_empty())
++      cast<Instruction>(AI->user_back())->eraseFromParent();
++    AI->eraseFromParent();
++  }
++}
++
++/// Describe the variables that have got their value before the slow path starts
++/// and haven't got another one.
++void SlowPathSplitter::describeVariables(
++    SlowPath &P, const MapVector<Value *, Value *> &Passed,
++    ValueToValueMapTy &VMap) {
++  MapVector<DebugVariable, DbgVariableRecord *> Known;
++  for (BasicBlock *BB : RPO)
++    if (Fast.contains(BB))
++      for (Instruction &I : *BB)
++        for (DbgVariableRecord &DVR : filterDbgVars(I.getDbgRecordRange())) {
++          bool First = Known.insert({DebugVariable(&DVR), &DVR}).second;
++          if (!First || !DT.dominates(BB, P.Start))
++            Known[DebugVariable(&DVR)] = nullptr;
++        }
++  Instruction *At = P.New->getEntryBlock().getTerminator();
++  for (auto [Variable, DVR] : Known) {
++    if (!DVR || !all_of(DVR->location_ops(), [&](Value *V) {
++          return !isa<Instruction>(V) || isa<AllocaInst>(V) ||
++                 Passed.contains(V);
++        }))
++      continue;
++    DbgRecord *Copy = DVR->clone();
++    At->getParent()->insertDbgRecordBefore(Copy, At->getIterator());
++    RemapDbgRecord(P.New->getParent(), Copy, VMap,
++                   RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
++  }
++}
++
++/// Create the function for a slow path: a copy of this one that starts there.
++void SlowPathSplitter::createSlowFunction(SlowPath &P, StringRef Name) {
++  LLVMContext &Ctx = F.getContext();
++  // A parameter that isn't needed still takes the register that it took. If any
++  // type does that, use one that is passed in a register, which vectors aren't
++  // everywhere.
++  SmallVector<Type *, 8> Types;
++  for (auto [I, V] : enumerate(P.Arguments))
++    Types.push_back(V                             ? V->getType()
++                    : Regs.Shared && !P.UsesStack ? Type::getInt64Ty(Ctx)
++                                                  : F.getArg(I)->getType());
++  Function *New = Function::Create(
++      FunctionType::get(F.getReturnType(), Types, /*isVarArg=*/false),
++      GlobalValue::ExternalLinkage, F.getAddressSpace(), Name);
++  F.getParent()->getFunctionList().insertAfter(F.getIterator(), New);
++  P.New = New;
++
++  ValueToValueMapTy VMap;
++  MapVector<Value *, Value *> Passed;
++  for (Argument &A : F.args())
++    VMap[&A] = PoisonValue::get(A.getType());
++  for (auto [I, V] : enumerate(P.Arguments))
++    if (V) {
++      Passed[V] = New->getArg(I);
++      if (isa<Argument>(V))
++        VMap[V] = New->getArg(I);
++    }
++  SmallVector<ReturnInst *, 4> Returns;
++  CloneFunctionInto(New, &F, VMap, CloneFunctionChangeType::LocalChangesOnly,
++                    Returns);
++  // Cloning took over what is for the outside.
++  New->setVisibility(GlobalValue::DefaultVisibility);
++  New->setDLLStorageClass(GlobalValue::DefaultStorageClass);
++  New->setLinkage(GlobalValue::InternalLinkage);
++  New->setPrefixData(nullptr);
++  New->setPrologueData(nullptr);
++  New->setDSOLocal(true);
++  New->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
++  New->setCallingConv(F.getCallingConv());
++  New->setSection(F.getSection());
++  New->setAlignment(F.getAlign());
++  New->setComdat(F.getComdat());
++  if (New->hasMetadata(LLVMContext::MD_unique_id))
++    New->reassignGUID();
++
++  // This is a part of F without the checks before it, and has other parameters.
++  AttributeList Old = F.getAttributes();
++  auto Filter = [&](AttributeSet Set, auto Classify) {
++    AttrBuilder Kept(Ctx);
++    for (Attribute A : Set)
++      if (Classify(A) == AttributeKind::Kept)
++        Kept.addAttribute(A);
++    return AttributeSet::get(Ctx, Kept);
++  };
++  SmallVector<AttributeSet, 8> ParamAttrs;
++  for (auto [I, V] : enumerate(P.Arguments)) {
++    auto *A = dyn_cast_or_null<Argument>(V);
++    ParamAttrs.push_back(
++        A ? Filter(Old.getParamAttrs(A->getArgNo()), classifyValueAttr)
++          : AttributeSet());
++    if (V && V->hasName())
++      New->getArg(I)->setName(V->getName());
++  }
++  New->setAttributes(AttributeList::get(
++      Ctx, Filter(Old.getFnAttrs(), classifyFnAttr),
++      Filter(Old.getRetAttrs(), classifyValueAttr), ParamAttrs));
++  New->addFnAttr(Attribute::NoInline);
++  if (std::optional<uint64_t> Count = F.getEntryCount())
++    New->setEntryCount(uint64_t(P.Probability * double(*Count) + .5));
++
++  if (DISubprogram *SP = New->getSubprogram())
++    SP->replaceLinkageName(MDString::get(Ctx, New->getName()));
++
++  // A new entry, with the stack objects.
++  auto *Start = cast<BasicBlock>(VMap[P.Start]);
++  BasicBlock *OldEntry = &New->getEntryBlock();
++  BasicBlock *Entry = BasicBlock::Create(Ctx, "slow.entry", New, OldEntry);
++  UncondBrInst *Jump = UncondBrInst::Create(Start, Entry);
++  for (Instruction &I : make_early_inc_range(*OldEntry))
++    if (isa<AllocaInst>(I))
++      I.moveBefore(Jump->getIterator());
++  // The lifetime of an object may have begun before the slow path did.
++  SmallPtrSet<Value *, 4> Begun;
++  for (BasicBlock *BB : Fast)
++    for (Instruction &I : *BB)
++      if (I.isLifetimeStartOrEnd())
++        if (Value *V = VMap.lookup(I.getOperand(0)))
++          Begun.insert(V);
++  for (Value *V : Begun)
++    for (User *U : make_early_inc_range(V->users()))
++      if (cast<Instruction>(U)->isLifetimeStartOrEnd())
++        cast<Instruction>(U)->eraseFromParent();
++
++  for (Instruction *I : P.Recomputed) {
++    Instruction *Copy = I->clone();
++    Copy->insertBefore(Jump->getIterator());
++    for (Use &U : Copy->operands())
++      if (auto It = Passed.find(U); It != Passed.end())
++        U = It->second;
++    Copy->setDebugLoc(DebugLoc::getDropped());
++    Copy->dropPoisonGeneratingFlags();
++    Passed[I] = Copy;
++  }
++
++  describeVariables(P, Passed, VMap);
++
++  // PHI nodes at the start get a value from the new entry, or are that value.
++  SmallPtrSet<BasicBlock *, 16> Reachable;
++  for (BasicBlock *BB : depth_first(New))
++    Reachable.insert(BB);
++  for (PHINode &PN : P.Start->phis())
++    cast<PHINode>(VMap[&PN])->addIncoming(Passed.lookup(&PN), Entry);
++
++  // Other values may be computed again after the start, if the code before it
++  // can be reached from there, or not at all.
++  SSAUpdater Updater;
++  for (auto [Old, Value] : Passed) {
++    auto *I = dyn_cast<Instruction>(Old);
++    if (!I || (isa<PHINode>(I) && I->getParent() == P.Start))
++      continue;
++    auto *Copy = cast<Instruction>(VMap[I]);
++    if (!Reachable.contains(Copy->getParent())) {
++      Copy->replaceAllUsesWith(Value);
++      continue;
++    }
++    Updater.Initialize(Copy->getType(), Copy->getName());
++    Updater.AddAvailableValue(Entry, Value);
++    Updater.AddAvailableValue(Copy->getParent(), Copy);
++    SmallVector<Use *, 8> Uses;
++    for (Use &U : Copy->uses()) {
++      auto *User = cast<Instruction>(U.getUser());
++      BasicBlock *At = User->getParent();
++      if (auto *PN = dyn_cast<PHINode>(User))
++        At = PN->getIncomingBlock(U);
++      if (At != Copy->getParent() && Reachable.contains(At))
++        Uses.push_back(&U);
++    }
++    for (Use *U : Uses)
++      Updater.RewriteUse(*U);
++    Updater.UpdateDebugValues(Copy);
++  }
++
++  removeUnreachableBlocks(*New);
++  removeUnusedAllocas(*New);
++}
++
++/// Make all jumps from the fast path to \p P's start calls of its function.
++void SlowPathSplitter::leaveThroughSlowFunction(SlowPath &P) {
++  LLVMContext &Ctx = F.getContext();
++  BasicBlock *Exit = BasicBlock::Create(Ctx, "slow.path", &F);
++  IRBuilder<> Builder(Exit);
++  if (DISubprogram *SP = F.getSubprogram())
++    Builder.SetCurrentDebugLocation(DILocation::get(Ctx, 0, 0, SP));
++  DenseMap<Value *, Value *> Merged;
++  for (PHINode &PN : P.Start->phis())
++    Merged[&PN] = Builder.CreatePHI(PN.getType(), 2, PN.getName());
++  SmallSetVector<BasicBlock *, 4> Preds;
++  for (BasicBlock *Pred : predecessors(P.Start))
++    if (Fast.contains(Pred))
++      Preds.insert(Pred);
++  for (BasicBlock *Pred : Preds)
++    for (Use &U : Pred->getTerminator()->operands())
++      if (U == P.Start) {
++        for (PHINode &PN : P.Start->phis())
++          cast<PHINode>(Merged[&PN])
++              ->addIncoming(PN.getIncomingValueForBlock(Pred), Pred);
++        P.Start->removePredecessor(Pred, /*KeepOneInputPHIs=*/true);
++        U = Exit;
++      }
++  SmallVector<Value *, 8> Arguments;
++  for (auto [I, V] : enumerate(P.Arguments)) {
++    if (!V)
++      Arguments.push_back(PoisonValue::get(P.New->getArg(I)->getType()));
++    else if (Value *PN = Merged.lookup(V))
++      Arguments.push_back(PN);
++    else
++      Arguments.push_back(V);
++  }
++  CallInst *CI = Builder.CreateCall(P.New, Arguments);
++  CI->setTailCallKind(P.UsesStack && Regs.StackNeedsMustTail
++                          ? CallInst::TCK_MustTail
++                          : CallInst::TCK_Tail);
++  CI->setCallingConv(F.getCallingConv());
++  // The attributes of the result and of the parameters are those that belong to
++  // the calling convention.
++  CI->setAttributes(P.New->getAttributes().removeFnAttributes(Ctx));
++  if (F.doesNotThrow())
++    CI->setDoesNotThrow();
++  if (F.getReturnType()->isVoidTy())
++    Builder.CreateRetVoid();
++  else
++    Builder.CreateRet(CI);
++}
++
++bool SlowPathSplitter::run() {
++  append_range(RPO, ReversePostOrderTraversal<Function *>(&F));
++  for (auto [I, BB] : enumerate(RPO)) {
++    Index[BB] = I;
++    if (blockNeedsFrame(*BB))
++      NeedsFrame.insert(BB);
++  }
++  if (NeedsFrame.empty())
++    return reject("needs no frame");
++  if (NeedsFrame.contains(&F.getEntryBlock()))
++    return reject("the entry needs a frame");
++  if (!isReturnedInRegisters(F.getReturnType()))
++    return reject("the result isn't returned in registers");
++  DT.recalculate(F);
++  LI.analyze(DT);
++  BPI.calculate(F, LI, /*TLI=*/nullptr, &DT, /*PDT=*/nullptr);
++  computeLiveness();
++  if (!findFastPath())
++    return false;
++  double Slow = 0, Moves = 0;
++  unsigned Size = 0;
++  for (SlowPath &P : Paths) {
++    if (!findArguments(P))
++      return false;
++    unsigned Args =
++        count_if(P.Arguments, [&](Value *V) { return V && !isa<Argument>(V); });
++    Slow += P.Probability;
++    Moves += P.Probability * (Args + 1);
++    Size += P.Size;
++  }
++  if (Slow > MaxSlowProbability)
++    return reject("the slow path is not slow");
++  // Saving and restoring, and the stack pointer.
++  unsigned Saved = savedRegisters();
++  // If nothing has to survive a call, shrink wrapping can put the frame there.
++  if (!Saved && Paths.size() == 1 && !LI.getLoopFor(Paths[0].Start))
++    return reject("shrink wrapping can do this");
++  double Frame = 2 * divideCeil(Saved, Regs.SavesPerInstruction) + 2;
++  double Gain = (1 - Slow) * Frame - Moves;
++  double Executed = Gain * double(F.getEntryCount().value_or(0));
++  if (Gain < MinGain)
++    return reject("no gain");
++  if (CopyCutoff && PSI.hasProfileSummary() &&
++      PSI.isColdCountNthPercentile(CopyCutoff, uint64_t(Executed / Size)))
++    return reject("too much to copy");
++  LLVM_DEBUG(dbgs() << "SPS: split " << F.getEntryCount().value_or(0) << " "
++                    << F.getName() << ": " << Paths.size() << " paths, slow "
++                    << format("%.4f", Slow) << ", gain " << format("%.2f", Gain)
++                    << (any_of(Paths, [](SlowPath &P) { return P.UsesStack; })
++                            ? ", stack"
++                            : "")
++                    << ", saved " << Saved << ", size " << Size << " of "
++                    << F.getInstructionCount() << "\n");
++
++  // Number them here, so that their names don't depend on other functions.
++  for (auto [I, P] : enumerate(Paths)) {
++    std::string Name = (F.getName() + ".slow").str();
++    if (I != 0)
++      Name += "." + std::to_string(I + 1);
++    createSlowFunction(P, Name);
++  }
++  for (SlowPath &P : Paths)
++    leaveThroughSlowFunction(P);
++  removeUnreachableBlocks(F);
++  removeUnusedAllocas(F);
++  ++NumFunctionsSplit;
++  NumSlowPaths += Paths.size();
++  return true;
++}
++
++static std::optional<Registers> getRegisters(const Module &M) {
++  const Triple &TT = M.getTargetTriple();
++  if (TT.isAArch64() && !TT.isWindowsArm64EC() && !TT.isArch32Bit())
++    return Registers{18,
++                     24,
++                     8,
++                     8,
++                     false,
++                     true,
++                     8,
++                     8,
++                     2,
++                     false,
++                     M.getControlFlowGuardMode() ==
++                         ControlFlowGuardMode::Enabled};
++  if (TT.isX86_64() && TT.isOSWindows())
++    return Registers{7, 6, 4, 4, true, false, 3, 2, 1, true};
++  if (TT.isX86_64())
++    return Registers{9, 16, 6, 8, false, true, 3, 2, 1, true};
++  return std::nullopt;
++}
++
++/// Whether the function can be split at all.
++static bool isCandidate(const Function &F) {
++  if (F.isDeclaration() || F.hasAvailableExternallyLinkage() || F.size() < 2 ||
++      F.size() > MaxBlocks || F.isVarArg() || F.hasPersonalityFn() ||
++      F.hasOptNone() || F.hasOptSize() || F.hasFnAttribute(Attribute::Naked) ||
++      F.hasGC() || F.isPresplitCoroutine() ||
++      F.callsFunctionThatReturnsTwice() ||
++      F.getFnAttribute("disable-tail-calls").getValueAsBool() ||
++      (F.getCallingConv() != CallingConv::C &&
++       F.getCallingConv() != CallingConv::Fast &&
++       F.getCallingConv() != CallingConv::Swift))
++    return false;
++  // What isn't known may be about how a function is entered, which would happen
++  // twice, or about a state that it changes for its body only.
++  AttributeList Attrs = F.getAttributes();
++  if (!all_of(Attrs.getFnAttrs(),
++              [](Attribute A) {
++                return classifyFnAttr(A) != AttributeKind::Unknown;
++              }) ||
++      !isOrdinaryValue(Attrs.getRetAttrs()))
++    return false;
++  std::optional<uint64_t> Count = F.getEntryCount();
++  if (Count ? !*Count : !WithoutProfile)
++    return false;
++  // Without "sret", AArch64 doesn't end a function with "inreg" with a jump.
++  for (const Argument &A : F.args())
++    if ((A.hasInRegAttr() && !A.hasStructRetAttr()) ||
++        !isOrdinaryValue(Attrs.getParamAttrs(A.getArgNo())))
++      return false;
++  for (const BasicBlock &BB : F) {
++    if (BB.hasAddressTaken() || isa<IndirectBrInst>(BB.getTerminator()) ||
++        isa<CallBrInst>(BB.getTerminator()) || BB.isEHPad())
++      return false;
++    for (const Instruction &I : BB) {
++      if (I.getType()->isTokenTy() || I.isSwiftError())
++        return false;
++      if (auto *CB = dyn_cast<CallBase>(&I))
++        if (CB->isConvergent() || CB->cannotDuplicate())
++          return false;
++      if (auto *II = dyn_cast<IntrinsicInst>(&I))
++        switch (II->getIntrinsicID()) {
++        case Intrinsic::addressofreturnaddress:
++        case Intrinsic::eh_sjlj_functioncontext:
++        case Intrinsic::eh_sjlj_longjmp:
++        case Intrinsic::eh_sjlj_setjmp:
++        case Intrinsic::frameaddress:
++        case Intrinsic::localescape:
++        case Intrinsic::returnaddress:
++        case Intrinsic::sponentry:
++        case Intrinsic::stackprotector:
++        case Intrinsic::swift_async_context_addr:
++          return false;
++        default:
++          break;
++        }
++    }
++  }
++  return true;
++}
++
++namespace {
++
++class SlowPathSplitting : public ModulePass {
++public:
++  static char ID;
++
++  SlowPathSplitting() : ModulePass(ID) {}
++
++  StringRef getPassName() const override { return "Slow Path Splitting"; }
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<ProfileSummaryInfoWrapperPass>();
++    AU.addRequired<TargetPassConfig>();
++  }
++
++  bool runOnModule(Module &M) override {
++    if (skipModule(M))
++      return false;
++    ProfileSummaryInfo &PSI =
++        getAnalysis<ProfileSummaryInfoWrapperPass>().getPSI();
++    const auto &TM = getAnalysis<TargetPassConfig>().getTM<TargetMachine>();
++    std::optional<Registers> Regs = getRegisters(M);
++    if (!Regs || (!PSI.hasProfileSummary() && !WithoutProfile))
++      return false;
++    SmallVector<Function *, 0> Functions;
++    for (Function &F : M)
++      if (isCandidate(F))
++        Functions.push_back(&F);
++    bool Changed = false;
++    for (Function *F : Functions)
++      Changed |=
++          SlowPathSplitter(*F, *Regs,
++                           *TM.getSubtargetImpl(*F)->getTargetLowering(), PSI)
++              .run();
++    return Changed;
++  }
++};
++
++} // namespace
++
++char SlowPathSplitting::ID = 0;
++
++INITIALIZE_PASS_BEGIN(SlowPathSplitting, DEBUG_TYPE, "Slow Path Splitting",
++                      false, false)
++INITIALIZE_PASS_DEPENDENCY(ProfileSummaryInfoWrapperPass)
++INITIALIZE_PASS_DEPENDENCY(TargetPassConfig)
++INITIALIZE_PASS_END(SlowPathSplitting, DEBUG_TYPE, "Slow Path Splitting", false,
++                    false)
++
++ModulePass *llvm::createSlowPathSplittingPass() {
++  return new SlowPathSplitting();
++}
+diff --git a/llvm/lib/CodeGen/TargetPassConfig.cpp b/llvm/lib/CodeGen/TargetPassConfig.cpp
+index 0a63857e92f4..79089fd072ee 100644
+--- a/llvm/lib/CodeGen/TargetPassConfig.cpp
++++ b/llvm/lib/CodeGen/TargetPassConfig.cpp
+@@ -291,6 +291,11 @@ cl::opt<bool> EmitBBHash(
+         "Emit the hash of basic block in the SHT_LLVM_BB_ADDR_MAP section."),
+     cl::init(false), cl::Optional);
+ 
++static cl::opt<bool> EnableSlowPathSplitting(
++    "split-slow-paths", cl::init(false), cl::Hidden,
++    cl::desc("Move rarely taken paths that need a stack frame into functions "
++             "of their own, if the usual path needs none"));
++
+ /// Allow standard passes to be disabled by command line options. This supports
+ /// simple binary flags that either suppress the pass or do nothing.
+ /// i.e. -disable-mypass=false has no effect.
+@@ -1090,6 +1095,8 @@ bool TargetPassConfig::addISelPasses() {
+   if (getOptLevel() != CodeGenOptLevel::None)
+     addPass(createObjCARCContractPass());
+   addPass(createPreISelIntrinsicLoweringPass());
++  if (getOptLevel() != CodeGenOptLevel::None && EnableSlowPathSplitting)
++    addPass(createSlowPathSplittingPass());
+   addPass(createExpandIRInstsPass(getOptLevel()));
+   addIRPasses();
+ 
+diff --git a/llvm/test/CodeGen/AArch64/slow-path-splitting.ll b/llvm/test/CodeGen/AArch64/slow-path-splitting.ll
+new file mode 100644
+index 000000000000..31f0bb5120f8
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/slow-path-splitting.ll
+@@ -0,0 +1,244 @@
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -split-slow-paths -stop-after=slow-path-splitting -o - %s | FileCheck %s --check-prefix=IR
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -split-slow-paths -function-sections -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=ASM
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -function-sections -o - %s | FileCheck %s --check-prefix=OFF --implicit-check-not=.slow
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -O0 -split-slow-paths -o - %s | FileCheck %s --check-prefix=OFF --implicit-check-not=.slow
++
++; A path that is taken in one of a hundred calls and needs a stack frame gets a
++; function of its own, with a copy of the code behind it. What is left runs
++; without a frame.
++
++declare i32 @callee(ptr, i32)
++declare void @use(ptr)
++
++$f = comdat any
++
++; IR:       define linkonce_odr i32 @f(ptr nonnull %p, i32 %k, i32 %z) comdat !prof [[PROF_F:![0-9]+]] {
++; IR:         br i1 %c, label %slow.path, label %join, !prof
++; IR:       join:
++; IR-NEXT:    %y = add i32 %v, %z
++; IR:         ret i32 %y
++; IR:       slow.path:
++; IR-NEXT:    [[R:%.*]] = tail call i32 @f.slow(ptr %p, i32 %k, i32 %z)
++; IR-NEXT:    ret i32 [[R]]
++; IR-NOT:     @callee
++; IR:       define internal i32 @f.slow(ptr %p, i32 %k, i32 %z) unnamed_addr [[ATTRS:#[0-9]+]] comdat($f) !prof [[PROF_SLOW:![0-9]+]] {
++; IR:         [[X:%.*]] = call i32 @callee(ptr %p, i32 %k)
++; IR:         %y = add i32 [[X]], %z
++; IR:         ret i32 %y
++
++; ASM:        .section .text{{.*}},"xr",discard,f
++; ASM-LABEL:  f:
++; ASM-NOT:    .seh_proc
++; ASM-NOT:    sp
++; ASM:        ret
++; ASM-NOT:    sp
++; ASM:        b f.slow
++; ASM:        .section .text{{.*}},"xr",associative,f
++; ASM-LABEL:  f.slow:
++; ASM:        .seh_proc f.slow
++; ASM:        bl callee
++; ASM:        ret
++; ASM:        .seh_endproc
++
++; OFF-LABEL:  f:
++; OFF:        bl callee
++define linkonce_odr i32 @f(ptr nonnull %p, i32 %k, i32 %z) comdat !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %k)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  %y = add i32 %x, %z
++  store i32 %y, ptr %p
++  ret i32 %y
++}
++
++; The slow path is in a loop and goes on with it: %i, %s and %m have other
++; values when they are used again.
++; IR-LABEL: define i32 @loop(ptr %b, ptr %e, i32 %k)
++; IR-NOT:     @callee
++; IR:         tail call i32 @loop.slow(ptr %i, ptr %e, i32 %k, i32 %s, i32 %m)
++; IR:       define internal i32 @loop.slow(ptr %[[I:i[0-9]+]], ptr %e, i32 %k, i32 %[[S:s[0-9]+]], i32 %[[M:m[0-9]+]])
++; IR-NEXT:  slow.entry:
++; IR-NEXT:    br label %call
++; IR:       head:
++; IR:         %m = mul i32 %v, %v
++; IR:       call:
++; IR-DAG:     %[[MPHI:.*]] = phi i32 [ %[[M]], %slow.entry ], [ %m, %head ]
++; IR-DAG:     %[[IPHI:.*]] = phi ptr [ %[[I]], %slow.entry ], [ %n, %head ]
++; IR-DAG:     %[[SPHI:.*]] = phi i32 [ %[[S]], %slow.entry ], [ %s2, %head ]
++; IR:         call i32 @callee(ptr %[[IPHI]], i32 %[[MPHI]])
++; IR:         ret i32 %res2
++define i32 @loop(ptr %b, ptr %e, i32 %k) !prof !10 {
++entry:
++  %empty = icmp eq ptr %b, %e
++  br i1 %empty, label %exit, label %head, !prof !12
++head:
++  %i = phi ptr [ %b, %entry ], [ %n, %latch ]
++  %s = phi i32 [ 0, %entry ], [ %s2, %latch ]
++  %v = load i32, ptr %i
++  %m = mul i32 %v, %v
++  %c = icmp eq i32 %v, 7
++  br i1 %c, label %call, label %latch, !prof !11
++call:
++  %r = call i32 @callee(ptr %i, i32 %m)
++  br label %latch
++latch:
++  %a = phi i32 [ %m, %head ], [ %r, %call ]
++  %s2 = add i32 %s, %a
++  %n = getelementptr i32, ptr %i, i64 1
++  %d = icmp eq ptr %n, %e
++  br i1 %d, label %exit, label %head, !prof !13
++exit:
++  %res = phi i32 [ 0, %entry ], [ %s2, %latch ]
++  %res2 = add i32 %res, %k
++  ret i32 %res2
++}
++
++; A stack object goes where it is used, with its lifetime.
++; IR-LABEL: define i32 @object(ptr %p)
++; IR-NOT:     alloca
++; IR:         tail call i32 @object.slow(ptr %p)
++; IR:       define internal i32 @object.slow(ptr %p)
++; IR-NEXT:  slow.entry:
++; IR-NEXT:    [[A:%.*]] = alloca [4 x i32]
++; IR-NEXT:    br label
++; IR-NOT:     lifetime.start
++; IR:         store i32 1, ptr [[A]]
++; IR-NEXT:    call void @use(ptr [[A]])
++define i32 @object(ptr %p) !prof !10 {
++entry:
++  %a = alloca [4 x i32]
++  call void @llvm.lifetime.start.p0(ptr %a)
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %done, !prof !11
++slow:
++  store i32 1, ptr %a
++  call void @use(ptr %a)
++  %r = load i32, ptr %a
++  br label %done
++done:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  call void @llvm.lifetime.end.p0(ptr %a)
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; Two slow paths, and a value that is cheaper to compute again than to pass.
++; IR-LABEL: define i32 @two(ptr %p, i32 %k)
++; IR:         tail call i32 @two.slow(ptr %p, i32 %k, i32 %v)
++; IR:         tail call i32 @two.slow.2(ptr %p, i32 %v)
++; IR:       define internal i32 @two.slow.2(ptr %p, i32 [[V:%.*]])
++; IR-NEXT:  slow.entry:
++; IR-NEXT:    [[W:%.*]] = add i32 [[V]], 5
++; IR:         call i32 @callee(ptr %p, i32 [[W]])
++; IR:       define internal i32 @two.slow(ptr %p, i32 %k, i32 [[V:%.*]])
++; IR-NEXT:  slow.entry:
++; IR-NEXT:    [[W:%.*]] = add i32 [[V]], 5
++; IR:         call i32 @callee(ptr %p, i32 [[W]])
++; IR:         call i32 @callee(ptr %p, i32 [[W]])
++define i32 @two(ptr %p, i32 %k) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %w = add nsw i32 %v, 5
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow1, label %next, !prof !11
++slow1:
++  %r1 = call i32 @callee(ptr %p, i32 %w)
++  br label %next
++next:
++  %x = phi i32 [ %r1, %slow1 ], [ %v, %entry ]
++  %c2 = icmp eq i32 %x, %k
++  br i1 %c2, label %slow2, label %done, !prof !11
++slow2:
++  %r2 = call i32 @callee(ptr %p, i32 %w)
++  br label %done
++done:
++  %y = phi i32 [ %r2, %slow2 ], [ %x, %next ]
++  %z = add i32 %y, %w
++  %q = add i32 %z, %v
++  store i32 %q, ptr %p
++  ret i32 %q
++}
++
++; The address of the result is passed on, whether the slow path needs it or not.
++; IR-LABEL: define void @result(ptr inreg sret({ i64, i64, i64 }) %r, ptr %p, i64 %k)
++; IR:         tail call void @result.slow(ptr inreg sret({ i64, i64, i64 }) %r, ptr %p, i64 %k)
++; IR-NEXT:    ret void
++; IR:       define internal void @result.slow(ptr inreg sret({ i64, i64, i64 }) %r, ptr %p, i64 %k)
++; ASM-LABEL:  result:
++; ASM-NOT:    sp
++; ASM:        ret
++; ASM:        b result.slow
++; ASM-LABEL:  result.slow:
++; ASM:        mov [[R:x[0-9]+]], x0
++; ASM:        bl use
++; ASM:        mov x0, [[R]]
++define void @result(ptr inreg sret({ i64, i64, i64 }) %r, ptr %p, i64 %k) !prof !10 {
++entry:
++  %v = load i64, ptr %p
++  %c = icmp eq i64 %v, 0
++  br i1 %c, label %slow, label %fast, !prof !11
++fast:
++  store i64 %v, ptr %r
++  ret void
++slow:
++  call void @use(ptr %p)
++  store i64 %k, ptr %p
++  ret void
++}
++
++; A parameter that is on the stack stays there.
++; IR-LABEL: define i64 @stack(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f, i64 %g, i64 %h, i64 %i, i64 %j)
++; IR:         tail call i64 @stack.slow(i64 %v, ptr %p, i64 poison, i64 poison, i64 poison, i64 poison, i64 poison, i64 poison, i64 poison, i64 %j)
++; IR:       define internal i64 @stack.slow(i64 %{{.*}}, ptr %{{.*}}, i64 %{{.*}}, i64 %{{.*}}, i64 %{{.*}}, i64 %{{.*}}, i64 %{{.*}}, i64 %j)
++; ASM-LABEL:  stack:
++; ASM-NOT:    sp,
++; ASM:        ldp {{x[0-9]+}}, [[J:x[0-9]+]], [sp]
++; ASM:        ret
++; ASM:        str [[J]], [sp, #8]
++; ASM-NEXT:   b stack.slow
++; ASM-LABEL:  stack.slow:
++; ASM:        stp x19, x20, [sp, #-[[#SIZE:]]]!
++; ASM:        ldr {{x[0-9]+}}, [sp, #[[#SIZE+8]]]
++define i64 @stack(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f, i64 %g, i64 %h, i64 %i, i64 %j) !prof !10 {
++entry:
++  %v = mul i64 %i, %j
++  %p = inttoptr i64 %a to ptr
++  %cmp = icmp eq i64 %v, %b
++  br i1 %cmp, label %slow, label %fast, !prof !11
++fast:
++  %s = add i64 %v, %j
++  ret i64 %s
++slow:
++  call void @use(ptr %p)
++  %w = load i64, ptr %p
++  %t = add i64 %w, %j
++  %u = add i64 %t, %v
++  ret i64 %u
++}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 1000}
++!5 = !{!"MaxInternalCount", i64 1000}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 3}
++!9 = !{!"DetailedSummary", !14}
++!10 = !{!"function_entry_count", i64 1000}
++!11 = !{!"branch_weights", i32 1, i32 99}
++!12 = !{!"branch_weights", i32 50, i32 50}
++!13 = !{!"branch_weights", i32 30, i32 70}
++!14 = !{!15}
++!15 = !{i32 999999, i64 1, i32 2}
++; IR: [[PROF_F]] = !{!"function_entry_count", i64 1000}
++; IR: [[PROF_SLOW]] = !{!"function_entry_count", i64 10}
+diff --git a/llvm/test/CodeGen/Generic/slow-path-splitting-attributes.ll b/llvm/test/CodeGen/Generic/slow-path-splitting-attributes.ll
+new file mode 100644
+index 000000000000..45425bbec08f
+--- /dev/null
++++ b/llvm/test/CodeGen/Generic/slow-path-splitting-attributes.ll
+@@ -0,0 +1,160 @@
++; REQUIRES: aarch64-registered-target, x86-registered-target
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -split-slow-paths -stop-after=slow-path-splitting -o - %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -split-slow-paths -stop-after=slow-path-splitting -o - %s | FileCheck %s
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -split-slow-paths -o - %s | FileCheck %s --check-prefix=ASM
++
++; A slow path hasn't got the checks before it, so what is known of the whole
++; function needn't be true for it. Only attributes that say how to generate code
++; or how to pass a value are taken over.
++
++declare i32 @callee(ptr, i32)
++declare i64 @deep(i64) memory(none) nounwind willreturn speculatable
++
++; This one is safe with any argument, because it doesn't read from null. If the
++; new function were "speculatable" too, it would be called before the check.
++; CHECK-LABEL: define i64 @checks(i64 %n, i64 %d)
++; CHECK-SAME:    [[CHECKS:#[0-9]+]]
++; CHECK:         tail call i64 @checks.slow(i64 %n) [[NOUNWIND:#[0-9]+]]
++; CHECK:       define internal i64 @checks.slow(i64 %n) unnamed_addr [[SLOW:#[0-9]+]]
++; ASM-LABEL:   checks:
++; ASM-NOT:       bl
++; ASM:           {{cbn?z}} x0,
++; ASM-NOT:       bl
++; ASM:           b checks.slow
++; ASM-LABEL:   checks.slow:
++define i64 @checks(i64 %n, i64 %d) memory(read) nounwind willreturn speculatable !prof !10 {
++entry:
++  %c = icmp eq i64 %n, 0
++  br i1 %c, label %fast, label %next, !prof !12
++next:
++  %p = inttoptr i64 %n to ptr
++  %v = load i64, ptr %p
++  %r0 = call i64 @deep(i64 %v)
++  %r1 = call i64 @deep(i64 %n)
++  %r = add i64 %r0, %r1
++  ret i64 %r
++fast:
++  ret i64 %d
++}
++
++; "argmem" is about parameters, and the new function may have others.
++; CHECK-LABEL: define i64 @arguments(ptr %p, i64 %n)
++; CHECK-SAME:    [[ARGUMENTS:#[0-9]+]]
++; CHECK:         tail call i64 @arguments.slow(i64 %{{.*}}, i64 %n) [[NOUNWIND]]
++; CHECK:       define internal i64 @arguments.slow(i64 %{{.*}}, i64 %n) unnamed_addr [[SLOW]]
++define i64 @arguments(ptr %p, i64 %n) memory(argmem: read) nounwind willreturn !prof !10 {
++entry:
++  %i = ptrtoint ptr %p to i64
++  %j = xor i64 %i, %n
++  %m = mul i64 %j, 3
++  %c = icmp eq i64 %n, 0
++  br i1 %c, label %slow, label %fast, !prof !11
++fast:
++  ret i64 0
++slow:
++  %r0 = call i64 @deep(i64 %m)
++  %b = xor i64 %j, %n
++  %q = inttoptr i64 %b to ptr
++  %r = load i64, ptr %q
++  %s = add i64 %r, %r0
++  %s2 = add i64 %s, %m
++  ret i64 %s2
++}
++
++; CHECK-LABEL: define noundef range(i32 0, 9) i32 @all(ptr noundef nonnull align 4 captures(none) dereferenceable(4) %p)
++; CHECK-SAME:    [[ALL:#[0-9]+]]
++; CHECK:         tail call i32 @all.slow(ptr %p, i32 %{{.*}})
++; CHECK:       define internal i32 @all.slow(ptr %p, i32 %{{.*}}) unnamed_addr [[ALL_SLOW:#[0-9]+]]
++define noundef range(i32 0, 9) i32 @all(ptr noundef nonnull align 4 captures(none) dereferenceable(4) %p) nounwind nofree norecurse nosync willreturn mustprogress nocallback hot inlinehint memory(readwrite) uwtable sspstrong null_pointer_is_valid noredzone "frame-pointer"="all" "target-features"="" "alloc-family"="a" !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; These belong to the calling convention.
++; CHECK-LABEL: define signext i8 @extended(ptr %p, i8 noundef zeroext %k)
++; CHECK:         tail call signext i8 @extended.slow(ptr %p, i8 zeroext %k, i32 %{{.*}})
++; CHECK:       define internal signext i8 @extended.slow(ptr %p, i8 zeroext %k, i32 %{{.*}})
++define signext i8 @extended(ptr %p, i8 noundef zeroext %k) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i8 %k
++}
++
++; Nobody knows what this means.
++; CHECK-LABEL: define i32 @unknown(ptr %p)
++; CHECK-NOT:     @unknown.slow
++; CHECK:       }
++define i32 @unknown(ptr %p) "an-attribute-of-somebody" !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; Another function has another number.
++; CHECK-LABEL: define i32 @number(ptr %p)
++; CHECK-SAME:    !guid [[GUID:![0-9]+]]
++; CHECK:       define internal i32 @number.slow(
++; CHECK-NOT:     !guid [[GUID]]
++; CHECK-SAME:    !guid
++define i32 @number(ptr %p) !prof !10 !guid !13 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-DAG:   attributes [[CHECKS]] = { nounwind speculatable willreturn memory(read) }
++; CHECK-DAG:   attributes [[ARGUMENTS]] = { nounwind willreturn memory(argmem: read) }
++; CHECK-DAG:   attributes [[SLOW]] = { noinline nounwind }
++; CHECK-DAG:   attributes [[NOUNWIND]] = { nounwind }
++; CHECK-DAG:   attributes [[ALL_SLOW]] = { noinline noredzone nounwind null_pointer_is_valid sspstrong uwtable "frame-pointer"="all" "target-features" }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 1000}
++!5 = !{!"MaxInternalCount", i64 1000}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 3}
++!9 = !{!"DetailedSummary", !14}
++!10 = !{!"function_entry_count", i64 1000}
++!11 = !{!"branch_weights", i32 1, i32 99}
++!14 = !{!15}
++!15 = !{i32 999999, i64 1, i32 2}
++!12 = !{!"branch_weights", i32 7, i32 3}
++!13 = !{i64 42}
+diff --git a/llvm/test/CodeGen/Generic/slow-path-splitting-debug-info.ll b/llvm/test/CodeGen/Generic/slow-path-splitting-debug-info.ll
+new file mode 100644
+index 000000000000..0d54aacc654d
+--- /dev/null
++++ b/llvm/test/CodeGen/Generic/slow-path-splitting-debug-info.ll
+@@ -0,0 +1,99 @@
++; REQUIRES: aarch64-registered-target, x86-registered-target
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -split-slow-paths -stop-after=slow-path-splitting -o - %s | FileCheck %s
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -split-slow-paths -stop-after=slow-path-splitting -o - %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -split-slow-paths -filetype=obj -o - %s | llvm-readobj --codeview - | FileCheck %s --check-prefix=CV
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -split-slow-paths -filetype=obj -o - %s | llvm-readobj --codeview - | FileCheck %s --check-prefix=CV
++
++; The slow path keeps its lines and variables, in a subprogram of its own with
++; the name of the function it comes from. Variables that had their value before,
++; like %p, are known from its start.
++
++declare i32 @callee(ptr, i32)
++
++; CHECK:       define i32 @f(ptr %p, i32 %k) !dbg [[F:![0-9]+]] !prof
++; CHECK:           #dbg_value(ptr %p, [[P:![0-9]+]], !DIExpression(), {{![0-9]+}})
++; CHECK:         slow.path:
++; CHECK:           tail call i32 @f.slow({{.*}}), !dbg [[CALL:![0-9]+]]
++; CHECK:       define internal i32 @f.slow({{.*}}) {{.*}} !dbg [[SLOW:![0-9]+]] !prof
++; CHECK-NEXT:    slow.entry:
++; CHECK-NEXT:      #dbg_value(ptr %p, [[SLOW_P:![0-9]+]], !DIExpression(), {{![0-9]+}})
++; CHECK-NEXT:      br label
++; CHECK:           call i32 @callee({{.*}}), !dbg [[AT:![0-9]+]]
++; CHECK-NEXT:      #dbg_value(i32 %r, [[X:![0-9]+]], !DIExpression(), {{![0-9]+}})
++; CHECK-DAG:   [[F]] = distinct !DISubprogram(name: "f", linkageName: "f", {{.*}}line: 1,
++; CHECK-DAG:   [[P]] = !DILocalVariable(name: "p", arg: 1, scope: [[F]],
++; CHECK-DAG:   [[CALL]] = !DILocation(line: 0, scope: [[F]])
++; CHECK-DAG:   [[SLOW]] = distinct !DISubprogram(name: "f", linkageName: "f.slow", {{.*}}line: 1,
++; CHECK-DAG:   [[SLOW_P]] = !DILocalVariable(name: "p", arg: 1, scope: [[SLOW]],
++; CHECK-DAG:   [[AT]] = !DILocation(line: 3, column: 5, scope: [[SLOW]])
++; CHECK-DAG:   [[X]] = !DILocalVariable(name: "x", scope: [[SLOW]],
++
++; CV:          GlobalProcIdSym {
++; CV:            CodeOffset: f+0x0
++; CV:            DisplayName: f
++; CV:            LinkageName: f{{$}}
++; CV:          ProcIdSym {
++; CV:            CodeOffset: f.slow+0x0
++; CV:            DisplayName: f
++; CV:            LinkageName: f.slow
++; CV:            VarName: p
++; CV:            VarName: x
++; CV:          FunctionLineTable [
++; CV-NEXT:       LinkageName: f{{$}}
++; CV:              LineNumberStart: 2
++; CV:              LineNumberStart: 4
++; CV:          FunctionLineTable [
++; CV-NEXT:       LinkageName: f.slow
++; CV:              LineNumberStart: 3
++; CV:              LineNumberStart: 4
++define i32 @f(ptr %p, i32 %k) !prof !10 !dbg !20 {
++entry:
++    #dbg_value(ptr %p, !24, !DIExpression(), !27)
++  %v = load i32, ptr %p, !dbg !27
++    #dbg_value(i32 %v, !25, !DIExpression(), !27)
++  %c = icmp eq i32 %v, 0, !dbg !27
++  br i1 %c, label %slow, label %join, !prof !11, !dbg !27
++slow:
++  %r = call i32 @callee(ptr %p, i32 %k), !dbg !28
++    #dbg_value(i32 %r, !25, !DIExpression(), !28)
++  br label %join, !dbg !28
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ], !dbg !29
++    #dbg_value(i32 %x, !25, !DIExpression(), !29)
++  %y = add i32 %x, %k, !dbg !29
++  store i32 %y, ptr %p, !dbg !29
++  ret i32 %y, !dbg !30
++}
++
++!llvm.module.flags = !{!0, !16, !17}
++!llvm.dbg.cu = !{!18}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 1000}
++!5 = !{!"MaxInternalCount", i64 1000}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 3}
++!9 = !{!"DetailedSummary", !14}
++!10 = !{!"function_entry_count", i64 1000}
++!11 = !{!"branch_weights", i32 1, i32 99}
++!14 = !{!15}
++!15 = !{i32 999999, i64 1, i32 2}
++!16 = !{i32 2, !"CodeView", i32 1}
++!17 = !{i32 2, !"Debug Info Version", i32 3}
++!18 = distinct !DICompileUnit(language: DW_LANG_C11, file: !19, producer: "clang", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
++!19 = !DIFile(filename: "f.c", directory: "C:\\src")
++!20 = distinct !DISubprogram(name: "f", linkageName: "f", scope: !19, file: !19, line: 1, type: !21, scopeLine: 1, flags: DIFlagPrototyped, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !18, retainedNodes: !26)
++!21 = !DISubroutineType(types: !22)
++!22 = !{!23, !31, !23}
++!23 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
++!24 = !DILocalVariable(name: "p", arg: 1, scope: !20, file: !19, line: 1, type: !31)
++!25 = !DILocalVariable(name: "x", scope: !20, file: !19, line: 2, type: !23)
++!26 = !{!24, !25}
++!27 = !DILocation(line: 2, column: 11, scope: !20)
++!28 = !DILocation(line: 3, column: 5, scope: !20)
++!29 = !DILocation(line: 4, column: 3, scope: !20)
++!30 = !DILocation(line: 5, column: 3, scope: !20)
++!31 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !23, size: 64)
+diff --git a/llvm/test/CodeGen/Generic/slow-path-splitting-loops.ll b/llvm/test/CodeGen/Generic/slow-path-splitting-loops.ll
+new file mode 100644
+index 000000000000..f81d1562b8a5
+--- /dev/null
++++ b/llvm/test/CodeGen/Generic/slow-path-splitting-loops.ll
+@@ -0,0 +1,121 @@
++; REQUIRES: aarch64-registered-target, x86-registered-target
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -split-slow-paths -stop-after=slow-path-splitting -o - %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -split-slow-paths -stop-after=slow-path-splitting -o - %s | FileCheck %s
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -split-slow-paths -slow-path-splitting-max-work=3 -stop-after=slow-path-splitting -o - %s | FileCheck %s --check-prefix=LIMIT
++
++; If finding out takes too long, a function stays as it is.
++; LIMIT-NOT: .slow
++
++; How many calls take a slow path has to be right for long loops, too.
++
++declare i64 @callee(ptr, i64)
++
++; About 100,000 iterations, and one of a million leaves for the slow path: this
++; is one of eleven calls.
++; CHECK-LABEL: define i64 @rare(
++; CHECK:       define internal i64 @rare.slow({{.*}} !prof [[RARE:![0-9]+]]
++define i64 @rare(ptr %p, i64 %n, ptr %q) !prof !10 {
++entry:
++  br label %loop
++loop:
++  %i = phi i64 [ 0, %entry ], [ %i1, %latch ]
++  %s = phi i64 [ 0, %entry ], [ %s1, %latch ]
++  %a = getelementptr inbounds i64, ptr %p, i64 %i
++  %v = load i64, ptr %a
++  %k = icmp eq i64 %v, 0
++  br i1 %k, label %slow, label %latch, !prof !11
++latch:
++  %s1 = add i64 %s, %v
++  %i1 = add i64 %i, 1
++  %c = icmp eq i64 %i1, %n
++  br i1 %c, label %exit, label %loop, !prof !12
++slow:
++  %r = call i64 @callee(ptr %q, i64 %i)
++  %r1 = add i64 %r, %s
++  store i64 %r1, ptr %q
++  ret i64 %r1
++exit:
++  ret i64 %s1
++}
++
++; One of 50,000: two of three calls, so this isn't a slow path.
++; CHECK-LABEL: define i64 @frequent(
++; CHECK-NOT:     @frequent.slow
++; CHECK:       }
++define i64 @frequent(ptr %p, i64 %n, ptr %q) !prof !10 {
++entry:
++  br label %loop
++loop:
++  %i = phi i64 [ 0, %entry ], [ %i1, %latch ]
++  %s = phi i64 [ 0, %entry ], [ %s1, %latch ]
++  %a = getelementptr inbounds i64, ptr %p, i64 %i
++  %v = load i64, ptr %a
++  %k = icmp eq i64 %v, 0
++  br i1 %k, label %slow, label %latch, !prof !13
++latch:
++  %s1 = add i64 %s, %v
++  %i1 = add i64 %i, 1
++  %c = icmp eq i64 %i1, %n
++  br i1 %c, label %exit, label %loop, !prof !12
++slow:
++  %r = call i64 @callee(ptr %q, i64 %i)
++  %r1 = add i64 %r, %s
++  store i64 %r1, ptr %q
++  ret i64 %r1
++exit:
++  ret i64 %s1
++}
++
++; A loop with two entries. It runs ten times, and one of 100 iterations is slow:
++; about one of eleven calls again.
++; CHECK-LABEL: define i64 @two_entries(
++; CHECK:       define internal i64 @two_entries.slow({{.*}} !prof [[TWO:![0-9]+]]
++define i64 @two_entries(ptr %p, i64 %n, ptr %q) !prof !10 {
++entry:
++  %e = icmp eq i64 %n, 5
++  br i1 %e, label %one, label %two, !prof !16
++one:
++  %i = phi i64 [ 0, %entry ], [ %j1, %two ]
++  %i1 = add i64 %i, 1
++  %pi = getelementptr inbounds i64, ptr %p, i64 %i
++  %v = load i64, ptr %pi
++  %k = icmp eq i64 %v, 0
++  br i1 %k, label %slow, label %two, !prof !17
++two:
++  %j = phi i64 [ %n, %entry ], [ %i1, %one ]
++  %j1 = add i64 %j, 2
++  store i64 %j1, ptr %p
++  %c = icmp eq i64 %j1, %n
++  br i1 %c, label %exit, label %one, !prof !18
++slow:
++  %r = call i64 @callee(ptr %q, i64 %i)
++  %r1 = add i64 %r, %n
++  store i64 %r1, ptr %q
++  ret i64 %r1
++exit:
++  ret i64 %j1
++}
++
++; CHECK-DAG:   [[RARE]] = !{!"function_entry_count", i64 91}
++; CHECK-DAG:   [[TWO]] = !{!"function_entry_count", i64 87}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 1000}
++!5 = !{!"MaxInternalCount", i64 1000}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 3}
++!9 = !{!"DetailedSummary", !14}
++!10 = !{!"function_entry_count", i64 1000}
++!11 = !{!"branch_weights", i32 1, i32 1000000}
++!12 = !{!"branch_weights", i32 1, i32 100000}
++!13 = !{!"branch_weights", i32 1, i32 50000}
++!14 = !{!15}
++!15 = !{i32 999999, i64 1, i32 2}
++!16 = !{!"branch_weights", i32 50, i32 50}
++!17 = !{!"branch_weights", i32 1, i32 99}
++!18 = !{!"branch_weights", i32 1, i32 9}
+diff --git a/llvm/test/CodeGen/Generic/slow-path-splitting-restrictions.ll b/llvm/test/CodeGen/Generic/slow-path-splitting-restrictions.ll
+new file mode 100644
+index 000000000000..d18ca08ad55a
+--- /dev/null
++++ b/llvm/test/CodeGen/Generic/slow-path-splitting-restrictions.ll
+@@ -0,0 +1,463 @@
++; REQUIRES: aarch64-registered-target, x86-registered-target
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -split-slow-paths -stop-after=slow-path-splitting -o - %s | FileCheck %s --implicit-check-not='@{{.*}}.slow'
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -split-slow-paths -stop-after=slow-path-splitting -o - %s | FileCheck %s --implicit-check-not='@{{.*}}.slow'
++
++; Functions that stay whole, each for one reason. The first one shows that it
++; isn't something else.
++
++declare i32 @callee(ptr, i32)
++declare i32 @setjmp(ptr) returns_twice
++declare i32 @converge(ptr, i32) convergent
++declare i32 @once(ptr, i32) noduplicate
++declare i32 @personality(...)
++declare void @use(ptr)
++
++; CHECK-LABEL: define i32 @split(ptr %p)
++; CHECK:         tail call i32 @split.slow(
++; CHECK:       define internal i32 @split.slow(
++define i32 @split(ptr %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define i32 @no_profile(ptr %p)
++define i32 @no_profile(ptr %p) {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define i32 @never_called(ptr %p)
++define i32 @never_called(ptr %p) !prof !12 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define i32 @not_slow(ptr %p)
++define i32 @not_slow(ptr %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !13
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; The usual path has a call, too.
++; CHECK-LABEL: define i32 @entry_calls(ptr %p)
++define i32 @entry_calls(ptr %p) !prof !10 {
++entry:
++  %v = call i32 @callee(ptr %p, i32 0)
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; A stack object that the usual path needs.
++; CHECK-LABEL: define i32 @entry_object(ptr %p, i64 %k)
++define i32 @entry_object(ptr %p, i64 %k) !prof !10 {
++entry:
++  %a = alloca [4 x i32]
++  %v = load i32, ptr %p
++  %at = getelementptr inbounds [4 x i32], ptr %a, i64 0, i64 %k
++  store volatile i32 %v, ptr %at
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %a, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; The slow path has a stack object, but uses it only if it comes from the usual
++; path: that one would have to pass its address.
++; CHECK-LABEL: define i32 @object_depends(ptr %p, i32 %k)
++define i32 @object_depends(ptr %p, i32 %k) !prof !10 {
++entry:
++  %a = alloca [4 x i32]
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %next, !prof !11
++next:
++  %c2 = icmp eq i32 %v, 1
++  br i1 %c2, label %slow, label %join, !prof !11
++slow:
++  %q = phi ptr [ %a, %entry ], [ %p, %next ]
++  %r = call i32 @callee(ptr %q, i32 %k)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %next ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; Both paths end with calls that are jumps already.
++; CHECK-LABEL: define i32 @needs_no_frame(ptr %p)
++define i32 @needs_no_frame(ptr %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %fast, !prof !11
++slow:
++  %r = tail call i32 @callee(ptr %p, i32 %v)
++  ret i32 %r
++fast:
++  ret i32 %v
++}
++
++; More values than there are registers for arguments.
++; CHECK-LABEL: define i64 @too_many_values(ptr %p)
++define i64 @too_many_values(ptr %p) !prof !10 {
++entry:
++  %p1 = getelementptr i64, ptr %p, i64 1
++  %p2 = getelementptr i64, ptr %p, i64 2
++  %p3 = getelementptr i64, ptr %p, i64 3
++  %p4 = getelementptr i64, ptr %p, i64 4
++  %p5 = getelementptr i64, ptr %p, i64 5
++  %p6 = getelementptr i64, ptr %p, i64 6
++  %p7 = getelementptr i64, ptr %p, i64 7
++  %v0 = load volatile i64, ptr %p
++  %v1 = load volatile i64, ptr %p1
++  %v2 = load volatile i64, ptr %p2
++  %v3 = load volatile i64, ptr %p3
++  %v4 = load volatile i64, ptr %p4
++  %v5 = load volatile i64, ptr %p5
++  %v6 = load volatile i64, ptr %p6
++  %v7 = load volatile i64, ptr %p7
++  %c = icmp eq i64 %v0, 0
++  br i1 %c, label %slow, label %fast, !prof !11
++fast:
++  ret i64 %v1
++slow:
++  call void @use(ptr %p)
++  %s1 = sub i64 %v0, %v1
++  %s2 = xor i64 %s1, %v2
++  %s3 = sub i64 %s2, %v3
++  %s4 = xor i64 %s3, %v4
++  %s5 = sub i64 %s4, %v5
++  %s6 = xor i64 %s5, %v6
++  %s7 = sub i64 %s6, %v7
++  store i64 %s7, ptr %p
++  ret i64 %s7
++}
++
++; CHECK-LABEL: define i32 @varargs(ptr %p, ...)
++define i32 @varargs(ptr %p, ...) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define i32 @exceptions(ptr %p) {{.*}}personality
++define i32 @exceptions(ptr %p) personality ptr @personality !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define i32 @byvalue(ptr byval(i32) %p)
++define i32 @byvalue(ptr byval(i32) %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define swiftcc i32 @self(ptr swiftself %p)
++define swiftcc i32 @self(ptr swiftself %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define swiftcc i32 @error(ptr %p, ptr swifterror %e)
++define swiftcc i32 @error(ptr %p, ptr swifterror %e) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define swifttailcc i32 @swifttail(ptr %p)
++define swifttailcc i32 @swifttail(ptr %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define i32 @twice(ptr %p)
++define i32 @twice(ptr %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @setjmp(ptr %p) returns_twice
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define i32 @convergent(ptr %p)
++define i32 @convergent(ptr %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @converge(ptr %p, i32 %v) convergent
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define i32 @not_twice(ptr %p)
++define i32 @not_twice(ptr %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @once(ptr %p, i32 %v) noduplicate
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define i32 @return_address(ptr %p)
++define i32 @return_address(ptr %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %a = call ptr @llvm.returnaddress(i32 0)
++  %r = call i32 @callee(ptr %a, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; The slow path ends with a call that has to be a jump, from this function.
++; CHECK-LABEL: define i32 @must_jump(ptr %p, i32 %k)
++define i32 @must_jump(ptr %p, i32 %k) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %fast, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  %s = musttail call i32 @callee(ptr %p, i32 %r)
++  ret i32 %s
++fast:
++  store i32 %k, ptr %p
++  ret i32 %v
++}
++
++; CHECK-LABEL: define i32 @no_tail_calls(ptr %p)
++define i32 @no_tail_calls(ptr %p) "disable-tail-calls"="true" !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define i32 @size(ptr %p)
++define i32 @size(ptr %p) optsize !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; CHECK-LABEL: define i32 @collected(ptr %p) gc "erlang"
++define i32 @collected(ptr %p) gc "erlang" !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; The entry of a function has something that must not happen twice.
++; CHECK-LABEL: define i32 @patchable(ptr %p)
++define i32 @patchable(ptr %p) "patchable-function-entry"="2" !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; There is nothing in a register for the time of the call, so shrink wrapping can
++; put the frame where the call is.
++; CHECK-LABEL: define i32 @shrink_wrapping(ptr %p)
++define i32 @shrink_wrapping(ptr %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %fast, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  %s = add i32 %r, 1
++  ret i32 %s
++fast:
++  ret i32 %v
++}
++
++; The caller passes the address of memory for this result, which it has in its
++; own frame. The new call would need one, too.
++; CHECK-LABEL: define [9 x i64] @large_result(ptr %p)
++define [9 x i64] @large_result(ptr %p) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %v)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  %y = zext i32 %x to i64
++  %z = insertvalue [9 x i64] zeroinitializer, i64 %y, 8
++  ret [9 x i64] %z
++}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 1000}
++!5 = !{!"MaxInternalCount", i64 1000}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 3}
++!9 = !{!"DetailedSummary", !14}
++!10 = !{!"function_entry_count", i64 1000}
++!11 = !{!"branch_weights", i32 1, i32 99}
++!12 = !{!"function_entry_count", i64 0}
++!13 = !{!"branch_weights", i32 80, i32 20}
++!14 = !{!15}
++!15 = !{i32 999999, i64 1, i32 2}
+diff --git a/llvm/test/CodeGen/WinCFGuard/slow-path-splitting.ll b/llvm/test/CodeGen/WinCFGuard/slow-path-splitting.ll
+new file mode 100644
+index 000000000000..b1dd84b4aeba
+--- /dev/null
++++ b/llvm/test/CodeGen/WinCFGuard/slow-path-splitting.ll
+@@ -0,0 +1,77 @@
++; REQUIRES: aarch64-registered-target, x86-registered-target
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -split-slow-paths -verify-machineinstrs -o - %s | FileCheck %s --check-prefixes=CHECK,A64
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -split-slow-paths -verify-machineinstrs -o - %s | FileCheck %s --check-prefixes=CHECK,X64
++
++; With Control Flow Guard, the slow path has its checks, and its function isn't
++; a valid target of indirect calls.
++
++declare void @use(ptr)
++
++; CHECK-LABEL: slow_calls:
++; CHECK-NOT:     __guard
++; A64:           b slow_calls.slow
++; X64:           je slow_calls.slow
++; CHECK-LABEL: slow_calls.slow:
++; A64:           __guard_check_icall_fptr
++; X64:           callq *__guard_dispatch_icall_fptr(%rip)
++define i32 @slow_calls(ptr %p, ptr %f) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 %f(ptr %p)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  store i32 %x, ptr %p
++  ret i32 %x
++}
++
++; The usual path ends with an indirect call. On AArch64, its check is a call and
++; needs a frame; on x86-64, the check itself jumps to the function.
++; CHECK-LABEL: fast_jumps:
++; A64-NOT:       fast_jumps.slow
++; A64:           bl use
++; X64-NOT:       rsp
++; X64:           je fast_jumps.slow
++; X64-NOT:       rsp
++; X64:           jmpq *__guard_dispatch_icall_fptr(%rip)
++; X64-LABEL:   fast_jumps.slow:
++define i32 @fast_jumps(ptr %p, ptr %f) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  call void @use(ptr %p)
++  br label %join
++join:
++  %r = tail call i32 %f(ptr %p)
++  ret i32 %r
++}
++
++@table = global [2 x ptr] [ptr @slow_calls, ptr @fast_jumps]
++
++; CHECK-LABEL: .section .gfids$y
++; CHECK-NOT:     .slow
++; CHECK:         .symidx slow_calls
++; CHECK-NEXT:    .symidx fast_jumps
++; CHECK-NOT:     .slow
++
++!llvm.module.flags = !{!0, !16}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 1000}
++!5 = !{!"MaxInternalCount", i64 1000}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 3}
++!9 = !{!"DetailedSummary", !14}
++!10 = !{!"function_entry_count", i64 1000}
++!11 = !{!"branch_weights", i32 1, i32 99}
++!14 = !{!15}
++!15 = !{i32 999999, i64 1, i32 2}
++!16 = !{i32 2, !"cfguard", i32 2}
+diff --git a/llvm/test/CodeGen/X86/slow-path-splitting.ll b/llvm/test/CodeGen/X86/slow-path-splitting.ll
+new file mode 100644
+index 000000000000..c59b5614394a
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/slow-path-splitting.ll
+@@ -0,0 +1,260 @@
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -split-slow-paths -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -split-slow-paths -stop-after=slow-path-splitting -o - %s | FileCheck %s --check-prefix=IR
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -o - %s | FileCheck %s --check-prefix=OFF --implicit-check-not=.slow
++
++; A slow path in a function of its own is entered with a jump, and the usual
++; path has no frame: without one, Windows needs no unwind information.
++
++declare i32 @callee(ptr, i32)
++declare void @use(ptr)
++
++; CHECK-LABEL: f:
++; CHECK-NOT:     .seh_proc
++; CHECK-NOT:     push
++; CHECK-NOT:     rsp
++; CHECK:         je f.slow
++; CHECK-NOT:     rsp
++; CHECK:         retq
++; CHECK-LABEL: f.slow:
++; CHECK:         .seh_proc f.slow
++; CHECK:         pushq
++; CHECK:         callq callee
++; CHECK:         retq
++; CHECK:         .seh_endproc
++
++; OFF-LABEL:   f:
++; OFF:           .seh_proc f
++; OFF:           pushq
++; OFF:           callq callee
++define i32 @f(ptr %p, i32 %k, i32 %z) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %k)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  %y = add i32 %x, %z
++  store i32 %y, ptr %p
++  ret i32 %y
++}
++
++; Four values fit the registers, more don't. A value that is computed from
++; others is computed again and isn't one of them.
++; IR-LABEL: define i32 @four(ptr %p, i32 %k)
++; IR:         tail call i32 @four.slow(ptr %p, i32 %k, i32 %v, i32 %w)
++; IR:       define internal i32 @four.slow(ptr %p, i32 %k, i32 %{{v.*}}, i32 %{{w.*}})
++; IR-NEXT:  slow.entry:
++; IR-NEXT:    add i32 %{{v.*}}, 5
++define i32 @four(ptr %p, i32 %k) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %q = getelementptr i32, ptr %p, i64 1
++  %w = load i32, ptr %q
++  %a = add i32 %v, 5
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %k)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  %y = add i32 %x, %a
++  %s = add i32 %y, %w
++  %t = mul i32 %s, %v
++  store i32 %t, ptr %p
++  ret i32 %t
++}
++
++; IR-LABEL: define i32 @five(ptr %p, i32 %k)
++; IR:         call i32 @callee
++; IR-NOT:     @five.slow
++define i32 @five(ptr %p, i32 %k) !prof !10 {
++entry:
++  %v = load i32, ptr %p
++  %q = getelementptr i32, ptr %p, i64 1
++  %w = load i32, ptr %q
++  %q2 = getelementptr i32, ptr %p, i64 2
++  %a = load i32, ptr %q2
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %slow, label %join, !prof !11
++slow:
++  %r = call i32 @callee(ptr %p, i32 %k)
++  br label %join
++join:
++  %x = phi i32 [ %r, %slow ], [ %v, %entry ]
++  %y = add i32 %x, %a
++  %s = add i32 %y, %w
++  %t = mul i32 %s, %v
++  store i32 %t, ptr %p
++  ret i32 %t
++}
++
++; The slow path returns the address of the result, too.
++; CHECK-LABEL: result:
++; CHECK-NOT:     rsp
++; CHECK:         je result.slow
++; CHECK-NOT:     rsp
++; CHECK:         movq %rcx, %rax
++; CHECK-NEXT:    retq
++; CHECK-LABEL: result.slow:
++; CHECK:         movq %rcx, [[R:%r[a-z0-9]+]]
++; CHECK:         callq use
++; CHECK:         movq [[R]], %rax
++; CHECK:         retq
++define void @result(ptr sret({ i64, i64, i64 }) %r, ptr %p, i64 %k) !prof !10 {
++entry:
++  %v = load i64, ptr %p
++  %c = icmp eq i64 %v, 0
++  br i1 %c, label %slow, label %fast, !prof !11
++fast:
++  store i64 %v, ptr %r
++  ret void
++slow:
++  call void @use(ptr %p)
++  store i64 %k, ptr %p
++  ret void
++}
++
++; Parameters on the stack stay there. The call has to be a jump then, or the
++; compiler makes a frame for them.
++; IR-LABEL: define i64 @stack(ptr %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f)
++; IR:         [[R:%.*]] = musttail call i64 @stack.slow(ptr %a, i64 %b, i64 %v, i64 poison, i64 poison, i64 %f)
++; IR-NEXT:    ret i64 [[R]]
++; CHECK-LABEL: stack:
++; CHECK-NOT:     push
++; CHECK-NOT:     subq {{.*}}, %rsp
++; CHECK:         retq
++; CHECK-NOT:     {{push|call}}
++; CHECK:         jmp stack.slow
++; CHECK-LABEL: stack.slow:
++; CHECK:         callq use
++define i64 @stack(ptr %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) !prof !10 {
++entry:
++  %v = mul i64 %e, %f
++  %cmp = icmp eq i64 %v, %b
++  br i1 %cmp, label %slow, label %fast, !prof !11
++fast:
++  %s = add i64 %v, %f
++  ret i64 %s
++slow:
++  call void @use(ptr %a)
++  %w = load i64, ptr %a
++  %t = add i64 %w, %f
++  %u = mul i64 %t, %v
++  %x = add i64 %u, %b
++  ret i64 %x
++}
++
++; If parameters are on the stack, the call has to be a jump, but it can't be one
++; if the result doesn't fit the registers for it.
++; IR-LABEL: define [5 x i64] @large_result(
++; IR-NOT:     @large_result.slow
++; IR:       }
++define [5 x i64] @large_result(i64 %a, i64 %b, i64 %c, ptr %p, ptr %q, i64 %e) !prof !10 {
++entry:
++  %v = load i64, ptr %p
++  %cmp = icmp eq i64 %v, 0
++  br i1 %cmp, label %slow, label %join, !prof !11
++slow:
++  call void @use(ptr %q)
++  %r = load i64, ptr %q
++  br label %join
++join:
++  %x = phi i64 [ %r, %slow ], [ %v, %entry ]
++  %y = add i64 %x, %a
++  %z = add i64 %y, %e
++  %i0 = insertvalue [5 x i64] poison, i64 %z, 0
++  %i1 = insertvalue [5 x i64] %i0, i64 %y, 1
++  %i2 = insertvalue [5 x i64] %i1, i64 %y, 2
++  %i3 = insertvalue [5 x i64] %i2, i64 %b, 3
++  %i4 = insertvalue [5 x i64] %i3, i64 %y, 4
++  ret [5 x i64] %i4
++}
++
++; Two registers are enough for this one.
++; IR-LABEL: define [2 x i64] @small_result(
++; IR:         musttail call [2 x i64] @small_result.slow(
++; CHECK-LABEL: small_result:
++; CHECK-NOT:     {{push|call}}
++; CHECK:         je small_result.slow
++define [2 x i64] @small_result(i64 %a, i64 %b, i64 %c, ptr %p, ptr %q, i64 %e) !prof !10 {
++entry:
++  %v = load i64, ptr %p
++  %cmp = icmp eq i64 %v, 0
++  br i1 %cmp, label %slow, label %join, !prof !11
++slow:
++  call void @use(ptr %q)
++  %r = load i64, ptr %q
++  br label %join
++join:
++  %x = phi i64 [ %r, %slow ], [ %v, %entry ]
++  %y = add i64 %x, %a
++  %z = add i64 %y, %e
++  %i0 = insertvalue [2 x i64] poison, i64 %z, 0
++  %i1 = insertvalue [2 x i64] %i0, i64 %b, 1
++  ret [2 x i64] %i1
++}
++
++; Windows passes vectors by address. The slow path doesn't need this one, so an
++; integer takes its register: the call would need memory for a vector.
++; IR-LABEL: define i64 @vector(<4 x float> %w, i64 %b, ptr %p, ptr %q)
++; IR:         tail call i64 @vector.slow(i64 poison, i64 %b, i64 poison, ptr %q)
++; CHECK-LABEL: vector:
++; CHECK-NOT:     rsp
++; CHECK:         je vector.slow
++; CHECK-NOT:     rsp
++; CHECK:         retq
++; CHECK-LABEL: vector.slow:
++define i64 @vector(<4 x float> %w, i64 %b, ptr %p, ptr %q) !prof !10 {
++entry:
++  %v = load i64, ptr %p
++  %cmp = icmp eq i64 %v, 0
++  br i1 %cmp, label %slow, label %join, !prof !11
++slow:
++  call void @use(ptr %q)
++  %r = load i64, ptr %q
++  br label %join
++join:
++  %x = phi i64 [ %r, %slow ], [ %v, %entry ]
++  %z = add i64 %x, %b
++  ret i64 %z
++}
++
++; With parameters on the stack it has to stay a vector.
++; IR-LABEL: define i64 @vector_and_stack(
++; IR-NOT:     @vector_and_stack.slow
++; IR:       }
++define i64 @vector_and_stack(<4 x float> %w, i64 %b, i64 %c, ptr %p, ptr %q, i64 %e) !prof !10 {
++entry:
++  %v = load i64, ptr %p
++  %cmp = icmp eq i64 %v, 0
++  br i1 %cmp, label %slow, label %join, !prof !11
++slow:
++  call void @use(ptr %q)
++  %r = load i64, ptr %q
++  br label %join
++join:
++  %x = phi i64 [ %r, %slow ], [ %v, %entry ]
++  %y = add i64 %x, %e
++  %z = add i64 %y, %b
++  ret i64 %z
++}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 10000}
++!4 = !{!"MaxCount", i64 1000}
++!5 = !{!"MaxInternalCount", i64 1000}
++!6 = !{!"MaxFunctionCount", i64 1000}
++!7 = !{!"NumCounts", i64 3}
++!8 = !{!"NumFunctions", i64 3}
++!9 = !{!"DetailedSummary", !14}
++!10 = !{!"function_entry_count", i64 1000}
++!11 = !{!"branch_weights", i32 1, i32 99}
++!14 = !{!15}
++!15 = !{i32 999999, i64 1, i32 2}

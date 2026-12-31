@@ -1,0 +1,191 @@
+From ab3c4b402c5a25ae1815af77796c89385ad0d38c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Tue, 29 Dec 2026 22:01:42 -0800
+Subject: [PATCH 1/2] [X86] Recognize a forwarded sret argument outside of the
+ entry block
+
+A function that returns through memory may end with a sibling call only if
+the called function returns the same address, that is, if it gets the
+caller's sret argument as its own. The check looked for the register that
+the lowering of the formal arguments fills, which is visible in the
+selection DAG of the entry block only. In any other block, such a call was
+never a tail call. Look at the arguments in the IR as well.
+
+Swift functions don't return the address, so a call of one can't be a
+sibling call there, whatever the block. In the entry block, it was one until
+now, and the caller returned whatever the callee had left in %rax.
+---
+ llvm/lib/Target/X86/X86ISelLoweringCall.cpp   |  15 ++
+ .../CodeGen/X86/sibcall-sret-later-block.ll   | 128 ++++++++++++++++++
+ 2 files changed, 143 insertions(+)
+ create mode 100644 llvm/test/CodeGen/X86/sibcall-sret-later-block.ll
+
+diff --git a/llvm/lib/Target/X86/X86ISelLoweringCall.cpp b/llvm/lib/Target/X86/X86ISelLoweringCall.cpp
+index 8f14198cf268..26da6ac9ceb3 100644
+--- a/llvm/lib/Target/X86/X86ISelLoweringCall.cpp
++++ b/llvm/lib/Target/X86/X86ISelLoweringCall.cpp
+@@ -2939,6 +2939,12 @@ mayBeSRetTailCallCompatible(const TargetLowering::CallLoweringInfo &CLI,
+   const auto &Outs = CLI.Outs;
+   const auto &OutVals = CLI.OutVals;
+ 
++  // Swift functions don't return the address of their result in %rax/%eax (see
++  // LowerReturn), so they can't do that for the caller.
++  if (CLI.CallConv == CallingConv::Swift ||
++      CLI.CallConv == CallingConv::SwiftTail)
++    return false;
++
+   // We know the caller has a sret pointer argument (CallerSRetReg). Locate the
+   // operand index within the callee that may have a sret pointer too.
+   unsigned Pos = 0;
+@@ -2954,6 +2960,15 @@ mayBeSRetTailCallCompatible(const TargetLowering::CallLoweringInfo &CLI,
+   // for a CopyToReg, where the callee sret argument is written into a new vreg
+   // (which should later be %rax/%eax, if this is returned).
+   SDValue SRetArgVal = OutVals[Pos];
++
++  // Outside of the entry block, only the IR still tells where it comes from.
++  if (CLI.CB)
++    for (unsigned I = 0, E = CLI.CB->arg_size(); I != E; ++I)
++      if (CLI.CB->paramHasAttr(I, Attribute::StructRet))
++        if (auto *A = dyn_cast<Argument>(CLI.CB->getArgOperand(I));
++            A && A->hasStructRetAttr())
++          return true;
++
+   for (SDNode *User : SRetArgVal->users()) {
+     if (User->getOpcode() != ISD::CopyToReg)
+       continue;
+diff --git a/llvm/test/CodeGen/X86/sibcall-sret-later-block.ll b/llvm/test/CodeGen/X86/sibcall-sret-later-block.ll
+new file mode 100644
+index 000000000000..5ddaf7fbb433
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/sibcall-sret-later-block.ll
+@@ -0,0 +1,128 @@
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -o - %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -o - %s | FileCheck %s
++
++; A function that passes on the address of its result can end with a jump, in any
++; block: the function it jumps to returns the address, too.
++
++declare void @callee(ptr sret({ i64, i64, i64 }), ptr)
++
++; CHECK-LABEL: later_block:
++; CHECK-NOT:     {{push|call|rsp}}
++; CHECK:         jmp callee
++define void @later_block(ptr sret({ i64, i64, i64 }) %r, ptr %p) {
++entry:
++  %v = load i64, ptr %p
++  %c = icmp eq i64 %v, 0
++  br i1 %c, label %fast, label %slow
++fast:
++  store i64 1, ptr %r
++  ret void
++slow:
++  store i64 %v, ptr %r
++  tail call void @callee(ptr sret({ i64, i64, i64 }) %r, ptr %p)
++  ret void
++}
++
++; Here it is another address.
++; CHECK-LABEL: other_result:
++; CHECK:         call{{q?}} callee
++; CHECK:         ret
++define void @other_result(ptr sret({ i64, i64, i64 }) %r, ptr %p, ptr %q) {
++entry:
++  %v = load i64, ptr %p
++  %c = icmp eq i64 %v, 0
++  br i1 %c, label %fast, label %slow
++fast:
++  store i64 1, ptr %r
++  ret void
++slow:
++  store i64 %v, ptr %r
++  tail call void @callee(ptr sret({ i64, i64, i64 }) %q, ptr %p)
++  ret void
++}
++
++; Or it isn't the address of a result for the called function.
++declare void @plain(ptr, ptr)
++; CHECK-LABEL: not_a_result:
++; CHECK:         call{{q?}} plain
++; CHECK:         ret
++define void @not_a_result(ptr sret({ i64, i64, i64 }) %r, ptr %p) {
++entry:
++  %v = load i64, ptr %p
++  %c = icmp eq i64 %v, 0
++  br i1 %c, label %fast, label %slow
++fast:
++  store i64 1, ptr %r
++  ret void
++slow:
++  store i64 %v, ptr %r
++  tail call void @plain(ptr %r, ptr %p)
++  ret void
++}
++
++; Swift functions get the address of their result, but don't return it. A C
++; function has to do that itself after the call, in any block.
++declare swiftcc void @swift(ptr sret({ i64, i64, i64 }), ptr)
++declare swifttailcc void @swifttail(ptr sret({ i64, i64, i64 }), ptr)
++; CHECK-LABEL: to_swift:
++; CHECK-NOT:     {{j[a-z]+}} swift
++; CHECK:         call{{q?}} swift
++; CHECK:         movq %r{{(bx|si)}}, %rax
++; CHECK:         ret
++define void @to_swift(ptr sret({ i64, i64, i64 }) %r, ptr %p) {
++entry:
++  %v = load i64, ptr %p
++  %c = icmp eq i64 %v, 0
++  br i1 %c, label %fast, label %slow
++fast:
++  store i64 1, ptr %r
++  ret void
++slow:
++  store i64 %v, ptr %r
++  tail call swiftcc void @swift(ptr sret({ i64, i64, i64 }) %r, ptr %p)
++  ret void
++}
++
++; CHECK-LABEL: to_swift_in_entry_block:
++; CHECK:         call{{q?}} swift
++; CHECK:         movq %r{{(bx|si)}}, %rax
++; CHECK:         ret
++define void @to_swift_in_entry_block(ptr sret({ i64, i64, i64 }) %r, ptr %p) {
++  tail call swiftcc void @swift(ptr sret({ i64, i64, i64 }) %r, ptr %p)
++  ret void
++}
++
++; CHECK-LABEL: to_swifttail:
++; CHECK:         call{{q?}} swifttail
++; CHECK:         movq %r{{(bx|si)}}, %rax
++; CHECK:         ret
++define void @to_swifttail(ptr sret({ i64, i64, i64 }) %r, ptr %p) {
++  tail call swifttailcc void @swifttail(ptr sret({ i64, i64, i64 }) %r, ptr %p)
++  ret void
++}
++
++; A Swift function needn't return the address, whatever it calls.
++; CHECK-LABEL: swift_to_swift:
++; CHECK-NOT:     {{push|call|rsp}}
++; CHECK:         jmp swift
++define swiftcc void @swift_to_swift(ptr sret({ i64, i64, i64 }) %r, ptr %p) {
++entry:
++  %v = load i64, ptr %p
++  %c = icmp eq i64 %v, 0
++  br i1 %c, label %fast, label %slow
++fast:
++  store i64 1, ptr %r
++  ret void
++slow:
++  store i64 %v, ptr %r
++  tail call swiftcc void @swift(ptr sret({ i64, i64, i64 }) %r, ptr %p)
++  ret void
++}
++
++; CHECK-LABEL: swift_to_c:
++; CHECK-NOT:     {{push|call|rsp}}
++; CHECK:         jmp callee
++define swiftcc void @swift_to_c(ptr sret({ i64, i64, i64 }) %r, ptr %p) {
++  tail call void @callee(ptr sret({ i64, i64, i64 }) %r, ptr %p)
++  ret void
++}
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
