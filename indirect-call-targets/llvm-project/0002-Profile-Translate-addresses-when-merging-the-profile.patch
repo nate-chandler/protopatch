@@ -1,0 +1,245 @@
+From 82fe8a78cd37ab97075eeb79d0be81de1c21c53f Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 21:54:47 -0800
+Subject: [PATCH 2/2] [Profile] Translate addresses when merging the profile of
+ a moved image
+
+The value profiles of indirect call targets and vtables hold addresses, and
+the reader finds the names by the addresses of functions and vtables in the
+same file. If a process merges its counters into a file that another process
+wrote (%m), those addresses are from the other process, but the file will
+have the function addresses of this one. Where the image was loaded at
+another address, all targets that came from the file are lost then: the
+reader takes them for functions that it doesn't know. That's the case for
+position independent executables and shared libraries on most systems, unless
+address space randomization is off, and on Windows for a DLL or executable
+after each restart, or while another one has its address.
+
+Find the distance by comparing the function addresses, or the vtable
+addresses, of the two sets of profile data, which are in the same order, and
+add it to the values. An address outside of the range of those can't be
+translated: it was in another image, which may be anywhere now. Replace it by
+zero, as the reader would do, so that it isn't mistaken for a function which
+is at that address in this process.
+---
+ .../lib/profile/InstrProfilingInternal.h      | 18 ++++-
+ compiler-rt/lib/profile/InstrProfilingMerge.c | 65 +++++++++++++++++--
+ .../lib/profile/InstrProfilingMergeFile.c     | 21 +++++-
+ .../profile/instrprof-value-merge-moved.c     | 29 +++++++++
+ 4 files changed, 121 insertions(+), 12 deletions(-)
+ create mode 100644 compiler-rt/test/profile/instrprof-value-merge-moved.c
+
+diff --git a/compiler-rt/lib/profile/InstrProfilingInternal.h b/compiler-rt/lib/profile/InstrProfilingInternal.h
+index 61485915bdda..e09cdf4f1534 100644
+--- a/compiler-rt/lib/profile/InstrProfilingInternal.h
++++ b/compiler-rt/lib/profile/InstrProfilingInternal.h
+@@ -162,10 +162,21 @@ int lprofWriteDataImpl(
+     const VTableProfData *VTableEnd, const char *VNamesBegin,
+     const char *VNamesEnd, int SkipNameDataWrite, uint64_t Version);
+ 
++/* The addresses, first to last, that the functions or the vtables of this image
++ * had in the process which wrote a profile, and the distance to where they are
++ * in this process: it isn't zero if the image was loaded at another address. */
++typedef struct lprofMovedAddresses {
++  uint64_t First;
++  uint64_t Last;
++  uint64_t Distance;
++} lprofMovedAddresses;
++
+ /* Merge value profile data pointed to by SrcValueProfData into
+- * in-memory profile counters pointed by to DstData.  */
++ * in-memory profile counters pointed by to DstData. Moved has an element for
++ * each value kind. */
+ void lprofMergeValueProfData(struct ValueProfData *SrcValueProfData,
+-                             __llvm_profile_data *DstData);
++                             __llvm_profile_data *DstData,
++                             const lprofMovedAddresses *Moved);
+ 
+ VPDataReaderType *lprofGetVPDataReader(void);
+ 
+@@ -196,7 +207,8 @@ COMPILER_RT_VISIBILITY extern uint32_t VPMaxNumValsPerSite;
+ /* Pointer to the start of static value counters to be allocted. */
+ COMPILER_RT_VISIBILITY extern ValueProfNode *CurrentVNode;
+ COMPILER_RT_VISIBILITY extern ValueProfNode *EndVNode;
+-extern void (*VPMergeHook)(struct ValueProfData *, __llvm_profile_data *);
++extern void (*VPMergeHook)(struct ValueProfData *, __llvm_profile_data *,
++                           const lprofMovedAddresses *);
+ 
+ /*
+  * Write binary ids into profiles if writer is given.
+diff --git a/compiler-rt/lib/profile/InstrProfilingMerge.c b/compiler-rt/lib/profile/InstrProfilingMerge.c
+index 681abda0188a..7151a46a4410 100644
+--- a/compiler-rt/lib/profile/InstrProfilingMerge.c
++++ b/compiler-rt/lib/profile/InstrProfilingMerge.c
+@@ -16,7 +16,8 @@
+ #include "profile/InstrProfData.inc"
+ 
+ COMPILER_RT_VISIBILITY
+-void (*VPMergeHook)(ValueProfData *, __llvm_profile_data *);
++void (*VPMergeHook)(ValueProfData *, __llvm_profile_data *,
++                    const lprofMovedAddresses *);
+ 
+ COMPILER_RT_VISIBILITY
+ uint64_t lprofGetLoadModuleSignature(void) {
+@@ -106,11 +107,54 @@ static uintptr_t signextIfWin64(void *V) {
+ #endif
+ }
+ 
++static void addMovedAddress(lprofMovedAddresses *Moved, uintptr_t Src,
++                            uintptr_t SrcLast, uintptr_t Dst) {
++  if (!Moved->Last) {
++    Moved->First = Src;
++    Moved->Distance = (uint64_t)Dst - (uint64_t)Src;
++  }
++  if (Src < Moved->First)
++    Moved->First = Src;
++  if (SrcLast > Moved->Last)
++    Moved->Last = SrcLast;
++}
++
++// Value profiles of indirect call targets and vtables are addresses. The image
++// may have been loaded at another address in the process that wrote the
++// profile. Find out by the function and vtable addresses in the profile data,
++// which are in the same order in both.
++static void findMovedAddresses(const __llvm_profile_header *Header,
++                               const __llvm_profile_data *SrcData,
++                               const VTableProfData *SrcVTable,
++                               lprofMovedAddresses *Moved) {
++  const __llvm_profile_data *DstData = __llvm_profile_begin_data();
++  const VTableProfData *DstVTable = __llvm_profile_begin_vtables();
++  lprofMovedAddresses *Functions = &Moved[IPVK_IndirectCallTarget];
++  lprofMovedAddresses *VTables = &Moved[IPVK_VTableTarget];
++
++  for (uint64_t I = 0; I < Header->NumData; ++I) {
++    uintptr_t Src = (uintptr_t)SrcData[I].FunctionPointer;
++    uintptr_t Dst = (uintptr_t)DstData[I].FunctionPointer;
++    if (!Src || !Dst)
++      continue;
++    addMovedAddress(Functions, Src, Src, Dst);
++    // Not moved: nothing to translate, so the range doesn't matter.
++    if (!Functions->Distance)
++      break;
++  }
++  for (uint64_t I = 0; I < Header->NumVTables; ++I) {
++    uintptr_t Src = (uintptr_t)SrcVTable[I].VTablePointer;
++    uintptr_t Dst = (uintptr_t)DstVTable[I].VTablePointer;
++    if (!Src || !Dst)
++      continue;
++    addMovedAddress(VTables, Src, Src + SrcVTable[I].VTableSize, Dst);
++    if (!VTables->Distance)
++      break;
++  }
++}
++
+ // Skip names section, vtable profile data section and vtable names section
+-// for runtime profile merge. To merge runtime addresses from multiple
+-// profiles collected from the same instrumented binary, the binary should be
+-// loaded at fixed base address (e.g., build with -no-pie, or run with ASLR
+-// disabled). In this set-up these three sections remain unchanged.
++// for runtime profile merge.
+ static uint64_t
+ getDistanceFromCounterToValueProf(const __llvm_profile_header *const Header) {
+   const uint64_t VTableSectionSize =
+@@ -174,6 +218,15 @@ int __llvm_profile_merge_from_buffer(const char *ProfileData,
+     return 0;
+   }
+ 
++  lprofMovedAddresses Moved[IPVK_Last + 1] = {{0, 0, 0}};
++  if (VPMergeHook)
++    findMovedAddresses(
++        Header, SrcDataStart,
++        (const VTableProfData *)(SrcNameStart + Header->NamesSize +
++                                 __llvm_profile_get_num_padding_bytes(
++                                     Header->NamesSize)),
++        Moved);
++
+   __llvm_profile_data *SrcData, *DstData;
+   uintptr_t SrcValueProfData;
+   for (SrcData = SrcDataStart,
+@@ -244,7 +297,7 @@ int __llvm_profile_merge_from_buffer(const char *ProfileData,
+ 
+     if (SrcValueProfData >= (uintptr_t)ProfileData + ProfileSize)
+       return 1;
+-    VPMergeHook((ValueProfData *)SrcValueProfData, DstData);
++    VPMergeHook((ValueProfData *)SrcValueProfData, DstData, Moved);
+     SrcValueProfData =
+         SrcValueProfData + ((ValueProfData *)SrcValueProfData)->TotalSize;
+   }
+diff --git a/compiler-rt/lib/profile/InstrProfilingMergeFile.c b/compiler-rt/lib/profile/InstrProfilingMergeFile.c
+index d8fe1f667795..96793fa83fe4 100644
+--- a/compiler-rt/lib/profile/InstrProfilingMergeFile.c
++++ b/compiler-rt/lib/profile/InstrProfilingMergeFile.c
+@@ -17,11 +17,25 @@
+ #define INSTR_PROF_VALUE_PROF_DATA
+ #include "profile/InstrProfData.inc"
+ 
++/* The address in this process for one in the process that wrote the profile.
++ * An address outside of this image (Moved has the functions or vtables with
++ * profile data) can't be translated. The reader doesn't know it either and
++ * makes it zero. Do that here, before it's mistaken for one of this process. */
++static uint64_t translateAddress(uint64_t Address,
++                                 const lprofMovedAddresses *Moved) {
++  if (!Moved->Distance)
++    return Address;
++  if (Address < Moved->First || Address > Moved->Last)
++    return 0;
++  return Address + Moved->Distance;
++}
++
+ /* Merge value profile data pointed to by SrcValueProfData into
+  * in-memory profile counters pointed by to DstData.  */
+ COMPILER_RT_VISIBILITY
+ void lprofMergeValueProfData(ValueProfData *SrcValueProfData,
+-                             __llvm_profile_data *DstData) {
++                             __llvm_profile_data *DstData,
++                             const lprofMovedAddresses *Moved) {
+   unsigned I, S, V, DstIndex = 0;
+   InstrProfValueData *VData;
+   ValueProfRecord *VR = getFirstValueProfRecord(SrcValueProfData);
+@@ -31,8 +45,9 @@ void lprofMergeValueProfData(ValueProfData *SrcValueProfData,
+     for (S = 0; S < VR->NumValueSites; S++) {
+       uint8_t NV = VR->SiteCountArray[S];
+       for (V = 0; V < NV; V++) {
+-        __llvm_profile_instrument_target_value(VData[SrcIndex].Value, DstData,
+-                                               DstIndex, VData[SrcIndex].Count);
++        __llvm_profile_instrument_target_value(
++            translateAddress(VData[SrcIndex].Value, &Moved[VR->Kind]), DstData,
++            DstIndex, VData[SrcIndex].Count);
+         ++SrcIndex;
+       }
+       ++DstIndex;
+diff --git a/compiler-rt/test/profile/instrprof-value-merge-moved.c b/compiler-rt/test/profile/instrprof-value-merge-moved.c
+new file mode 100644
+index 000000000000..eb7ce34499b3
+--- /dev/null
++++ b/compiler-rt/test/profile/instrprof-value-merge-moved.c
+@@ -0,0 +1,29 @@
++// Values of indirect call targets are addresses. When profiles are merged into
++// one file at run time, those of a process that had the image at another
++// address must still name the same functions.
++
++// RUN: rm -rf %t.dir && mkdir %t.dir && cd %t.dir
++// RUN: %clang_pgogen -O2 -o %t %s
++// RUN: env LLVM_PROFILE_FILE=%t.dir/%m.profraw %run %t
++// RUN: env LLVM_PROFILE_FILE=%t.dir/%m.profraw %run %t
++// RUN: env LLVM_PROFILE_FILE=%t.dir/%m.profraw %run %t
++// RUN: env LLVM_PROFILE_FILE=%t.dir/%m.profraw %run %t
++// RUN: llvm-profdata merge -o %t.profdata %t.dir
++// RUN: llvm-profdata show --function=call --ic-targets %t.profdata | FileCheck %s
++
++__attribute__((noinline)) int one(int X) { return X + 1; }
++__attribute__((noinline)) int two(int X) { return X * 2; }
++
++int (*volatile Functions[])(int) = {one, two, two, two};
++
++__attribute__((noinline)) int call(int I) { return Functions[I % 4](I); }
++
++// CHECK: Indirect Target Results:
++// CHECK-NEXT: [ 0, {{_?}}two, 1200 ] (75.00%)
++// CHECK-NEXT: [ 0, {{_?}}one, 400 ] (25.00%)
++int main(void) {
++  int Sum = 0;
++  for (int I = 0; I < 400; ++I)
++    Sum += call(I);
++  return Sum == 0;
++}

@@ -1,0 +1,108 @@
+From 0bd70af0f76a0caeb173490ea05bf540f1c87475 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 01:48:25 -0800
+Subject: [PATCH 1/2] [Profile][Windows] Truncate the file when merging
+ profiles
+
+When the runtime merges the counters of a process into an existing file
+(%m), it truncates the file before it writes the new profile. On Windows
+that has always failed: a file can't be truncated while it's mapped, and
+munmap() didn't close the handle of the mapping, either. Nothing checks the
+result.
+
+It went unnoticed since a merged profile is rarely smaller than the one in
+the file. It can be if fewer values are kept for a call, and the end of the
+previous profile stays in the file then. llvm-profdata rejects the whole
+file: "not enough space for another header" or "bad magic".
+
+Close the handle right after mapping, since the view keeps the mapping, and
+unmap the file before truncating it.
+---
+ compiler-rt/lib/profile/InstrProfilingFile.c  |  5 ++--
+ compiler-rt/lib/profile/WindowsMMap.c         |  8 +++---
+ .../profile/instrprof-value-merge-smaller.c   | 27 +++++++++++++++++++
+ 3 files changed, 34 insertions(+), 6 deletions(-)
+ create mode 100644 compiler-rt/test/profile/instrprof-value-merge-smaller.c
+
+diff --git a/compiler-rt/lib/profile/InstrProfilingFile.c b/compiler-rt/lib/profile/InstrProfilingFile.c
+index be1f3d7111fd..9486396ab6b9 100644
+--- a/compiler-rt/lib/profile/InstrProfilingFile.c
++++ b/compiler-rt/lib/profile/InstrProfilingFile.c
+@@ -496,12 +496,13 @@ static int doProfileMerging(FILE *ProfileFile, int *MergeDone) {
+     return -1;
+   }
+ 
++  // Windows can't truncate a file while it's mapped.
++  (void)lprofReleaseBuffer(&ProfileBuffer, ProfileFileSize);
++
+   // Truncate the file in case merging of value profile did not happen to
+   // prevent from leaving garbage data at the end of the profile file.
+   (void)COMPILER_RT_FTRUNCATE(ProfileFile,
+                               __llvm_profile_get_size_for_buffer());
+-
+-  (void)lprofReleaseBuffer(&ProfileBuffer, ProfileFileSize);
+   *MergeDone = 1;
+ 
+   return 0;
+diff --git a/compiler-rt/lib/profile/WindowsMMap.c b/compiler-rt/lib/profile/WindowsMMap.c
+index 9d7da835b1ed..34412713ccf1 100644
+--- a/compiler-rt/lib/profile/WindowsMMap.c
++++ b/compiler-rt/lib/profile/WindowsMMap.c
+@@ -69,10 +69,11 @@ void *mmap(void *start, size_t length, int prot, int flags, int fd, off_t offset
+   if (flags & MAP_PRIVATE)
+     dwDesiredAccess |= FILE_MAP_COPY;
+   void *ret = MapViewOfFile(h, dwDesiredAccess, DWORD_HI(offset), DWORD_LO(offset), length);
+-  if (ret == NULL) {
+-    CloseHandle(h);
++  /* The view keeps the mapping. Without the handle it ends with munmap(), and
++   * the file can be truncated again. */
++  CloseHandle(h);
++  if (ret == NULL)
+     ret = MAP_FAILED;
+-  }
+   return ret;
+ }
+ 
+@@ -80,7 +81,6 @@ COMPILER_RT_VISIBILITY
+ void munmap(void *addr, size_t length)
+ {
+   UnmapViewOfFile(addr);
+-  /* ruh-ro, we leaked handle from CreateFileMapping() ... */
+ }
+ 
+ COMPILER_RT_VISIBILITY
+diff --git a/compiler-rt/test/profile/instrprof-value-merge-smaller.c b/compiler-rt/test/profile/instrprof-value-merge-smaller.c
+new file mode 100644
+index 000000000000..4c21aee8b573
+--- /dev/null
++++ b/compiler-rt/test/profile/instrprof-value-merge-smaller.c
+@@ -0,0 +1,27 @@
++// A profile can get smaller when it's merged into the one in the file, for
++// example if fewer values are kept for each call. The end of the previous
++// profile must not stay in the file then.
++
++// RUN: rm -rf %t.dir && mkdir %t.dir && cd %t.dir
++// RUN: %clang_pgogen -O2 -o %t %s
++// RUN: env LLVM_PROFILE_FILE=%t.dir/%m.profraw LLVM_VP_MAX_NUM_VALS_PER_SITE=8 %run %t
++// RUN: env LLVM_PROFILE_FILE=%t.dir/%m.profraw LLVM_VP_MAX_NUM_VALS_PER_SITE=1 %run %t
++// RUN: llvm-profdata merge -o %t.profdata %t.dir
++// RUN: llvm-profdata show --function=call --counts %t.profdata | FileCheck %s
++
++__attribute__((noinline)) int one(int X) { return X + 1; }
++__attribute__((noinline)) int two(int X) { return X * 2; }
++__attribute__((noinline)) int three(int X) { return X - 3; }
++__attribute__((noinline)) int four(int X) { return X ^ 4; }
++
++int (*volatile Functions[])(int) = {one, two, three, four};
++
++__attribute__((noinline)) int call(int I) { return Functions[I % 4](I); }
++
++// CHECK: Block counts: [800]
++int main(void) {
++  int Sum = 0;
++  for (int I = 0; I < 400; ++I)
++    Sum += call(I);
++  return Sum == 0;
++}
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81

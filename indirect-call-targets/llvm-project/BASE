@@ -1,0 +1,6 @@
+upstream: https://github.com/llvm/llvm-project.git
+base: 8827b53b453233b7a3ba735654585ec6cd704b81
+branch: value-profile-rebase/20261230/1
+head: 82fe8a78cd37ab97075eeb79d0be81de1c21c53f
+commits: 2
+exported: 2026-12-31T18:57:56Z
