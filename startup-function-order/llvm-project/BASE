@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/llvm-project.git
+base: 8827b53b453233b7a3ba735654585ec6cd704b81
+branch: bp_startup/20261230/1
+head: 731ca861a6877bfdb927d00f56a50314b5f0a747
+commits: 2
+exported: 2026-12-31T13:29:16Z

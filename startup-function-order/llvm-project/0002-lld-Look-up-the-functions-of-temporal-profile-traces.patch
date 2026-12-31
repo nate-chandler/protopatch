@@ -1,0 +1,59 @@
+From 731ca861a6877bfdb927d00f56a50314b5f0a747 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 22:37:18 -0800
+Subject: [PATCH 2/2] [lld] Look up the functions of temporal profile traces
+ only once
+
+Balanced partitioning parsed the name of a function and searched for its
+sections again for each trace that the function is in. In a large profile,
+that is hundreds of times for many functions. Remember the result for each
+name reference instead.
+
+With a profile of 1000 traces (195 MB), linking a program with 125,000
+sections, 15,500 of which are ordered by the profile, takes 1.7 s of processor
+time instead of 7.0 s. The order stays the same.
+---
+ .../lld/Common/BPSectionOrdererBase.inc       | 23 ++++++++++++-------
+ 1 file changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/lld/include/lld/Common/BPSectionOrdererBase.inc b/lld/include/lld/Common/BPSectionOrdererBase.inc
+index 89b679875e07..7e6894a2304e 100644
+--- a/lld/include/lld/Common/BPSectionOrdererBase.inc
++++ b/lld/include/lld/Common/BPSectionOrdererBase.inc
+@@ -192,21 +192,28 @@ auto BPOrderer<D>::computeOrder(
+     }
+     auto &traces = reader->getTemporalProfTraces();
+ 
++    // Most functions are in many traces, so look their names up only once.
++    DenseMap<uint64_t, const std::set<unsigned> *> nameRefToSectionIdxs;
+     MapVector<unsigned, BPFunctionNode::UtilityNodeT> sectionIdxToFirstUN;
+     for (size_t traceIdx = 0; traceIdx < traces.size(); traceIdx++) {
+       uint64_t currentSize = 0, cutoffSize = 1;
+       size_t cutoffTimestamp = 1;
+       auto &trace = traces[traceIdx].FunctionNameRefs;
+       for (size_t timestamp = 0; timestamp < trace.size(); timestamp++) {
+-        auto [_, parsedFuncName] = getParsedIRPGOName(
+-            reader->getSymtab().getFuncOrVarName(trace[timestamp]));
+-        parsedFuncName = lld::utils::getRootSymbol(parsedFuncName);
+-
+-        auto sectionIdxsIt =
+-            rootSymbolToSectionIdxs.find(CachedHashStringRef(parsedFuncName));
+-        if (sectionIdxsIt == rootSymbolToSectionIdxs.end())
++        auto [nameRefIt, isNewName] =
++            nameRefToSectionIdxs.try_emplace(trace[timestamp], nullptr);
++        if (isNewName) {
++          auto [_, parsedFuncName] = getParsedIRPGOName(
++              reader->getSymtab().getFuncOrVarName(trace[timestamp]));
++          parsedFuncName = lld::utils::getRootSymbol(parsedFuncName);
++          auto sectionIdxsIt =
++              rootSymbolToSectionIdxs.find(CachedHashStringRef(parsedFuncName));
++          if (sectionIdxsIt != rootSymbolToSectionIdxs.end())
++            nameRefIt->second = &sectionIdxsIt->second;
++        }
++        if (!nameRefIt->second)
+           continue;
+-        auto &sectionIdxs = sectionIdxsIt->second;
++        auto &sectionIdxs = *nameRefIt->second;
+         // If the same symbol is found in multiple sections, they might be
+         // identical, so we arbitrarily use the size from the first section.
+         currentSize += D::getSize(*sections[*sectionIdxs.begin()]);

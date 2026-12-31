@@ -1,0 +1,763 @@
+From 8bfeed432c3cdd17628de6944b7995049af07419 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 22:28:28 -0800
+Subject: [PATCH 1/2] [lld][COFF] Add /bp-startup-sort to order functions by a
+ temporal profile
+
+ld.lld and ld64.lld can order functions by balanced partitioning of the
+traces of a temporal profile (-pgo-temporal-instrumentation), so that the
+startup of a program touches few pages. This adds the same to lld-link:
+
+  /irpgo-profile:<file>       the profile
+  /bp-startup-sort:function   order the functions by it [none,function]
+  /verbose-bp-section-orderer print information about the order
+
+The order is computed by the code that ELF and Mach-O share. What differs
+for COFF:
+
+* The sections are sorted within each group of sections with the same
+  suffix, so .text$hot, .text and .text$unlikely stay apart.
+* An /order file takes precedence: the functions that it lists come first,
+  and the profile orders the others. This way a program can have its hottest
+  code in the order of its run counts and the rest in the order in which
+  processes reach it.
+* The parts of a function that -basic-block-sections= made
+  ("foo.__part.1") are placed by the traces of the function.
+* A function that identical COMDAT folding removed counts as the one that it
+  was folded into.
+* Symbols have no size, so the evaluation in verbose mode takes a function to
+  extend to the end of its section, and it counts pages of 4 KiB.
+
+The options are off by default, and the output doesn't change without them.
+As for ELF and Mach-O, this order replaces that of the call graph profile.
+---
+ lld/COFF/BPSectionOrderer.cpp                 | 123 ++++++++++++
+ lld/COFF/BPSectionOrderer.h                   |  32 ++++
+ lld/COFF/CMakeLists.txt                       |   2 +
+ lld/COFF/Config.h                             |   5 +
+ lld/COFF/Driver.cpp                           |  25 +++
+ lld/COFF/Options.td                           |   9 +
+ lld/COFF/Writer.cpp                           |  20 ++
+ lld/docs/ReleaseNotes.rst                     |   4 +
+ .../lld/Common/BPSectionOrdererBase.inc       |   8 +-
+ lld/test/COFF/bp-section-orderer-i386.s       |  56 ++++++
+ lld/test/COFF/bp-section-orderer-stress.s     |  91 +++++++++
+ lld/test/COFF/bp-section-orderer.s            | 177 ++++++++++++++++++
+ 12 files changed, 549 insertions(+), 3 deletions(-)
+ create mode 100644 lld/COFF/BPSectionOrderer.cpp
+ create mode 100644 lld/COFF/BPSectionOrderer.h
+ create mode 100644 lld/test/COFF/bp-section-orderer-i386.s
+ create mode 100644 lld/test/COFF/bp-section-orderer-stress.s
+ create mode 100644 lld/test/COFF/bp-section-orderer.s
+
+diff --git a/lld/COFF/BPSectionOrderer.cpp b/lld/COFF/BPSectionOrderer.cpp
+new file mode 100644
+index 000000000000..d1d24b4b3420
+--- /dev/null
++++ b/lld/COFF/BPSectionOrderer.cpp
+@@ -0,0 +1,123 @@
++//===- BPSectionOrderer.cpp -----------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "BPSectionOrderer.h"
++#include "COFFLinkerContext.h"
++#include "Chunks.h"
++#include "InputFiles.h"
++#include "Symbols.h"
++#include "lld/Common/BPSectionOrdererBase.inc"
++#include "llvm/BinaryFormat/COFF.h"
++#include "llvm/Support/Endian.h"
++
++using namespace llvm;
++using namespace llvm::COFF;
++using namespace lld::coff;
++
++namespace {
++struct BPOrdererCOFF;
++}
++template <> struct lld::BPOrdererTraits<struct BPOrdererCOFF> {
++  using Section = coff::SectionChunk;
++  using Defined = coff::DefinedRegular;
++};
++namespace {
++struct BPOrdererCOFF : lld::BPOrderer<BPOrdererCOFF> {
++  // Windows uses 4 KiB pages on all architectures.
++  static constexpr uint64_t pageSize = 1 << 12;
++
++  // The functions of a section. There can be several, because of identical
++  // COMDAT folding.
++  DenseMap<const SectionChunk *, SmallVector<DefinedRegular *, 1>> secToSyms;
++
++  static uint64_t getSize(const Section &sec) { return sec.getSize(); }
++  static bool isCodeSection(const Section &sec) {
++    return sec.getOutputCharacteristics() & IMAGE_SCN_CNT_CODE;
++  }
++  static StringRef getSectionName(const Section &sec) {
++    return sec.getSectionName();
++  }
++  ArrayRef<Defined *> getSymbols(const Section &sec) {
++    auto it = secToSyms.find(&sec);
++    if (it == secToSyms.end())
++      return {};
++    return it->second;
++  }
++
++  static void
++  getSectionHashes(const Section &sec, SmallVectorImpl<uint64_t> &hashes,
++                   const DenseMap<const void *, uint64_t> &sectionToIdx) {
++    constexpr unsigned windowSize = 4;
++
++    // Calculate content hashes: k-mers and the last k-1 bytes.
++    ArrayRef<uint8_t> data = sec.getContents();
++    if (data.size() >= windowSize)
++      for (size_t i = 0; i <= data.size() - windowSize; ++i)
++        hashes.push_back(support::endian::read32le(data.data() + i));
++    for (uint8_t byte : data.take_back(windowSize - 1))
++      hashes.push_back(byte);
++
++    llvm::sort(hashes);
++    hashes.erase(llvm::unique(hashes), hashes.end());
++  }
++
++  static StringRef getSymName(Defined &sym) { return sym.getName(); }
++  static uint64_t getSymValue(const Defined &sym) { return sym.getValue(); }
++  // Symbols have no size in COFF: take what is left of the section.
++  static uint64_t getSymSize(const Defined &sym) {
++    return sym.getChunk()->getSize() - sym.getValue();
++  }
++};
++} // namespace
++
++DenseMap<const SectionChunk *, int>
++coff::runBalancedPartitioning(COFFLinkerContext &ctx) {
++  // Collect candidate sections and associated symbols.
++  SmallVector<SectionChunk *> sections;
++  DenseMap<const SectionChunk *, unsigned> sectionToIdx;
++  DenseMap<CachedHashStringRef, std::set<unsigned>> rootSymbolToSectionIdxs;
++  BPOrdererCOFF orderer;
++
++  for (ObjFile *file : ctx.objFileInstances) {
++    for (Symbol *sym : file->getSymbols()) {
++      auto *d = dyn_cast_or_null<DefinedRegular>(sym);
++      // Global symbols are seen once, in the file that defines them.
++      if (!d || d->getFile() != file ||
++          d->getCOFFSymbol().isSectionDefinition())
++        continue;
++      // For a function that was folded into another one, this is the section of
++      // the latter.
++      SectionChunk *sec = d->getChunk();
++      if (!sec || !sec->live || !BPOrdererCOFF::isCodeSection(*sec) ||
++          d->getValue() >= sec->getSize())
++        continue;
++      auto [it, inserted] = sectionToIdx.try_emplace(sec, sections.size());
++      if (inserted)
++        sections.push_back(sec);
++      orderer.secToSyms[sec].push_back(d);
++
++      // The names in the profile are those of the IR, without the underscore
++      // that C symbols have on x86.
++      StringRef name = d->getName();
++      if (ctx.config.machine == I386)
++        name.consume_front("_");
++      name = lld::utils::getRootSymbol(name);
++      // The other clusters of a function that -basic-block-sections= split.
++      name = name.substr(0, name.find(".__part."));
++      rootSymbolToSectionIdxs[CachedHashStringRef(name)].insert(it->second);
++    }
++  }
++
++  return orderer.computeOrder(ctx.config.irpgoProfilePath,
++                              /*compressionSortSpecs=*/{},
++                              /*forFunctionCompression=*/false,
++                              /*forDataCompression=*/false,
++                              /*compressionSortStartupFunctions=*/false,
++                              ctx.config.bpVerboseSectionOrderer, sections,
++                              rootSymbolToSectionIdxs);
++}
+diff --git a/lld/COFF/BPSectionOrderer.h b/lld/COFF/BPSectionOrderer.h
+new file mode 100644
+index 000000000000..a55611f895ad
+--- /dev/null
++++ b/lld/COFF/BPSectionOrderer.h
+@@ -0,0 +1,32 @@
++//===- BPSectionOrderer.h -------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++///
++/// This file uses Balanced Partitioning to order sections to improve startup
++/// time.
++///
++//===----------------------------------------------------------------------===//
++
++#ifndef LLD_COFF_BPSECTION_ORDERER_H
++#define LLD_COFF_BPSECTION_ORDERER_H
++
++#include "llvm/ADT/DenseMap.h"
++
++namespace lld::coff {
++class SectionChunk;
++class COFFLinkerContext;
++
++/// Run Balanced Partitioning to find an order of the functions that improves
++/// startup time.
++///
++/// Only whole sections are moved, so the functions have to be in sections of
++/// their own (/Gy or -ffunction-sections).
++llvm::DenseMap<const SectionChunk *, int>
++runBalancedPartitioning(COFFLinkerContext &ctx);
++} // namespace lld::coff
++
++#endif
+diff --git a/lld/COFF/CMakeLists.txt b/lld/COFF/CMakeLists.txt
+index 62f10e97b21e..242a963c16d9 100644
+--- a/lld/COFF/CMakeLists.txt
++++ b/lld/COFF/CMakeLists.txt
+@@ -3,6 +3,7 @@ tablegen(LLVM Options.inc -gen-opt-parser-defs)
+ add_public_tablegen_target(COFFOptionsTableGen)
+ 
+ add_lld_library(lldCOFF
++  BPSectionOrderer.cpp
+   CallGraphSort.cpp
+   Chunks.cpp
+   COFFLinkerContext.cpp
+@@ -39,6 +40,7 @@ add_lld_library(lldCOFF
+   Object
+   Option
+   Passes
++  ProfileData
+   Support
+   TargetParser
+   WindowsDriver
+diff --git a/lld/COFF/Config.h b/lld/COFF/Config.h
+index f22d5800b62c..92eaf9fb72b6 100644
+--- a/lld/COFF/Config.h
++++ b/lld/COFF/Config.h
+@@ -297,6 +297,11 @@ struct Configuration {
+   // Used for /print-symbol-order:
+   StringRef printSymbolOrder;
+ 
++  // Used for /irpgo-profile:, /bp-startup-sort: and /verbose-bp-section-orderer
++  StringRef irpgoProfilePath;
++  bool bpStartupFunctionSort = false;
++  bool bpVerboseSectionOrderer = false;
++
+   // Used for /vfsoverlay:
+   std::unique_ptr<llvm::vfs::FileSystem> vfs;
+ 
+diff --git a/lld/COFF/Driver.cpp b/lld/COFF/Driver.cpp
+index 6583e43271ad..029ffb803617 100644
+--- a/lld/COFF/Driver.cpp
++++ b/lld/COFF/Driver.cpp
+@@ -958,6 +958,7 @@ static std::string createResponseFile(const opt::InputArgList &args,
+       break;
+     case OPT_call_graph_ordering_file:
+     case OPT_deffile:
++    case OPT_irpgo_profile:
+     case OPT_manifestinput:
+     case OPT_natvis:
+       os << arg->getSpelling() << quote(rewritePath(arg->getValue())) << '\n';
+@@ -2968,6 +2969,30 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
+     config->callGraphProfileSort = false;
+   }
+ 
++  // Handle /bp-startup-sort. An /order file takes precedence: the functions
++  // that are not in it are ordered by the profile.
++  config->bpVerboseSectionOrderer = args.hasArg(OPT_verbose_bp_section_orderer);
++  config->irpgoProfilePath = args.getLastArgValue(OPT_irpgo_profile);
++  if (auto *arg = args.getLastArg(OPT_bp_startup_sort)) {
++    StringRef s = arg->getValue();
++    if (s == "function") {
++      config->bpStartupFunctionSort = true;
++      config->callGraphProfileSort = false;
++      if (args.hasArg(OPT_call_graph_ordering_file))
++        Err(ctx) << "/bp-startup-sort:function is incompatible with "
++                    "/call-graph-ordering-file";
++      if (config->irpgoProfilePath.empty())
++        Err(ctx) << "/bp-startup-sort:function must be used with "
++                    "/irpgo-profile";
++      else if (tar)
++        // Include in /reproduce: output if applicable.
++        takeBuffer(CHECK(MemoryBuffer::getFile(config->irpgoProfilePath),
++                         "could not open " + config->irpgoProfilePath));
++    } else if (s != "none") {
++      Err(ctx) << "/bp-startup-sort: expected [none|function], but got " << s;
++    }
++  }
++
+   // Handle /call-graph-ordering-file and /call-graph-profile-sort (default on).
+   if (config->callGraphProfileSort) {
+     llvm::TimeTraceScope timeScope("Call graph");
+diff --git a/lld/COFF/Options.td b/lld/COFF/Options.td
+index bc1902d093a0..ed45c2a26f2d 100644
+--- a/lld/COFF/Options.td
++++ b/lld/COFF/Options.td
+@@ -333,6 +333,15 @@ def print_symbol_order: P<
+     "print-symbol-order",
+     "Print a symbol order specified by /call-graph-ordering-file and "
+     "/call-graph-profile-sort into the specified file">;
++def irpgo_profile: P<
++    "irpgo-profile",
++    "Read a temporal profile file for use with /bp-startup-sort">;
++def bp_startup_sort: P<
++    "bp-startup-sort",
++    "Order functions by the temporal profile of /irpgo-profile to reduce page "
++    "faults during startup [none,function]">;
++def verbose_bp_section_orderer: F<"verbose-bp-section-orderer">,
++    HelpText<"Print information on balanced partitioning">;
+ def wrap : P_priv<"wrap">;
+ 
+ def vfsoverlay : P<"vfsoverlay", "Path to a vfsoverlay yaml file to optionally look for /defaultlib's in">;
+diff --git a/lld/COFF/Writer.cpp b/lld/COFF/Writer.cpp
+index 3cab426df55c..58b4ffd699f8 100644
+--- a/lld/COFF/Writer.cpp
++++ b/lld/COFF/Writer.cpp
+@@ -7,6 +7,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "Writer.h"
++#include "BPSectionOrderer.h"
+ #include "COFFLinkerContext.h"
+ #include "CallGraphSort.h"
+ #include "Config.h"
+@@ -260,6 +261,7 @@ private:
+   void writeBuildId();
+   void writePEChecksum();
+   void sortSections();
++  void sortByBalancedPartitioning();
+   template <typename T> void sortExceptionTable(ChunkRange &exceptionTable);
+   void sortExceptionTables();
+   void sortCRTSectionChunks(std::vector<Chunk *> &chunks);
+@@ -1054,6 +1056,23 @@ void Writer::sortSections() {
+       sortBySectionOrder(it.second->chunks);
+ }
+ 
++// For /bp-startup-sort. This comes before sortSections(), which leaves the
++// sections that are not in the /order file in their order, behind the others.
++void Writer::sortByBalancedPartitioning() {
++  if (!ctx.config.bpStartupFunctionSort)
++    return;
++  llvm::TimeTraceScope timeScope("Balanced Partitioning Section Orderer");
++  DenseMap<const SectionChunk *, int> order = runBalancedPartitioning(ctx);
++  auto getPriority = [&](const Chunk *c) {
++    auto *sec = dyn_cast<SectionChunk>(c);
++    return sec ? order.lookup(sec) : 0;
++  };
++  for (auto it : partialSections)
++    llvm::stable_sort(it.second->chunks, [&](const Chunk *a, const Chunk *b) {
++      return getPriority(a) < getPriority(b);
++    });
++}
++
+ void Writer::calculateStubDependentSizes() {
+   if (ctx.config.dosStub)
+     dosStubSize = alignTo(ctx.config.dosStub->getBufferSize(), 8);
+@@ -1144,6 +1163,7 @@ void Writer::createSections() {
+   if (hasIdata)
+     addSyntheticIdata();
+ 
++  sortByBalancedPartitioning();
+   sortSections();
+ 
+   if (hasIdata)
+diff --git a/lld/docs/ReleaseNotes.rst b/lld/docs/ReleaseNotes.rst
+index 36f50db965f0..03259e1f6af6 100644
+--- a/lld/docs/ReleaseNotes.rst
++++ b/lld/docs/ReleaseNotes.rst
+@@ -148,6 +148,10 @@ COFF Improvements
+ 
+ * Added support for ``.obj.arm64ec`` sections to allow embedding ARM64EC object
+   files inside ARM64 object files.
++* Added ``/bp-startup-sort:function`` and ``/irpgo-profile:<file>``, which order
++  functions by a temporal profile to reduce the page faults of the startup, as
++  ``--bp-startup-sort=function`` does for ELF and Mach-O. The functions that an
++  ``/order`` file lists come first.
+ 
+ MinGW Improvements
+ ------------------
+diff --git a/lld/include/lld/Common/BPSectionOrdererBase.inc b/lld/include/lld/Common/BPSectionOrdererBase.inc
+index 05a5c2446f68..89b679875e07 100644
+--- a/lld/include/lld/Common/BPSectionOrdererBase.inc
++++ b/lld/include/lld/Common/BPSectionOrdererBase.inc
+@@ -51,6 +51,9 @@ template <class D> struct BPOrderer {
+   using Section = typename BPOrdererTraits<D>::Section;
+   using Defined = typename BPOrdererTraits<D>::Defined;
+ 
++  // The page size assumed when the order is evaluated in verbose mode.
++  static constexpr uint64_t pageSize = 1 << 14;
++
+   // Compute a section order using the Balanced Partitioning algorithm.
+   //
+   // * compressionSortSpecs: Improve Lempel-Ziv compression by grouping
+@@ -417,17 +420,16 @@ auto BPOrderer<D>::computeOrder(
+     if (!profilePath.empty()) {
+       // Evaluate this function order for startup
+       StringMap<std::pair<uint64_t, uint64_t>> symbolToPageNumbers;
+-      const uint64_t pageSize = (1 << 14);
+       uint64_t currentAddress = 0;
+       for (const auto *isec : orderedSections) {
+         for (auto *sym : static_cast<D *>(this)->getSymbols(*isec)) {
+           uint64_t startAddress = currentAddress + D::getSymValue(*sym);
+           uint64_t endAddress = startAddress + D::getSymSize(*sym);
+-          uint64_t firstPage = startAddress / pageSize;
++          uint64_t firstPage = startAddress / D::pageSize;
+           // I think the kernel might pull in a few pages when one it touched,
+           // so it might be more accurate to force lastPage to be aligned by
+           // 4?
+-          uint64_t lastPage = endAddress / pageSize;
++          uint64_t lastPage = endAddress / D::pageSize;
+           StringRef rootSymbol = D::getSymName(*sym);
+           rootSymbol = lld::utils::getRootSymbol(rootSymbol);
+           symbolToPageNumbers.try_emplace(rootSymbol, firstPage, lastPage);
+diff --git a/lld/test/COFF/bp-section-orderer-i386.s b/lld/test/COFF/bp-section-orderer-i386.s
+new file mode 100644
+index 000000000000..cbc734c5ee89
+--- /dev/null
++++ b/lld/test/COFF/bp-section-orderer-i386.s
+@@ -0,0 +1,56 @@
++# REQUIRES: x86
++# RUN: rm -rf %t && split-file %s %t && cd %t
++
++## The profile has the names of the IR, without the underscore of C symbols.
++
++# RUN: llvm-mc -filetype=obj -triple=i386-pc-windows-msvc a.s -o a.obj
++# RUN: llvm-profdata merge a.proftext -o a.profdata
++# RUN: lld-link /entry:main /subsystem:console /safeseh:no /debug:symtab /opt:noref a.obj /irpgo-profile:a.profdata /bp-startup-sort:function /out:a.exe
++# RUN: llvm-nm --numeric-sort --format=just-symbols a.exe | FileCheck %s
++
++# CHECK:      ?B@@YAXXZ
++# CHECK-NEXT: _A
++# CHECK-NEXT: _main
++
++#--- a.proftext
++:ir
++:temporal_prof_traces
++# Num Traces
++1
++# Trace Stream Size:
++1
++# Weight
++1
++?B@@YAXXZ, A
++
++A
++# Func Hash:
++1111
++# Num Counters:
++1
++# Counter Values:
++1
++
++?B@@YAXXZ
++# Func Hash:
++2222
++# Num Counters:
++1
++# Counter Values:
++1
++
++#--- a.s
++  .section .text,"xr",one_only,_main
++  .globl _main
++_main:
++  retl
++
++  .section .text,"xr",one_only,_A
++  .globl _A
++_A:
++  retl
++
++  .section .text,"xr",one_only,"?B@@YAXXZ"
++  .globl "?B@@YAXXZ"
++"?B@@YAXXZ":
++  retl
+diff --git a/lld/test/COFF/bp-section-orderer-stress.s b/lld/test/COFF/bp-section-orderer-stress.s
+new file mode 100644
+index 000000000000..65edc2a88e53
+--- /dev/null
++++ b/lld/test/COFF/bp-section-orderer-stress.s
+@@ -0,0 +1,91 @@
++# REQUIRES: aarch64
++
++## Generate a large test case and check that the output is deterministic.
++
++# RUN: %python %s %t.s %t.proftext
++
++# RUN: llvm-mc -filetype=obj -triple=aarch64-pc-windows-msvc %t.s -o %t.obj
++# RUN: llvm-profdata merge %t.proftext -o %t.profdata
++
++# RUN: lld-link /entry:entry /subsystem:console /Brepro /opt:noref,icf /out:%t1.exe %t.obj /irpgo-profile:%t.profdata /bp-startup-sort:function
++# RUN: lld-link /entry:entry /subsystem:console /Brepro /opt:noref,icf /out:%t2.exe %t.obj /irpgo-profile:%t.profdata /bp-startup-sort:function
++# RUN: cmp %t1.exe %t2.exe
++
++import random
++import sys
++
++assembly_filepath = sys.argv[1]
++proftext_filepath = sys.argv[2]
++
++random.seed(1234)
++num_functions = 1000
++num_traces = 10
++
++function_names = [f"f{n}" for n in range(num_functions)]
++profiled_functions = function_names[: int(num_functions / 2)]
++
++function_contents = [
++    f"""
++  .section .text,"xr",one_only,{name}
++  .globl {name}
++  .p2align 2
++{name}:
++  add w0, w0, #{i % 4096}
++  add w1, w1, #{i % 10}
++  add w2, w0, #{i % 20}
++  adrp x3, {name}
++  ret
++"""
++    for i, name in enumerate(function_names)
++]
++
++trace_contents = [
++    f"""
++# Weight
++1
++{", ".join(random.sample(profiled_functions, len(profiled_functions)))}
++"""
++    for i in range(num_traces)
++]
++
++profile_contents = [
++    f"""
++{name}
++# Func Hash:
++{i}
++# Num Counters:
++1
++# Counter Values:
++1
++"""
++    for i, name in enumerate(profiled_functions)
++]
++
++with open(assembly_filepath, "w") as f:
++    f.write(
++        f"""
++  .text
++  .globl entry
++entry:
++  ret
++
++{"".join(function_contents)}
++"""
++    )
++
++with open(proftext_filepath, "w") as f:
++    f.write(
++        f"""
++:ir
++:temporal_prof_traces
++
++# Num Traces
++{num_traces}
++# Trace Stream Size:
++{num_traces}
++
++{"".join(trace_contents)}
++
++{"".join(profile_contents)}
++"""
++    )
+diff --git a/lld/test/COFF/bp-section-orderer.s b/lld/test/COFF/bp-section-orderer.s
+new file mode 100644
+index 000000000000..70c98cf652ac
+--- /dev/null
++++ b/lld/test/COFF/bp-section-orderer.s
+@@ -0,0 +1,177 @@
++# REQUIRES: x86
++# RUN: rm -rf %t && split-file %s %t && cd %t
++
++# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-windows-msvc a.s -o a.obj
++# RUN: llvm-profdata merge a.proftext -o a.profdata
++
++## Check for incompatible cases
++# RUN: not lld-link /entry:entry /subsystem:console a.obj /bp-startup-sort:function 2>&1 | FileCheck %s --check-prefix=NO-PROFILE
++# RUN: not lld-link /entry:entry /subsystem:console a.obj /irpgo-profile:a.profdata /bp-startup-sort:function /call-graph-ordering-file:a.txt 2>&1 | FileCheck %s --check-prefix=CALLGRAPH
++# RUN: not lld-link /entry:entry /subsystem:console a.obj /bp-startup-sort:invalid 2>&1 | FileCheck %s --check-prefix=INVALID
++
++# NO-PROFILE: error: /bp-startup-sort:function must be used with /irpgo-profile
++# CALLGRAPH: error: /bp-startup-sort:function is incompatible with /call-graph-ordering-file
++# INVALID: error: /bp-startup-sort: expected [none|function], but got invalid
++
++# RUN: not lld-link /entry:entry /subsystem:console a.obj /irpgo-profile:missing.profdata /bp-startup-sort:function /out:missing.exe 2>&1 | FileCheck %s --check-prefix=MISSING -DMSG=%errc_ENOENT
++# MISSING: error: {{.*}}[[MSG]]
++
++## Without the profile, the functions are in the order of the call graph.
++# RUN: lld-link /entry:entry /subsystem:console /debug:symtab /opt:noref a.obj /out:cg.exe
++# RUN: llvm-nm --numeric-sort --format=just-symbols cg.exe | FileCheck %s --check-prefix=CG
++# RUN: lld-link /entry:entry /subsystem:console /debug:symtab /opt:noref a.obj /irpgo-profile:a.profdata /bp-startup-sort:none /out:none.exe
++# RUN: llvm-nm --numeric-sort --format=just-symbols none.exe | FileCheck %s --check-prefix=CG
++# CG:      {{^}}F
++# CG-NEXT: {{^}}entry
++# CG-NEXT: {{^}}E
++# CG-NEXT: {{^}}D
++# CG-NEXT: {{^}}C
++# CG-NEXT: {{^}}C.__part.1
++# CG-NEXT: {{^}}B
++# CG-NEXT: {{^}}A
++# CG-NEXT: {{^}}L
++# CG-NEXT: {{^}}folded1
++# CG-NEXT: {{^}}folded2
++# CG-NEXT: {{^}}hot1
++# CG-NEXT: {{^}}hot2
++
++## The functions of the trace come first, in each group of sections. "L" is a
++## local function, "C.__part.1" is a part of "C", and "folded2" is ordered by the
++## section that it's folded into.
++# RUN: lld-link /entry:entry /subsystem:console /debug:symtab /opt:noref,icf a.obj /irpgo-profile:a.profdata /bp-startup-sort:function /verbose-bp-section-orderer /out:bp.exe 2>&1 | FileCheck %s --check-prefix=VERBOSE
++# RUN: llvm-nm --numeric-sort --format=just-symbols bp.exe | FileCheck %s --check-prefix=BP
++# VERBOSE:      Ordered 7 sections ([[#]] bytes) using balanced partitioning:
++# VERBOSE-NEXT:   Functions for startup: 7 ([[#]] bytes)
++# VERBOSE:      Total area under the page fault curve: 
++# BP:      {{^}}A
++# BP-NEXT: {{^}}B
++# BP-NEXT: {{^}}C
++# BP-NEXT: {{^}}C.__part.1
++# BP-NEXT: {{^}}L
++# BP-NEXT: {{^}}folded1
++# BP-NEXT: {{^}}folded2
++# BP-NEXT: {{^}}entry
++# BP-NEXT: {{^}}F
++# BP-NEXT: {{^}}E
++# BP-NEXT: {{^}}D
++# BP-NEXT: {{^}}hot2
++# BP-NEXT: {{^}}hot1
++
++## The /order file goes first, and the profile orders what is not in it.
++# RUN: lld-link /entry:entry /subsystem:console /debug:symtab /opt:noref,icf a.obj /irpgo-profile:a.profdata /bp-startup-sort:function /order:@a.txt /out:order.exe
++# RUN: llvm-nm --numeric-sort --format=just-symbols order.exe | FileCheck %s --check-prefix=ORDER
++# ORDER:      {{^}}D
++# ORDER-NEXT: {{^}}B
++# ORDER-NEXT: {{^}}A
++# ORDER-NEXT: {{^}}C
++# ORDER-NEXT: {{^}}C.__part.1
++# ORDER-NEXT: {{^}}L
++# ORDER-NEXT: {{^}}folded1
++# ORDER-NEXT: {{^}}folded2
++# ORDER-NEXT: {{^}}entry
++# ORDER-NEXT: {{^}}F
++# ORDER-NEXT: {{^}}E
++# ORDER-NEXT: {{^}}hot2
++# ORDER-NEXT: {{^}}hot1
++
++## The profile is an input of the link.
++# RUN: lld-link /entry:entry /subsystem:console /opt:noref a.obj /irpgo-profile:a.profdata /bp-startup-sort:function /reproduce:repro.tar /out:repro.exe
++# RUN: tar tf repro.tar | FileCheck %s --check-prefix=REPRO
++# RUN: tar xOf repro.tar repro/response.txt | FileCheck %s --check-prefix=RSP
++# REPRO: a.profdata
++# RSP: /irpgo-profile:{{.+}}a.profdata
++
++#--- a.txt
++D
++B
++
++#--- a.proftext
++:ir
++:temporal_prof_traces
++# Num Traces
++1
++# Trace Stream Size:
++1
++# Weight
++1
++A, B, hot2, C, a.c;L, folded2
++
++A
++# Func Hash:
++1111
++# Num Counters:
++1
++# Counter Values:
++1
++
++B
++# Func Hash:
++2222
++# Num Counters:
++1
++# Counter Values:
++1
++
++C
++# Func Hash:
++3333
++# Num Counters:
++1
++# Counter Values:
++1
++
++a.c;L
++# Func Hash:
++4444
++# Num Counters:
++1
++# Counter Values:
++1
++
++folded2
++# Func Hash:
++5555
++# Num Counters:
++1
++# Counter Values:
++1
++
++hot2
++# Func Hash:
++6666
++# Num Counters:
++1
++# Counter Values:
++1
++
++#--- a.s
++.macro function name, value, section=.text
++  .section \section,"xr",one_only,\name
++  .globl \name
++  .p2align 4
++\name:
++  movl $\value, %eax
++  retq
++.endm
++
++function entry, 1
++function F, 2
++function E, 3
++function D, 4
++function C, 5
++function C.__part.1, 12
++function B, 6
++function A, 7
++
++  .section .text,"xr",one_only,L
++  .p2align 4
++L:
++  movl $8, %eax
++  retq
++
++function folded1, 9
++function folded2, 9
++function hot1, 10, .text$hot
++function hot2, 11, .text$hot
++
++.cg_profile F, entry, 10
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
