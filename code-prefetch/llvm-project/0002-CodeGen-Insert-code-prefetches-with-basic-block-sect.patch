@@ -1,0 +1,158 @@
+From 9e25e1a8bed742402a0cee283f4d94d91a31f601 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 23:18:54 -0800
+Subject: [PATCH 2/3] [CodeGen] Insert code prefetches with
+ -basic-block-section-match-infer too
+
+The pass ran only in the mode without it. Matching finds the blocks of a stale
+profile by their hashes; prefetch hints name them by ID, so leave out the hints
+for a block that has other instructions than the profiled one, if the profile
+has hashes.
+
+Emit the targets in a function with a stale IR profile nevertheless. They are
+only symbols, but hints in other functions refer to them.
+---
+ llvm/lib/CodeGen/InsertCodePrefetch.cpp       | 28 +++++++++---
+ llvm/lib/CodeGen/TargetPassConfig.cpp         |  5 ++-
+ ...basic-block-sections-code-prefetch-hash.ll | 44 +++++++++++++++++++
+ 3 files changed, 68 insertions(+), 9 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-code-prefetch-hash.ll
+
+diff --git a/llvm/lib/CodeGen/InsertCodePrefetch.cpp b/llvm/lib/CodeGen/InsertCodePrefetch.cpp
+index 4f4084f2eb80..18536ebda989 100644
+--- a/llvm/lib/CodeGen/InsertCodePrefetch.cpp
++++ b/llvm/lib/CodeGen/InsertCodePrefetch.cpp
+@@ -28,6 +28,7 @@
+ #include "llvm/CodeGen/BasicBlockSectionUtils.h"
+ #include "llvm/CodeGen/BasicBlockSectionsProfileReader.h"
+ #include "llvm/CodeGen/MachineBasicBlock.h"
++#include "llvm/CodeGen/MachineBlockHashInfo.h"
+ #include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/Passes.h"
+@@ -151,9 +152,10 @@ static const GlobalValue *getCOFFTarget(MachineFunction &MF,
+   return GV;
+ }
+ 
+-static bool
+-insertPrefetchHints(MachineFunction &MF,
+-                    const SmallVector<PrefetchHint> &PrefetchHints) {
++static bool insertPrefetchHints(MachineFunction &MF,
++                                const SmallVector<PrefetchHint> &PrefetchHints,
++                                const CFGProfile *CFG,
++                                const MachineBlockHashInfo *BlockHashes) {
+   bool PrefetchInserted = false;
+   const Triple &TT = MF.getTarget().getTargetTriple();
+   bool IsCOFF = TT.isOSBinFormatCOFF();
+@@ -177,6 +179,14 @@ insertPrefetchHints(MachineFunction &MF,
+     auto It = PrefetchHintsBySiteBBID.find(*BB.getBBID());
+     if (It == PrefetchHintsBySiteBBID.end())
+       continue;
++    // Leave out the hints for a block that isn't the profiled one.
++    if (CFG && BlockHashes) {
++      auto HashIt = CFG->BBHashes.find(BB.getBBID()->BaseID);
++      if (HashIt != CFG->BBHashes.end() &&
++          BlendedBlockHash(HashIt->second).getOpcodeHash() !=
++              BlendedBlockHash(BlockHashes->getMBBHash(BB)).getOpcodeHash())
++        continue;
++    }
+     const auto &BBHints = It->second;
+     unsigned NumCallsInBB = 0;
+     auto InstrIt = BB.begin();
+@@ -237,21 +247,25 @@ insertPrefetchHints(MachineFunction &MF,
+ bool InsertCodePrefetch::runOnMachineFunction(MachineFunction &MF) {
+   assert(MF.getTarget().getBBSectionsType() == BasicBlockSection::List &&
+          "BB Sections list not enabled!");
+-  if (hasInstrProfHashMismatch(MF))
+-    return false;
+-
+   auto &ProfileReader =
+       getAnalysis<BasicBlockSectionsProfileReaderWrapperPass>();
++  // The targets are symbols only, which hints in other functions refer to, so
++  // set them even if the profile is stale.
+   bool R = setPrefetchTargets(
+       MF, ProfileReader.getPrefetchTargetsForFunction(MF.getName()));
++  if (hasInstrProfHashMismatch(MF))
++    return R;
+   bool S = insertPrefetchHints(
+-      MF, ProfileReader.getPrefetchHintsForFunction(MF.getName()));
++      MF, ProfileReader.getPrefetchHintsForFunction(MF.getName()),
++      ProfileReader.getFunctionCFGProfile(MF.getName()),
++      getAnalysisIfAvailable<MachineBlockHashInfo>());
+   return R || S;
+ }
+ 
+ void InsertCodePrefetch::getAnalysisUsage(AnalysisUsage &AU) const {
+   AU.setPreservesAll();
+   AU.addRequired<BasicBlockSectionsProfileReaderWrapperPass>();
++  AU.addUsedIfAvailable<MachineBlockHashInfo>();
+   MachineFunctionPass::getAnalysisUsage(AU);
+ }
+ 
+diff --git a/llvm/lib/CodeGen/TargetPassConfig.cpp b/llvm/lib/CodeGen/TargetPassConfig.cpp
+index 0a63857e92f4..7a3658a9209f 100644
+--- a/llvm/lib/CodeGen/TargetPassConfig.cpp
++++ b/llvm/lib/CodeGen/TargetPassConfig.cpp
+@@ -1300,9 +1300,10 @@ void TargetPassConfig::addMachinePasses() {
+     if (TM->getBBSectionsType() == llvm::BasicBlockSection::List) {
+       addPass(llvm::createBasicBlockSectionsProfileReaderWrapperPass(
+           TM->getBBSectionsFuncListBuf()));
+-      if (BasicBlockSectionMatchInfer)
++      if (BasicBlockSectionMatchInfer) {
+         addPass(llvm::createBasicBlockMatchingAndInferencePass());
+-      else {
++        addPass(llvm::createInsertCodePrefetchPass());
++      } else {
+         addPass(llvm::createBasicBlockPathCloningPass());
+         addPass(llvm::createInsertCodePrefetchPass());
+       }
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-code-prefetch-hash.ll b/llvm/test/CodeGen/X86/basic-block-sections-code-prefetch-hash.ll
+new file mode 100644
+index 000000000000..85d5d2c90d1a
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-code-prefetch-hash.ll
+@@ -0,0 +1,44 @@
++;; Check that prefetch hints are left out for a block that isn't the profiled
++;; one, by the hashes of the profile, and that they work with match-infer.
++
++;; Make a profile with the hash of the block of @f for both functions.
++; RUN: llc < %s -mtriple=x86_64-pc-linux -O1 -function-sections \
++; RUN:   -basic-block-address-map -emit-bb-hash -filetype=obj -o %t.o
++; RUN: llvm-readobj --bb-addr-map %t.o | grep Hash: | head -n 1 \
++; RUN:   | sed 's/.*Hash: 0x/h 0:/' > %t.hash
++; RUN: echo 'v1' > %t
++; RUN: echo 'f f' >> %t
++; RUN: echo 'g 0:10' >> %t
++; RUN: cat %t.hash >> %t
++; RUN: echo 'i 0,1 g,0,0' >> %t
++; RUN: echo 'f stale' >> %t
++; RUN: echo 'g 0:10' >> %t
++; RUN: cat %t.hash >> %t
++; RUN: echo 't 0,0' >> %t
++; RUN: echo 'i 0,1 g,0,0' >> %t
++
++; RUN: llc < %s -mtriple=x86_64-pc-linux -O1 -function-sections \
++; RUN:   -basic-block-sections=%t -basic-block-section-match-infer \
++; RUN:   | FileCheck %s
++
++; CHECK-LABEL: {{^}}f:
++; CHECK:       callq g
++; CHECK-NEXT:  prefetchit1 __llvm_prefetch_target_g_0_0(%rip)
++define void @f() {
++  call void @g()
++  ret void
++}
++
++;; The targets stay, because hints in other functions refer to them.
++; CHECK-LABEL: {{^}}stale:
++; CHECK:       __llvm_prefetch_target_stale_0_0:
++; CHECK:       callq g
++; CHECK-NOT:   prefetchit1
++; CHECK:       .Lfunc_end1:
++define i32 @stale(i32 %a) {
++  call void @g()
++  %b = mul i32 %a, 7
++  ret i32 %b
++}
++
++declare void @g()

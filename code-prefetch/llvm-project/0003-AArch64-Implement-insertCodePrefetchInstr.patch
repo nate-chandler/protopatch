@@ -1,0 +1,339 @@
+From a295519d08e4cfe4496d22f3f221d1be6d27ecf1 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 23:18:56 -0800
+Subject: [PATCH 3/3] [AArch64] Implement insertCodePrefetchInstr
+
+A prefetch is ADRP, ADD and PRFM PLIL2KEEP, with the address in a register that
+is free there. PRFM (literal) reaches only 1 MB, and its offset from a register
+would have to be a multiple of eight. If none of X9 to X17 is free, there is no
+prefetch.
+
+The prefetch goes after the landing pad of indirect branches and after the
+prologue. On Windows, the instructions of the prologue have to match the unwind
+codes one by one.
+
+PLIL2KEEP is the counterpart of PREFETCHIT1. Cores like Neoverse N2 load code
+into the L2 cache for any PLI, so asking for the L1 cache would gain nothing.
+---
+ llvm/include/llvm/CodeGen/TargetInstrInfo.h   |   4 +-
+ llvm/lib/CodeGen/InsertCodePrefetch.cpp       |   2 +
+ llvm/lib/Target/AArch64/AArch64InstrInfo.cpp  |  80 ++++++++++++++
+ llvm/lib/Target/AArch64/AArch64InstrInfo.h    |   5 +
+ .../basic-block-sections-code-prefetch.ll     | 102 ++++++++++++++++++
+ .../AArch64/insert-code-prefetch-register.mir |  63 +++++++++++
+ 6 files changed, 255 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/basic-block-sections-code-prefetch.ll
+ create mode 100644 llvm/test/CodeGen/AArch64/insert-code-prefetch-register.mir
+
+diff --git a/llvm/include/llvm/CodeGen/TargetInstrInfo.h b/llvm/include/llvm/CodeGen/TargetInstrInfo.h
+index 8f381c5efe2e..6380b4743a60 100644
+--- a/llvm/include/llvm/CodeGen/TargetInstrInfo.h
++++ b/llvm/include/llvm/CodeGen/TargetInstrInfo.h
+@@ -2398,7 +2398,9 @@ public:
+   }
+ 
+   /// Inserts a code prefetch instruction before `InsertBefore` in block `MBB`
+-  /// targetting `GV`.
++  /// targetting `GV`. The target may choose a later position if that one is
++  /// unsuitable, as within a prologue, and may insert more instructions for the
++  /// address. Returns the prefetch instruction, or null if none was inserted.
+   virtual MachineInstr *
+   insertCodePrefetchInstr(MachineBasicBlock &MBB,
+                           MachineBasicBlock::iterator InsertBefore,
+diff --git a/llvm/lib/CodeGen/InsertCodePrefetch.cpp b/llvm/lib/CodeGen/InsertCodePrefetch.cpp
+index 18536ebda989..daffbbfeaadc 100644
+--- a/llvm/lib/CodeGen/InsertCodePrefetch.cpp
++++ b/llvm/lib/CodeGen/InsertCodePrefetch.cpp
+@@ -215,6 +215,8 @@ static bool insertPrefetchHints(MachineFunction &MF,
+           continue;
+         MachineInstr *PrefetchInstr =
+             TII->insertCodePrefetchInstr(BB, InstrIt, GV);
++        if (!PrefetchInstr)
++          continue;
+         PrefetchInserted = true;
+         if (!TargetFunctionDefined && NeedsFallback) {
+           // If the target function is not defined in this module, we guard
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+index 4e824bdff8dc..660e13f10a71 100644
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+@@ -1372,6 +1372,86 @@ bool AArch64InstrInfo::isAsCheapAsAMove(const MachineInstr &MI) const {
+   }
+ }
+ 
++// A landing pad of indirect branches, or an instruction that serves as one.
++static bool isBranchLandingPad(const MachineInstr &MI) {
++  switch (MI.getOpcode()) {
++  case AArch64::PACIASP:
++  case AArch64::PACIBSP:
++  case AArch64::PACM:
++  case AArch64::EMITBKEY:
++    return true;
++  case AArch64::HINT: {
++    int64_t Imm = MI.getOperand(0).getImm();
++    return (Imm >= 32 && Imm <= 38) || Imm == 25 || Imm == 27;
++  }
++  default:
++    return false;
++  }
++}
++
++/// Returns the first position in \p MBB from \p I on where a code prefetch can
++/// go: after the landing pad of an indirect branch and after the prologue,
++/// whose instructions have to match the unwind codes on Windows one by one.
++static MachineBasicBlock::iterator
++getCodePrefetchInsertionPoint(MachineBasicBlock &MBB,
++                              MachineBasicBlock::iterator I) {
++  MachineBasicBlock::iterator E = MBB.end();
++  for (MachineBasicBlock::iterator J = I; J != E; ++J) {
++    if (J->getOpcode() == AArch64::SEH_EpilogStart)
++      break;
++    if (J->getOpcode() == AArch64::SEH_PrologEnd)
++      return std::next(J);
++  }
++  while (I != E && !I->isTerminator() &&
++         (I->isPosition() || I->isDebugInstr() || isBranchLandingPad(*I) ||
++          I->getFlag(MachineInstr::FrameSetup)))
++    ++I;
++  return I;
++}
++
++MachineInstr *
++AArch64InstrInfo::insertCodePrefetchInstr(MachineBasicBlock &MBB,
++                                          MachineBasicBlock::iterator I,
++                                          const GlobalValue *GV) const {
++  MachineFunction &MF = *MBB.getParent();
++  const MachineRegisterInfo &MRI = MF.getRegInfo();
++  if (!MRI.tracksLiveness())
++    return nullptr;
++  I = getCodePrefetchInsertionPoint(MBB, I);
++
++  // PRFM (literal) reaches only 1 MB, so the address needs a register.
++  LivePhysRegs LiveRegs(getRegisterInfo());
++  LiveRegs.addLiveOuts(MBB);
++  for (const MachineInstr &MI : reverse(make_range(I, MBB.end())))
++    LiveRegs.stepBackward(MI);
++  static const MCPhysReg Candidates[] = {
++      AArch64::X16, AArch64::X17, AArch64::X9,  AArch64::X10, AArch64::X11,
++      AArch64::X12, AArch64::X13, AArch64::X14, AArch64::X15};
++  const auto *RegIt = find_if(
++      Candidates, [&](MCPhysReg Reg) { return LiveRegs.available(MRI, Reg); });
++  if (RegIt == std::end(Candidates))
++    return nullptr;
++  Register Reg = *RegIt;
++
++  // The target need not be aligned to eight bytes, as the offset of PRFM would
++  // require, so the address takes an ADD of its own.
++  DebugLoc DL = MBB.findDebugLoc(I);
++  BuildMI(MBB, I, DL, get(AArch64::ADRP), Reg)
++      .addGlobalAddress(GV, 0, AArch64II::MO_PAGE);
++  BuildMI(MBB, I, DL, get(AArch64::ADDXri), Reg)
++      .addReg(Reg, RegState::Kill)
++      .addGlobalAddress(GV, 0, AArch64II::MO_PAGEOFF | AArch64II::MO_NC)
++      .addImm(0);
++  // As on X86, fetch into the L2 cache. Cores such as Neoverse N2 don't fetch
++  // code into the L1 instruction cache for any PRFM.
++  const auto *PRFM = AArch64PRFM::lookupPRFMByName("plil2keep");
++  return BuildMI(MBB, I, DL, get(AArch64::PRFMui))
++      .addImm(PRFM->Encoding)
++      .addReg(Reg, RegState::Kill)
++      .addImm(0)
++      .getInstr();
++}
++
+ bool AArch64InstrInfo::isFalkorShiftExtFast(const MachineInstr &MI) {
+   switch (MI.getOpcode()) {
+   default:
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.h b/llvm/lib/Target/AArch64/AArch64InstrInfo.h
+index d9e34365479f..57ac8ce80a0a 100644
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.h
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.h
+@@ -547,6 +547,11 @@ public:
+   std::optional<RegImmPair> isAddImmediate(const MachineInstr &MI,
+                                            Register Reg) const override;
+ 
++  MachineInstr *
++  insertCodePrefetchInstr(MachineBasicBlock &MBB,
++                          MachineBasicBlock::iterator InsertBefore,
++                          const GlobalValue *GV) const override;
++
+   bool isFunctionSafeToSplit(const MachineFunction &MF) const override;
+ 
+   bool isMBBSafeToSplitToCold(const MachineBasicBlock &MBB) const override;
+diff --git a/llvm/test/CodeGen/AArch64/basic-block-sections-code-prefetch.ll b/llvm/test/CodeGen/AArch64/basic-block-sections-code-prefetch.ll
+new file mode 100644
+index 000000000000..123182492f15
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/basic-block-sections-code-prefetch.ll
+@@ -0,0 +1,102 @@
++;; Check the prefetch directives of basic block section profiles on AArch64.
++
++; RUN: split-file %s %t
++; RUN: llc < %t/a.ll -mtriple=aarch64-unknown-linux-gnu -function-sections \
++; RUN:   -basic-block-sections=%t/profile -asm-verbose=false -O1 \
++; RUN:   -verify-machineinstrs \
++; RUN:   | FileCheck %s --check-prefixes=CHECK,ELF --implicit-check-not=prfm
++; RUN: llc < %t/a.ll -mtriple=aarch64-pc-windows-msvc -function-sections \
++; RUN:   -basic-block-sections=%t/profile -asm-verbose=false -O1 \
++; RUN:   -verify-machineinstrs \
++; RUN:   | FileCheck %s --check-prefixes=CHECK,COFF --implicit-check-not=prfm
++; RUN: llc < %t/a.ll -mtriple=aarch64-pc-windows-msvc -function-sections \
++; RUN:   -basic-block-sections=%t/profile -O1 -filetype=obj -o %t/a.obj
++; RUN: llvm-objdump -dr %t/a.obj | FileCheck %s --check-prefix=OBJ
++
++;--- profile
++v1
++f foo
++i 0,0 bar,0,0
++i 0,1 ext,3,1
++i 0,1 bar,0,1
++f bar
++t 0,0
++t 0,1
++f landing_pad
++i 0,0 bar,0,0
++f tail
++i 0,1 bar,0,0
++;--- a.ll
++
++;; On Windows, the instructions of a prologue have to match the unwind codes one
++;; by one, so nothing can come in between.
++; CHECK-LABEL: {{^}}foo:
++; CHECK:       str x30, [sp, #-16]!
++; COFF-NEXT:   .seh_save_reg_x x30, 16
++; COFF-NEXT:   .seh_endprologue
++; COFF-NEXT:   adrp x16, bar
++; COFF-NEXT:   add x16, x16, :lo12:bar
++; ELF:         adrp x16, __llvm_prefetch_target_bar_0_0
++; ELF-NEXT:    add x16, x16, :lo12:__llvm_prefetch_target_bar_0_0
++; CHECK-NEXT:  prfm plil2keep, [x16]
++; CHECK:       bl declared
++; CHECK-NEXT:  adrp x16, __llvm_prefetch_target_ext_3_1
++; CHECK-NEXT:  add x16, x16, :lo12:__llvm_prefetch_target_ext_3_1
++; CHECK-NEXT:  prfm plil2keep, [x16]
++; COFF-NEXT:   .weak_anti_dep __llvm_prefetch_target_ext_3_1
++; COFF-NEXT:   __llvm_prefetch_target_ext_3_1 = __ImageBase
++; COFF-NEXT:   adrp x16, __llvm_prefetch_target_bar_0_1
++; ELF-NEXT:    .weak __llvm_prefetch_target_ext_3_1
++; ELF-NEXT:    __llvm_prefetch_target_ext_3_1:
++; ELF-NEXT:    adrp x16, __llvm_prefetch_target_bar_0_1
++; CHECK-NEXT:  add x16, x16, :lo12:__llvm_prefetch_target_bar_0_1
++; CHECK-NEXT:  prfm plil2keep, [x16]
++
++; OBJ-LABEL: <foo>:
++; OBJ:       adrp x16
++; OBJ-NEXT:  IMAGE_REL_ARM64_PAGEBASE_REL21 bar
++; OBJ-NEXT:  add x16, x16, #0x0
++; OBJ-NEXT:  IMAGE_REL_ARM64_PAGEOFFSET_12A bar
++; OBJ-NEXT:  prfm plil2keep, [x16]
++; OBJ:       adrp x16
++; OBJ-NEXT:  IMAGE_REL_ARM64_PAGEBASE_REL21 __llvm_prefetch_target_ext_3_1
++; OBJ-NEXT:  add x16, x16, #0x0
++; OBJ-NEXT:  IMAGE_REL_ARM64_PAGEOFFSET_12A __llvm_prefetch_target_ext_3_1
++; OBJ-NEXT:  prfm plil2keep, [x16]
++define void @foo() {
++  call void @declared()
++  ret void
++}
++
++; CHECK-LABEL: {{^}}bar:
++; CHECK:       .globl __llvm_prefetch_target_bar_0_0
++; CHECK-NEXT:  __llvm_prefetch_target_bar_0_0:
++; CHECK:       bl declared
++; CHECK-NEXT:  .globl __llvm_prefetch_target_bar_0_1
++; CHECK-NEXT:  __llvm_prefetch_target_bar_0_1:
++define void @bar() {
++  call void @declared()
++  ret void
++}
++
++;; The landing pad of indirect calls stays the first instruction.
++; CHECK-LABEL: {{^}}landing_pad:
++; CHECK:       hint #34
++; CHECK-NEXT:  adrp x16
++; CHECK-NEXT:  add x16, x16
++; CHECK-NEXT:  prfm plil2keep, [x16]
++; CHECK-NEXT:  add w0, w0, #1
++define i32 @landing_pad(i32 %a) "branch-target-enforcement" {
++  %b = add i32 %a, 1
++  ret i32 %b
++}
++
++;; Nothing can follow a tail call.
++; CHECK-LABEL: {{^}}tail:
++; CHECK:       b declared
++define void @tail() {
++  tail call void @declared()
++  ret void
++}
++
++declare void @declared()
+diff --git a/llvm/test/CodeGen/AArch64/insert-code-prefetch-register.mir b/llvm/test/CodeGen/AArch64/insert-code-prefetch-register.mir
+new file mode 100644
+index 000000000000..9504d8349308
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/insert-code-prefetch-register.mir
+@@ -0,0 +1,63 @@
++# Check which register gets the address of a code prefetch.
++
++# RUN: split-file %s %t
++# RUN: llc %t/a.mir -mtriple=aarch64-pc-windows-msvc \
++# RUN:   -basic-block-sections=%t/profile -start-before=bbsections-profile-reader \
++# RUN:   -stop-after=insert-code-prefetch -verify-machineinstrs -o - \
++# RUN:   | FileCheck %s
++
++#--- profile
++v1
++f use_x16_x17
++i 0,0 no_register,0,0
++f use_x16_live_out
++i 0,0 no_register,0,0
++f no_register
++i 0,0 no_register,0,0
++#--- a.mir
++--- |
++  define void @use_x16_x17() { ret void }
++  define void @use_x16_live_out() { ret void }
++  define void @no_register() { ret void }
++...
++---
++# CHECK-LABEL: name: use_x16_x17
++# CHECK:       $x9 = ADRP target-flags(aarch64-page) @no_register
++# CHECK-NEXT:  $x9 = ADDXri killed $x9, target-flags(aarch64-pageoff, aarch64-nc) @no_register, 0
++# CHECK-NEXT:  PRFMui 10, killed $x9, 0
++# CHECK-NEXT:  $x0 = ADDXrr $x16, $x17
++name: use_x16_x17
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $x16, $x17
++    $x0 = ADDXrr $x16, $x17
++    RET undef $lr, implicit $x0
++...
++---
++# CHECK-LABEL: name: use_x16_live_out
++# CHECK:       $x17 = ADRP
++# CHECK:       PRFMui 10, killed $x17, 0
++name: use_x16_live_out
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $x0, $x16
++    $x0 = ADDXri $x0, 1, 0
++  bb.1:
++    liveins: $x0, $x16
++    $x0 = ADDXrr $x0, $x16
++    RET undef $lr, implicit $x0
++...
++---
++# CHECK-LABEL: name: no_register
++# CHECK-NOT:   PRFMui
++name: no_register
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $x0, $x9, $x10, $x11, $x12, $x13, $x14, $x15, $x16, $x17
++    $x0 = ADDXri $x0, 1, 0
++    INLINEASM &"", 1, 9, $x9, 9, $x10, 9, $x11, 9, $x12, 9, $x13, 9, $x14, 9, $x15, 9, $x16, 9, $x17
++    RET undef $lr, implicit $x0
++...

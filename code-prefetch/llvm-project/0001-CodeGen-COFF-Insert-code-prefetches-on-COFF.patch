@@ -1,0 +1,401 @@
+From 002e7690d65106b791880ffb88690709d6542a79 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Wed, 30 Dec 2026 23:18:54 -0800
+Subject: [PATCH 1/3] [CodeGen][COFF] Insert code prefetches on COFF
+
+The prefetch directives of basic block sections profiles worked for ELF only:
+on COFF, a target in another object file was undefined unless that object file
+was compiled with the same profile.
+
+- Hints for the entry of a function defined in the module use its own symbol,
+  which every definition has, whichever one the linker takes.
+- A target in a function that the module doesn't define becomes a weak alias of
+  __ImageBase. The scheme for ELF, a weak definition at the prefetch, doesn't
+  work here: the linker accepts one default for a weak symbol only, and may
+  discard the function that has it. Anti-dependency aliases don't load members
+  of archives either.
+- Hints are left out for imported functions, and for the blocks of functions
+  that the linker may take from an object file without the symbol.
+- Local functions get local symbols, since other object files can have local
+  functions of the same name.
+- On x86-64, prefetches stay out of the prologue, for whose size the unwind
+  information has a byte only.
+
+For all targets, no prefetch follows a terminator, as a conditional tail call,
+and functions that are available externally count as defined elsewhere.
+---
+ llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp    |  28 +++-
+ llvm/lib/CodeGen/InsertCodePrefetch.cpp       |  95 ++++++++---
+ llvm/lib/Target/X86/X86InstrInfo.cpp          |  11 ++
+ ...basic-block-sections-code-prefetch-coff.ll | 149 ++++++++++++++++++
+ 4 files changed, 257 insertions(+), 26 deletions(-)
+ create mode 100644 llvm/test/CodeGen/X86/basic-block-sections-code-prefetch-coff.ll
+
+diff --git a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+index 3129d9d4ce3e..54a54228430d 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+@@ -107,6 +107,7 @@
+ #include "llvm/MC/MCStreamer.h"
+ #include "llvm/MC/MCSubtargetInfo.h"
+ #include "llvm/MC/MCSymbol.h"
++#include "llvm/MC/MCSymbolCOFF.h"
+ #include "llvm/MC/MCSymbolELF.h"
+ #include "llvm/MC/MCTargetOptions.h"
+ #include "llvm/MC/MCValue.h"
+@@ -2027,11 +2028,18 @@ void AsmPrinter::emitPrefetchTargetSymbol(const UniqueBBID &BBID,
+   getNameWithPrefix(FunctionName, &MF->getFunction());
+   MCSymbol *PrefetchTargetSymbol = OutContext.getOrCreateSymbol(
+       getPrefetchTargetSymbolName(FunctionName, BBID, CallsiteIndex));
+-  // If the function is weak-linkage it may be replaced by a strong
+-  // version, in which case the prefetch targets should also be replaced.
+-  OutStreamer->emitSymbolAttribute(
+-      PrefetchTargetSymbol,
+-      MF->getFunction().isWeakForLinker() ? MCSA_Weak : MCSA_Global);
++  if (TM.getTargetTriple().isOSBinFormatCOFF()) {
++    // Weak definitions are ordinary ones in COMDAT sections. Object files can
++    // have local functions of the same name.
++    if (!MF->getFunction().hasLocalLinkage())
++      OutStreamer->emitSymbolAttribute(PrefetchTargetSymbol, MCSA_Global);
++  } else {
++    // If the function is weak-linkage it may be replaced by a strong
++    // version, in which case the prefetch targets should also be replaced.
++    OutStreamer->emitSymbolAttribute(
++        PrefetchTargetSymbol,
++        MF->getFunction().isWeakForLinker() ? MCSA_Weak : MCSA_Global);
++  }
+   OutStreamer->emitLabel(PrefetchTargetSymbol);
+ }
+ 
+@@ -2337,7 +2345,15 @@ void AsmPrinter::emitFunctionBody() {
+           if (ESym->getBinding() == ELF::STB_WEAK)
+             OutStreamer->emitSymbolAttribute(S, MCSA_Weak);
+         }
+-        OutStreamer->emitLabel(S);
++        if (TM.getTargetTriple().isOSBinFormatCOFF() &&
++            static_cast<MCSymbolCOFF *>(S)->getWeakExternalCharacteristics()) {
++          OutStreamer->emitSymbolAttribute(S, MCSA_WeakAntiDep);
++          OutStreamer->emitAssignment(
++              S, MCSymbolRefExpr::create(
++                     OutContext.getOrCreateSymbol("__ImageBase"), OutContext));
++        } else {
++          OutStreamer->emitLabel(S);
++        }
+       }
+ 
+       for (auto &Handler : Handlers)
+diff --git a/llvm/lib/CodeGen/InsertCodePrefetch.cpp b/llvm/lib/CodeGen/InsertCodePrefetch.cpp
+index d6db34aed9b4..4f4084f2eb80 100644
+--- a/llvm/lib/CodeGen/InsertCodePrefetch.cpp
++++ b/llvm/lib/CodeGen/InsertCodePrefetch.cpp
+@@ -34,6 +34,7 @@
+ #include "llvm/CodeGen/TargetInstrInfo.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/MC/MCContext.h"
++#include "llvm/MC/MCSymbolCOFF.h"
+ #include "llvm/MC/MCSymbolELF.h"
+ #include "llvm/Object/ELFTypes.h"
+ 
+@@ -100,11 +101,63 @@ static bool setPrefetchTargets(MachineFunction &MF,
+   return true;
+ }
+ 
++/// Returns the symbol \p Name for the caller to attach to a prefetch
++/// instruction, after which the AsmPrinter emits what the linker takes the
++/// symbol for if no object file defines it, or null if the module has that
++/// already.
++static MCSymbol *getFallbackSymbol(MachineFunction &MF, StringRef Name) {
++  MCSymbol *Sym = MF.getContext().getOrCreateSymbol(Name);
++  // The fallback symbol may have been defined via another prefetch
++  // instruction in the same module, in which case we should not emit it
++  // again. Ideally, getOrCreateSymbol should tell us if the symbol
++  // existed, but we use the binding since that API is not available.
++  if (MF.getTarget().getTargetTriple().isOSBinFormatCOFF()) {
++    auto *COFFSym = static_cast<MCSymbolCOFF *>(Sym);
++    if (COFFSym->getWeakExternalCharacteristics())
++      return nullptr;
++    COFFSym->setWeakExternalCharacteristics(
++        COFF::IMAGE_WEAK_EXTERN_ANTI_DEPENDENCY);
++    return COFFSym;
++  }
++  auto *ELFSym = static_cast<MCSymbolELF *>(Sym);
++  if (ELFSym->isBindingSet())
++    return nullptr;
++  ELFSym->setBinding(ELF::STB_WEAK);
++  return ELFSym;
++}
++
++/// Returns what a prefetch on COFF can refer to, or null if the prefetch has to
++/// be left out.
++static const GlobalValue *getCOFFTarget(MachineFunction &MF,
++                                        const PrefetchHint &Hint,
++                                        StringRef SymbolName) {
++  Module &M = *MF.getFunction().getParent();
++  auto PtrTy = PointerType::getUnqual(M.getContext());
++  Function *F = M.getFunction(Hint.TargetFunction);
++  // No other image has our symbols.
++  if (F && F->hasDLLImportStorageClass())
++    return nullptr;
++  if (F && !F->isDeclarationForLinker()) {
++    // The symbol of the function serves for its entry: unlike ours, every
++    // definition has it, whichever the linker takes.
++    const auto &[BBID, CallsiteIndex] = Hint.TargetID;
++    if (BBID.BaseID == 0 && BBID.CloneID == 0 && CallsiteIndex == 0)
++      return F;
++    if (F != &MF.getFunction() && F->isWeakForLinker())
++      return nullptr;
++  }
++  auto *GV = cast<GlobalValue>(M.getOrInsertGlobal(SymbolName, PtrTy));
++  GV->setDSOLocal(true);
++  return GV;
++}
++
+ static bool
+ insertPrefetchHints(MachineFunction &MF,
+                     const SmallVector<PrefetchHint> &PrefetchHints) {
+   bool PrefetchInserted = false;
+-  bool IsELF = MF.getTarget().getTargetTriple().isOSBinFormatELF();
++  const Triple &TT = MF.getTarget().getTargetTriple();
++  bool IsCOFF = TT.isOSBinFormatCOFF();
++  bool NeedsFallback = TT.isOSBinFormatELF() || IsCOFF;
+   const Module *M = MF.getFunction().getParent();
+   DenseMap<UniqueBBID, SmallVector<PrefetchHint>> PrefetchHintsBySiteBBID;
+   for (const auto &H : PrefetchHints)
+@@ -135,16 +188,25 @@ insertPrefetchHints(MachineFunction &MF,
+              HintIt->SiteID.CallsiteIndex == NumCallsInBB) {
+         bool TargetFunctionDefined = false;
+         if (Function *TargetFunction = M->getFunction(HintIt->TargetFunction))
+-          TargetFunctionDefined = !TargetFunction->isDeclaration();
++          TargetFunctionDefined = !TargetFunction->isDeclarationForLinker();
+ 
++        // The symbols of functions don't have the mark for unmangled names.
++        StringRef TargetName = HintIt->TargetFunction;
++        TargetName.consume_front("\1");
+         auto TargetSymbolName = getPrefetchTargetSymbolName(
+-            HintIt->TargetFunction, HintIt->TargetID.BBID,
+-            HintIt->TargetID.CallsiteIndex);
+-        auto *GV = MF.getFunction().getParent()->getOrInsertGlobal(
+-            TargetSymbolName, PtrTy);
++            TargetName, HintIt->TargetID.BBID, HintIt->TargetID.CallsiteIndex);
++        const GlobalValue *GV =
++            IsCOFF ? getCOFFTarget(MF, *HintIt, TargetSymbolName)
++                   : MF.getFunction().getParent()->getOrInsertGlobal(
++                         TargetSymbolName, PtrTy);
++        ++HintIt;
++        // Nothing but terminators can follow a tail call.
++        if (!GV || (NumCallsInBB && std::prev(InstrIt)->isTerminator()))
++          continue;
+         MachineInstr *PrefetchInstr =
+             TII->insertCodePrefetchInstr(BB, InstrIt, GV);
+-        if (!TargetFunctionDefined && IsELF) {
++        PrefetchInserted = true;
++        if (!TargetFunctionDefined && NeedsFallback) {
+           // If the target function is not defined in this module, we guard
+           // against undefined prefetch target symbol by emitting a fallback
+           // symbol with weak linkage right after the prefetch instruction. If
+@@ -154,20 +216,13 @@ insertPrefetchHints(MachineFunction &MF,
+           // prefetchit1 __llvm_prefetch_target_foo_x_y(%rip)
+           // .weak __llvm_prefetch_target_foo_x_y
+           // __llvm_prefetch_target_foo_x_y:
+-          MCSymbolELF *WeakFallbackSym = static_cast<MCSymbolELF *>(
+-              MF.getContext().getOrCreateSymbol(TargetSymbolName));
+-          // The fallback symbol may have been defined via another prefetch
+-          // instruction in the same module, in which case we should not emit it
+-          // here. Ideally, getOrCreateSymbol should tell us if the symbol
+-          // existed, but we use `isBindingSet()` since that API is not
+-          // available.
+-          if (!WeakFallbackSym->isBindingSet()) {
+-            WeakFallbackSym->setBinding(ELF::STB_WEAK);
+-            PrefetchInstr->setPostInstrSymbol(MF, WeakFallbackSym);
+-          }
++          //
++          // On COFF, the linker takes only one definition for a weak symbol,
++          // and may discard the function it is in, so the symbol becomes an
++          // alias of the start of the image there.
++          if (MCSymbol *Sym = getFallbackSymbol(MF, TargetSymbolName))
++            PrefetchInstr->setPostInstrSymbol(MF, Sym);
+         }
+-        PrefetchInserted = true;
+-        ++HintIt;
+       }
+       if (InstrIt == BB.end())
+         break;
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.cpp b/llvm/lib/Target/X86/X86InstrInfo.cpp
+index 64c60c8b36f7..05d95e6a8bc8 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.cpp
++++ b/llvm/lib/Target/X86/X86InstrInfo.cpp
+@@ -10947,6 +10947,17 @@ X86InstrInfo::insertCodePrefetchInstr(MachineBasicBlock &MBB,
+                                       MachineBasicBlock::iterator InsertBefore,
+                                       const GlobalValue *GV) const {
+   MachineFunction &MF = *MBB.getParent();
++  // Unwind info has room for a prologue of 255 bytes only on Windows, so keep
++  // out of it.
++  for (MachineBasicBlock::iterator I = InsertBefore, E = MBB.end(); I != E;
++       ++I) {
++    if (I->getOpcode() == X86::SEH_BeginEpilogue)
++      break;
++    if (I->getOpcode() == X86::SEH_EndPrologue) {
++      InsertBefore = std::next(I);
++      break;
++    }
++  }
+   MachineInstr *PrefetchInstr = MF.CreateMachineInstr(
+       get(X86::PREFETCHIT1),
+       InsertBefore == MBB.instr_end() ? MBB.findPrevDebugLoc(InsertBefore)
+diff --git a/llvm/test/CodeGen/X86/basic-block-sections-code-prefetch-coff.ll b/llvm/test/CodeGen/X86/basic-block-sections-code-prefetch-coff.ll
+new file mode 100644
+index 000000000000..a15ddb147a2e
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/basic-block-sections-code-prefetch-coff.ll
+@@ -0,0 +1,149 @@
++;; Check the prefetch directives of basic block section profiles on COFF.
++
++; RUN: split-file %s %t
++; RUN: llc < %t/a.ll -mtriple=x86_64-pc-windows-msvc -function-sections \
++; RUN:   -basic-block-sections=%t/profile -asm-verbose=false -O1 \
++; RUN:   -verify-machineinstrs \
++; RUN:   | FileCheck %s --implicit-check-not=prefetchit1
++; RUN: llc < %t/a.ll -mtriple=x86_64-pc-windows-msvc -function-sections \
++; RUN:   -basic-block-sections=%t/profile -O1 -filetype=obj -o %t/a.obj
++; RUN: llvm-objdump -dr %t/a.obj | FileCheck %s --check-prefix=OBJ
++; RUN: llvm-readobj --symbols %t/a.obj | FileCheck %s --check-prefix=SYMS
++
++;--- profile
++v1
++f foo
++t 0,0
++t 0,1
++i 0,0 bar,0,0
++i 0,1 ext,3,1
++i 0,1 ext,3,1
++i 0,1 ext,0,0
++i 0,2 imported,0,0
++i 0,2 inline_function,1,0
++i 0,2 inline_function,0,0
++i 0,2 local,0,0
++i 0,2 local,0,1
++f bar
++t 0,0
++i 0,1 ext,3,1
++f inline_function
++t 0,1
++i 0,1 inline_function,0,1
++f local
++t 0,1
++f tail
++i 0,1 bar,0,0
++f conditional_tail
++i 0,1 bar,0,0
++i 0,2 bar,0,0
++i 1,1 bar,0,0
++i 2,1 bar,0,0
++;--- a.ll
++
++;; A prefetch at the start of a function comes after its prologue, whose size
++;; the unwind info has only a byte for. The entry of a function has its symbol.
++; CHECK-LABEL: {{^}}foo:
++; CHECK:       .globl __llvm_prefetch_target_foo_0_0
++; CHECK-NEXT:  __llvm_prefetch_target_foo_0_0:
++; CHECK:       .seh_endprologue
++; CHECK-NEXT:  prefetchit1 bar(%rip)
++;; Nothing but another object file can define a target in a function that isn't
++;; in this one, so it has a default, which is the same in all object files. One
++;; is enough.
++; CHECK-NEXT:  callq declared
++; CHECK-NEXT:  .globl __llvm_prefetch_target_foo_0_1
++; CHECK-NEXT:  __llvm_prefetch_target_foo_0_1:
++; CHECK-NEXT:  prefetchit1 __llvm_prefetch_target_ext_3_1(%rip)
++; CHECK-NEXT:  .weak_anti_dep __llvm_prefetch_target_ext_3_1
++; CHECK-NEXT:  __llvm_prefetch_target_ext_3_1 = __ImageBase
++; CHECK-NEXT:  prefetchit1 __llvm_prefetch_target_ext_3_1(%rip)
++; CHECK-NEXT:  prefetchit1 __llvm_prefetch_target_ext_0_0(%rip)
++; CHECK-NEXT:  .weak_anti_dep __llvm_prefetch_target_ext_0_0
++; CHECK-NEXT:  __llvm_prefetch_target_ext_0_0 = __ImageBase
++;; No prefetches of imported functions, and none of a block of a function that
++;; the linker may take from an object file without the symbol.
++; CHECK-NEXT:  callq *__imp_imported(%rip)
++; CHECK-NEXT:  prefetchit1 inline_function(%rip)
++; CHECK-NEXT:  prefetchit1 local(%rip)
++; CHECK-NEXT:  prefetchit1 __llvm_prefetch_target_local_0_1(%rip)
++
++; OBJ-LABEL: <foo>:
++; OBJ:       prefetchit1
++; OBJ-NEXT:  IMAGE_REL_AMD64_REL32 bar
++; OBJ:       prefetchit1
++; OBJ-NEXT:  IMAGE_REL_AMD64_REL32 __llvm_prefetch_target_ext_3_1
++; OBJ:       prefetchit1
++; OBJ-NEXT:  IMAGE_REL_AMD64_REL32 __llvm_prefetch_target_ext_3_1
++
++; SYMS:      Name: __llvm_prefetch_target_ext_3_1
++; SYMS-NEXT: Value: 0
++; SYMS-NEXT: Section: IMAGE_SYM_UNDEFINED
++; SYMS:      StorageClass: WeakExternal
++; SYMS:      Linked: __ImageBase
++; SYMS-NEXT: Search: AntiDependency
++define void @foo() {
++  call void @declared()
++  call void @imported()
++  call void @inline_function()
++  call void @local()
++  ret void
++}
++
++; CHECK-LABEL: {{^}}bar:
++; CHECK:       callq declared
++; CHECK-NEXT:  prefetchit1 __llvm_prefetch_target_ext_3_1(%rip)
++; CHECK-NOT:   .weak_anti_dep
++define void @bar() {
++  call void @declared()
++  ret void
++}
++
++; CHECK-LABEL: {{^}}inline_function:
++; CHECK:       callq declared
++; CHECK-NEXT:  .globl __llvm_prefetch_target_inline_function_0_1
++; CHECK-NEXT:  __llvm_prefetch_target_inline_function_0_1:
++; CHECK-NEXT:  prefetchit1 __llvm_prefetch_target_inline_function_0_1(%rip)
++$inline_function = comdat any
++define linkonce_odr void @inline_function() noinline comdat {
++  call void @declared()
++  ret void
++}
++
++;; Another object file can have a local function of the same name.
++; CHECK-LABEL: {{^}}local:
++; CHECK:       callq declared
++; CHECK-NOT:   .globl
++; CHECK:       __llvm_prefetch_target_local_0_1:
++define internal void @local() noinline {
++  call void @declared()
++  ret void
++}
++
++;; Nothing but terminators can follow a tail call.
++; CHECK-LABEL: {{^}}tail:
++; CHECK:       jmp declared
++define void @tail() {
++  tail call void @declared()
++  ret void
++}
++
++; CHECK-LABEL: {{^}}conditional_tail:
++; CHECK:       jne declared
++; CHECK-NEXT:  jmp declared2
++define void @conditional_tail(i32 %a) optsize {
++  %c = icmp eq i32 %a, 0
++  br i1 %c, label %zero, label %other
++
++zero:
++  tail call void @declared2()
++  ret void
++
++other:
++  tail call void @declared()
++  ret void
++}
++
++declare void @declared()
++declare void @declared2()
++declare dllimport void @imported()
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
