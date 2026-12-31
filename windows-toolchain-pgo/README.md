@@ -24,7 +24,8 @@ marked * come from three copies of each toolchain, which tell about 0.2%. Those
 marked ** too; they are against PGO with the SIL name hashed once, and their
 debug figures leave out one very long job whose time depends on what runs beside
 it. Those marked *** are like **, but against the second combined toolchain below;
-their x86-64 debug figures are uncertain by about 1%.
+their x86-64 debug figures are uncertain by about 1%. Those marked **** are like
+**, but against the third combined toolchain without the row's change.
 
 | Experiment | ARM64 debug | ARM64 release | x86-64 debug | x86-64 release | Outcome | Patches |
 |---|---|---|---|---|---|---|
@@ -45,7 +46,6 @@ their x86-64 debug figures are uncertain by about 1%.
 | Two slow paths split off by hand, on all rows marked keep | -0.1%*, no gain shown | -0.4%* | not measured | not measured | small gain on ARM64 | `slow-path-splitting` |
 | Cost of the first use of a saved register | -0.1%*, no gain shown | +0.4%* | -0.3% | +0.2%* | no use | option `regalloc-csr-first-time-cost=16384` |
 | Training on rebuilds too | +0.1%*, no gain shown | +0.6%* | -0.3% | -0.2% | no use on ARM64, little on x86-64 | none: a profile |
-
 | LLVM's IR verifier off in release compilers, with the next two rows | -3.0%*** | -1.6%*** | -3.5%*** | -1.9%*** | open: a choice, see there | `llvm-ir-verifier` |
 | Names in module files not read | 0.0%*** | -0.1%*** | -0.1%*** | -0.2%*** | next to nothing | `module-name-table` |
 | Faster check for ASCII identifiers | +0.2%*** | +0.1%*** | 0.0%*** | -0.1%*** | no use | `identifier-checks` |
@@ -53,7 +53,8 @@ their x86-64 debug figures are uncertain by about 1%.
 | SIL pass manager without debug checks | -0.3%*** | -0.5%*** | -0.5%*** | -0.2%*** | small gain | `sil-pass-manager` |
 | LLVM pass manager without timers and signal checks | -0.1%*** | -0.1%*** | -0.4%*** | -0.1%*** | no gain shown | `llvm-pass-manager` |
 | Source locations compared without a lookup | -0.1%*** | -0.1%*** | +0.4%*** | +0.3%*** | no use | `source-location-order` |
-| AST context found without a walk | +0.9%*** | +0.6%*** | +0.7%*** | +0.3%*** | open: measured with a profile that doesn't fit | `ast-context-lookup` |
+| AST context found without a walk | -0.4%** | -0.2%** | -0.6%** | -0.5%** | keep | `ast-context-lookup` |
+| Slow paths split off by the compiler, everywhere | -0.9%**** | -1.1%**** | -0.4%**** | -0.4%**** | keep | `automatic-slow-path-splitting` |
 
 The compile commands of the release build were not run with these:
 
@@ -70,9 +71,10 @@ The compile commands of the release build were not run with these:
 | Stricter threshold for hot blocks | none | not measured | closed | `block-layout-hot-threshold` |
 | Path cloning, on the block counts | -0.1% | not measured | closed | `path-cloning-block-counts` |
 | Block counts for earlier passes | -0.1% modelled | -0.1% modelled | stopped | `early-block-counts` |
+| Contextual PGO: a profile for each path of calls | not estimated as a whole | not estimated | not built: the profile of one compile takes up to gigabytes; for code generation, where it would fit, at most -0.04% | none |
+| Code prefetched where a profile says so | at most -0.1% modelled | the processor ignores it | written and tested, not measured: see there | `code-prefetch` |
 | Hot and cold data apart | under 0.1% estimated | under 0.1% estimated | not built | none |
 | Memory in 64 KB pages | at most -0.3% estimated | at most -0.5% estimated | not built | none |
-| Slow paths split off by the compiler, everywhere | at most -3.0% modelled | at most -1.8% modelled | not built, open | none; two by hand: above |
 
 The changes marked "keep", the register cost and the training on rebuilds in
 one toolchain, which also had the driver's and the runtime's PGO, against PGO
@@ -108,7 +110,23 @@ tests, which the compilers don't affect.
 
 The rows marked *** except `identifier-checks`, all together on top of it: -2.9%
 (debug) and -2.3% (release) on ARM64, -3.9% and -2.8% on x86-64. Most of that is
-`llvm-ir-verifier`. A toolchain with them is being trained anew.
+`llvm-ir-verifier`.
+
+The third and last combined toolchain has those rows and the split slow paths as
+well, and was trained anew, which gave another -1.7% (debug) and -1.9% (release)
+on ARM64 and -0.8% on x86-64. Against compilers without PGO, three copies of each
+for the processor time and two builds of each for the wall time:
+
+| | ARM64 | x86-64 |
+|---|---|---|
+| Processor time, debug build | -31% | -29% |
+| Processor time, release build | -43% | -38% |
+| Wall time, clean debug build with tests | -38% | -23% |
+| Wall time, clean release build | -51% | -43% |
+| Wall time, rebuild after an edit of one file | -22% | not measured |
+
+The builds behind these wall times don't write an index store, those of the
+second toolchain did: the two tables' wall times can't be compared.
 
 Compilers with assertions gain as much from a profile recorded with them:
 wall time of a clean debug and release build -24% and -21% on ARM64, -14% and
@@ -119,6 +137,21 @@ toolchain from these experiments (PGO and `sil-lookup-hash`): with each Swift
 module emitted in a build edge of its own, a clean release build takes 59% less
 wall time on ARM64 and 48% less on x86-64. It needs more memory. See
 `separate-module-emission`.
+
+Another one: a clean build whose tree nobody rebuilds needn't record what a
+rebuild would want to know. Without `-incremental` for the Swift driver and with
+`-disable-incremental-llvm-codegen` for the frontend, with a toolchain from these
+experiments, three builds of each:
+
+| Wall time | ARM64 | x86-64 |
+|---|---|---|
+| Clean debug build with tests | -14% | -8% |
+| Clean release build | -9% | -9% |
+
+The compile jobs account for about half of it (processor time -7% in debug and -4%
+in release builds). The rest is the driver, which reads the dependency graph of
+every imported module for each module it builds, about a second each time. The
+objects are the same.
 
 A runtime built with a compiler's profile is not meant to be shipped: programs
 use it too. It was measured only.
