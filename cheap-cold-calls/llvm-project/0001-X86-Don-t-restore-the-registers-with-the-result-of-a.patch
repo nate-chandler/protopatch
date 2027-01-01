@@ -1,0 +1,119 @@
+From 3a2b9a3b5dd3867f628cdb6297c837f919a15b0e Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 03:57:56 -0800
+Subject: [PATCH 1/2] [X86] Don't restore the registers with the result of a
+ coldcc function
+
+On x86-64, a function with the cold calling convention preserves all general
+purpose registers but RAX, and all XMM registers. A result can be in more
+registers than RAX: a second and a third integer are in RDX and RCX, floating
+point numbers and vectors in XMM0 and XMM1. The function saved these registers
+as well and restored them right before it returned, so the calling function got
+what had been in the register before the call:
+
+  define coldcc double @twice(double %a) {     ; returned %a
+    %r = fadd double %a, %a
+    ret double %r
+  }
+
+Take the registers of the result out of the preserved ones, in the function and
+at its calls, as for preserve_most, preserve_all and regcall.
+---
+ llvm/lib/Target/X86/X86ISelLoweringCall.cpp |  1 +
+ llvm/test/CodeGen/X86/coldcc-results.ll     | 59 +++++++++++++++++++++
+ llvm/test/CodeGen/X86/statepoint-ra.ll      |  2 +-
+ 3 files changed, 61 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/X86/coldcc-results.ll
+
+diff --git a/llvm/lib/Target/X86/X86ISelLoweringCall.cpp b/llvm/lib/Target/X86/X86ISelLoweringCall.cpp
+index 8f14198cf268..d611c76f025f 100644
+--- a/llvm/lib/Target/X86/X86ISelLoweringCall.cpp
++++ b/llvm/lib/Target/X86/X86ISelLoweringCall.cpp
+@@ -53,6 +53,7 @@ static bool shouldDisableRetRegFromCSR(CallingConv::ID CC) {
+   switch (CC) {
+   default:
+     return false;
++  case CallingConv::Cold:
+   case CallingConv::X86_RegCall:
+   case CallingConv::PreserveMost:
+   case CallingConv::PreserveAll:
+diff --git a/llvm/test/CodeGen/X86/coldcc-results.ll b/llvm/test/CodeGen/X86/coldcc-results.ll
+new file mode 100644
+index 000000000000..7ea0dd5ae9ef
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/coldcc-results.ll
+@@ -0,0 +1,59 @@
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -verify-machineinstrs < %s | FileCheck %s
++
++; A function with the cold calling convention preserves nearly all registers, but
++; not those with its result: restoring them would replace the result.
++
++declare i64 @callee(i64)
++declare double @calleed(double)
++declare <4 x float> @calleev(i64)
++
++; CHECK-LABEL: two:
++; CHECK:         pushq %rcx
++; CHECK:         callq callee
++; CHECK-NEXT:    movl $7, %edx
++; CHECK-NOT:     dx
++; CHECK:         popq %rcx
++; CHECK-NOT:     dx
++; CHECK:         retq
++define coldcc { i64, i64 } @two(i64 %a) nounwind {
++  %r = call i64 @callee(i64 %a)
++  %s = insertvalue { i64, i64 } poison, i64 %r, 0
++  %t = insertvalue { i64, i64 } %s, i64 7, 1
++  ret { i64, i64 } %t
++}
++
++; CHECK-LABEL: fp:
++; CHECK:         movaps %xmm1, {{.*}}(%rsp)
++; CHECK:         callq calleed
++; CHECK-NOT:     xmm0
++; CHECK:         movaps {{.*}}(%rsp), %xmm1
++; CHECK-NOT:     xmm0
++; CHECK:         retq
++define coldcc double @fp(double %a) nounwind {
++  %r = call double @calleed(double %a)
++  ret double %r
++}
++
++; CHECK-LABEL: vector:
++; CHECK:         callq calleev
++; CHECK-NOT:     xmm0
++; CHECK:         retq
++define coldcc <4 x float> @vector(i64 %a) nounwind {
++  %r = call <4 x float> @calleev(i64 %a)
++  ret <4 x float> %r
++}
++
++; The calling function may keep a value in such a register if there is no result.
++; CHECK-LABEL: caller:
++; CHECK:         callq nothing
++; CHECK-NEXT:    callq fp
++; CHECK-NOT:     rsp
++; CHECK:         retq
++define double @caller(double %a) nounwind {
++  call coldcc void @nothing()
++  %r = call coldcc double @fp(double %a)
++  ret double %r
++}
++
++declare coldcc void @nothing()
+diff --git a/llvm/test/CodeGen/X86/statepoint-ra.ll b/llvm/test/CodeGen/X86/statepoint-ra.ll
+index 5a4e04dd7055..b68012e9dcad 100644
+--- a/llvm/test/CodeGen/X86/statepoint-ra.ll
++++ b/llvm/test/CodeGen/X86/statepoint-ra.ll
+@@ -80,7 +80,7 @@ declare token @llvm.experimental.gc.statepoint.p0(i64 , i32 , ptr, i32 , i32 , .
+ ;CHECK:     %77:fr64 = MOVSDrm_alt %fixed-stack.3, 1, $noreg, 0, $noreg :: (load (s64) from %fixed-stack.3, align 16)
+ ;CHECK:     MOV64mr %stack.0, 1, $noreg, 0, $noreg, %3 :: (store (s64) into %stack.0)
+ ;CHECK:     ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+-;CHECK:     STATEPOINT 2882400000, 0, 0, target-flags(x86-plt) @blam, 2, 9, 2, 0, 2, 59, 2, 0, 2, 1, 2, 0, 2, 0, 2, 0, 2, 26, 2, 0, 2, 0, 1, 8, %stack.0, 0, 2, 4, %68, 2, 7, 2, 0, 2, 4, %64, 2, 7, 2, 0, 2, 4, %6, 2, 7, 2, 0, 2, 4, %59, 2, 7, 2, 0, 2, 4, %52, 2, 7, 2, 0, 2, 4, %45, 2, 7, 2, 0, 2, 4, %10, 2, 7, 2, 0, 2, 4, %55, 2, 7, 2, 0, 2, 4, %77, 2, 7, 2, 0, 2, 4, %72, 2, 7, 2, 0, 2, 4, %14, 2, 7, 2, 0, 2, 4, %82, 2, 7, 2, 0, 2, 7, 2, 0, 2, 1, 1, 8, %stack.0, 0, 2, 0, 2, 1, 0, 0, csr_64_mostregs, implicit-def $rsp, implicit-def $ssp :: (volatile load store (s64) on %stack.0)
++;CHECK:     STATEPOINT 2882400000, 0, 0, target-flags(x86-plt) @blam, 2, 9, 2, 0, 2, 59, 2, 0, 2, 1, 2, 0, 2, 0, 2, 0, 2, 26, 2, 0, 2, 0, 1, 8, %stack.0, 0, 2, 4, %68, 2, 7, 2, 0, 2, 4, %64, 2, 7, 2, 0, 2, 4, %6, 2, 7, 2, 0, 2, 4, %59, 2, 7, 2, 0, 2, 4, %52, 2, 7, 2, 0, 2, 4, %45, 2, 7, 2, 0, 2, 4, %10, 2, 7, 2, 0, 2, 4, %55, 2, 7, 2, 0, 2, 4, %77, 2, 7, 2, 0, 2, 4, %72, 2, 7, 2, 0, 2, 4, %14, 2, 7, 2, 0, 2, 4, %82, 2, 7, 2, 0, 2, 7, 2, 0, 2, 1, 1, 8, %stack.0, 0, 2, 0, 2, 1, 0, 0, CustomRegMask({{[^)]*}}), implicit-def $rsp, implicit-def $ssp :: (volatile load store (s64) on %stack.0)
+ ;CHECK:     ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+ ;CHECK:     %17:gr32 = MOV32r0 implicit-def dead $eflags
+ ;CHECK:     TEST8rr %17.sub_8bit, %17.sub_8bit, implicit-def $eflags
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81

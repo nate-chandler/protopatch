@@ -1,0 +1,1434 @@
+From 0b1e86d086fb89fe57e5d700728a594ea8eb4ba6 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 04:07:48 -0800
+Subject: [PATCH 2/2] [CodeGen] Add a pass that makes cold calls cheap for the
+ calling function
+
+If a value is needed after a call, the function has to keep it in a
+callee-saved register meanwhile, and to save that register before. Often all
+calls of the function pay for this, though the call in question hardly ever
+happens: a cache is filled, a buffer grows.
+
+With -cheap-cold-calls, functions with a profile make such calls through a
+thunk with the calling convention preserve_most, if that saves instructions by
+the profile. The values can then stay in registers that the function needn't
+save, and the thunk saves those that the called function may change. In
+contrast to splitting off the slow path, the code after the call isn't copied,
+and it works if other parts of the function need a frame. The gain is smaller:
+the function saves fewer registers, but often still needs its frame.
+
+Whether a thunk is worth it depends on what is live across this call and across
+all others, so the pass runs right before instruction selection. It leaves
+alone:
+- indirect calls: the address would be one more argument, and checks of the
+  address (Control Flow Guard) belong to the calling function,
+- functions with a personality: handlers may expect values in the registers
+  that the usual convention preserves, and only in those,
+- functions that call setjmp and the like,
+- calls with a variable number of arguments, arguments in memory or in special
+  registers, and calling conventions other than C and fastcc.
+
+The pass is off by default. It supports AArch64 and x86-64 Windows, where
+preserve_most is implemented and described in the unwind information. On
+AArch64, the unwind codes for the additional registers need Windows 11 or
+later.
+---
+ llvm/include/llvm/CodeGen/Passes.h            |   4 +
+ llvm/include/llvm/InitializePasses.h          |   1 +
+ llvm/lib/CodeGen/CMakeLists.txt               |   1 +
+ llvm/lib/CodeGen/CodeGen.cpp                  |   1 +
+ llvm/lib/CodeGen/ColdCalls.cpp                | 558 ++++++++++++++++++
+ llvm/lib/CodeGen/TargetPassConfig.cpp         |   7 +
+ .../CodeGen/AArch64/cold-calls-windows.ll     | 105 ++++
+ .../Generic/cold-calls-restrictions.ll        | 231 ++++++++
+ llvm/test/CodeGen/Generic/cold-calls.ll       | 244 ++++++++
+ llvm/test/CodeGen/WinCFGuard/cold-calls.ll    |  33 ++
+ llvm/test/CodeGen/X86/cold-calls-win64.ll     |  97 +++
+ 11 files changed, 1282 insertions(+)
+ create mode 100644 llvm/lib/CodeGen/ColdCalls.cpp
+ create mode 100644 llvm/test/CodeGen/AArch64/cold-calls-windows.ll
+ create mode 100644 llvm/test/CodeGen/Generic/cold-calls-restrictions.ll
+ create mode 100644 llvm/test/CodeGen/Generic/cold-calls.ll
+ create mode 100644 llvm/test/CodeGen/WinCFGuard/cold-calls.ll
+ create mode 100644 llvm/test/CodeGen/X86/cold-calls-win64.ll
+
+diff --git a/llvm/include/llvm/CodeGen/Passes.h b/llvm/include/llvm/CodeGen/Passes.h
+index d48e1770a4d8..09c18c1a961f 100644
+--- a/llvm/include/llvm/CodeGen/Passes.h
++++ b/llvm/include/llvm/CodeGen/Passes.h
+@@ -122,6 +122,10 @@ LLVM_ABI MachineFunctionPass *createPrintMIRPass(raw_ostream &OS);
+ LLVM_ABI MachineFunctionPass *
+ createResetMachineFunctionPass(bool EmitFallbackDiag, bool AbortOnFailedISel);
+ 
++/// This pass makes cold calls go through thunks that preserve nearly all
++/// registers, so that the calling functions needn't save any for them.
++LLVM_ABI ModulePass *createColdCallsPass();
++
+ /// createCodeGenPrepareLegacyPass - Transform the code to expose more pattern
+ /// matching during instruction selection.
+ LLVM_ABI FunctionPass *createCodeGenPrepareLegacyPass();
+diff --git a/llvm/include/llvm/InitializePasses.h b/llvm/include/llvm/InitializePasses.h
+index a04bf13015e0..b37476e7f2ed 100644
+--- a/llvm/include/llvm/InitializePasses.h
++++ b/llvm/include/llvm/InitializePasses.h
+@@ -83,6 +83,7 @@ LLVM_ABI void initializeCallGraphViewerPass(PassRegistry &);
+ LLVM_ABI void initializeCallGraphWrapperPassPass(PassRegistry &);
+ LLVM_ABI void initializeCheckDebugMachineModuleLegacyPass(PassRegistry &);
+ LLVM_ABI void initializeCodeGenPrepareLegacyPassPass(PassRegistry &);
++LLVM_ABI void initializeColdCallsLegacyPass(PassRegistry &);
+ LLVM_ABI void initializeComplexDeinterleavingLegacyPassPass(PassRegistry &);
+ LLVM_ABI void initializeConstantHoistingLegacyPassPass(PassRegistry &);
+ LLVM_ABI void initializeCycleInfoWrapperPassPass(PassRegistry &);
+diff --git a/llvm/lib/CodeGen/CMakeLists.txt b/llvm/lib/CodeGen/CMakeLists.txt
+index d190ea82f77e..270a421a0de6 100644
+--- a/llvm/lib/CodeGen/CMakeLists.txt
++++ b/llvm/lib/CodeGen/CMakeLists.txt
+@@ -44,6 +44,7 @@ add_llvm_component_library(LLVMCodeGen
+   CodeGen.cpp
+   CodeGenCommonISel.cpp
+   CodeGenPrepare.cpp
++  ColdCalls.cpp
+   CommandFlags.cpp
+   ComplexDeinterleavingPass.cpp
+   CriticalAntiDepBreaker.cpp
+diff --git a/llvm/lib/CodeGen/CodeGen.cpp b/llvm/lib/CodeGen/CodeGen.cpp
+index e0ed5731144b..b7702ee150d4 100644
+--- a/llvm/lib/CodeGen/CodeGen.cpp
++++ b/llvm/lib/CodeGen/CodeGen.cpp
+@@ -32,6 +32,7 @@ void llvm::initializeCodeGen(PassRegistry &Registry) {
+   initializeCFIInstrInserterPass(Registry);
+   initializeCheckDebugMachineModuleLegacyPass(Registry);
+   initializeCodeGenPrepareLegacyPassPass(Registry);
++  initializeColdCallsLegacyPass(Registry);
+   initializeComplexDeinterleavingLegacyPassPass(Registry);
+   initializeDeadMachineInstructionElimPass(Registry);
+   initializeDebugifyMachineModulePass(Registry);
+diff --git a/llvm/lib/CodeGen/ColdCalls.cpp b/llvm/lib/CodeGen/ColdCalls.cpp
+new file mode 100644
+index 000000000000..5333c1300cfc
+--- /dev/null
++++ b/llvm/lib/CodeGen/ColdCalls.cpp
+@@ -0,0 +1,558 @@
++//===- ColdCalls.cpp - Make cold calls cheap for the calling function -----===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// A value that is needed after a call has to be in a callee-saved register or
++// in memory meanwhile. A callee-saved register must be saved before the
++// function uses it and restored in the end, and often every call of the
++// function pays for that, even if the call in question hardly ever happens:
++//
++//   f(a, b):                              f(a, b):
++//     save registers                        if (unlikely)
++//     if (unlikely)                           grow.cold_call(a);
++//       grow(a);                    =>      ... use a and b
++//     ... use a and b                       return
++//     restore registers                   grow.cold_call(a):  // preserve_most
++//     return                                save the other registers
++//                                           grow(a);
++//                                           restore them
++//                                           return
++//
++// This pass makes such calls go through a thunk with the calling convention
++// preserve_most. The calling function can then keep its values in registers
++// that it needn't save, and what is saved is paid for where the call happens.
++//
++// The pass runs right before instruction selection: whether a call is worth a
++// thunk depends on what is live across it and across all others, so nothing
++// should change that any more. It only changes direct calls, in functions with
++// a profile and without handlers for exceptions. A handler might expect values
++// in the registers that a function preserves by the usual convention, and only
++// in those.
++//
++//===----------------------------------------------------------------------===//
++
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SetVector.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/Statistic.h"
++#include "llvm/Analysis/BlockFrequencyInfo.h"
++#include "llvm/Analysis/BranchProbabilityInfo.h"
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/ProfileSummaryInfo.h"
++#include "llvm/CodeGen/Passes.h"
++#include "llvm/IR/Dominators.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/IntrinsicInst.h"
++#include "llvm/IR/Module.h"
++#include "llvm/InitializePasses.h"
++#include "llvm/Pass.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/Debug.h"
++#include "llvm/Support/Format.h"
++
++using namespace llvm;
++
++#define DEBUG_TYPE "cold-calls"
++
++STATISTIC(NumFunctionsChanged, "Number of functions with cheaper cold calls");
++STATISTIC(NumCallsChanged, "Number of calls that go through a thunk");
++STATISTIC(NumThunks, "Number of thunks");
++
++static cl::opt<double> MaxProbability(
++    "cold-calls-max-probability", cl::init(0.05), cl::Hidden,
++    cl::desc("Use a thunk only for calls that happen at most this often per "
++             "call of the function"));
++
++static cl::opt<double>
++    MinGain("cold-calls-min-gain", cl::init(1.0), cl::Hidden,
++            cl::desc("Change a function only if this is expected to save at "
++                     "least this many instructions per call"));
++
++static cl::opt<bool>
++    Force("cold-calls-force", cl::init(false), cl::Hidden,
++          cl::desc("Use a thunk for each call that can use one, with or "
++                   "without a profile (for testing)"));
++
++/// Functions with more blocks or calls than this take too long to look at.
++static constexpr unsigned MaxBlocks = 2000, MaxCalls = 500;
++
++namespace {
++
++/// What the calling conventions of a target offer.
++struct Registers {
++  /// Registers that each call preserves, and that the calling function has to
++  /// save before it uses them.
++  unsigned SavedInt, SavedFP;
++  /// More integer registers that a call with preserve_most preserves.
++  unsigned MoreInt;
++  /// Registers that one instruction saves.
++  unsigned PerInstruction;
++  /// Instructions that a thunk adds to a call.
++  unsigned ThunkCost;
++};
++
++/// The thunks of a module.
++class Thunks {
++  struct Thunk {
++    Function *F;
++    double Count;
++  };
++  /// The key is the called function and the attributes of the call and of the
++  /// thunk.
++  MapVector<std::tuple<Function *, void *, void *>, Thunk> Map;
++
++public:
++  /// Make \p CI call a thunk. \p Count is how often it does.
++  void use(CallInst &CI, double Count);
++  /// Set what depends on all calls of a thunk.
++  void finish(ProfileSummaryInfo &PSI);
++};
++
++/// A place where registers that aren't callee-saved are lost.
++struct Call {
++  Instruction *I;
++  bool CanUseThunk;
++  /// How often it happens per call of the function.
++  double Frequency = 0;
++  /// Registers for the values that are live across it.
++  unsigned Int = 0, FP = 0;
++  /// The nearest block that dominates the call and the definitions of these
++  /// values.
++  BasicBlock *Point;
++
++  Call(Instruction *I, bool CanUseThunk)
++      : I(I), CanUseThunk(CanUseThunk), Point(I->getParent()) {}
++};
++
++class ColdCalls {
++  Function &F;
++  const Registers &Regs;
++  DominatorTree DT;
++  LoopInfo LI;
++  BranchProbabilityInfo BPI;
++  BlockFrequencyInfo BFI;
++  DenseMap<const BasicBlock *, SmallSetVector<Value *, 8>> LiveIn;
++  /// Sorted by frequency.
++  SmallVector<Call, 16> Calls;
++
++public:
++  ColdCalls(Function &F, const Registers &Regs) : F(F), Regs(Regs) {}
++
++  bool run(Thunks &T);
++
++private:
++  double frequency(const BasicBlock *BB) const {
++    return double(BFI.getBlockFreq(BB).getFrequency()) /
++           double(BFI.getEntryFreq().getFrequency());
++  }
++  void computeLiveness();
++  void findLiveAcrossCalls();
++  double cost(unsigned FirstCold, SmallVectorImpl<CallInst *> &Changed) const;
++};
++
++} // namespace
++
++/// Count the registers for a value of this type. Return false if it isn't as
++/// simple as that.
++static bool countRegisters(Type *Ty, unsigned &Int, unsigned &FP) {
++  if (auto *STy = dyn_cast<StructType>(Ty))
++    return all_of(STy->elements(),
++                  [&](Type *E) { return countRegisters(E, Int, FP); });
++  if (auto *ATy = dyn_cast<ArrayType>(Ty)) {
++    if (ATy->getNumElements() > 8)
++      return false;
++    for (unsigned I = 0; I != ATy->getNumElements(); ++I)
++      if (!countRegisters(ATy->getElementType(), Int, FP))
++        return false;
++    return true;
++  }
++  if (Ty->isPointerTy())
++    ++Int;
++  else if (Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 128)
++    Int += divideCeil(Ty->getIntegerBitWidth(), 64);
++  else if (Ty->isHalfTy() || Ty->isFloatTy() || Ty->isDoubleTy() ||
++           (isa<FixedVectorType>(Ty) &&
++            Ty->getPrimitiveSizeInBits().getFixedValue() <= 128))
++    ++FP;
++  else
++    return Ty->isVoidTy();
++  return true;
++}
++
++/// Whether the instruction becomes a call.
++static bool isCall(const Instruction &I) {
++  if (auto *MI = dyn_cast<MemIntrinsic>(&I)) {
++    // Short ones are expanded in place.
++    auto *Length = dyn_cast<ConstantInt>(MI->getLength());
++    return !Length || Length->getValue().ugt(128);
++  }
++  auto *CB = dyn_cast<CallBase>(&I);
++  return CB && !isa<IntrinsicInst>(CB) && !CB->isInlineAsm() &&
++         !CB->isMustTailCall();
++}
++
++/// Whether an attribute of a function or of a call says that it preserves other
++/// registers than usual or changes the state of the processor.
++static bool isSpecial(Attribute A) {
++  if (!A.isStringAttribute())
++    return false;
++  StringRef Name = A.getKindAsString();
++  return Name == "no_caller_saved_registers" ||
++         Name == "no_callee_saved_registers" || Name.starts_with("aarch64_");
++}
++
++/// Whether a thunk can do the call.
++static bool canUseThunk(const Instruction &I) {
++  // The target of an indirect call would be one more argument, and it may have
++  // to be checked by the function that calls it.
++  auto *CI = dyn_cast<CallInst>(&I);
++  const Function *Callee = CI ? CI->getCalledFunction() : nullptr;
++  if (!Callee || Callee->isIntrinsic() || Callee->isVarArg() ||
++      CI->hasOperandBundles() || CI->doesNotReturn() ||
++      Callee->hasFnAttribute(Attribute::Naked) ||
++      (CI->getCallingConv() != CallingConv::C &&
++       CI->getCallingConv() != CallingConv::Fast))
++    return false;
++  for (AttributeList Attrs : {CI->getAttributes(), Callee->getAttributes()}) {
++    if (any_of(Attrs.getFnAttrs(), isSpecial))
++      return false;
++    // Arguments of which the called function gets a copy, and those in special
++    // registers.
++    for (Attribute::AttrKind Kind :
++         {Attribute::ByRef, Attribute::ByVal, Attribute::InAlloca,
++          Attribute::Nest, Attribute::Preallocated, Attribute::SwiftAsync,
++          Attribute::SwiftError, Attribute::SwiftSelf})
++      if (Attrs.hasAttrSomewhere(Kind))
++        return false;
++  }
++  unsigned Int = 0, FP = 0;
++  return countRegisters(CI->getType(), Int, FP) && Int <= 2 && FP <= 1 &&
++         all_of(CI->args(), [&](const Use &A) {
++           return countRegisters(A->getType(), Int, FP);
++         });
++}
++
++/// Whether the value is in a register while it is live. The address of a stack
++/// object is computed again where it is needed.
++static bool needsRegister(const Value *V) {
++  return isa<Argument>(V) ||
++         (isa<Instruction>(V) &&
++          !isa<AllocaInst>(V->stripInBoundsConstantOffsets()));
++}
++
++/// Values which each block needs from before it. Its PHI nodes are not among
++/// them, nor what they get from the predecessors.
++void ColdCalls::computeLiveness() {
++  SmallVector<BasicBlock *, 16> Worklist;
++  auto Add = [&](Value &V, BasicBlock *Def) {
++    if (!needsRegister(&V))
++      return;
++    for (Use &U : V.uses()) {
++      auto *I = cast<Instruction>(U.getUser());
++      auto *PN = dyn_cast<PHINode>(I);
++      Worklist.push_back(PN ? PN->getIncomingBlock(U) : I->getParent());
++    }
++    while (!Worklist.empty()) {
++      BasicBlock *BB = Worklist.pop_back_val();
++      if (BB != Def && DT.isReachableFromEntry(BB) && LiveIn[BB].insert(&V))
++        append_range(Worklist, predecessors(BB));
++    }
++  };
++  for (Argument &A : F.args())
++    Add(A, nullptr);
++  for (BasicBlock &BB : F)
++    for (Instruction &I : BB)
++      Add(I, &BB);
++}
++
++/// For each call, find what is live across it.
++void ColdCalls::findLiveAcrossCalls() {
++  DenseMap<const Instruction *, Call *> Index;
++  SmallSetVector<BasicBlock *, 16> Blocks;
++  for (Call &C : Calls) {
++    Index[C.I] = &C;
++    Blocks.insert(C.I->getParent());
++  }
++  for (BasicBlock *BB : Blocks) {
++    SmallSetVector<Value *, 16> Live;
++    for (BasicBlock *Succ : successors(BB)) {
++      if (auto It = LiveIn.find(Succ); It != LiveIn.end())
++        Live.insert_range(It->second);
++      for (PHINode &PN : Succ->phis())
++        if (Value *V = PN.getIncomingValueForBlock(BB); needsRegister(V))
++          Live.insert(V);
++    }
++    for (Instruction &I : reverse(*BB)) {
++      Live.remove(&I);
++      if (isa<PHINode>(I))
++        break;
++      if (Call *C = Index.lookup(&I))
++        for (Value *V : Live) {
++          countRegisters(V->getType(), C->Int, C->FP);
++          auto *Def = dyn_cast<Instruction>(V);
++          C->Point = DT.findNearestCommonDominator(
++              C->Point, Def ? Def->getParent() : &F.getEntryBlock());
++        }
++      for (Value *V : I.operands())
++        if (needsRegister(V))
++          Live.insert(V);
++    }
++  }
++}
++
++/// Instructions per call of the function for saved registers and for thunks, if
++/// calls from \p FirstCold on may use a thunk. \p Changed are those that do.
++double ColdCalls::cost(unsigned FirstCold,
++                       SmallVectorImpl<CallInst *> &Changed) const {
++  auto MayUseThunk = [&](unsigned I) {
++    return I >= FirstCold && Calls[I].CanUseThunk;
++  };
++  // What the function has to save in any case.
++  unsigned Int = 0, FP = 0;
++  for (const auto &[I, C] : enumerate(Calls)) {
++    unsigned More = MayUseThunk(I) ? Regs.MoreInt : 0;
++    Int = std::max(Int, C.Int - std::min(C.Int, More));
++    FP = std::max(FP, C.FP);
++  }
++  double Cost = 0;
++  BasicBlock *Point = nullptr;
++  for (const auto &[I, C] : enumerate(Calls)) {
++    bool NeedsSaved = C.Int + C.FP != 0;
++    if (MayUseThunk(I) && (C.Int > Int || Force)) {
++      Changed.push_back(cast<CallInst>(C.I));
++      Cost += C.Frequency * Regs.ThunkCost;
++      NeedsSaved = C.Int > Regs.MoreInt || C.FP != 0;
++    }
++    if (NeedsSaved)
++      Point = Point ? DT.findNearestCommonDominator(Point, C.Point) : C.Point;
++  }
++  if (!Point)
++    return Cost;
++  // Shrink wrapping saves registers in a block that dominates all that need
++  // them, but not in a loop.
++  while (const Loop *L = LI.getLoopFor(Point))
++    Point = DT.getNode(L->getHeader())->getIDom()->getBlock();
++  unsigned Saves =
++      divideCeil(std::min(Int, Regs.SavedInt), Regs.PerInstruction) +
++      divideCeil(std::min(FP, Regs.SavedFP), Regs.PerInstruction);
++  return Cost + frequency(Point) * 2 * Saves;
++}
++
++bool ColdCalls::run(Thunks &T) {
++  for (BasicBlock &BB : F)
++    for (Instruction &I : BB)
++      if (isCall(I))
++        Calls.emplace_back(&I, canUseThunk(I));
++  auto CanUseThunk = [](const Call &C) { return C.CanUseThunk; };
++  if (Calls.size() > MaxCalls || none_of(Calls, CanUseThunk))
++    return false;
++  DT.recalculate(F);
++  LI.analyze(DT);
++  BPI.calculate(F, LI, /*TLI=*/nullptr, &DT, /*PDT=*/nullptr);
++  BFI.calculate(F, BPI, LI);
++  erase_if(Calls, [&](const Call &C) {
++    return !DT.isReachableFromEntry(C.I->getParent());
++  });
++  for (Call &C : Calls) {
++    C.Frequency = frequency(C.I->getParent());
++    C.CanUseThunk &= Force || C.Frequency <= MaxProbability;
++  }
++  if (none_of(Calls, CanUseThunk))
++    return false;
++  computeLiveness();
++  findLiveAcrossCalls();
++
++  // If a call may use a thunk, so may all that are colder.
++  stable_sort(Calls, [](const Call &A, const Call &B) {
++    return A.Frequency > B.Frequency;
++  });
++  SmallVector<CallInst *, 8> Best, Changed;
++  double Before = cost(Calls.size(), Best), BestCost = Before;
++  for (unsigned I = Calls.size(); I-- != 0;) {
++    if (!Calls[I].CanUseThunk)
++      continue;
++    Changed.clear();
++    // Prefer fewer thunks if it makes no difference.
++    double Cost = cost(I, Changed);
++    if (Cost < BestCost - .01 || Force) {
++      BestCost = Cost;
++      std::swap(Best, Changed);
++    }
++  }
++  if (Best.empty() || (Before - BestCost < MinGain && !Force))
++    return false;
++  double Count = double(F.getEntryCount().value_or(0));
++  LLVM_DEBUG(dbgs() << "CC: " << F.getName() << ": " << Best.size() << " of "
++                    << Calls.size() << " calls, saves "
++                    << format("%.2f", Before - BestCost) << " of "
++                    << format("%.2f", Before) << " instructions per call, "
++                    << uint64_t(Count) << " calls\n");
++  for (CallInst *CI : Best)
++    T.use(*CI, Count * frequency(CI->getParent()));
++  ++NumFunctionsChanged;
++  NumCallsChanged += Best.size();
++  return true;
++}
++
++/// The attributes that a thunk takes over from the first function that uses it:
++/// those that say for what processor and in what way code is generated.
++static AttributeSet getThunkAttributes(const Function &F, bool NoThrow) {
++  AttrBuilder Attrs(F.getContext());
++  for (Attribute::AttrKind Kind :
++       {Attribute::NoImplicitFloat, Attribute::ShadowCallStack,
++        Attribute::SpeculativeLoadHardening, Attribute::UWTable})
++    if (F.hasFnAttribute(Kind))
++      Attrs.addAttribute(F.getFnAttribute(Kind));
++  for (StringRef Kind :
++       {"branch-protection-pauth-lr", "branch-target-enforcement",
++        "frame-pointer", "guarded-control-stack", "sign-return-address",
++        "sign-return-address-key", "target-cpu", "target-features", "tune-cpu"})
++    if (F.hasFnAttribute(Kind))
++      Attrs.addAttribute(F.getFnAttribute(Kind));
++  Attrs.addAttribute(Attribute::Cold);
++  Attrs.addAttribute(Attribute::NoInline);
++  if (NoThrow)
++    Attrs.addAttribute(Attribute::NoUnwind);
++  return AttributeSet::get(F.getContext(), Attrs);
++}
++
++void Thunks::use(CallInst &CI, double Count) {
++  LLVMContext &Ctx = CI.getContext();
++  Function *Callee = CI.getCalledFunction();
++  Function &Caller = *CI.getFunction();
++
++  // Of the attributes of values, the thunk needs those that say how they are
++  // passed. Others may be true for this call only.
++  AttributeList Attrs = CI.getAttributes();
++  auto Filter = [&](AttributeSet Set) {
++    AttrBuilder Kept(Ctx);
++    for (Attribute::AttrKind Kind :
++         {Attribute::InReg, Attribute::NoExt, Attribute::SExt,
++          Attribute::StructRet, Attribute::ZExt})
++      if (Set.hasAttribute(Kind))
++        Kept.addAttribute(Set.getAttribute(Kind));
++    return AttributeSet::get(Ctx, Kept);
++  };
++  SmallVector<AttributeSet, 8> Params;
++  for (unsigned I = 0; I != CI.arg_size(); ++I)
++    Params.push_back(Filter(Attrs.getParamAttrs(I)));
++  AttributeSet Ret = Filter(Attrs.getRetAttrs()), Fn;
++  if (CI.doesNotThrow())
++    Fn = Fn.addAttribute(Ctx, Attribute::NoUnwind);
++  AttributeList CallAttrs = AttributeList::get(Ctx, Fn, Ret, Params);
++  AttributeList ThunkAttrs = AttributeList::get(
++      Ctx, getThunkAttributes(Caller, CI.doesNotThrow()), Ret, Params);
++
++  Thunk &T =
++      Map[{Callee, CallAttrs.getRawPointer(), ThunkAttrs.getRawPointer()}];
++  if (!T.F) {
++    T.F = Function::Create(Callee->getFunctionType(),
++                           GlobalValue::InternalLinkage,
++                           Caller.getAddressSpace(),
++                           Callee->getName() + ".cold_call");
++    Caller.getParent()->getFunctionList().insertAfter(Caller.getIterator(),
++                                                      T.F);
++    T.F->setCallingConv(CallingConv::PreserveMost);
++    T.F->setDSOLocal(true);
++    T.F->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
++    T.F->setAttributes(ThunkAttrs);
++    IRBuilder<> Builder(BasicBlock::Create(Ctx, "", T.F));
++    CallInst *Inner = Builder.CreateCall(
++        Callee, to_vector_of<Value *>(make_pointer_range(T.F->args())));
++    Inner->setCallingConv(CI.getCallingConv());
++    Inner->setAttributes(CallAttrs);
++    Inner->setTailCallKind(CallInst::TCK_NoTail);
++    if (Inner->getType()->isVoidTy())
++      Builder.CreateRetVoid();
++    else
++      Builder.CreateRet(Inner);
++    ++NumThunks;
++  }
++  T.Count += Count;
++
++  CI.setCalledFunction(T.F);
++  CI.setCallingConv(CallingConv::PreserveMost);
++  // Targets have special sets of preserved registers for this.
++  for (unsigned I = 0; I != CI.arg_size(); ++I)
++    CI.removeParamAttr(I, Attribute::Returned);
++}
++
++void Thunks::finish(ProfileSummaryInfo &PSI) {
++  if (!PSI.hasProfileSummary())
++    return;
++  for (auto &[Key, T] : Map) {
++    uint64_t Count = uint64_t(T.Count + .5);
++    T.F->setEntryCount(Count);
++    // CodeGenPrepare, which does this for other functions, has already run.
++    if (PSI.isColdCount(Count))
++      T.F->setSectionPrefix("unlikely");
++  }
++}
++
++static std::optional<Registers> getRegisters(const Triple &TT) {
++  if (TT.isOSWindows() && TT.isAArch64() && !TT.isWindowsArm64EC())
++    return Registers{10, 8, 7, 2, 14};
++  if (TT.isOSWindows() && TT.isX86_64())
++    return Registers{8, 10, 5, 1, 16};
++  return std::nullopt;
++}
++
++static bool isCandidate(const Function &F, ProfileSummaryInfo &PSI) {
++  if (F.isDeclaration() || F.hasAvailableExternallyLinkage() ||
++      F.size() > MaxBlocks || F.hasOptNone() || F.hasMinSize() ||
++      F.hasFnAttribute(Attribute::Naked) || F.hasPersonalityFn() ||
++      F.callsFunctionThatReturnsTwice())
++    return false;
++  std::optional<uint64_t> Count = F.getEntryCount();
++  return Force || (Count && *Count && !PSI.isColdCount(*Count));
++}
++
++namespace {
++
++class ColdCallsLegacy : public ModulePass {
++public:
++  static char ID;
++
++  ColdCallsLegacy() : ModulePass(ID) {}
++
++  StringRef getPassName() const override { return "Cold Calls"; }
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<ProfileSummaryInfoWrapperPass>();
++  }
++
++  bool runOnModule(Module &M) override {
++    ProfileSummaryInfo &PSI =
++        getAnalysis<ProfileSummaryInfoWrapperPass>().getPSI();
++    std::optional<Registers> Regs = getRegisters(M.getTargetTriple());
++    if (skipModule(M) || !Regs || (!PSI.hasProfileSummary() && !Force))
++      return false;
++    SmallVector<Function *, 0> Functions;
++    for (Function &F : M)
++      if (isCandidate(F, PSI))
++        Functions.push_back(&F);
++    bool Changed = false;
++    Thunks T;
++    for (Function *F : Functions)
++      Changed |= ColdCalls(*F, *Regs).run(T);
++    T.finish(PSI);
++    return Changed;
++  }
++};
++
++} // namespace
++
++char ColdCallsLegacy::ID = 0;
++
++INITIALIZE_PASS_BEGIN(ColdCallsLegacy, DEBUG_TYPE, "Cold Calls", false, false)
++INITIALIZE_PASS_DEPENDENCY(ProfileSummaryInfoWrapperPass)
++INITIALIZE_PASS_END(ColdCallsLegacy, DEBUG_TYPE, "Cold Calls", false, false)
++
++ModulePass *llvm::createColdCallsPass() { return new ColdCallsLegacy(); }
+diff --git a/llvm/lib/CodeGen/TargetPassConfig.cpp b/llvm/lib/CodeGen/TargetPassConfig.cpp
+index 0a63857e92f4..891442484d39 100644
+--- a/llvm/lib/CodeGen/TargetPassConfig.cpp
++++ b/llvm/lib/CodeGen/TargetPassConfig.cpp
+@@ -263,6 +263,11 @@ static cl::opt<bool> DisableExpandReductions(
+     "disable-expand-reductions", cl::init(false), cl::Hidden,
+     cl::desc("Disable the expand reduction intrinsics pass from running"));
+ 
++static cl::opt<bool> EnableColdCalls(
++    "cheap-cold-calls", cl::init(false), cl::Hidden,
++    cl::desc("Call functions through thunks that preserve nearly all "
++             "registers where a profile says that the call is cold"));
++
+ /// Disable the select optimization pass.
+ static cl::opt<bool> DisableSelectOptimize(
+     "disable-select-optimize", cl::init(true), cl::Hidden,
+@@ -1097,6 +1102,8 @@ bool TargetPassConfig::addISelPasses() {
+     addPass(createTriggerCrashFunctionPass());
+ 
+   addCodeGenPrepare();
++  if (getOptLevel() != CodeGenOptLevel::None && EnableColdCalls)
++    addPass(createColdCallsPass());
+   addPassesToHandleExceptions();
+   addISelPrepare();
+ 
+diff --git a/llvm/test/CodeGen/AArch64/cold-calls-windows.ll b/llvm/test/CodeGen/AArch64/cold-calls-windows.ll
+new file mode 100644
+index 000000000000..3cdc88725820
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/cold-calls-windows.ll
+@@ -0,0 +1,105 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --include-generated-funcs --version 6
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -cheap-cold-calls -verify-machineinstrs < %s | FileCheck %s
++
++; Values that are needed after a cold call only stay in registers which the thunk
++; preserves, so the function has nothing to save. The thunk saves the volatile
++; ones, and unwinding knows about them.
++
++declare void @grow(ptr)
++
++define i64 @cached(ptr %p, i64 %a, i64 %b) uwtable !prof !20 {
++entry:
++  %v = load i64, ptr %p, align 8
++  %empty = icmp eq i64 %v, 0
++  br i1 %empty, label %fill, label %done, !prof !21
++
++fill:
++  call void @grow(ptr %p)
++  %new = load i64, ptr %p, align 8
++  br label %done
++
++done:
++  %x = phi i64 [ %v, %entry ], [ %new, %fill ]
++  %s = mul i64 %x, %a
++  %t = xor i64 %s, %b
++  store i64 %t, ptr %p, align 8
++  ret i64 %t
++}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 1000000}
++!4 = !{!"MaxCount", i64 100000}
++!5 = !{!"MaxInternalCount", i64 100000}
++!6 = !{!"MaxFunctionCount", i64 100000}
++!7 = !{!"NumCounts", i64 100}
++!8 = !{!"NumFunctions", i64 10}
++!9 = !{!"DetailedSummary", !10}
++!10 = !{!11, !12, !13}
++!11 = !{i32 10000, i64 100000, i32 1}
++!12 = !{i32 990000, i64 1000, i32 20}
++!13 = !{i32 999999, i64 10, i32 90}
++!20 = !{!"function_entry_count", i64 100000}
++!21 = !{!"branch_weights", i32 1, i32 9999}
++; CHECK-LABEL: cached:
++; CHECK:       .seh_proc cached
++; CHECK-NEXT:  // %bb.0: // %entry
++; CHECK-NEXT:    str x30, [sp, #-16]! // 8-byte Folded Spill
++; CHECK-NEXT:    .seh_save_reg_x x30, 16
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    ldr x8, [x0]
++; CHECK-NEXT:    mov x9, x0
++; CHECK-NEXT:    cbz x8, .LBB0_2
++; CHECK-NEXT:  .LBB0_1: // %done
++; CHECK-NEXT:    mul x8, x8, x1
++; CHECK-NEXT:    eor x0, x8, x2
++; CHECK-NEXT:    str x0, [x9]
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    ldr x30, [sp], #16 // 8-byte Folded Reload
++; CHECK-NEXT:    .seh_save_reg_x x30, 16
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    ret
++; CHECK-NEXT:  .LBB0_2: // %fill
++; CHECK-NEXT:    mov x0, x9
++; CHECK-NEXT:    mov x10, x2
++; CHECK-NEXT:    mov x11, x1
++; CHECK-NEXT:    bl grow.cold_call
++; CHECK-NEXT:    ldr x8, [x9]
++; CHECK-NEXT:    mov x1, x11
++; CHECK-NEXT:    mov x2, x10
++; CHECK-NEXT:    b .LBB0_1
++; CHECK-NEXT:    .seh_endfunclet
++; CHECK-NEXT:    .seh_endproc
++;
++; CHECK-LABEL: grow.cold_call:
++; CHECK:       .seh_proc grow.cold_call
++; CHECK-NEXT:  // %bb.0:
++; CHECK-NEXT:    str x30, [sp, #-64]! // 8-byte Folded Spill
++; CHECK-NEXT:    .seh_save_reg_x x30, 64
++; CHECK-NEXT:    str x9, [sp, #8] // 8-byte Spill
++; CHECK-NEXT:    .seh_save_any_reg x9, 8
++; CHECK-NEXT:    stp x10, x11, [sp, #16] // 16-byte Folded Spill
++; CHECK-NEXT:    .seh_save_any_reg_p x10, 16
++; CHECK-NEXT:    stp x12, x13, [sp, #32] // 16-byte Folded Spill
++; CHECK-NEXT:    .seh_save_any_reg_p x12, 32
++; CHECK-NEXT:    stp x14, x15, [sp, #48] // 16-byte Folded Spill
++; CHECK-NEXT:    .seh_save_any_reg_p x14, 48
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    bl grow
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    ldp x14, x15, [sp, #48] // 16-byte Folded Reload
++; CHECK-NEXT:    .seh_save_any_reg_p x14, 48
++; CHECK-NEXT:    ldp x12, x13, [sp, #32] // 16-byte Folded Reload
++; CHECK-NEXT:    .seh_save_any_reg_p x12, 32
++; CHECK-NEXT:    ldp x10, x11, [sp, #16] // 16-byte Folded Reload
++; CHECK-NEXT:    .seh_save_any_reg_p x10, 16
++; CHECK-NEXT:    ldr x9, [sp, #8] // 8-byte Reload
++; CHECK-NEXT:    .seh_save_any_reg x9, 8
++; CHECK-NEXT:    ldr x30, [sp], #64 // 8-byte Folded Reload
++; CHECK-NEXT:    .seh_save_reg_x x30, 64
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    ret
++; CHECK-NEXT:    .seh_endfunclet
++; CHECK-NEXT:    .seh_endproc
+diff --git a/llvm/test/CodeGen/Generic/cold-calls-restrictions.ll b/llvm/test/CodeGen/Generic/cold-calls-restrictions.ll
+new file mode 100644
+index 000000000000..a1568c6ecd6f
+--- /dev/null
++++ b/llvm/test/CodeGen/Generic/cold-calls-restrictions.ll
+@@ -0,0 +1,231 @@
++; REQUIRES: aarch64-registered-target, x86-registered-target
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -cheap-cold-calls -cold-calls-force -stop-after=cold-calls -o - %s | FileCheck %s --implicit-check-not='@{{.*}}.cold_call'
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -cheap-cold-calls -cold-calls-force -stop-after=cold-calls -o - %s | FileCheck %s --implicit-check-not='@{{.*}}.cold_call'
++
++; Calls that stay as they are, each for one reason. The first one shows that it
++; isn't something else.
++
++declare i64 @f(i64)
++declare void @cleanup()
++declare i64 @returns_twice(i64) returns_twice
++declare i64 @noreturn(i64) noreturn
++declare i64 @byval(ptr byval(i64))
++declare i64 @swifterror(ptr swifterror)
++declare i64 @swiftasync(ptr swiftasync)
++declare i64 @swiftself(ptr swiftself)
++declare swiftcc i64 @swift(i64)
++declare i64 @variadic(i64, ...)
++declare i64 @nest(ptr nest)
++declare preserve_mostcc i64 @preserve_most(i64)
++declare i64 @preserves_all(i64) "no_caller_saved_registers"
++declare i64 @streaming(i64) "aarch64_pstate_sm_enabled"
++declare [4 x i64] @four(i64)
++declare fp128 @quad(i64)
++declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
++declare i32 @__CxxFrameHandler3(...)
++
++; CHECK-LABEL: define i64 @changed(
++; CHECK:         call preserve_mostcc i64 @f.cold_call(i64 %a)
++; CHECK:       define internal preserve_mostcc i64 @f.cold_call(i64 %0)
++; CHECK-NEXT:    notail call i64 @f(i64 %0)
++define i64 @changed(i64 %a) {
++  %r = call i64 @f(i64 %a)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; The address would be one more argument, and Control Flow Guard checks it.
++; CHECK-LABEL: define i64 @indirect_call(
++; CHECK:         call i64 %f(i64 %a)
++define i64 @indirect_call(ptr %f, i64 %a) {
++  %r = call i64 %f(i64 %a)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; Not a call.
++; CHECK-LABEL: define i64 @inline_asm(
++; CHECK:         call i64 asm "", "=r,r"(i64 %a)
++define i64 @inline_asm(i64 %a) {
++  %r = call i64 asm "", "=r,r"(i64 %a)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; Registers are not what they were when a function returns a second time.
++; CHECK-LABEL: define i64 @calls_setjmp(
++; CHECK:         call i64 @f(i64 %a)
++define i64 @calls_setjmp(i64 %a) {
++  call i64 @returns_twice(i64 %a)
++  %r = call i64 @f(i64 %a)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; Copies of arguments are where the called function expects them.
++; CHECK-LABEL: define i64 @byval_argument(
++; CHECK:         call i64 @byval(ptr byval(i64) %p)
++define i64 @byval_argument(ptr %p, i64 %a) {
++  %r = call i64 @byval(ptr byval(i64) %p)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; The registers of these arguments are special.
++; CHECK-LABEL: define i64 @nest_argument(
++; CHECK:         call i64 @nest(ptr nest %p)
++define i64 @nest_argument(ptr %p, i64 %a) {
++  %r = call i64 @nest(ptr nest %p)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; CHECK-LABEL: define i64 @swiftasync_argument(
++; CHECK:         call i64 @swiftasync(ptr swiftasync %p)
++define i64 @swiftasync_argument(ptr %p, i64 %a) {
++  %r = call i64 @swiftasync(ptr swiftasync %p)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; CHECK-LABEL: define i64 @swiftself_argument(
++; CHECK:         call i64 @swiftself(ptr swiftself %p)
++define i64 @swiftself_argument(ptr %p, i64 %a) {
++  %r = call i64 @swiftself(ptr swiftself %p)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; CHECK-LABEL: define i64 @swifterror_argument(
++; CHECK:         call i64 @swifterror(ptr swifterror %e)
++define i64 @swifterror_argument(i64 %a) {
++  %e = alloca swifterror ptr
++  store ptr null, ptr %e
++  %r = call i64 @swifterror(ptr swifterror %e)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; The thunk would need its own type for each list of arguments.
++; CHECK-LABEL: define i64 @variadic_call(
++; CHECK:         call i64 (i64, ...) @variadic(i64 %a, i64 %a)
++define i64 @variadic_call(i64 %a) {
++  %r = call i64 (i64, ...) @variadic(i64 %a, i64 %a)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; CHECK-LABEL: define i64 @swift_convention(
++; CHECK:         call swiftcc i64 @swift(i64 %a)
++define i64 @swift_convention(i64 %a) {
++  %r = call swiftcc i64 @swift(i64 %a)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; These preserve more registers already.
++; CHECK-LABEL: define i64 @other_convention(
++; CHECK:         call preserve_mostcc i64 @preserve_most(i64 %a)
++define i64 @other_convention(i64 %a) {
++  %r = call preserve_mostcc i64 @preserve_most(i64 %a)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; CHECK-LABEL: define i64 @no_caller_saved(
++; CHECK:         call i64 @preserves_all(i64 %a)
++define i64 @no_caller_saved(i64 %a) {
++  %r = call i64 @preserves_all(i64 %a)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; The state of the processor changes for the call.
++; CHECK-LABEL: define i64 @streaming_call(
++; CHECK:         call i64 @streaming(i64 %a)
++define i64 @streaming_call(i64 %a) {
++  %r = call i64 @streaming(i64 %a)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; A result in many registers, or in one that isn't simple.
++; CHECK-LABEL: define i64 @large_result(
++; CHECK:         call [4 x i64] @four(i64 %a)
++define i64 @large_result(i64 %a) {
++  %r = call [4 x i64] @four(i64 %a)
++  %e = extractvalue [4 x i64] %r, 0
++  %s = add i64 %e, %a
++  ret i64 %s
++}
++
++; CHECK-LABEL: define i64 @quad_result(
++; CHECK:         call fp128 @quad(i64 %a)
++define i64 @quad_result(i64 %a) {
++  %r = call fp128 @quad(i64 %a)
++  %e = bitcast fp128 %r to i128
++  %u = trunc i128 %e to i64
++  %s = add i64 %u, %a
++  ret i64 %s
++}
++
++; CHECK-LABEL: define i64 @bundle(
++; CHECK:         call i64 @f(i64 %a) [ "deopt"(i64 %a) ]
++define i64 @bundle(i64 %a) {
++  %r = call i64 @f(i64 %a) [ "deopt"(i64 %a) ]
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; Which function this calls isn't known yet.
++; CHECK-LABEL: define i64 @memory_set(
++; CHECK:         call void @llvm.memset.p0.i64(
++define i64 @memory_set(ptr %p, i64 %a) {
++  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 %a, i1 false)
++  ret i64 %a
++}
++
++; This becomes a jump, which needs no registers.
++; CHECK-LABEL: define i64 @must_jump(
++; CHECK:         musttail call i64 @f(i64 %a)
++define i64 @must_jump(i64 %a) {
++  %r = musttail call i64 @f(i64 %a)
++  ret i64 %r
++}
++
++; CHECK-LABEL: define i64 @optnone(
++; CHECK:         call i64 @f(i64 %a)
++define i64 @optnone(i64 %a) optnone noinline {
++  %r = call i64 @f(i64 %a)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; CHECK-LABEL: define i64 @minsize(
++; CHECK:         call i64 @f(i64 %a)
++define i64 @minsize(i64 %a) minsize optsize {
++  %r = call i64 @f(i64 %a)
++  %s = add i64 %r, %a
++  ret i64 %s
++}
++
++; A handler may expect values in the registers that the usual convention
++; preserves, and only in those.
++; CHECK-LABEL: define i64 @handler(
++; CHECK:         call i64 @f(i64 %a)
++; CHECK:         invoke i64 @f(i64 %a)
++define i64 @handler(i64 %a) personality ptr @__CxxFrameHandler3 {
++entry:
++  %q = call i64 @f(i64 %a)
++  %r = invoke i64 @f(i64 %a)
++          to label %normal unwind label %pad
++
++normal:
++  %s = add i64 %r, %a
++  ret i64 %s
++
++pad:
++  %c = cleanuppad within none []
++  call void @cleanup() [ "funclet"(token %c) ]
++  cleanupret from %c unwind to caller
++}
+diff --git a/llvm/test/CodeGen/Generic/cold-calls.ll b/llvm/test/CodeGen/Generic/cold-calls.ll
+new file mode 100644
+index 000000000000..6b6d9b9b188e
+--- /dev/null
++++ b/llvm/test/CodeGen/Generic/cold-calls.ll
+@@ -0,0 +1,244 @@
++; REQUIRES: aarch64-registered-target, x86-registered-target
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -cheap-cold-calls -stop-after=cold-calls -o - %s | FileCheck %s --implicit-check-not='@{{.*}}.cold_call'
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -cheap-cold-calls -stop-after=cold-calls -o - %s | FileCheck %s --implicit-check-not='@{{.*}}.cold_call'
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -stop-after=codegenprepare -o - %s | FileCheck %s --check-prefix=OFF
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -cheap-cold-calls -stop-after=cold-calls -o - %s | FileCheck %s --check-prefix=OFF
++; RUN: llc -mtriple=aarch64-apple-macosx -cheap-cold-calls -stop-after=cold-calls -o - %s | FileCheck %s --check-prefix=OFF
++
++; Calls that a profile says are cold go through thunks that preserve most
++; registers.
++
++; OFF-NOT: @{{.*}}.cold_call
++
++declare void @grow(ptr)
++declare dllimport void @imported(ptr)
++declare { i64, i64 } @two(ptr, i64)
++declare i64 @hot(ptr)
++declare void @indirect_result(ptr sret([4 x i64]), ptr)
++declare zeroext i8 @small(i8 signext, i16)
++declare i64 @nothrow(ptr) nounwind
++
++; CHECK-LABEL: define i64 @cached(
++; CHECK:         call preserve_mostcc void @grow.cold_call(ptr nonnull %p)
++; CHECK:       define internal preserve_mostcc void @grow.cold_call(ptr %0) unnamed_addr #[[THUNK:[0-9]+]] !prof ![[COUNT:[0-9]+]] {{.*}}{
++; CHECK-NEXT:    notail call void @grow(ptr %0)
++; CHECK-NEXT:    ret void
++; CHECK-NEXT:  }
++define i64 @cached(ptr %p, i64 %a, i64 %b) #0 !prof !20 {
++entry:
++  %v = load i64, ptr %p, align 8
++  %empty = icmp eq i64 %v, 0
++  br i1 %empty, label %fill, label %done, !prof !21
++
++fill:
++  call void @grow(ptr nonnull %p)
++  %new = load i64, ptr %p, align 8
++  br label %done
++
++done:
++  %x = phi i64 [ %v, %entry ], [ %new, %fill ]
++  %s = mul i64 %x, %a
++  %t = xor i64 %s, %b
++  store i64 %t, ptr %p, align 8
++  ret i64 %t
++}
++
++; The thunk is shared, and there can be more than one.
++; CHECK-LABEL: define i64 @several(
++; CHECK:         call preserve_mostcc void @grow.cold_call(ptr %p)
++; CHECK:         call preserve_mostcc void @imported.cold_call(ptr %p)
++; CHECK:         call preserve_mostcc { i64, i64 } @two.cold_call(ptr %p, i64 1)
++; CHECK:       define internal preserve_mostcc { i64, i64 } @two.cold_call(ptr %0, i64 %1) unnamed_addr #[[THUNK]]
++; CHECK-NEXT:    %3 = notail call { i64, i64 } @two(ptr %0, i64 %1)
++; CHECK-NEXT:    ret { i64, i64 } %3
++; CHECK:       define internal preserve_mostcc void @imported.cold_call(ptr %0) unnamed_addr #[[THUNK]]
++; CHECK-NEXT:    notail call void @imported(ptr %0)
++define i64 @several(ptr %p, i64 %a, i64 %b) #0 !prof !20 {
++entry:
++  %v = load i64, ptr %p, align 8
++  %empty = icmp eq i64 %v, 0
++  br i1 %empty, label %fill, label %done, !prof !21
++
++fill:
++  call void @grow(ptr %p)
++  call void @imported(ptr %p)
++  %r = call { i64, i64 } @two(ptr %p, i64 1)
++  %r0 = extractvalue { i64, i64 } %r, 0
++  %r1 = extractvalue { i64, i64 } %r, 1
++  %new = add i64 %r0, %r1
++  br label %done
++
++done:
++  %x = phi i64 [ %v, %entry ], [ %new, %fill ]
++  %s = mul i64 %x, %a
++  %t = xor i64 %s, %b
++  store i64 %t, ptr %p, align 8
++  ret i64 %t
++}
++
++; Values are passed to and from the thunk as before. What is known about them
++; may be true for this call only.
++; CHECK-LABEL: define i64 @kinds(
++; CHECK:         call preserve_mostcc void @indirect_result.cold_call(ptr sret([4 x i64]) %buf, ptr align 8 %p)
++; CHECK:         call preserve_mostcc zeroext i8 @small.cold_call(i8 signext 3, i16 4)
++; CHECK:         call preserve_mostcc i64 @nothrow.cold_call(ptr %p) #[[NOUNWIND:[0-9]+]]
++; CHECK:       define internal preserve_mostcc i64 @nothrow.cold_call(ptr %0) unnamed_addr #[[THUNKNOUNWIND:[0-9]+]]
++; CHECK-NEXT:    %2 = notail call i64 @nothrow(ptr %0) #[[NOUNWIND]]
++; CHECK:       define internal preserve_mostcc zeroext i8 @small.cold_call(i8 signext %0, i16 %1)
++; CHECK-NEXT:    %3 = notail call zeroext i8 @small(i8 signext %0, i16 %1)
++; CHECK:       define internal preserve_mostcc void @indirect_result.cold_call(ptr sret([4 x i64]) %0, ptr %1)
++; CHECK-NEXT:    notail call void @indirect_result(ptr sret([4 x i64]) %0, ptr %1)
++define i64 @kinds(ptr %p, i64 %a, i64 %b) #0 !prof !20 {
++entry:
++  %buf = alloca [4 x i64], align 8
++  %v = load i64, ptr %p, align 8
++  %empty = icmp eq i64 %v, 0
++  br i1 %empty, label %fill, label %done, !prof !21
++
++fill:
++  call void @indirect_result(ptr sret([4 x i64]) %buf, ptr align 8 %p)
++  %r0 = call zeroext i8 @small(i8 signext 3, i16 4)
++  %r1 = call i64 @nothrow(ptr %p) nounwind
++  br label %done
++
++done:
++  %x = phi i64 [ %v, %entry ], [ %r1, %fill ]
++  %s = mul i64 %x, %a
++  %t = xor i64 %s, %b
++  store i64 %t, ptr %p, align 8
++  ret i64 %t
++}
++
++; If all values must survive another call anyway, nothing is gained.
++; CHECK-LABEL: define i64 @also_hot(
++; CHECK:         call void @grow(ptr %p)
++define i64 @also_hot(ptr %p, i64 %a, i64 %b) #0 !prof !20 {
++entry:
++  %v = call i64 @hot(ptr %p)
++  %empty = icmp eq i64 %v, 0
++  br i1 %empty, label %fill, label %done, !prof !21
++
++fill:
++  call void @grow(ptr %p)
++  %new = load i64, ptr %p, align 8
++  br label %done
++
++done:
++  %x = phi i64 [ %v, %entry ], [ %new, %fill ]
++  %s = mul i64 %x, %a
++  %t = xor i64 %s, %b
++  store i64 %t, ptr %p, align 8
++  ret i64 %t
++}
++
++; A call that isn't cold.
++; CHECK-LABEL: define i64 @not_cold(
++; CHECK:         call void @grow(ptr %p)
++define i64 @not_cold(ptr %p, i64 %a, i64 %b) #0 !prof !20 {
++entry:
++  %v = load i64, ptr %p, align 8
++  %empty = icmp eq i64 %v, 0
++  br i1 %empty, label %fill, label %done, !prof !22
++
++fill:
++  call void @grow(ptr %p)
++  %new = load i64, ptr %p, align 8
++  br label %done
++
++done:
++  %x = phi i64 [ %v, %entry ], [ %new, %fill ]
++  %s = mul i64 %x, %a
++  %t = xor i64 %s, %b
++  store i64 %t, ptr %p, align 8
++  ret i64 %t
++}
++
++; Nothing is live across this call.
++; CHECK-LABEL: define i64 @last(
++; CHECK:         call void @grow(ptr %p)
++define i64 @last(ptr %p, i64 %a, i64 %b) #0 !prof !20 {
++entry:
++  %v = load i64, ptr %p, align 8
++  %empty = icmp eq i64 %v, 0
++  br i1 %empty, label %fill, label %done, !prof !21
++
++fill:
++  call void @grow(ptr %p)
++  ret i64 0
++
++done:
++  %s = mul i64 %v, %a
++  %t = xor i64 %s, %b
++  ret i64 %t
++}
++
++; A function that is hardly ever called.
++; CHECK-LABEL: define i64 @cold(
++; CHECK:         call void @grow(ptr %p)
++define i64 @cold(ptr %p, i64 %a, i64 %b) #0 !prof !23 {
++entry:
++  %v = load i64, ptr %p, align 8
++  %empty = icmp eq i64 %v, 0
++  br i1 %empty, label %fill, label %done, !prof !21
++
++fill:
++  call void @grow(ptr %p)
++  %new = load i64, ptr %p, align 8
++  br label %done
++
++done:
++  %x = phi i64 [ %v, %entry ], [ %new, %fill ]
++  %s = mul i64 %x, %a
++  %t = xor i64 %s, %b
++  store i64 %t, ptr %p, align 8
++  ret i64 %t
++}
++
++; No profile.
++; CHECK-LABEL: define i64 @no_profile(
++; CHECK:         call void @grow(ptr %p)
++define i64 @no_profile(ptr %p, i64 %a, i64 %b) #0 {
++entry:
++  %v = load i64, ptr %p, align 8
++  %empty = icmp eq i64 %v, 0
++  br i1 %empty, label %fill, label %done
++
++fill:
++  call void @grow(ptr %p)
++  %new = load i64, ptr %p, align 8
++  br label %done
++
++done:
++  %x = phi i64 [ %v, %entry ], [ %new, %fill ]
++  %s = mul i64 %x, %a
++  %t = xor i64 %s, %b
++  store i64 %t, ptr %p, align 8
++  ret i64 %t
++}
++
++; CHECK: attributes #[[THUNK]] = { cold noinline uwtable "target-cpu"="generic" }
++; CHECK: attributes #[[THUNKNOUNWIND]] = { cold noinline nounwind uwtable "target-cpu"="generic" }
++; The sum for @cached and @several.
++; CHECK: ![[COUNT]] = !{!"function_entry_count", i64 20}
++
++attributes #0 = { mustprogress uwtable "target-cpu"="generic" "no-trapping-math"="true" }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 1000000}
++!4 = !{!"MaxCount", i64 100000}
++!5 = !{!"MaxInternalCount", i64 100000}
++!6 = !{!"MaxFunctionCount", i64 100000}
++!7 = !{!"NumCounts", i64 100}
++!8 = !{!"NumFunctions", i64 10}
++!9 = !{!"DetailedSummary", !10}
++!10 = !{!11, !12, !13}
++!11 = !{i32 10000, i64 100000, i32 1}
++!12 = !{i32 990000, i64 1000, i32 20}
++!13 = !{i32 999999, i64 10, i32 90}
++!20 = !{!"function_entry_count", i64 100000}
++!21 = !{!"branch_weights", i32 1, i32 9999}
++!22 = !{!"branch_weights", i32 1, i32 2}
++!23 = !{!"function_entry_count", i64 1}
+diff --git a/llvm/test/CodeGen/WinCFGuard/cold-calls.ll b/llvm/test/CodeGen/WinCFGuard/cold-calls.ll
+new file mode 100644
+index 000000000000..923c03aa02f1
+--- /dev/null
++++ b/llvm/test/CodeGen/WinCFGuard/cold-calls.ll
+@@ -0,0 +1,33 @@
++; REQUIRES: aarch64-registered-target, x86-registered-target
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -cheap-cold-calls -cold-calls-force -verify-machineinstrs -o - %s | FileCheck %s --check-prefixes=CHECK,A64
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -cheap-cold-calls -cold-calls-force -verify-machineinstrs -o - %s | FileCheck %s --check-prefixes=CHECK,X64
++
++; With Control Flow Guard, indirect calls stay where their checks are, and
++; thunks aren't valid targets of indirect calls. The function whose address is
++; taken still is.
++
++declare i64 @f(i64)
++@pointer = global ptr @f
++
++; CHECK-LABEL: calls:
++; A64:           bl f.cold_call
++; A64:           __guard_check_icall_fptr
++; X64:           callq f.cold_call
++; X64:           callq *__guard_dispatch_icall_fptr(%rip)
++; CHECK-LABEL: f.cold_call:
++; A64:           bl f{{$}}
++; X64:           callq f{{$}}
++define i64 @calls(i64 %a, ptr %p) {
++  %r = call i64 @f(i64 %a)
++  %s = add i64 %r, %a
++  %t = call i64 %p(i64 %s)
++  %u = add i64 %t, %a
++  ret i64 %u
++}
++
++; CHECK:         .section .gfids$y,"dr"
++; CHECK-NEXT:    .symidx f{{$}}
++; CHECK-NOT:     .symidx
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 2, !"cfguard", i32 2}
+diff --git a/llvm/test/CodeGen/X86/cold-calls-win64.ll b/llvm/test/CodeGen/X86/cold-calls-win64.ll
+new file mode 100644
+index 000000000000..c635d62ff995
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/cold-calls-win64.ll
+@@ -0,0 +1,97 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --include-generated-funcs --version 6
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -cheap-cold-calls -verify-machineinstrs < %s | FileCheck %s
++
++; Values that are needed after a cold call only stay in registers which the thunk
++; preserves, so the function has nothing to save. The thunk saves the volatile
++; ones, and unwinding knows about them.
++
++declare void @grow(ptr)
++
++define i64 @cached(ptr %p, i64 %a, i64 %b) uwtable !prof !20 {
++entry:
++  %v = load i64, ptr %p, align 8
++  %empty = icmp eq i64 %v, 0
++  br i1 %empty, label %fill, label %done, !prof !21
++
++fill:
++  call void @grow(ptr %p)
++  %new = load i64, ptr %p, align 8
++  br label %done
++
++done:
++  %x = phi i64 [ %v, %entry ], [ %new, %fill ]
++  %s = mul i64 %x, %a
++  %t = xor i64 %s, %b
++  store i64 %t, ptr %p, align 8
++  ret i64 %t
++}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"ProfileSummary", !1}
++!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}
++!2 = !{!"ProfileFormat", !"InstrProf"}
++!3 = !{!"TotalCount", i64 1000000}
++!4 = !{!"MaxCount", i64 100000}
++!5 = !{!"MaxInternalCount", i64 100000}
++!6 = !{!"MaxFunctionCount", i64 100000}
++!7 = !{!"NumCounts", i64 100}
++!8 = !{!"NumFunctions", i64 10}
++!9 = !{!"DetailedSummary", !10}
++!10 = !{!11, !12, !13}
++!11 = !{i32 10000, i64 100000, i32 1}
++!12 = !{i32 990000, i64 1000, i32 20}
++!13 = !{i32 999999, i64 10, i32 90}
++!20 = !{!"function_entry_count", i64 100000}
++!21 = !{!"branch_weights", i32 1, i32 9999}
++; CHECK-LABEL: cached:
++; CHECK:       # %bb.0: # %entry
++; CHECK-NEXT:    pushq %rax
++; CHECK-NEXT:    .seh_stackalloc 8
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    movq (%rcx), %rax
++; CHECK-NEXT:    testq %rax, %rax
++; CHECK-NEXT:    je .LBB0_1
++; CHECK-NEXT:  .LBB0_2: # %done
++; CHECK-NEXT:    imulq %rdx, %rax
++; CHECK-NEXT:    xorq %r8, %rax
++; CHECK-NEXT:    movq %rax, (%rcx)
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    popq %rcx
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB0_1: # %fill
++; CHECK-NEXT:    callq grow.cold_call
++; CHECK-NEXT:    movq (%rcx), %rax
++; CHECK-NEXT:    jmp .LBB0_2
++; CHECK-NEXT:    .seh_endproc
++;
++; CHECK-LABEL: grow.cold_call:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    pushq %r10
++; CHECK-NEXT:    .seh_pushreg %r10
++; CHECK-NEXT:    pushq %r9
++; CHECK-NEXT:    .seh_pushreg %r9
++; CHECK-NEXT:    pushq %r8
++; CHECK-NEXT:    .seh_pushreg %r8
++; CHECK-NEXT:    pushq %rdx
++; CHECK-NEXT:    .seh_pushreg %rdx
++; CHECK-NEXT:    pushq %rcx
++; CHECK-NEXT:    .seh_pushreg %rcx
++; CHECK-NEXT:    pushq %rax
++; CHECK-NEXT:    .seh_pushreg %rax
++; CHECK-NEXT:    subq $40, %rsp
++; CHECK-NEXT:    .seh_stackalloc 40
++; CHECK-NEXT:    .seh_endprologue
++; CHECK-NEXT:    callq grow
++; CHECK-NEXT:    nop
++; CHECK-NEXT:    .seh_startepilogue
++; CHECK-NEXT:    addq $40, %rsp
++; CHECK-NEXT:    popq %rax
++; CHECK-NEXT:    popq %rcx
++; CHECK-NEXT:    popq %rdx
++; CHECK-NEXT:    popq %r8
++; CHECK-NEXT:    popq %r9
++; CHECK-NEXT:    popq %r10
++; CHECK-NEXT:    .seh_endepilogue
++; CHECK-NEXT:    retq
++; CHECK-NEXT:    .seh_endproc
