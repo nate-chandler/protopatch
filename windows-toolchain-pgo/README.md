@@ -58,6 +58,7 @@ their x86-64 debug figures are uncertain by about 1%. Those marked **** are like
 | Slow paths split off by the compiler, everywhere | -0.9%**** | -1.1%**** | -0.4%**** | -0.4%**** | keep | `automatic-slow-path-splitting` |
 | Faster start of swift-frontend: one search for Visual Studio, swift-syntax linked statically | -1.3%***** | -0.9%***** | -1.3%***** | -0.8%***** | keep | `windows-compiler-start` |
 | Cold calls made cheap, hot and cold data apart, no thunks for C runtime calls, import hints: all four together | -0.7%***** | -0.6%***** | -0.5%***** | -0.4%***** | small gain | `cheap-cold-calls`, `coff-static-data-groups`, `coff-import-libcalls`, `coff-import-hints` |
+| BOLT for the compilers' images, on the block counts and the faster start | not built | not built | -0.4%***** | -0.3%***** | small gain, for Swift only | `bolt-pe` |
 | Stricter threshold for hot code in all of LLVM | +0.4%***** | +0.8%***** | -0.3%***** | +0.2%***** | no use | option `profile-summary-cutoff-hot=999000` |
 
 The compile commands of the release build were not run with these:
@@ -81,7 +82,6 @@ The compile commands of the release build were not run with these:
 | Targets of indirect calls that the profile runtime lost | +0.1%/0.0% (debug/release) | -0.2%/0.0% | a fix without a gain shown | `indirect-call-targets` |
 | Import hints, for the start of a process | -0.1%/-0.1% | -0.2%/0.0% | small gain, by the cycles of a start | `coff-import-hints` |
 | Vtable profiles: compare the vtable, not the function | at most -0.06% estimated | at most -0.08% estimated | not built | none |
-| BOLT for Windows images, on the block counts | not measured | -0.1 to -0.2% estimated | built for x86-64, being measured | not yet published |
 | Memory in 64 KB pages | at most -0.3% estimated | at most -0.5% estimated | not built | none |
 
 The changes marked "keep", the register cost and the training on rebuilds in
