@@ -39,7 +39,8 @@ copies of each, all object files the same):
 | Code moved, nothing else | 0.0% | +0.1% |
 | Small functions inlined, blocks reordered | -0.4% | -0.3% |
 
-The standard error is 0.13% and 0.06%. All of the gain is in Swift's commands (-0.5% and -0.3%), none in clang's. BOLT
+The standard error is 0.13% and 0.06%. All of the gain is in Swift's commands (-0.5% and -0.3%), none in clang's.
+Measured again with a newer toolchain: -0.7% (standard error 0.3%) and -0.4% (0.2%), again only in Swift's. BOLT
 takes about half a minute for each image.
 
 Programs that are changed after the link (a manifest, another allocator) have to be changed
