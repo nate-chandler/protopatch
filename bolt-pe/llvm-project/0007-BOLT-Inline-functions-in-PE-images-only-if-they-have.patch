@@ -1,0 +1,141 @@
+From 31501e0e82dca6784185a3ba7728f3dea6da8b11 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:25:31 -0800
+Subject: [PATCH 7/7] [BOLT] Inline functions in PE images only if they have no
+ frame
+
+The unwind data describes the frame of one function at a time, so code with a
+frame of its own can't be inlined. Neither can functions be inlined in place of
+a tail call behind an epilogue, which has to be right before a jump or a return.
+---
+ bolt/lib/Passes/Inliner.cpp | 19 +++++++++-
+ bolt/test/X86/COFF/inline.s | 76 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 94 insertions(+), 1 deletion(-)
+ create mode 100644 bolt/test/X86/COFF/inline.s
+
+diff --git a/bolt/lib/Passes/Inliner.cpp b/bolt/lib/Passes/Inliner.cpp
+index 775e4a36f39e..e0782c0df548 100644
+--- a/bolt/lib/Passes/Inliner.cpp
++++ b/bolt/lib/Passes/Inliner.cpp
+@@ -161,6 +161,13 @@ InliningInfo getInliningInfo(const BinaryFunction &BF) {
+   bool HasCFI = false;
+   bool IsLeaf = true;
+ 
++  // In PE images, code of a function with a frame would need unwind data for
++  // both frames. Calls and changes of the stack pointer require a frame.
++  if (BC.IsPE && any_of(BF, [](const BinaryBasicBlock &BB) {
++        return BB.getCFIState() != 0;
++      }))
++    return INL_NONE;
++
+   // Perform necessary checks unless the option overrides it.
+   if (!opts::mustConsider(BF)) {
+     if (BF.hasSDTMarker())
+@@ -369,7 +376,10 @@ Inliner::inlineCall(BinaryBasicBlock &CallerBB,
+         break;
+       }
+ 
+-      MIB.convertTailCallToCall(Inst);
++      const bool IsConverted = MIB.convertTailCallToCall(Inst);
++      assert((IsConverted || !MIB.isTailCall(Inst)) &&
++             "unexpected kind of tail call");
++      (void)IsConverted;
+ 
+       // Propagate EH-related info to call instructions.
+       if (CSIsInvoke) {
+@@ -475,6 +485,13 @@ bool Inliner::inlineCallsInFunction(BinaryFunction &Function) {
+         continue;
+       }
+ 
++      // The unwinder of Windows knows an epilogue by the jump or return right
++      // behind it.
++      if (BC.IsPE && IsTailCall && BB->getCFIState() != 0) {
++        ++InstIt;
++        continue;
++      }
++
+       int64_t SizeAfterInlining;
+       if (IsTailCall)
+         SizeAfterInlining =
+diff --git a/bolt/test/X86/COFF/inline.s b/bolt/test/X86/COFF/inline.s
+new file mode 100644
+index 000000000000..28ac1bf6bdec
+--- /dev/null
++++ b/bolt/test/X86/COFF/inline.s
+@@ -0,0 +1,76 @@
++## Check that functions are inlined in PE images only where the unwinder can do
++## without data for the inlined function.
++
++# REQUIRES: lld-link
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-pc-windows-msvc %s -o %t.obj
++# RUN: lld-link /nologo /dll /noentry /export:caller /export:leaf \
++# RUN:   /debug:symtab /out:%t.dll %t.obj
++# RUN: llvm-bolt %t.dll -o %t.bolt.dll -inline-small-functions \
++# RUN:   -inline-small-functions-bytes=16 | FileCheck %s
++# RUN: llvm-objdump -d -j .text.b %t.bolt.dll | FileCheck %s --check-prefix=CODE
++
++# CHECK: 5 of 5 functions will be moved
++# CHECK: inlined 0 calls at 3 call sites
++
++# CODE:      <caller>:
++# CODE-NEXT: pushq %rbx
++# CODE-NEXT: subq $0x20, %rsp
++# CODE-NEXT: movq 0x8(%rcx), %rax
++## The tail call of an inlined function becomes a call.
++# CODE-NEXT: movq 0x10(%rcx), %rcx
++# CODE-NEXT: callq *%rax
++## This one has a frame.
++# CODE-NEXT: callq {{.*}} <framed>
++# CODE-NEXT: addq $0x20, %rsp
++# CODE-NEXT: popq %rbx
++## The jump has to stay behind the epilogue.
++# CODE-NEXT: jmp {{.*}} <getter>
++# CODE:      <leaf>:
++# CODE-NEXT: leaq 0x10(%rcx), %rcx
++# CODE-NEXT: movq 0x8(%rcx), %rax
++# CODE-NEXT: retq
++
++        .text
++        .globl caller
++        .p2align 4
++caller:
++        .seh_proc caller
++        pushq %rbx
++        .seh_pushreg %rbx
++        subq $32, %rsp
++        .seh_stackalloc 32
++        .seh_endprologue
++        callq getter
++        callq forward
++        callq framed
++        addq $32, %rsp
++        popq %rbx
++        jmp getter
++        .seh_endproc
++
++        .globl leaf
++        .p2align 4
++leaf:
++        leaq 16(%rcx), %rcx
++        jmp getter
++
++        .p2align 4
++getter:
++        movq 8(%rcx), %rax
++        retq
++
++        .p2align 4
++forward:
++        movq 16(%rcx), %rcx
++        rex64 jmpq *%rax
++
++        .p2align 4
++framed:
++        .seh_proc framed
++        pushq %rbx
++        .seh_pushreg %rbx
++        .seh_endprologue
++        popq %rbx
++        retq
++        .seh_endproc

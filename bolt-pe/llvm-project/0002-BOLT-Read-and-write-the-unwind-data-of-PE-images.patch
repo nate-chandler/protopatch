@@ -1,0 +1,914 @@
+From c37e007e0f9416ed3e673c0dc272c5af3b4fc3a8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:25:28 -0800
+Subject: [PATCH 2/7] [BOLT] Read and write the unwind data of PE images
+
+x86-64 Windows describes each range of code with a RUNTIME_FUNCTION: its
+prologue and what that has done to the stack and the registers. There is nothing
+about epilogues, which the unwinder recognizes by decoding instructions, and a
+function without an entry is a leaf.
+
+Each distinct frame of the input becomes a CFI state, thus the passes that keep
+CFI states consistent keep the frames consistent as well. After emission, each
+run of blocks with the same frame gets an entry: with the original unwind codes
+if it starts with the prologue, else chained to the entry that does.
+
+Where a jump or a call has to look different for the unwinder, such as tail calls
+through a register, which have a REX.W prefix, FinalizeWinUnwind takes care of
+it.
+---
+ bolt/include/bolt/Core/BinaryBasicBlock.h |   3 +
+ bolt/include/bolt/Core/BinaryContext.h    |   8 +
+ bolt/include/bolt/Core/BinaryFunction.h   |   1 +
+ bolt/include/bolt/Core/MCPlusBuilder.h    |   4 +
+ bolt/include/bolt/Core/WinUnwind.h        | 167 +++++++
+ bolt/include/bolt/Passes/BinaryPasses.h   |  10 +
+ bolt/lib/Core/BinaryContext.cpp           |   1 +
+ bolt/lib/Core/BinaryFunction.cpp          |   3 +-
+ bolt/lib/Core/CMakeLists.txt              |   1 +
+ bolt/lib/Core/WinUnwind.cpp               | 514 ++++++++++++++++++++++
+ bolt/lib/Passes/BinaryPasses.cpp          |   8 +
+ bolt/lib/Rewrite/BinaryPassManager.cpp    |   3 +
+ bolt/lib/Target/X86/X86MCPlusBuilder.cpp  |   8 +
+ 13 files changed, 730 insertions(+), 1 deletion(-)
+ create mode 100644 bolt/include/bolt/Core/WinUnwind.h
+ create mode 100644 bolt/lib/Core/WinUnwind.cpp
+
+diff --git a/bolt/include/bolt/Core/BinaryBasicBlock.h b/bolt/include/bolt/Core/BinaryBasicBlock.h
+index 0d0f17428b44..f7117b5ab7ed 100644
+--- a/bolt/include/bolt/Core/BinaryBasicBlock.h
++++ b/bolt/include/bolt/Core/BinaryBasicBlock.h
+@@ -533,6 +533,9 @@ public:
+     CFIState = NewCFIState;
+   }
+ 
++  /// Set CFI state at entry to this basic block to another one than before.
++  void resetCFIState(int32_t NewCFIState) { CFIState = NewCFIState; }
++
+   /// Return CFI state (expected) at entry of this basic block.
+   int32_t getCFIState() const {
+     assert(CFIState >= 0 && "unknown CFI state");
+diff --git a/bolt/include/bolt/Core/BinaryContext.h b/bolt/include/bolt/Core/BinaryContext.h
+index 73ccb911039d..a047d23e5836 100644
+--- a/bolt/include/bolt/Core/BinaryContext.h
++++ b/bolt/include/bolt/Core/BinaryContext.h
+@@ -67,6 +67,7 @@ using namespace object;
+ namespace bolt {
+ 
+ class BinaryFunction;
++class WinUnwindInfo;
+ 
+ using BinaryFunctionListType = std::vector<BinaryFunction *>;
+ using ConstBinaryFunctionListType = std::vector<const BinaryFunction *>;
+@@ -715,6 +716,13 @@ public:
+   /// Indicates if the binary is Linux kernel.
+   bool IsLinuxKernel{false};
+ 
++  /// Indicates if the binary is a PE image. It is processed with an ELF target
++  /// triple, since the emitted code goes through the same steps.
++  bool IsPE{false};
++
++  /// Unwind data of a PE image.
++  std::unique_ptr<WinUnwindInfo> WinUnwind;
++
+   /// Indicates if relocations are available for usage.
+   bool HasRelocations{false};
+ 
+diff --git a/bolt/include/bolt/Core/BinaryFunction.h b/bolt/include/bolt/Core/BinaryFunction.h
+index b3af846c4eb5..4972a3c8fc99 100644
+--- a/bolt/include/bolt/Core/BinaryFunction.h
++++ b/bolt/include/bolt/Core/BinaryFunction.h
+@@ -733,6 +733,7 @@ private:
+   friend class RewriteInstance;
+   friend class BinaryContext;
+   friend class DataReader;
++  friend class WinUnwindInfo;
+   friend class DataAggregator;
+ 
+   static std::string buildCodeSectionName(StringRef Name,
+diff --git a/bolt/include/bolt/Core/MCPlusBuilder.h b/bolt/include/bolt/Core/MCPlusBuilder.h
+index aae520d5afe5..c32614974ad9 100644
+--- a/bolt/include/bolt/Core/MCPlusBuilder.h
++++ b/bolt/include/bolt/Core/MCPlusBuilder.h
+@@ -1699,6 +1699,10 @@ public:
+     return false;
+   }
+ 
++  /// Make an indirect tail call look like the end of an epilogue to the
++  /// unwinder of Windows, which tells it from other jumps by its encoding.
++  virtual void markTailCallForUnwinder(MCInst &Inst) {}
++
+   /// Perform any additional actions to transform a (conditional) tail call
+   /// into a (conditional) jump. Assume the target was already replaced with
+   /// a local one, so the default is to do nothing more.
+diff --git a/bolt/include/bolt/Core/WinUnwind.h b/bolt/include/bolt/Core/WinUnwind.h
+new file mode 100644
+index 000000000000..f60b4ea7cb86
+--- /dev/null
++++ b/bolt/include/bolt/Core/WinUnwind.h
+@@ -0,0 +1,167 @@
++//===- bolt/Core/WinUnwind.h - Unwind data of PE images ---------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Reads the unwind data of x86-64 PE images (.pdata and .xdata) and makes new
++// entries for code that moved.
++//
++// An entry of the exception directory covers a range of code and points to a
++// record that says how the range's prologue sets up the frame. Code that has no
++// entry has no frame. A record can be chained to the record of another range:
++// then all that range's prologue does applies, too. Thus a function whose
++// blocks aren't contiguous has one range with the prologue, the primary, and
++// chained ranges for the rest. A function that sets its frame up late has
++// blocks without an entry in between.
++//
++// All ranges with the same primary form a frame here. For the unwinder, it
++// doesn't matter where the blocks of a frame are and in what order, as long as
++// each has an entry that leads to the primary, and the primary starts at the
++// prologue. So each basic block is given the frame that it had in the input,
++// and after the new layout is known, every run of blocks of the same frame gets
++// an entry.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef BOLT_CORE_WIN_UNWIND_H
++#define BOLT_CORE_WIN_UNWIND_H
++
++#include "llvm/ADT/ArrayRef.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/StringRef.h"
++#include "llvm/Support/Error.h"
++#include <optional>
++#include <vector>
++
++namespace llvm {
++namespace object {
++class COFFObjectFile;
++}
++
++namespace bolt {
++
++class BinaryBasicBlock;
++class BinaryContext;
++class BinaryFunction;
++
++class WinUnwindInfo {
++public:
++  /// The number of a frame. Zero stands for code without an unwind entry.
++  using FrameID = uint32_t;
++
++  /// An entry of the input's exception directory.
++  struct Entry {
++    uint32_t Begin;
++    uint32_t End;
++    uint32_t Info;
++    FrameID Frame;
++    /// Whether the range starts with a prologue: some unwind codes apply only
++    /// past one of its instructions.
++    bool HasProlog;
++  };
++
++  /// All entries with the same primary.
++  struct Frame {
++    /// The primary.
++    Entry Primary;
++    /// The index of the entry that starts with the prologue.
++    std::optional<uint32_t> Prolog;
++    /// The first and the last entry.
++    uint32_t FirstEntry;
++    uint32_t LastEntry;
++    /// Why functions with this frame can't be moved, or null.
++    const char *Unsupported = nullptr;
++  };
++
++  WinUnwindInfo(BinaryContext &BC, uint64_t ImageBase)
++      : BC(BC), ImageBase(ImageBase) {}
++
++  /// Read the exception directory of \p File.
++  Error read(const object::COFFObjectFile &File);
++
++  ArrayRef<Entry> entries() const { return Entries; }
++
++  /// Return the entries that overlap with the addresses from \p Begin to
++  /// \p End.
++  ArrayRef<Entry> entriesInRange(uint64_t Begin, uint64_t End) const;
++
++  const Frame &getFrame(FrameID ID) const { return Frames[ID]; }
++  FrameID getNumFrames() const { return Frames.size(); }
++
++  /// Return why the function can't be moved because of its unwind data, or
++  /// null.
++  const char *checkFunction(const BinaryFunction &BF) const;
++
++  /// Make each entry's range begin and end with a basic block. To be called
++  /// for a disassembled function. Return an explanation if that isn't possible.
++  const char *splitAtRanges(BinaryFunction &BF) const;
++
++  /// Annotate the basic blocks of \p BF with their frames, as CFI states.
++  /// Passes maintain them.
++  void assignFrames(BinaryFunction &BF);
++
++  /// Move the frames out of the CFI states to this object, and make sure that
++  /// return addresses don't fall into code of another frame. To be called when
++  /// the layout of \p BF is final.
++  void finalizeFrames(BinaryFunction &BF);
++
++  /// Note where the emitted function's blocks are. \p Code is the output, and
++  /// \p CodeAddress its address.
++  void addOutputRanges(const BinaryFunction &BF, StringRef Code,
++                       uint64_t CodeAddress);
++
++  /// Append records for the output to \p Records, which will be at \p
++  /// RecordsRVA in the image, and entries to \p Directory, in the order of
++  /// their addresses.
++  /// \p Records is a multiple of four bytes long.
++  void emit(uint32_t RecordsRVA, SmallVectorImpl<char> &Records,
++            SmallVectorImpl<char> &Directory);
++
++  /// \name Statistics about the output.
++  /// @{
++  unsigned getNumNewEntries() const { return OutputRanges.size(); }
++  unsigned getNumChangedPrologs() const { return NumChangedPrologs; }
++  unsigned getNumAddedTraps() const { return NumAddedTraps; }
++  /// @}
++
++private:
++  struct OutputRange {
++    uint32_t Begin;
++    uint32_t End;
++    FrameID Frame;
++    bool HasProlog;
++    /// If the prologue's instructions changed their sizes: its size, and the
++    /// offsets of the unwind codes.
++    SmallVector<uint8_t, 0> PrologOffsets;
++  };
++
++  BinaryContext &BC;
++  const uint64_t ImageBase;
++  std::vector<Entry> Entries;
++  std::vector<Frame> Frames;
++
++  /// The blocks that start with the prologue of a frame.
++  DenseMap<const BinaryBasicBlock *, FrameID> PrologBlocks;
++  DenseMap<const BinaryBasicBlock *, FrameID> BlockFrames;
++  std::vector<OutputRange> OutputRanges;
++  unsigned NumChangedPrologs = 0;
++  unsigned NumAddedTraps = 0;
++
++  /// Return the bytes from \p RVA to the end of its section.
++  ArrayRef<uint8_t> getBytes(uint32_t RVA) const;
++
++  /// Match the prologue at the start of \p NewCode with the one of \p ID in the
++  /// input. Return its size and the offsets of its unwind codes if they differ
++  /// from those in the input.
++  SmallVector<uint8_t, 0> matchProlog(FrameID ID, ArrayRef<uint8_t> NewCode,
++                                      const BinaryFunction &BF) const;
++};
++
++} // namespace bolt
++} // namespace llvm
++
++#endif
+diff --git a/bolt/include/bolt/Passes/BinaryPasses.h b/bolt/include/bolt/Passes/BinaryPasses.h
+index b5971d315d76..307bb85d2776 100644
+--- a/bolt/include/bolt/Passes/BinaryPasses.h
++++ b/bolt/include/bolt/Passes/BinaryPasses.h
+@@ -239,6 +239,16 @@ public:
+   Error runOnFunctions(BinaryContext &BC) override;
+ };
+ 
++/// Prepare the unwind data of PE images: take over which frame each basic block
++/// belongs to, and separate calls from code of other frames that follows.
++class FinalizeWinUnwind : public BinaryFunctionPass {
++public:
++  explicit FinalizeWinUnwind() : BinaryFunctionPass(false) {}
++
++  const char *getName() const override { return "finalize-win-unwind"; }
++  Error runOnFunctions(BinaryContext &BC) override;
++};
++
+ /// Clean the state of the MC representation before sending it to emission
+ class CleanMCState : public BinaryFunctionPass {
+ public:
+diff --git a/bolt/lib/Core/BinaryContext.cpp b/bolt/lib/Core/BinaryContext.cpp
+index 130c523bcda5..692ec2577b80 100644
+--- a/bolt/lib/Core/BinaryContext.cpp
++++ b/bolt/lib/Core/BinaryContext.cpp
+@@ -13,6 +13,7 @@
+ #include "bolt/Core/BinaryContext.h"
+ #include "bolt/Core/BinaryEmitter.h"
+ #include "bolt/Core/BinaryFunction.h"
++#include "bolt/Core/WinUnwind.h"
+ #include "bolt/Utils/CommandLineOpts.h"
+ #include "bolt/Utils/Utils.h"
+ #include "llvm/ADT/STLExtras.h"
+diff --git a/bolt/lib/Core/BinaryFunction.cpp b/bolt/lib/Core/BinaryFunction.cpp
+index 790a2182f808..79ca036cfd79 100644
+--- a/bolt/lib/Core/BinaryFunction.cpp
++++ b/bolt/lib/Core/BinaryFunction.cpp
+@@ -3275,7 +3275,8 @@ bool BinaryFunction::requiresAddressMap() const {
+   if (isInjected())
+     return false;
+ 
+-  return opts::UpdateDebugSections || isMultiEntry() ||
++  // The unwind data of PE images is made from the blocks' output addresses.
++  return opts::UpdateDebugSections || isMultiEntry() || BC.IsPE ||
+          !getInternalRefDataRelocations().empty() ||
+          requiresAddressTranslation();
+ }
+diff --git a/bolt/lib/Core/CMakeLists.txt b/bolt/lib/Core/CMakeLists.txt
+index 58cfcab370f1..3772c556891c 100644
+--- a/bolt/lib/Core/CMakeLists.txt
++++ b/bolt/lib/Core/CMakeLists.txt
+@@ -36,6 +36,7 @@ add_llvm_library(LLVMBOLTCore
+   MCPlusBuilder.cpp
+   ParallelUtilities.cpp
+   Relocation.cpp
++  WinUnwind.cpp
+ 
+   NO_EXPORT
+   DISABLE_LLVM_LINK_LLVM_DYLIB
+diff --git a/bolt/lib/Core/WinUnwind.cpp b/bolt/lib/Core/WinUnwind.cpp
+new file mode 100644
+index 000000000000..3a3fce4a2455
+--- /dev/null
++++ b/bolt/lib/Core/WinUnwind.cpp
+@@ -0,0 +1,514 @@
++//===- bolt/Core/WinUnwind.cpp - Unwind data of PE images -----------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file implements the WinUnwindInfo class.
++//
++//===----------------------------------------------------------------------===//
++
++#include "bolt/Core/WinUnwind.h"
++#include "bolt/Core/BinaryBasicBlock.h"
++#include "bolt/Core/BinaryContext.h"
++#include "bolt/Core/BinaryFunction.h"
++#include "llvm/BinaryFormat/COFF.h"
++#include "llvm/MC/MCDisassembler/MCDisassembler.h"
++#include "llvm/MC/MCInstPrinter.h"
++#include "llvm/Object/COFF.h"
++#include "llvm/Support/Endian.h"
++#include "llvm/Support/Win64EH.h"
++
++#define DEBUG_TYPE "bolt-win-unwind"
++
++using namespace llvm;
++using namespace bolt;
++using namespace Win64EH;
++
++namespace {
++
++/// The fixed part of an UNWIND_INFO before the unwind codes.
++constexpr size_t RecordHeaderSize = 4;
++
++/// A checked view of an UNWIND_INFO.
++struct Record {
++  const UnwindInfo *Info = nullptr;
++  ArrayRef<UnwindCode> Codes;
++
++  /// Return an empty record if \p Bytes doesn't start with a valid one.
++  static Record parse(ArrayRef<uint8_t> Bytes) {
++    Record R;
++    if (Bytes.size() < RecordHeaderSize)
++      return R;
++    auto *Info = reinterpret_cast<const UnwindInfo *>(Bytes.data());
++    size_t Size = RecordHeaderSize + alignTo(Info->NumCodes, 2) * 2;
++    if (Info->getFlags() & UNW_ChainInfo)
++      Size += sizeof(RuntimeFunction);
++    if (Bytes.size() < Size)
++      return R;
++    R.Info = Info;
++    R.Codes = ArrayRef(Info->UnwindCodes, Info->NumCodes);
++    return R;
++  }
++
++  explicit operator bool() const { return Info; }
++
++  bool isChained() const { return Info->getFlags() & UNW_ChainInfo; }
++};
++
++/// Return how many slots the operation of \p Code takes, or zero if it is
++/// unknown.
++unsigned getNumSlots(UnwindCode Code) {
++  switch (Code.getUnwindOp()) {
++  case UOP_PushNonVol:
++  case UOP_AllocSmall:
++  case UOP_SetFPReg:
++    return 1;
++  case UOP_SaveNonVol:
++  case UOP_SaveXMM128:
++    return 2;
++  case UOP_AllocLarge:
++    return Code.getOpInfo() ? 3 : 2;
++  case UOP_SaveNonVolBig:
++  case UOP_SaveXMM128Big:
++    return 3;
++  default:
++    return 0;
++  }
++}
++
++/// Call \p Function with the index of each operation. Return false if one is
++/// unknown.
++bool forEachOperation(ArrayRef<UnwindCode> Codes,
++                      function_ref<void(size_t)> Function) {
++  for (size_t I = 0; I < Codes.size();) {
++    const unsigned NumSlots = getNumSlots(Codes[I]);
++    if (!NumSlots || I + NumSlots > Codes.size())
++      return false;
++    Function(I);
++    I += NumSlots;
++  }
++  return true;
++}
++
++/// Whether two records describe the same frame, wherever their prologues are.
++bool isSameFrame(const Record &A, const Record &B) {
++  if (A.Info->FrameRegisterAndOffset != B.Info->FrameRegisterAndOffset ||
++      A.Codes.size() != B.Codes.size())
++    return false;
++  bool Same = true;
++  forEachOperation(A.Codes, [&](size_t I) {
++    Same &= A.Codes[I].u.UnwindOpAndOpInfo == B.Codes[I].u.UnwindOpAndOpInfo;
++    // The other slots have operands only.
++    for (size_t J = I + 1, E = I + getNumSlots(A.Codes[I]); J != E; ++J)
++      Same &= A.Codes[J].FrameOffset == B.Codes[J].FrameOffset;
++  });
++  return Same;
++}
++
++} // namespace
++
++ArrayRef<uint8_t> WinUnwindInfo::getBytes(uint32_t RVA) const {
++  ErrorOr<BinarySection &> Section = BC.getSectionForAddress(ImageBase + RVA);
++  if (!Section)
++    return {};
++  return arrayRefFromStringRef(Section->getContents())
++      .drop_front(ImageBase + RVA - Section->getAddress());
++}
++
++Error WinUnwindInfo::read(const object::COFFObjectFile &File) {
++  // Frame zero is for code without an entry.
++  Frames.emplace_back();
++
++  const object::data_directory *Directory =
++      File.getDataDirectory(COFF::EXCEPTION_TABLE);
++  if (!Directory || !Directory->Size)
++    return Error::success();
++  ArrayRef<uint8_t> Table = getBytes(Directory->RelativeVirtualAddress);
++  if (Table.size() < Directory->Size ||
++      Directory->Size % sizeof(RuntimeFunction))
++    return createStringError("invalid exception directory");
++  ArrayRef Functions(reinterpret_cast<const RuntimeFunction *>(Table.data()),
++                     Directory->Size / sizeof(RuntimeFunction));
++
++  // The frame of each primary, by the address of its range.
++  DenseMap<uint32_t, FrameID> FrameOf;
++  Entries.reserve(Functions.size());
++  for (size_t I = 0; I != Functions.size(); ++I) {
++    const RuntimeFunction &Function = Functions[I];
++    Entry E{Function.StartAddress, Function.EndAddress,
++            Function.UnwindInfoOffset, 0, false};
++
++    // The linker folds identical parts of different functions and leaves the
++    // entries of all.
++    size_t Last = I;
++    while (Last + 1 != Functions.size() &&
++           Functions[Last + 1].StartAddress == E.Begin &&
++           Functions[Last + 1].EndAddress == E.End)
++      ++Last;
++    if (Last != I) {
++      E.Frame = Frames.size();
++      Frames.push_back(Frame{E, std::nullopt, uint32_t(Entries.size()),
++                             uint32_t(Entries.size()),
++                             "code that several functions share"});
++      Entries.push_back(E);
++      I = Last;
++      continue;
++    }
++
++    if (E.Begin >= E.End || (!Entries.empty() && Entries.back().End > E.Begin))
++      return createStringError("the exception directory isn't sorted");
++
++    const char *Unsupported = nullptr;
++    auto refuse = [&](const char *Reason) {
++      if (!Unsupported)
++        Unsupported = Reason;
++    };
++
++    // Find the primary.
++    Entry Primary = E;
++    Record R = Record::parse(getBytes(E.Info));
++    unsigned Depth = 0;
++    while (true) {
++      if (!R || Depth++ > 32)
++        return createStringError("invalid unwind information for the code at " +
++                                 Twine::utohexstr(ImageBase + E.Begin));
++      if (R.Info->getVersion() != 1)
++        refuse("unwind information of another version");
++      if (R.Info->getFlags() & (UNW_ExceptionHandler | UNW_TerminateHandler))
++        refuse("exception handler");
++      if (!R.isChained())
++        break;
++      if (!R.Codes.empty())
++        refuse("chained unwind information with codes of its own");
++      auto *Next = reinterpret_cast<const RuntimeFunction *>(
++          R.Info->getLanguageSpecificData());
++      Primary = Entry{Next->StartAddress, Next->EndAddress,
++                      Next->UnwindInfoOffset, 0, false};
++      R = Record::parse(getBytes(Primary.Info));
++    }
++
++    if (Primary.Begin == E.Begin) {
++      if (!forEachOperation(R.Codes, [&](size_t I) {
++            E.HasProlog |= R.Codes[I].u.CodeOffset != 0;
++          }))
++        refuse("unknown unwind operation");
++      if (E.HasProlog && R.Info->PrologSize > E.End - E.Begin)
++        refuse("prologue that is longer than its range");
++    }
++
++    const uint32_t Index = Entries.size();
++    auto [It, Inserted] = FrameOf.try_emplace(Primary.Begin, Frames.size());
++    if (Inserted)
++      Frames.push_back(Frame{Primary, std::nullopt, Index, Index});
++    E.Frame = It->second;
++    Frame &F = Frames[E.Frame];
++    F.LastEntry = Index;
++    if (E.HasProlog)
++      F.Prolog = Index;
++    if (Unsupported && !F.Unsupported)
++      F.Unsupported = Unsupported;
++    Entries.push_back(E);
++  }
++
++  // The primary can be a range without a prologue whose record has all codes
++  // apply from its start. Then the prologue is a primary of its own that ends
++  // where the prologue does. Treat both as one frame.
++  for (uint32_t I = 0; I + 1 < Entries.size(); ++I) {
++    Entry &E = Entries[I];
++    const Entry &Next = Entries[I + 1];
++    if (!E.HasProlog || E.End != Next.Begin || E.Frame == Next.Frame)
++      continue;
++    Frame &Prolog = Frames[E.Frame];
++    Frame &Rest = Frames[Next.Frame];
++    if (Prolog.FirstEntry != Prolog.LastEntry || Rest.Prolog ||
++        !isSameFrame(Record::parse(getBytes(Prolog.Primary.Info)),
++                     Record::parse(getBytes(Rest.Primary.Info))))
++      continue;
++    Rest.Prolog = I;
++    Rest.FirstEntry = std::min(Rest.FirstEntry, I);
++    Rest.LastEntry = std::max(Rest.LastEntry, I);
++    if (!Rest.Unsupported)
++      Rest.Unsupported = Prolog.Unsupported;
++    E.Frame = Next.Frame;
++  }
++  return Error::success();
++}
++
++ArrayRef<WinUnwindInfo::Entry>
++WinUnwindInfo::entriesInRange(uint64_t Begin, uint64_t End) const {
++  if (Begin >= End || Begin < ImageBase)
++    return {};
++  const uint32_t BeginRVA = Begin - ImageBase, EndRVA = End - ImageBase;
++  auto First = partition_point(
++      Entries, [&](const Entry &E) { return E.End <= BeginRVA; });
++  auto Last = std::partition_point(
++      First, Entries.end(), [&](const Entry &E) { return E.Begin < EndRVA; });
++  return ArrayRef(Entries).slice(First - Entries.begin(), Last - First);
++}
++
++const char *WinUnwindInfo::checkFunction(const BinaryFunction &BF) const {
++  const uint32_t Begin = BF.getAddress() - ImageBase;
++  const uint32_t End = Begin + BF.getSize();
++  for (const Entry &E :
++       entriesInRange(BF.getAddress(), BF.getAddress() + BF.getSize())) {
++    if (E.Begin < Begin || E.End > End)
++      return "unwind range that isn't inside the function";
++    if (const char *Reason = Frames[E.Frame].Unsupported)
++      return Reason;
++  }
++  return nullptr;
++}
++
++const char *WinUnwindInfo::splitAtRanges(BinaryFunction &BF) const {
++  for (const Entry &E :
++       entriesInRange(BF.getAddress(), BF.getAddress() + BF.getSize())) {
++    for (const uint32_t RVA : {E.Begin, E.End}) {
++      const uint64_t Offset = ImageBase + RVA - BF.getAddress();
++      if (Offset == BF.getSize())
++        continue;
++      if (Offset > BF.getSize() || !BF.getInstructionAtOffset(Offset))
++        return "unwind range that doesn't start with an instruction";
++      BF.getOrCreateLocalLabel(ImageBase + RVA);
++    }
++    if (!E.HasProlog)
++      continue;
++    // Nothing may jump into the prologue.
++    const Record R = Record::parse(getBytes(E.Info));
++    const uint64_t Begin = ImageBase + E.Begin - BF.getAddress();
++    auto Label = BF.Labels.upper_bound(Begin);
++    if (Label != BF.Labels.end() && Label->first < Begin + R.Info->PrologSize)
++      return "branch into a prologue";
++  }
++  return nullptr;
++}
++
++void WinUnwindInfo::assignFrames(BinaryFunction &BF) {
++  ArrayRef<Entry> Ranges =
++      entriesInRange(BF.getAddress(), BF.getAddress() + BF.getSize());
++  for (BinaryBasicBlock &BB : BF) {
++    const uint32_t RVA = BF.getAddress() + BB.getInputOffset() - ImageBase;
++    // Blocks are in the order of their addresses.
++    while (!Ranges.empty() && Ranges.front().End <= RVA)
++      Ranges = Ranges.drop_front();
++    FrameID Frame = 0;
++    if (!Ranges.empty() && Ranges.front().Begin <= RVA) {
++      const Entry &E = Ranges.front();
++      Frame = E.Frame;
++      if (E.HasProlog && E.Begin == RVA)
++        PrologBlocks[&BB] = Frame;
++    }
++    BB.resetCFIState(Frame);
++  }
++}
++
++void WinUnwindInfo::finalizeFrames(BinaryFunction &BF) {
++  for (FunctionFragment &FF : BF.getLayout().fragments()) {
++    for (auto It = FF.begin(), End = FF.end(); It != End; ++It) {
++      BinaryBasicBlock *BB = *It;
++      const FrameID Frame = BB->getCFIState();
++      BlockFrames[BB] = Frame;
++      BB->resetCFIState(0);
++
++      // A return address behind the last instruction of a range would be looked
++      // up in what follows.
++      MCInst *Last = BB->getLastNonPseudoInstr();
++      if (Last && BC.MIB->isTailCall(*Last))
++        BC.MIB->markTailCallForUnwinder(*Last);
++      if (!Last || !BC.MIB->isCall(*Last) || BC.MIB->isTailCall(*Last))
++        continue;
++      auto Next = std::next(It);
++      if (Next != End && FrameID((*Next)->getCFIState()) == Frame &&
++          !PrologBlocks.count(*Next))
++        continue;
++      MCInst Trap;
++      BC.MIB->createBreakpoint(Trap);
++      BB->addInstruction(std::move(Trap));
++      ++NumAddedTraps;
++    }
++  }
++}
++
++SmallVector<uint8_t, 0>
++WinUnwindInfo::matchProlog(FrameID ID, ArrayRef<uint8_t> NewCode,
++                           const BinaryFunction &BF) const {
++  const Entry &E = Entries[*Frames[ID].Prolog];
++  const Record R = Record::parse(getBytes(E.Info));
++  ArrayRef<uint8_t> OldCode = getBytes(E.Begin);
++
++  auto fail = [&](const Twine &Reason) {
++    BC.errs() << "BOLT-ERROR: cannot match the prologue of " << BF << " at 0x"
++              << Twine::utohexstr(ImageBase + E.Begin) << ": " << Reason
++              << '\n';
++    exit(1);
++  };
++
++  // Get the next instruction that does something.
++  auto next = [&](ArrayRef<uint8_t> Code, uint64_t &Offset, MCInst &Inst) {
++    do {
++      uint64_t Size;
++      Inst.clear();
++      if (!BC.DisAsm->getInstruction(Inst, Size, Code.drop_front(Offset), 0,
++                                     nulls()))
++        fail("invalid instruction");
++      Offset += Size;
++    } while (BC.MIB->isNoop(Inst));
++  };
++  auto print = [&](const MCInst &Inst) {
++    std::string Text;
++    raw_string_ostream OS(Text);
++    BC.InstPrinter->printInst(&Inst, 0, "", *BC.STI, OS);
++    return Text;
++  };
++
++  // Map the ends of the old instructions to those of the new ones.
++  DenseMap<uint64_t, uint64_t> NewOffsets;
++  NewOffsets[0] = 0;
++  uint64_t OldOffset = 0, NewOffset = 0;
++  while (OldOffset < R.Info->PrologSize) {
++    MCInst Old, New;
++    next(OldCode, OldOffset, Old);
++    next(NewCode, NewOffset, New);
++    // The displacements of calls and of what is relative to the program counter
++    // are different.
++    if (StringRef(BC.InstPrinter->getMnemonic(Old).first) !=
++            StringRef(BC.InstPrinter->getMnemonic(New).first) ||
++        (!BC.MIB->isCall(Old) && !BC.MIB->hasPCRelOperand(Old) &&
++         print(Old) != print(New)))
++      fail("'" + print(Old) + "' became '" + print(New) + "'");
++    NewOffsets[OldOffset] = NewOffset;
++  }
++
++  bool Changed = false;
++  SmallVector<uint8_t, 0> Offsets;
++  auto add = [&](uint8_t Offset) {
++    auto It = NewOffsets.find(Offset);
++    if (It == NewOffsets.end())
++      fail("an unwind code applies inside of an instruction");
++    if (It->second > UINT8_MAX)
++      fail("it is too long");
++    Changed |= It->second != Offset;
++    Offsets.push_back(It->second);
++  };
++  add(R.Info->PrologSize);
++  forEachOperation(R.Codes, [&](size_t I) { add(R.Codes[I].u.CodeOffset); });
++  if (!Changed)
++    Offsets.clear();
++  return Offsets;
++}
++
++void WinUnwindInfo::addOutputRanges(const BinaryFunction &BF, StringRef Code,
++                                    uint64_t CodeAddress) {
++  for (const FunctionFragment &FF : BF.getLayout().fragments()) {
++    OutputRange *Last = nullptr;
++    for (const BinaryBasicBlock *BB : FF) {
++      auto [Begin, End] = BB->getOutputAddressRange();
++      if (Begin == End)
++        continue;
++      auto It = BlockFrames.find(BB);
++      assert(It != BlockFrames.end() && "block of unknown frame");
++      const FrameID Frame = It->second;
++      if (!Frame) {
++        Last = nullptr;
++        continue;
++      }
++      const uint32_t BeginRVA = Begin - ImageBase, EndRVA = End - ImageBase;
++      const bool IsProlog = PrologBlocks.count(BB);
++      if (Last && Last->Frame == Frame && !IsProlog) {
++        assert(Last->End == BeginRVA && "blocks aren't contiguous");
++        Last->End = EndRVA;
++        continue;
++      }
++      OutputRanges.push_back({BeginRVA, EndRVA, Frame, IsProlog, {}});
++      Last = &OutputRanges.back();
++      if (IsProlog)
++        Last->PrologOffsets = matchProlog(
++            Frame,
++            arrayRefFromStringRef(Code).slice(Begin - CodeAddress, End - Begin),
++            BF);
++    }
++  }
++}
++
++void WinUnwindInfo::emit(uint32_t RecordsRVA, SmallVectorImpl<char> &Records,
++                         SmallVectorImpl<char> &Directory) {
++  using namespace support::endian;
++  assert(isAligned(Align(4), RecordsRVA + Records.size()));
++  llvm::sort(OutputRanges, [](const OutputRange &A, const OutputRange &B) {
++    return A.Begin < B.Begin;
++  });
++
++  auto appendEntry = [](SmallVectorImpl<char> &Out, uint32_t Begin,
++                        uint32_t End, uint32_t Info) {
++    char Buffer[sizeof(RuntimeFunction)];
++    write32le(Buffer, Begin);
++    write32le(Buffer + 4, End);
++    write32le(Buffer + 8, Info);
++    Out.append(std::begin(Buffer), std::end(Buffer));
++  };
++
++  // Choose the primaries: where the prologue is. Without a prologue, any range
++  // will do.
++  DenseMap<FrameID, const OutputRange *> Primaries;
++  for (const OutputRange &Range : OutputRanges) {
++    const OutputRange *&Primary = Primaries[Range.Frame];
++    if (!Primary || Range.HasProlog)
++      Primary = &Range;
++  }
++
++  // Return the record of a frame's primary.
++  DenseMap<FrameID, uint32_t> PrimaryInfos;
++  auto getPrimaryInfo = [&](FrameID ID) -> uint32_t {
++    auto [It, Inserted] = PrimaryInfos.try_emplace(ID);
++    if (!Inserted)
++      return It->second;
++    const OutputRange &Primary = *Primaries[ID];
++    const Frame &F = Frames[ID];
++    const uint32_t OldInfo =
++        F.Prolog ? Entries[*F.Prolog].Info : F.Primary.Info;
++    const bool LostProlog = F.Prolog && !Primary.HasProlog;
++    if (Primary.PrologOffsets.empty() && !LostProlog)
++      return It->second = OldInfo;
++
++    // Copy the record with other offsets.
++    const Record R = Record::parse(getBytes(OldInfo));
++    const size_t Start = Records.size();
++    auto *Bytes = reinterpret_cast<const char *>(R.Info);
++    Records.append(Bytes, Bytes + RecordHeaderSize + R.Codes.size() * 2);
++    Records.resize(alignTo(Records.size(), 4));
++    // If the prologue was unreachable, then so is the rest. All codes apply
++    // from the start.
++    auto Offset = Primary.PrologOffsets.begin();
++    Records[Start + 1] = LostProlog ? 0 : *Offset++;
++    forEachOperation(R.Codes, [&](size_t I) {
++      Records[Start + RecordHeaderSize + I * 2] = LostProlog ? 0 : *Offset++;
++    });
++    ++NumChangedPrologs;
++    return It->second = RecordsRVA + Start;
++  };
++
++  // Return an empty record that is chained to the one of a frame's primary.
++  DenseMap<FrameID, uint32_t> ChainedInfos;
++  auto getChainedInfo = [&](FrameID ID) -> uint32_t {
++    auto [It, Inserted] = ChainedInfos.try_emplace(ID);
++    if (!Inserted)
++      return It->second;
++    const OutputRange &Primary = *Primaries[ID];
++    const uint32_t PrimaryInfo = getPrimaryInfo(ID);
++    const Record R = Record::parse(getBytes(Frames[ID].Primary.Info));
++    const size_t Start = Records.size();
++    Records.push_back(1 | UNW_ChainInfo << 3);
++    Records.push_back(0);
++    Records.push_back(0);
++    Records.push_back(R.Info->FrameRegisterAndOffset);
++    appendEntry(Records, Primary.Begin, Primary.End, PrimaryInfo);
++    return It->second = RecordsRVA + Start;
++  };
++
++  for (const OutputRange &Range : OutputRanges)
++    appendEntry(Directory, Range.Begin, Range.End,
++                &Range == Primaries[Range.Frame] ? getPrimaryInfo(Range.Frame)
++                                                 : getChainedInfo(Range.Frame));
++}
+diff --git a/bolt/lib/Passes/BinaryPasses.cpp b/bolt/lib/Passes/BinaryPasses.cpp
+index adf2bbae52d1..13e43e1e7469 100644
+--- a/bolt/lib/Passes/BinaryPasses.cpp
++++ b/bolt/lib/Passes/BinaryPasses.cpp
+@@ -13,6 +13,7 @@
+ #include "bolt/Passes/BinaryPasses.h"
+ #include "bolt/Core/FunctionLayout.h"
+ #include "bolt/Core/ParallelUtilities.h"
++#include "bolt/Core/WinUnwind.h"
+ #include "bolt/Passes/ReorderAlgorithm.h"
+ #include "bolt/Passes/ReorderFunctions.h"
+ #include "bolt/Utils/CommandLineOpts.h"
+@@ -693,6 +694,13 @@ Error LowerAnnotations::runOnFunctions(BinaryContext &BC) {
+   return Error::success();
+ }
+ 
++Error FinalizeWinUnwind::runOnFunctions(BinaryContext &BC) {
++  for (BinaryFunction &BF : llvm::make_second_range(BC.getBinaryFunctions()))
++    if (BC.shouldEmit(BF))
++      BC.WinUnwind->finalizeFrames(BF);
++  return Error::success();
++}
++
+ // Check for dirty state in MCSymbol objects that might be a consequence
+ // of running calculateEmittedSize() in parallel, during split functions
+ // pass. If an inconsistent state is found (symbol already registered or
+diff --git a/bolt/lib/Rewrite/BinaryPassManager.cpp b/bolt/lib/Rewrite/BinaryPassManager.cpp
+index 6e3022c491a7..b7856a0cab5c 100644
+--- a/bolt/lib/Rewrite/BinaryPassManager.cpp
++++ b/bolt/lib/Rewrite/BinaryPassManager.cpp
+@@ -546,6 +546,9 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
+         std::make_unique<PointerAuthCFIFixup>(PrintPAuthCFIFixup));
+   }
+ 
++  if (BC.IsPE)
++    Manager.registerPass(std::make_unique<FinalizeWinUnwind>());
++
+   // This pass should always run last.*
+   Manager.registerPass(std::make_unique<FinalizeFunctions>(PrintFinalized));
+ 
+diff --git a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+index 9fd3cdb909ce..6458a56388e4 100644
+--- a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
++++ b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+@@ -1577,6 +1577,14 @@ public:
+     return true;
+   }
+ 
++  void markTailCallForUnwinder(MCInst &Inst) override {
++    assert(isTailCall(Inst) && "not a tail call");
++    if (Inst.getOpcode() == X86::JMP32r || Inst.getOpcode() == X86::JMP64r)
++      Inst.setOpcode(X86::JMP64r_REX);
++    else if (Inst.getOpcode() == X86::JMP32m || Inst.getOpcode() == X86::JMP64m)
++      Inst.setOpcode(X86::JMP64m_REX);
++  }
++
+   bool convertTailCallToJmp(MCInst &Inst) override {
+     int NewOpcode;
+     switch (Inst.getOpcode()) {

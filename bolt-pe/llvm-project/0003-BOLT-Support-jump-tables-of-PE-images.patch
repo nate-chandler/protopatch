@@ -1,0 +1,260 @@
+From b765f8cabfc2057f15a4dbc60253813fa3a58618 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:25:28 -0800
+Subject: [PATCH 3/7] [BOLT] Support jump tables of PE images
+
+A PE image has base relocations for absolute addresses, but none for the entries
+of jump tables, which are relative to the table. The end of a table is the start
+of the next one, or the first entry that isn't an address in one of the parts of
+its function. Tables are shared between the parts of a function that the compiler
+has split, and jumps via tables can be far from the instruction that loads the
+address of the table, hence the analysis of the whole function, which the
+rewriter does, supplies the tables.
+
+The encoding tells tail calls from jumps within a function: only the former have
+a REX.W prefix.
+---
+ bolt/include/bolt/Core/BinaryFunction.h  |  4 +++
+ bolt/include/bolt/Core/MCPlusBuilder.h   | 14 ++++++++
+ bolt/lib/Core/BinaryBasicBlock.cpp       |  2 +-
+ bolt/lib/Core/BinaryContext.cpp          | 34 ++++++++++++++++---
+ bolt/lib/Core/BinaryFunction.cpp         | 23 ++++++++++++-
+ bolt/lib/Target/X86/X86MCPlusBuilder.cpp | 43 ++++++++++++++++++++++++
+ 6 files changed, 113 insertions(+), 7 deletions(-)
+
+diff --git a/bolt/include/bolt/Core/BinaryFunction.h b/bolt/include/bolt/Core/BinaryFunction.h
+index 4972a3c8fc99..a8aa0b6ae327 100644
+--- a/bolt/include/bolt/Core/BinaryFunction.h
++++ b/bolt/include/bolt/Core/BinaryFunction.h
+@@ -357,6 +357,10 @@ private:
+   /// the control to any basic block of its parent or its sibling.
+   bool IsFragment{false};
+ 
++  /// Indicates if the linker has folded identical parts of different functions
++  /// into this one.
++  bool IsSharedPart{false};
++
+   /// Indicate that the function body has SDT marker
+   bool HasSDTMarker{false};
+ 
+diff --git a/bolt/include/bolt/Core/MCPlusBuilder.h b/bolt/include/bolt/Core/MCPlusBuilder.h
+index c32614974ad9..9d5f54da6ce5 100644
+--- a/bolt/include/bolt/Core/MCPlusBuilder.h
++++ b/bolt/include/bolt/Core/MCPlusBuilder.h
+@@ -1786,6 +1786,20 @@ public:
+     return IndirectBranchType::UNKNOWN;
+   }
+ 
++  /// Look at the instructions from \p Begin to \p End, which run one after the
++  /// other and are followed by the indirect jump \p Jump. If its target is the
++  /// sum of the address of a table and one of the table's 32-bit entries,
++  /// return the register with the address of the table, else no register. Set
++  /// \p TableLoad to the instruction that puts the address there, if it's one
++  /// of them.
++  virtual MCRegister analyzePICJump(const MCInst &Jump,
++                                    InstructionIterator Begin,
++                                    InstructionIterator End,
++                                    MCInst *&TableLoad) const {
++    llvm_unreachable("not implemented");
++    return MCRegister();
++  }
++
+   /// Analyze branch \p Instruction in PLT section and try to determine
+   /// associated got entry address.
+   virtual uint64_t analyzePLTEntry(MCInst &Instruction,
+diff --git a/bolt/lib/Core/BinaryBasicBlock.cpp b/bolt/lib/Core/BinaryBasicBlock.cpp
+index a6d0ca948115..894a3d33e51b 100644
+--- a/bolt/lib/Core/BinaryBasicBlock.cpp
++++ b/bolt/lib/Core/BinaryBasicBlock.cpp
+@@ -96,7 +96,7 @@ bool BinaryBasicBlock::validateSuccessorInvariants() {
+     }
+     // If there are any leftover entries in the jump table, they
+     // must be one of the function end labels.
+-    if (Valid) {
++    if (Valid && !(BC.IsPE && JT->Parents.size() > 1)) {
+       for (const MCSymbol *Sym : UniqueSyms) {
+         Valid &= (Sym == Function->getFunctionEndLabel() ||
+                   Sym == Function->getFunctionEndLabel(getFragmentNum()));
+diff --git a/bolt/lib/Core/BinaryContext.cpp b/bolt/lib/Core/BinaryContext.cpp
+index 692ec2577b80..94d7cc0a319d 100644
+--- a/bolt/lib/Core/BinaryContext.cpp
++++ b/bolt/lib/Core/BinaryContext.cpp
+@@ -518,6 +518,16 @@ BinaryContext::handleAddressRef(uint64_t Address, BinaryFunction &BF,
+             BF.addEntryPointAtOffset(Address - BF.getAddress()), 0);
+       }
+     } else {
++      // In a PE image, what remains of the address of a function minus a small
++      // constant is an address in the padding before it.
++      if (IsPE && !getBinaryFunctionContainingAddress(Address)) {
++        auto Next = BinaryFunctions.upper_bound(Address);
++        if (Next != BinaryFunctions.end() && Next != BinaryFunctions.begin() &&
++            Address <
++                std::prev(Next)->first + std::prev(Next)->second.getMaxSize())
++          return std::make_pair(Next->second.getSymbol(),
++                                Address - Next->second.getAddress());
++      }
+       addInterproceduralReference(&BF, Address);
+     }
+   }
+@@ -689,8 +699,9 @@ bool BinaryContext::analyzeJumpTable(const uint64_t Address,
+        EntryAddress += EntrySize) {
+     LLVM_DEBUG(dbgs() << "  * Checking 0x" << Twine::utohexstr(EntryAddress)
+                       << " -> ");
+-    // Check if there's a proper relocation against the jump table entry.
+-    if (HasRelocations) {
++    // Check if there's a proper relocation against the jump table entry. PE
++    // images have relocations for absolute addresses only.
++    if (HasRelocations && !(IsPE && Type == JumpTable::JTT_PIC)) {
+       if (Type == JumpTable::JTT_PIC &&
+           !DataPCRelocations.count(EntryAddress)) {
+         LLVM_DEBUG(
+@@ -729,7 +740,8 @@ bool BinaryContext::analyzeJumpTable(const uint64_t Address,
+ 
+     // Function or one of its fragments.
+     const BinaryFunction *TargetBF = getBinaryFunctionContainingAddress(Value);
+-    if (!TargetBF || !areRelatedFragments(TargetBF, &BF)) {
++    if (!TargetBF || (!areRelatedFragments(TargetBF, &BF) &&
++                      !(IsPE && TargetBF->IsSharedPart))) {
+       LLVM_DEBUG(printEntryDiagnostics(dbgs(), TargetBF));
+       (void)printEntryDiagnostics;
+       break;
+@@ -781,6 +793,12 @@ void BinaryContext::populateJumpTables() {
+     const bool Success =
+         analyzeJumpTable(JT->getAddress(), JT->Type, *(JT->Parents[0]),
+                          NextJTAddress, &JT->EntriesAsAddress, &JT->IsSplit);
++    if (!Success && IsPE) {
++      // Without relocations for its entries, it only looked like a jump table.
++      for (BinaryFunction *BF : JT->Parents)
++        BF->setIgnored();
++      continue;
++    }
+     if (!Success) {
+       LLVM_DEBUG({
+         dbgs() << "failed to analyze ";
+@@ -816,9 +834,11 @@ void BinaryContext::populateJumpTables() {
+       }
+     }
+ 
+-    // Mark to skip the function and all its fragments.
++    // Mark to skip the function and all its fragments. In PE images, only the
++    // compiler splits functions. All fragments move together or not at all, and
++    // the targets in other fragments are secondary entry points.
+     for (BinaryFunction *Frag : JT->Parents)
+-      if (Frag->hasIndirectTargetToSplitFragment())
++      if (Frag->hasIndirectTargetToSplitFragment() && !IsPE)
+         addFragmentsToSkip(Frag);
+   }
+ 
+@@ -1472,6 +1492,10 @@ void BinaryContext::processInterproceduralReferences() {
+     }
+ 
+     ErrorOr<BinarySection &> Section = getSectionForAddress(Address);
++    // The headers of PE images aren't in a section. References to undefined
++    // symbols point to them.
++    if (!Section && IsPE)
++      continue;
+     assert(Section && "cannot get section for referenced address");
+ 
+     if (!Section->isText())
+diff --git a/bolt/lib/Core/BinaryFunction.cpp b/bolt/lib/Core/BinaryFunction.cpp
+index 79ca036cfd79..19b134f8536b 100644
+--- a/bolt/lib/Core/BinaryFunction.cpp
++++ b/bolt/lib/Core/BinaryFunction.cpp
+@@ -806,6 +806,16 @@ IndirectBranchType
+ BinaryFunction::processIndirectBranch(MCInst &Instruction, unsigned Size,
+                                       uint64_t Offset,
+                                       uint64_t &TargetAddress) {
++  if (BC.IsPE) {
++    // A jump that leaves the function has REX.W for the unwinder, which takes
++    // it for the end of an epilogue then, or it goes to an address in a global
++    // variable. The other ones have to wait until all jump tables are known.
++    const ArrayRef<uint8_t> Code = getData()->slice(Offset);
++    return (Code[0] & 0xf8) == 0x48 || (Code[0] == 0xff && Code[1] == 0x25)
++               ? IndirectBranchType::POSSIBLE_TAIL_CALL
++               : IndirectBranchType::UNKNOWN;
++  }
++
+   const unsigned PtrSize = BC.AsmInfo->getCodePointerSize();
+ 
+   // The instruction referencing memory used by the branch instruction.
+@@ -2041,7 +2051,14 @@ void BinaryFunction::postProcessJumpTables() {
+       BinaryFunction *TargetBF =
+           BC.getBinaryFunctionContainingAddress(EntryAddress);
+       MCSymbol *Label;
+-      if (HasOneParent && TargetBF == this) {
++      if (BC.IsPE && !HasOneParent && !TargetBF->isIgnored()) {
++        // The parts of a function are always emitted together, so that they can
++        // share a table of local labels.
++        const uint64_t Offset = EntryAddress - TargetBF->getAddress();
++        if (Offset)
++          TargetBF->addEntryPointAtOffset(Offset);
++        Label = TargetBF->getOrCreateLocalLabel(EntryAddress);
++      } else if (HasOneParent && TargetBF == this) {
+         Label = getOrCreateLocalLabel(EntryAddress);
+       } else {
+         const uint64_t Offset = EntryAddress - TargetBF->getAddress();
+@@ -2151,6 +2168,10 @@ bool BinaryFunction::postProcessIndirectBranches(
+         BB.addSuccessor(SuccBB);
+   };
+ 
++  // The analysis of PE images has already looked at all of them.
++  if (BC.IsPE)
++    return UnknownIndirectBranchOffsets.empty() && !HasInternalLabelReference;
++
+   uint64_t NumIndirectJumps = 0;
+   MCInst *LastIndirectJump = nullptr;
+   BinaryBasicBlock *LastIndirectJumpBB = nullptr;
+diff --git a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+index 6458a56388e4..4af266e6f5e0 100644
+--- a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
++++ b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+@@ -2139,6 +2139,49 @@ public:
+     return Type;
+   }
+ 
++  MCRegister analyzePICJump(const MCInst &Jump, InstructionIterator Begin,
++                            InstructionIterator End,
++                            MCInst *&TableLoad) const override {
++    // The code looks like
++    //    lea TABLE(%rip), %base
++    //    movslq (%base, %index, 4), %r
++    //    add %base, %r                  or    add %r, %base
++    //    jmp *%r                        or    jmp *%base
++    // with other instructions in between.
++    TableLoad = nullptr;
++    if (MCPlus::getNumPrimeOperands(Jump) != 1 || !Jump.getOperand(0).isReg())
++      return MCRegister();
++    std::reverse_iterator<InstructionIterator> I(End), E(Begin);
++    auto findDef = [&](MCRegister A, MCRegister B) -> MCInst * {
++      for (; I != E; ++I) {
++        const MCInstrDesc &Desc = Info->get(I->getOpcode());
++        if (Desc.hasDefOfPhysReg(*I, A, *RegInfo) ||
++            (B && Desc.hasDefOfPhysReg(*I, B, *RegInfo)))
++          return &*I++;
++      }
++      return nullptr;
++    };
++
++    const MCInst *Add = findDef(Jump.getOperand(0).getReg(), MCRegister());
++    if (!Add || !isADD64rr(*Add))
++      return MCRegister();
++    const MCRegister A = Add->getOperand(1).getReg();
++    const MCRegister B = Add->getOperand(2).getReg();
++    const MCInst *Load = A != B ? findDef(A, B) : nullptr;
++    if (!Load || !isMOVSX64rm32(*Load))
++      return MCRegister();
++    const MCRegister Entry = Load->getOperand(0).getReg();
++    const MCRegister Base = Entry == A ? B : A;
++    std::optional<X86MemOperand> MO = evaluateX86MemoryOperand(*Load);
++    if ((Entry != A && Entry != B) || !MO || MO->BaseRegNum != Base ||
++        MO->IndexRegNum == X86::NoRegister || MO->ScaleImm != 4 ||
++        MO->DispImm || MO->DispExpr || MO->SegRegNum != X86::NoRegister)
++      return MCRegister();
++    if (MCInst *Def = findDef(Base, MCRegister()); Def && isLEA64r(*Def))
++      TableLoad = Def;
++    return Base;
++  }
++
+   /// Analyze a callsite to see if it could be a virtual method call.  This only
+   /// checks to see if the overall pattern is satisfied, it does not guarantee
+   /// that the callsite is a true virtual method call.

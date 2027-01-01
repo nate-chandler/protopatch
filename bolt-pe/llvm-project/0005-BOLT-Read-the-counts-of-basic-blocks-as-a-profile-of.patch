@@ -1,0 +1,1065 @@
+From 7c20a81645d7273cc20c1d7a23e0f691636c8a5b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:25:30 -0800
+Subject: [PATCH 5/7] [BOLT] Read the counts of basic blocks as a profile of PE
+ images
+
+The basic block sections profile that the compiler reads with
+-basic-block-sections= can have the counts of the blocks of each function, by
+the blocks' numbers, optionally with hashes of the blocks and counts of edges.
+The block address map (-basic-block-address-map) tells where the blocks are.
+
+If the profile comes from another build, blocks are matched by their hashes,
+provided that the map has them (-emit-bb-hash). Edges without counts are
+inferred, starting from the compiler's branch probabilities if the map has them
+(-pgo-analysis-map=br-prob).
+---
+ bolt/include/bolt/Profile/BlockCountsReader.h | 123 +++++
+ bolt/include/bolt/Profile/FlowInference.h     |  32 ++
+ bolt/lib/Profile/BlockCountsReader.cpp        | 492 ++++++++++++++++++
+ bolt/lib/Profile/CMakeLists.txt               |   2 +
+ bolt/lib/Profile/StaleProfileMatching.cpp     |   1 +
+ bolt/lib/Rewrite/COFFRewriteInstance.cpp      |   3 +
+ bolt/test/X86/COFF/block-counts.s             | 143 +++++
+ bolt/test/X86/COFF/unwind.s                   | 163 ++++++
+ 8 files changed, 959 insertions(+)
+ create mode 100644 bolt/include/bolt/Profile/BlockCountsReader.h
+ create mode 100644 bolt/include/bolt/Profile/FlowInference.h
+ create mode 100644 bolt/lib/Profile/BlockCountsReader.cpp
+ create mode 100644 bolt/test/X86/COFF/block-counts.s
+ create mode 100644 bolt/test/X86/COFF/unwind.s
+
+diff --git a/bolt/include/bolt/Profile/BlockCountsReader.h b/bolt/include/bolt/Profile/BlockCountsReader.h
+new file mode 100644
+index 000000000000..0295260fcd6e
+--- /dev/null
++++ b/bolt/include/bolt/Profile/BlockCountsReader.h
+@@ -0,0 +1,123 @@
++//===- bolt/Profile/BlockCountsReader.h - Block counts ----------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file declares the reader of profiles in the format of
++// -fbasic-block-sections=list= (version 1), which give the counts of machine
++// basic blocks by function and block ID. The binary's block address map
++// (-fbasic-block-address-map) tells where the blocks are. Counts of edges are
++// taken from the profile if it has them, otherwise they are inferred from the
++// counts of the blocks.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef BOLT_PROFILE_BLOCK_COUNTS_READER_H
++#define BOLT_PROFILE_BLOCK_COUNTS_READER_H
++
++#include "bolt/Profile/ProfileReaderBase.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/StringMap.h"
++#include "llvm/ADT/StringRef.h"
++#include "llvm/Support/BranchProbability.h"
++#include "llvm/Support/MemoryBuffer.h"
++#include <map>
++#include <memory>
++#include <optional>
++#include <vector>
++
++namespace llvm {
++namespace object {
++struct BBAddrMap;
++}
++
++namespace bolt {
++
++class BlockCountsReader : public ProfileReaderBase {
++public:
++  explicit BlockCountsReader(StringRef Filename)
++      : ProfileReaderBase(Filename) {}
++
++  static bool isBlockCounts(StringRef Filename);
++
++  StringRef getReaderName() const override { return "block counts reader"; }
++
++  bool isTrustedSource() const override { return true; }
++
++  Error preprocessProfile(BinaryContext &BC) override;
++  Error readProfilePreCFG(BinaryContext &BC) override {
++    return Error::success();
++  }
++  Error readProfile(BinaryContext &BC) override;
++  bool mayHaveProfileData(const BinaryFunction &BF) override;
++
++private:
++  /// The profile of a function.
++  struct FunctionCounts {
++    /// The source file of a local function whose name isn't unique.
++    StringRef Module;
++    DenseMap<uint32_t, uint64_t> Blocks;
++    DenseMap<std::pair<uint32_t, uint32_t>, uint64_t> Edges;
++    DenseMap<uint32_t, uint64_t> Hashes;
++    bool HasCounts = false;
++    bool Used = false;
++  };
++
++  /// A machine basic block of the binary.
++  struct Block {
++    uint32_t Size;
++    uint32_t ID;
++    /// Index of the function in Edges.
++    uint32_t Function;
++    /// The count if the profile has one.
++    std::optional<uint64_t> Count;
++  };
++
++  /// What is known about the edge between two blocks: its count if the profile
++  /// has it, or the probability that the compiler saw.
++  struct Edge {
++    std::optional<uint64_t> Count;
++    BranchProbability Probability = BranchProbability::getUnknown();
++  };
++  using EdgeMap = DenseMap<std::pair<uint32_t, uint32_t>, Edge>;
++
++  std::unique_ptr<MemoryBuffer> Buffer;
++  std::vector<FunctionCounts> Functions;
++  StringMap<SmallVector<uint32_t, 1>> FunctionsByName;
++
++  /// The blocks by their addresses.
++  std::map<uint64_t, Block> Blocks;
++  /// The known edges of the functions of the address map.
++  std::vector<EdgeMap> Edges;
++
++  Error parseProfile();
++
++  /// Find the profiles of the function \p BF. If \p SameBlocks is set on
++  /// return, they are of the blocks in \p Map, otherwise the blocks have to be
++  /// matched.
++  SmallVector<uint32_t, 1> findProfiles(const BinaryFunction &BF,
++                                        const object::BBAddrMap &Map,
++                                        bool &SameBlocks) const;
++
++  /// Match the blocks of a profile with those in \p Map by their hashes.
++  /// Return the latter by the IDs of the former, or nothing if they are too
++  /// different.
++  static DenseMap<uint32_t, uint32_t>
++  matchBlocks(const FunctionCounts &Function, const object::BBAddrMap &Map);
++
++  /// Return the block of the address map that contains \p Address and where it
++  /// starts.
++  const Block *getBlock(uint64_t Address, uint64_t &Start) const;
++
++  /// Set the counts of blocks and edges of \p BF. Return whether they are
++  /// known.
++  bool readFunctionProfile(BinaryFunction &BF) const;
++};
++
++} // namespace bolt
++} // namespace llvm
++
++#endif
+diff --git a/bolt/include/bolt/Profile/FlowInference.h b/bolt/include/bolt/Profile/FlowInference.h
+new file mode 100644
+index 000000000000..3136ebda80ae
+--- /dev/null
++++ b/bolt/include/bolt/Profile/FlowInference.h
+@@ -0,0 +1,32 @@
++//===- bolt/Profile/FlowInference.h - Inference of counts -------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file declares what the readers of incomplete profiles share.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef BOLT_PROFILE_FLOW_INFERENCE_H
++#define BOLT_PROFILE_FLOW_INFERENCE_H
++
++#include "llvm/Transforms/Utils/SampleProfileInference.h"
++
++namespace llvm {
++namespace bolt {
++
++/// Mark all blocks that are (i) reachable from the entry block and (ii) do not
++/// have a path to an exit as cold, so that they don't get any flow.
++void preprocessUnreachableBlocks(FlowFunction &Func);
++
++/// Apply the profile inference algorithm for a given flow function, with the
++/// parameters from the command line.
++void applyInference(FlowFunction &Func);
++
++} // namespace bolt
++} // namespace llvm
++
++#endif
+diff --git a/bolt/lib/Profile/BlockCountsReader.cpp b/bolt/lib/Profile/BlockCountsReader.cpp
+new file mode 100644
+index 000000000000..c16b3b517650
+--- /dev/null
++++ b/bolt/lib/Profile/BlockCountsReader.cpp
+@@ -0,0 +1,492 @@
++//===- bolt/Profile/BlockCountsReader.cpp - Block counts ------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "bolt/Profile/BlockCountsReader.h"
++#include "bolt/Core/BinaryContext.h"
++#include "bolt/Core/BinaryFunction.h"
++#include "bolt/Profile/FlowInference.h"
++#include "llvm/CodeGen/MachineBlockHashInfo.h"
++#include "llvm/Object/BBAddrMap.h"
++#include "llvm/Support/LineIterator.h"
++#include "llvm/Support/Path.h"
++#include "llvm/Transforms/Utils/SampleProfileInference.h"
++
++using namespace llvm;
++using namespace bolt;
++
++namespace opts {
++extern cl::OptionCategory BoltOptCategory;
++
++static cl::opt<bool> CompilerProbabilities(
++    "block-counts-compiler-probabilities",
++    cl::desc("where the counts of blocks leave the count of an edge open, "
++             "assume the probability in the block address map"),
++    cl::init(true), cl::Hidden, cl::cat(BoltOptCategory));
++} // namespace opts
++
++bool BlockCountsReader::isBlockCounts(StringRef Filename) {
++  auto BufferOrErr = MemoryBuffer::getFileSlice(Filename, 3, 0);
++  return BufferOrErr && ((*BufferOrErr)->getBuffer().starts_with("v1\n") ||
++                         (*BufferOrErr)->getBuffer().starts_with("v1\r"));
++}
++
++Error BlockCountsReader::parseProfile() {
++  ErrorOr<std::unique_ptr<MemoryBuffer>> BufferOrErr =
++      MemoryBuffer::getFile(Filename);
++  if (std::error_code EC = BufferOrErr.getError())
++    return createFileError(Filename, EC);
++  Buffer = std::move(*BufferOrErr);
++
++  StringRef Module;
++  bool KnowsBlocks = false;
++  line_iterator Line(*Buffer, /*SkipBlanks=*/true, /*CommentMarker=*/'#');
++  auto fail = [&](const Twine &Message) {
++    return createFileError(Filename + ":" + Twine(Line.line_number()),
++                           createStringError(Message));
++  };
++  for (++Line; !Line.is_at_eof(); ++Line) {
++    const char Specifier = Line->front();
++    const StringRef Rest = Line->drop_front().trim();
++    SmallVector<StringRef, 16> Values;
++    Rest.split(Values, ' ', -1, /*KeepEmpty=*/false);
++    switch (Specifier) {
++    case 'm':
++      Module = sys::path::filename(Rest, sys::path::Style::windows);
++      break;
++    case 'f':
++      for (StringRef Name : Values)
++        FunctionsByName[Name].push_back(Functions.size());
++      Functions.emplace_back();
++      Functions.back().Module = Module;
++      Module = StringRef();
++      KnowsBlocks = true;
++      break;
++    case 'g':
++      // <block>:<count>,<successor>:<count>,...
++      if (!KnowsBlocks)
++        return fail("counts without a function");
++      for (StringRef Value : Values) {
++        std::optional<uint32_t> Source;
++        while (!Value.empty()) {
++          StringRef Entry;
++          std::tie(Entry, Value) = Value.split(',');
++          auto [IDText, CountText] = Entry.split(':');
++          uint32_t ID;
++          uint64_t Count;
++          // Cloned blocks can't be told from each other by the address map.
++          if (IDText.contains('.'))
++            return fail("counts of cloned blocks aren't supported");
++          if (IDText.getAsInteger(10, ID) || CountText.getAsInteger(10, Count))
++            return fail("invalid count '" + Entry + "'");
++          FunctionCounts &Function = Functions.back();
++          if (!Source) {
++            Source = ID;
++            Function.Blocks[ID] = Count;
++            Function.HasCounts |= Count != 0;
++          } else {
++            Function.Edges[{*Source, ID}] = Count;
++          }
++        }
++      }
++      break;
++    case 'h':
++      if (!KnowsBlocks)
++        return fail("hashes without a function");
++      for (StringRef Value : Values) {
++        auto [IDText, HashText] = Value.split(':');
++        uint32_t ID;
++        uint64_t Hash;
++        if (IDText.getAsInteger(10, ID) || HashText.getAsInteger(16, Hash))
++          return fail("invalid hash '" + Value + "'");
++        Functions.back().Hashes[ID] = Hash;
++      }
++      break;
++    default:
++      // The layout that the compiler had to use, and others.
++      break;
++    }
++  }
++  return Error::success();
++}
++
++SmallVector<uint32_t, 1>
++BlockCountsReader::findProfiles(const BinaryFunction &BF,
++                                const object::BBAddrMap &Map,
++                                bool &SameBlocks) const {
++  // The names of local functions look like name/1 or name/file/1.
++  SmallVector<uint32_t, 1> Candidates;
++  SmallVector<StringRef, 1> Objects;
++  for (const StringRef Name : BF.getNames()) {
++    auto It = FunctionsByName.find(Name);
++    if (It == FunctionsByName.end()) {
++      const StringRef WithoutID = Name.rsplit('/').first;
++      It = FunctionsByName.find(WithoutID);
++      if (It == FunctionsByName.end()) {
++        auto [LocalName, Object] = WithoutID.rsplit('/');
++        It = FunctionsByName.find(LocalName);
++        if (It == FunctionsByName.end())
++          continue;
++        Objects.push_back(sys::path::filename(Object));
++      }
++    }
++    for (uint32_t Index : It->second)
++      if (!is_contained(Candidates, Index))
++        Candidates.push_back(Index);
++  }
++
++  // The numbers of the blocks tell which is which if they are the same in both.
++  // Then the hashes may differ in a few blocks, whose code has changed.
++  SmallVector<uint32_t, 1> SameCandidates;
++  copy_if(Candidates, std::back_inserter(SameCandidates), [&](uint32_t Index) {
++    const FunctionCounts &Function = Functions[Index];
++    if (Function.Blocks.size() != Map.getNumBBEntries())
++      return false;
++    unsigned NumHashes = 0, NumSame = 0;
++    for (const auto &Range : Map.BBRanges)
++      for (const auto &Entry : Range.BBEntries) {
++        if (!Function.Blocks.contains(Entry.ID))
++          return false;
++        auto It = Function.Hashes.find(Entry.ID);
++        if (!Entry.Hash || It == Function.Hashes.end())
++          continue;
++        ++NumHashes;
++        NumSame += BlendedBlockHash(It->second).getOpcodeHash() ==
++                   BlendedBlockHash(Entry.Hash).getOpcodeHash();
++      }
++    return NumSame * 10 >= NumHashes * 8;
++  });
++  SameBlocks = !SameCandidates.empty();
++  if (SameBlocks)
++    Candidates = std::move(SameCandidates);
++
++  // Functions of different files can have the same name.
++  if (Candidates.size() > 1 && !Objects.empty())
++    erase_if(Candidates, [&](uint32_t Index) {
++      const StringRef Module = Functions[Index].Module;
++      return !Module.empty() && none_of(Objects, [&](StringRef Object) {
++        return Object == Module || sys::path::stem(Object) == Module ||
++               sys::path::stem(Object) == sys::path::stem(Module);
++      });
++    });
++  // Don't guess which one it is.
++  if (!SameBlocks && Candidates.size() > 1)
++    Candidates.clear();
++  return Candidates;
++}
++
++DenseMap<uint32_t, uint32_t>
++BlockCountsReader::matchBlocks(const FunctionCounts &Function,
++                               const object::BBAddrMap &Map) {
++  // Like the compiler when it uses such a profile, match only blocks with the
++  // same opcodes, the most similar ones first.
++  DenseMap<uint16_t, SmallVector<std::pair<BlendedBlockHash, uint32_t>, 4>>
++      ByOpcodes;
++  for (const auto &Range : Map.BBRanges)
++    for (const auto &Entry : Range.BBEntries)
++      if (Entry.Hash) {
++        const BlendedBlockHash Hash(Entry.Hash);
++        ByOpcodes[Hash.getOpcodeHash()].emplace_back(Hash, Entry.ID);
++      }
++  std::vector<std::tuple<uint64_t, uint32_t, uint32_t>> Pairs;
++  for (const auto &[ID, HashValue] : Function.Hashes) {
++    const BlendedBlockHash Hash(HashValue);
++    auto It = ByOpcodes.find(Hash.getOpcodeHash());
++    if (It != ByOpcodes.end())
++      for (const auto &[MapHash, MapID] : It->second)
++        Pairs.emplace_back(Hash.distance(MapHash), ID, MapID);
++  }
++  llvm::sort(Pairs);
++  DenseMap<uint32_t, uint32_t> Matches;
++  DenseSet<uint32_t> Matched;
++  for (const auto &[Distance, ID, MapID] : Pairs)
++    if (!Matches.contains(ID) && Matched.insert(MapID).second)
++      Matches[ID] = MapID;
++  if (Matches.size() * 10 < Map.getNumBBEntries() * 6)
++    Matches.clear();
++  return Matches;
++}
++
++Error BlockCountsReader::preprocessProfile(BinaryContext &BC) {
++  if (Error E = parseProfile())
++    return E;
++
++  ErrorOr<BinarySection &> Section =
++      BC.getUniqueSectionByName(".llvm_bb_addr_map");
++  if (!Section)
++    return createStringError(
++        "the binary has no block address map, which tells where the blocks of "
++        "the profile are. Compile it with -fbasic-block-address-map");
++  const DataExtractor Data(Section->getContents(),
++                           BC.AsmInfo->isLittleEndian());
++  object::AddressExtractor Extractor(Data, BC.AsmInfo->getCodePointerSize());
++  std::vector<object::PGOAnalysisMap> Analyses;
++  Expected<std::vector<object::BBAddrMap>> Maps =
++      object::decodeBBAddrMapPayload(Extractor, &Analyses);
++  if (!Maps)
++    return Maps.takeError();
++
++  uint64_t NumFunctions = 0, NumMatched = 0, NumDifferent = 0;
++  for (const auto &[Map, Analysis] : zip_equal(*Maps, Analyses)) {
++    const BinaryFunction *BF =
++        BC.getBinaryFunctionAtAddress(Map.getFunctionAddress());
++    if (!BF)
++      continue;
++    ++NumFunctions;
++    bool SameBlocks;
++    const SmallVector<uint32_t, 1> Profiles =
++        findProfiles(*BF, Map, SameBlocks);
++    // The parts of a function that were never executed need no counts.
++    if (none_of(Profiles,
++                [&](uint32_t Index) { return Functions[Index].HasCounts; }))
++      continue;
++
++    DenseMap<uint32_t, uint64_t> Counts;
++    EdgeMap FunctionEdges;
++    for (uint32_t Index : Profiles) {
++      FunctionCounts &Function = Functions[Index];
++      DenseMap<uint32_t, uint32_t> Matches;
++      if (!SameBlocks) {
++        Matches = matchBlocks(Function, Map);
++        if (Matches.empty())
++          continue;
++        ++NumDifferent;
++      }
++      Function.Used = true;
++      auto getID = [&](uint32_t ID) -> std::optional<uint32_t> {
++        if (SameBlocks)
++          return ID;
++        auto It = Matches.find(ID);
++        if (It == Matches.end())
++          return std::nullopt;
++        return It->second;
++      };
++      for (const auto &[ID, Count] : Function.Blocks)
++        if (std::optional<uint32_t> MapID = getID(ID))
++          Counts[*MapID] += Count;
++      for (const auto &[Edge, Count] : Function.Edges) {
++        std::optional<uint32_t> From = getID(Edge.first);
++        std::optional<uint32_t> To = getID(Edge.second);
++        if (!From || !To)
++          continue;
++        std::optional<uint64_t> &Sum = FunctionEdges[{*From, *To}].Count;
++        Sum = Sum.value_or(0) + Count;
++      }
++    }
++    if (Counts.empty())
++      continue;
++    ++NumMatched;
++
++    auto Probabilities = Analysis.BBEntries.begin();
++    for (const auto &Range : Map.BBRanges)
++      for (const auto &Entry : Range.BBEntries) {
++        std::optional<uint64_t> Count;
++        if (auto It = Counts.find(Entry.ID); It != Counts.end())
++          Count = It->second;
++        // Of several blocks at an address, only the last one can have code.
++        Blocks[Range.BaseAddress + Entry.Offset] = {
++            Entry.Size, Entry.ID, uint32_t(Edges.size()), Count};
++        if (Probabilities == Analysis.BBEntries.end())
++          continue;
++        if (opts::CompilerProbabilities)
++          for (const auto &Successor : Probabilities->Successors)
++            FunctionEdges[{Entry.ID, Successor.ID}].Probability =
++                Successor.Prob;
++        ++Probabilities;
++      }
++    Edges.push_back(std::move(FunctionEdges));
++  }
++
++  uint64_t NumCounted = 0, NumUsed = 0;
++  for (const FunctionCounts &Function : Functions)
++    if (Function.HasCounts) {
++      ++NumCounted;
++      NumUsed += Function.Used;
++    }
++  BC.outs() << "BOLT-INFO: found " << NumUsed << " of the " << NumCounted
++            << " functions with counts in the profile and matched them with "
++            << NumMatched << " of the binary's " << NumFunctions
++            << " functions with a block address map, " << NumDifferent
++            << " of them have other blocks\n";
++  return Error::success();
++}
++
++const BlockCountsReader::Block *
++BlockCountsReader::getBlock(uint64_t Address, uint64_t &Start) const {
++  auto It = Blocks.upper_bound(Address);
++  if (It == Blocks.begin())
++    return nullptr;
++  --It;
++  Start = It->first;
++  return Address == Start || Address < Start + It->second.Size ? &It->second
++                                                               : nullptr;
++}
++
++bool BlockCountsReader::mayHaveProfileData(const BinaryFunction &BF) {
++  for (auto It = Blocks.lower_bound(BF.getAddress()),
++            End = Blocks.lower_bound(BF.getAddress() + BF.getSize());
++       It != End; ++It)
++    if (It->second.Count)
++      return true;
++  return false;
++}
++
++bool BlockCountsReader::readFunctionProfile(BinaryFunction &BF) const {
++  BinaryContext &BC = BF.getBinaryContext();
++  const BinaryFunction::BasicBlockOrderType Order(BF.getLayout().block_begin(),
++                                                  BF.getLayout().block_end());
++
++  // The blocks of the binary aren't exactly those of the compiler. The first
++  // one that starts in a machine basic block has its count.
++  FlowFunction Func;
++  Func.Blocks.resize(Order.size() + 2);
++  const uint64_t Source = 0, Sink = Order.size() + 1;
++  std::vector<const Block *> MachineBlocks(Order.size());
++  BitVector IsStart(Order.size());
++  bool HasCounts = false;
++  for (uint64_t I = 0; I != Func.Blocks.size(); ++I)
++    Func.Blocks[I].Index = I;
++  for (const BinaryBasicBlock *BB : Order) {
++    const uint64_t Address = BF.getAddress() + BB->getInputOffset();
++    uint64_t Start;
++    const Block *Known = getBlock(Address, Start);
++    if (!Known)
++      continue;
++    MachineBlocks[BB->getIndex()] = Known;
++    if (Address != Start)
++      continue;
++    IsStart.set(BB->getIndex());
++    if (!Known->Count)
++      continue;
++    FlowBlock &Block = Func.Blocks[BB->getIndex() + 1];
++    Block.Weight = *Known->Count;
++    Block.HasUnknownWeight = false;
++    HasCounts |= Block.Weight != 0;
++  }
++  if (!HasCounts)
++    return false;
++
++  auto addJump = [&](uint64_t From, uint64_t To) -> FlowJump & {
++    FlowJump &Jump = Func.Jumps.emplace_back();
++    Jump.Source = From;
++    Jump.Target = To;
++    return Jump;
++  };
++  BitVector HasPredecessor(Order.size());
++  for (BinaryBasicBlock *BB : Order) {
++    SmallPtrSet<const BinaryBasicBlock *, 4> Successors;
++    // Branches are at the end of machine basic blocks, so all of their edges
++    // leave from the last blocks that they consist of.
++    const Block *From = MachineBlocks[BB->getIndex()];
++    uint64_t Assumed = 0;
++    bool AssumedAll = From && From->Count;
++    for (const auto &Targets : {make_pointee_range(BB->successors()),
++                                make_pointee_range(BB->landing_pads())})
++      for (const BinaryBasicBlock &Successor : Targets) {
++        if (!Successors.insert(&Successor).second)
++          continue;
++        FlowJump &Jump = addJump(BB->getIndex() + 1, Successor.getIndex() + 1);
++        HasPredecessor.set(Successor.getIndex());
++        const Block *To = MachineBlocks[Successor.getIndex()];
++        std::optional<uint64_t> Weight;
++        if (From && To && IsStart.test(Successor.getIndex()) &&
++            From->Function == To->Function) {
++          const Edge Known = Edges[From->Function].lookup({From->ID, To->ID});
++          if (Known.Count)
++            Weight = Known.Count;
++          else if (From->Count && !Known.Probability.isUnknown())
++            Weight = Known.Probability.scale(*From->Count);
++        }
++        if (!Weight) {
++          AssumedAll = false;
++          continue;
++        }
++        Jump.Weight = *Weight;
++        Jump.HasUnknownWeight = false;
++        Assumed += *Weight;
++      }
++    // Conditional branches and jump tables can lead to other parts of the
++    // function, too.
++    const MCInst *Last = BB->getLastNonPseudoInstr();
++    if (Successors.empty() ||
++        (Last && (BC.MIB->isIndirectBranch(*Last) ||
++                  any_of(*BB, [&](const MCInst &Inst) {
++                    return BC.MIB->getConditionalTailCall(Inst).has_value();
++                  })))) {
++      FlowJump &Jump = addJump(BB->getIndex() + 1, Sink);
++      if (AssumedAll && IsStart.test(BB->getIndex()) && !Successors.empty()) {
++        Jump.Weight = *From->Count - std::min(*From->Count, Assumed);
++        Jump.HasUnknownWeight = false;
++      }
++    }
++  }
++  for (const BinaryBasicBlock *BB : Order)
++    if (BB->isEntryPoint())
++      addJump(Source, BB->getIndex() + 1);
++    else if (!HasPredecessor.test(BB->getIndex()))
++      addJump(Source, BB->getIndex() + 1).IsUnlikely = true;
++  for (FlowJump &Jump : Func.Jumps) {
++    Func.Blocks[Jump.Source].SuccJumps.push_back(&Jump);
++    Func.Blocks[Jump.Target].PredJumps.push_back(&Jump);
++  }
++
++  preprocessUnreachableBlocks(Func);
++  if (Func.Blocks[Sink].isEntry())
++    return false;
++
++  // The counts of blocks are exact, but nothing is known about edges other than
++  // what follows from them, or it's an assumption.
++  ProfiParams Params;
++  Params.EvenFlowDistribution = true;
++  Params.JoinIslands = true;
++  Params.CostBlockInc = Params.CostBlockDec = 150;
++  Params.CostBlockEntryInc = Params.CostBlockEntryDec = 150;
++  Params.CostBlockZeroInc = 160;
++  Params.CostBlockUnknownInc = 1;
++  Params.CostJumpInc = Params.CostJumpDec = 2;
++  Params.CostJumpFTInc = Params.CostJumpFTDec = 2;
++  Params.CostJumpUnknownInc = 2;
++  Params.CostJumpUnknownFTInc = 1;
++  applyFlowInference(Params, Func);
++
++  for (BinaryBasicBlock *BB : Order) {
++    const FlowBlock &Block = Func.Blocks[BB->getIndex() + 1];
++    BB->setExecutionCount(Block.Flow);
++    for (BinaryBasicBlock::BinaryBranchInfo &Info : BB->branch_info())
++      Info = {0, 0};
++    uint64_t Leaving = 0;
++    for (const FlowJump *Jump : Block.SuccJumps) {
++      if (Jump->Target == Sink)
++        Leaving = Jump->Flow;
++      else if (BB->getSuccessor(Order[Jump->Target - 1]->getLabel()))
++        BB->getBranchInfo(*Order[Jump->Target - 1]).Count = Jump->Flow;
++    }
++    for (MCInst &Inst : *BB) {
++      if (BC.MIB->isPseudo(Inst) || !BC.MIB->isCall(Inst))
++        continue;
++      if (BC.MIB->getConditionalTailCall(Inst)) {
++        BC.MIB->addAnnotation(Inst, "CTCTakenCount", Leaving);
++        BC.MIB->addAnnotation(Inst, "CTCMispredCount", uint64_t(0));
++      } else if (!BC.MIB->isIndirectCall(Inst)) {
++        BC.MIB->addAnnotation(Inst, "Count", uint64_t(Block.Flow));
++      }
++    }
++  }
++  BF.setExecutionCount(Func.Blocks[Source].Flow);
++  BF.markProfiled(BinaryFunction::PF_BRANCH);
++  return true;
++}
++
++Error BlockCountsReader::readProfile(BinaryContext &BC) {
++  uint64_t NumFunctions = 0;
++  for (BinaryFunction &BF : make_second_range(BC.getBinaryFunctions()))
++    if (BF.hasCFG() && !BF.empty() && !BF.isIgnored())
++      NumFunctions += readFunctionProfile(BF);
++  BC.outs() << "BOLT-INFO: set the counts of " << NumFunctions
++            << " functions\n";
++  return Error::success();
++}
+diff --git a/bolt/lib/Profile/CMakeLists.txt b/bolt/lib/Profile/CMakeLists.txt
+index a6686510f91a..b17c2ad45c21 100644
+--- a/bolt/lib/Profile/CMakeLists.txt
++++ b/bolt/lib/Profile/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ add_llvm_library(LLVMBOLTProfile
++  BlockCountsReader.cpp
+   BoltAddressTranslation.cpp
+   DataAggregator.cpp
+   DataReader.cpp
+@@ -14,6 +15,7 @@ add_llvm_library(LLVMBOLTProfile
+   BinaryFormat
+   Demangle
+   MC
++  Object
+   Support
+   TransformUtils
+   )
+diff --git a/bolt/lib/Profile/StaleProfileMatching.cpp b/bolt/lib/Profile/StaleProfileMatching.cpp
+index 90562b63aed1..d70113316754 100644
+--- a/bolt/lib/Profile/StaleProfileMatching.cpp
++++ b/bolt/lib/Profile/StaleProfileMatching.cpp
+@@ -26,6 +26,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "bolt/Core/HashUtilities.h"
++#include "bolt/Profile/FlowInference.h"
+ #include "bolt/Profile/YAMLProfileReader.h"
+ #include "llvm/ADT/Bitfields.h"
+ #include "llvm/ADT/Hashing.h"
+diff --git a/bolt/lib/Rewrite/COFFRewriteInstance.cpp b/bolt/lib/Rewrite/COFFRewriteInstance.cpp
+index a2ae09c89648..967d73b83264 100644
+--- a/bolt/lib/Rewrite/COFFRewriteInstance.cpp
++++ b/bolt/lib/Rewrite/COFFRewriteInstance.cpp
+@@ -13,6 +13,7 @@
+ #include "bolt/Core/MCPlusBuilder.h"
+ #include "bolt/Core/ParallelUtilities.h"
+ #include "bolt/Core/WinUnwind.h"
++#include "bolt/Profile/BlockCountsReader.h"
+ #include "bolt/Profile/DataReader.h"
+ #include "bolt/Profile/YAMLProfileReader.h"
+ #include "bolt/Rewrite/BinaryPassManager.h"
+@@ -115,6 +116,8 @@ Error COFFRewriteInstance::setProfile(StringRef Filename) {
+                              ProfileReader->getFilename() + " and " + Filename);
+   if (YAMLProfileReader::isYAML(Filename))
+     ProfileReader = std::make_unique<YAMLProfileReader>(Filename);
++  else if (BlockCountsReader::isBlockCounts(Filename))
++    ProfileReader = std::make_unique<BlockCountsReader>(Filename);
+   else
+     ProfileReader = std::make_unique<DataReader>(Filename);
+   return Error::success();
+diff --git a/bolt/test/X86/COFF/block-counts.s b/bolt/test/X86/COFF/block-counts.s
+new file mode 100644
+index 000000000000..6238bdf8c183
+--- /dev/null
++++ b/bolt/test/X86/COFF/block-counts.s
+@@ -0,0 +1,143 @@
++## Check profiles that consist of the counts of basic blocks, in the format of
++## the basic block sections profile. The block address map tells where the blocks
++## are.
++
++# REQUIRES: lld-link
++
++# RUN: split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple x86_64-pc-windows-msvc %t/a.s -o %t/a.obj
++# RUN: lld-link /nologo /dll /noentry /export:f /export:g /debug:symtab \
++# RUN:   /out:%t/a.dll %t/a.obj
++
++## Counts of blocks. There are several ways to get from 1 and 2 to 3 and 4. The
++## probabilities in the address map make the difference.
++# RUN: llvm-bolt %t/a.dll -o %t/out.dll -data=%t/blocks.prof -print-profile \
++# RUN:   -funcs=f | FileCheck %s --check-prefixes=CHECK,PROBABILITIES
++# RUN: llvm-bolt %t/a.dll -o %t/out.dll -data=%t/blocks.prof -print-profile \
++# RUN:   -funcs=f -block-counts-compiler-probabilities=0 | \
++# RUN:   FileCheck %s --check-prefixes=CHECK,ALONE
++
++## Counts of edges.
++# RUN: llvm-bolt %t/a.dll -o %t/out.dll -data=%t/edges.prof -print-profile \
++# RUN:   -funcs=f | FileCheck %s --check-prefixes=CHECK,EDGES
++
++## The blocks had other numbers. They have the same hashes, but one.
++# RUN: llvm-bolt %t/a.dll -o %t/out.dll -data=%t/hashes.prof -print-profile \
++# RUN:   -funcs=f | FileCheck %s --check-prefixes=HASHES,CHECK,PROBABILITIES
++
++## The address map would be wrong in the output.
++# RUN: llvm-readobj --file-headers --sections %t/a.dll | \
++# RUN:   FileCheck %s --check-prefix=INPUT
++# RUN: llvm-readobj --file-headers --sections %t/out.dll | \
++# RUN:   FileCheck %s --check-prefix=OUTPUT
++
++# RUN: not llvm-bolt %t/a.dll -o %t/out.dll -data=%t/clones.prof 2>&1 | \
++# RUN:   FileCheck %s --check-prefix=CLONES
++# RUN: not llvm-bolt %t/a.dll -o %t/out.dll -data=%t/invalid.prof 2>&1 | \
++# RUN:   FileCheck %s --check-prefix=INVALID
++
++# HASHES: found 1 of the 1 functions with counts in the profile and matched them
++# HASHES-SAME: with 1 of the binary's 2 functions with a block address map, 1 of
++# HASHES-SAME: them have other blocks
++
++# CHECK-LABEL: Binary Function "f" after attaching profile
++# CHECK:        Exec Count : 100
++# CHECK:        Exec Count : 100
++# CHECK:        Successors: .Ltmp[[#B2:]] (mispreds: 0, count: 40), .LFT[[#B1:]] (mispreds: 0, count: 60)
++# CHECK:       .LFT[[#B1]]
++# CHECK:        Exec Count : 60
++# PROBABILITIES: Successors: .Ltmp[[#B4:]] (mispreds: 0, count: 10), .Ltmp[[#B3:]] (mispreds: 0, count: 50)
++# ALONE:         Successors: .Ltmp[[#B4:]] (mispreds: 0, count: 50), .Ltmp[[#B3:]] (mispreds: 0, count: 10)
++# EDGES:         Successors: .Ltmp[[#B4:]] (mispreds: 0, count: 15), .Ltmp[[#B3:]] (mispreds: 0, count: 45)
++# CHECK:       .Ltmp[[#B2]]
++# CHECK:        Exec Count : 40
++
++# INPUT:      SectionCount: 3
++# INPUT:      Name: .llvm_bb_addr_map
++# OUTPUT:     SectionCount: 3
++# OUTPUT-NOT: Name: .llvm_bb_addr_map
++# OUTPUT:     Name: .text.b
++# OUTPUT-NOT: Name:
++
++# CLONES: clones.prof:3': counts of cloned blocks aren't supported
++# INVALID: invalid.prof:3': invalid count '1:x'
++
++#--- a.s
++        .text
++        .globl f
++        .p2align 4
++f:
++        testl %ecx, %ecx
++        je .L2
++.L1:
++        testl %edx, %edx
++        je .L4
++        jmp .L3
++.L2:
++        cmpl $1, %edx
++        je .L4
++.L3:
++        movl $3, %eax
++        retq
++.L4:
++        movl $4, %eax
++        retq
++.Lf_end:
++
++        .globl g
++        .p2align 4
++g:
++        retq
++.Lg_end:
++
++        .section .llvm_bb_addr_map,"drD"
++        .byte 4, 0x44
++        .quad f
++        .uleb128 5
++        .uleb128 0, 0, .L1-f, 0
++        .quad 0x0001000100010000
++        .uleb128 1, 0, .L2-.L1, 0
++        .quad 0x0002000200020004
++        .uleb128 2, 0, .L3-.L2, 0
++        .quad 0x0003000300030008
++        .uleb128 3, 0, .L4-.L3, 0
++        .quad 0x000400040004000c
++        .uleb128 4, 0, .Lf_end-.L4, 0
++        .quad 0x0005000500050010
++## The successors of each block and their probabilities, in 1/0x80000000.
++        .uleb128 2, 1, 0x4ccccccd, 2, 0x33333333
++        .uleb128 2, 3, 0x6aaaaaab, 4, 0x15555555
++        .uleb128 2, 3, 0, 4, 0x80000000
++        .uleb128 0
++        .uleb128 0
++        .byte 2, 0
++        .quad g
++        .uleb128 1
++        .uleb128 0, 0, .Lg_end-g, 0
++
++#--- blocks.prof
++v1
++f f
++g 0:100 1:60 2:40 3:50 4:50
++c 0 1 2 3 4
++
++#--- edges.prof
++v1
++f f
++g 0:100,1:60,2:40 1:60,3:45,4:15 2:40,3:5,4:35 3:50 4:50
++
++#--- hashes.prof
++v1
++f f
++g 0:100 7:60 8:40 9:50 5:50
++h 0:1000100010000 7:2000200020004 8:3000300030008 9:4000400040014 5:6000600060018
++
++#--- clones.prof
++v1
++f f
++g 0:100 1.1:60
++
++#--- invalid.prof
++v1
++f f
++g 0:100 1:x
+diff --git a/bolt/test/X86/COFF/unwind.s b/bolt/test/X86/COFF/unwind.s
+new file mode 100644
+index 000000000000..5afc6a814749
+--- /dev/null
++++ b/bolt/test/X86/COFF/unwind.s
+@@ -0,0 +1,163 @@
++## Check the unwind data of reordered and split functions in PE images, and that
++## tail calls still look like the end of an epilogue to the unwinder.
++
++# REQUIRES: lld-link
++
++# RUN: split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple x86_64-pc-windows-msvc %t/a.s -o %t/a.obj
++# RUN: lld-link /nologo /dll /noentry /export:shrink /export:split \
++# RUN:   /debug:symtab /out:%t/a.dll %t/a.obj
++# RUN: llvm-bolt %t/a.dll -o %t/out.dll -data=%t/a.prof \
++# RUN:   -reorder-blocks=ext-tsp -align-functions=16 | \
++# RUN:   FileCheck %s --check-prefix=BOLT
++# RUN: llvm-objdump -d -j .text.b %t/out.dll | FileCheck %s --check-prefix=CODE
++# RUN: llvm-readobj --unwind %t/out.dll | FileCheck %s --check-prefix=UNWIND
++
++# BOLT: found 2 of the 2 functions with counts in the profile and matched them
++# BOLT-SAME: with 2 of the binary's 2 functions with a block address map, 0 of
++# BOLT: 3 of 4 functions will be moved
++# BOLT: not moved: 1 functions, 1 bytes: not selected
++# BOLT: basic block reordering modified layout of 2 functions
++# BOLT: 3 new unwind entries
++
++## Only one block has a frame. It goes to the end.
++# CODE:      180004000 <shrink>:
++# CODE-NEXT: testl %ecx, %ecx
++# CODE-NEXT: jne 0x180004007
++# CODE-NEXT: xorl %eax, %eax
++# CODE-NEXT: retq
++# CODE-NEXT: 180004007: {{.*}} pushq %rbx
++# CODE-NEXT: subq $0x20, %rsp
++# CODE-NEXT: movl %ecx, %ebx
++# CODE-NEXT: callq
++# CODE-NEXT: movl %ebx, %eax
++# CODE-NEXT: addq $0x20, %rsp
++# CODE-NEXT: popq %rbx
++# CODE-NEXT: 18000401a: {{.*}} retq
++# CODE:      180004020 <split>:
++# CODE-NEXT: pushq %rsi
++# CODE-NEXT: subq $0x20, %rsp
++# CODE-NEXT: testl %ecx, %ecx
++# CODE-NEXT: je 0x180004036
++# CODE-NEXT: movl $0x2, %eax
++# CODE-NEXT: addq $0x20, %rsp
++# CODE-NEXT: popq %rsi
++## With REX.W, unlike other indirect jumps.
++# CODE-NEXT: 48 ff e2 jmpq *%rdx
++# CODE-NEXT: 180004036: {{.*}} callq
++# CODE:      180004050 <split.cold>:
++
++# UNWIND:      StartAddress: {{.*}}(0x180004007)
++# UNWIND-NEXT: EndAddress: {{.*}}(0x18000401B)
++# UNWIND:      Flags [ (0x0)
++# UNWIND:      PrologSize: 5
++# UNWIND:      0x05: ALLOC_SMALL size=32
++# UNWIND-NEXT: 0x01: PUSH_NONVOL reg=RBX
++# UNWIND:      StartAddress: split (0x180004020)
++# UNWIND-NEXT: EndAddress: {{.*}}(0x180004045)
++# UNWIND-NEXT: UnwindInfoAddress: {{.*}}([[INFO:0x[0-9A-F]+]])
++# UNWIND:      StartAddress: split.cold (0x180004050)
++# UNWIND-NEXT: EndAddress: {{.*}}(0x180004056)
++# UNWIND:      ChainInfo
++# UNWIND:      UnwindCodeCount: 0
++# UNWIND:      Chained {
++# UNWIND-NEXT:   StartAddress: split (0x180004020)
++# UNWIND-NEXT:   EndAddress: {{.*}}(0x180004045)
++# UNWIND-NEXT:   UnwindInfoAddress: {{.*}}([[INFO]])
++
++#--- a.s
++        .text
++        .globl shrink
++        .p2align 4
++shrink:
++        testl %ecx, %ecx
++        je .Lreturn
++.Lframe:
++        .seh_proc .Lframe
++        pushq %rbx
++        .seh_pushreg %rbx
++        subq $32, %rsp
++        .seh_stackalloc 32
++        .seh_endprologue
++        movl %ecx, %ebx
++        callq external
++        movl %ebx, %eax
++        addq $32, %rsp
++        popq %rbx
++        retq
++.Lframe_end:
++        .seh_endproc
++.Lreturn:
++        xorl %eax, %eax
++        retq
++.Lshrink_end:
++
++        .globl split
++        .p2align 4
++split:
++        pushq %rsi
++.Lpushed:
++        subq $32, %rsp
++.Lallocated:
++        testl %ecx, %ecx
++        jne .Lhot
++.Lrare:
++        callq external
++        testl %eax, %eax
++        jne split.cold
++.Lhot:
++        movl $2, %eax
++        addq $32, %rsp
++        popq %rsi
++        rex64 jmpq *%rdx
++.Lsplit_end:
++
++        .section .text$cold,"xr"
++split.cold:
++        callq external
++        int3
++.Lcold_end:
++
++        .section .pdata,"dr"
++        .rva split, .Lsplit_end, .Lsplit_info
++        .rva split.cold, .Lcold_end, .Lcold_info
++        .section .xdata,"dr"
++        .p2align 2
++.Lsplit_info:
++        .byte 1, .Lallocated-split, 2, 0
++        .byte .Lallocated-split, 0x32
++        .byte .Lpushed-split, 0x60
++.Lcold_info:
++## Chained to the entry of the function.
++        .byte 0x21, 0, 0, 0
++        .rva split, .Lsplit_end, .Lsplit_info
++
++        .text
++        .p2align 4
++external:
++        retq
++
++        .section .llvm_bb_addr_map,"drD"
++        .byte 2, 0
++        .quad shrink
++        .uleb128 3
++        .uleb128 0, 0, .Lframe-shrink, 0
++        .uleb128 1, 0, .Lframe_end-.Lframe, 0
++        .uleb128 2, 0, .Lshrink_end-.Lreturn, 0
++        .byte 2, 8
++        .uleb128 2
++        .quad split
++        .uleb128 3
++        .uleb128 0, 0, .Lrare-split, 0
++        .uleb128 1, 0, .Lhot-.Lrare, 0
++        .uleb128 2, 0, .Lsplit_end-.Lhot, 0
++        .quad split.cold
++        .uleb128 1
++        .uleb128 3, 0, .Lcold_end-split.cold, 0
++
++#--- a.prof
++v1
++f shrink
++g 0:100 1:1 2:99
++f split
++g 0:100 1:1 2:100 3:0

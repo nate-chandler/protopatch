@@ -1,0 +1,151 @@
+From 0a3718573b88feebe18f99b69b5daa34b4d71f2a Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:25:31 -0800
+Subject: [PATCH 6/7] [BOLT] Support -plt for the import thunks of PE images
+
+Calls of a function of another DLL go through a thunk, jmpq *slot(%rip), if the
+compiler doesn't know that the function is imported. With -plt, calls use the
+slot in the import address table directly.
+---
+ bolt/include/bolt/Core/BinaryFunction.h       |  5 ++
+ .../bolt/Rewrite/COFFRewriteInstance.h        |  4 ++
+ bolt/lib/Rewrite/COFFRewriteInstance.cpp      | 24 ++++++++
+ bolt/test/X86/COFF/import-thunks.s            | 56 +++++++++++++++++++
+ 4 files changed, 89 insertions(+)
+ create mode 100644 bolt/test/X86/COFF/import-thunks.s
+
+diff --git a/bolt/include/bolt/Core/BinaryFunction.h b/bolt/include/bolt/Core/BinaryFunction.h
+index c755d15ee100..75fd25d8d3ec 100644
+--- a/bolt/include/bolt/Core/BinaryFunction.h
++++ b/bolt/include/bolt/Core/BinaryFunction.h
+@@ -1354,6 +1354,11 @@ public:
+     IsPseudo = true;
+   }
+ 
++  /// Make calls to this function of a PE image go through the pointer \p Symbol
++  /// in the import address table. Unlike a PLT entry, the function is ordinary
++  /// code.
++  void setImportThunk(const MCSymbol *Symbol) { PLTSymbol = Symbol; }
++
+   /// Update output values of the function based on the final \p Layout.
+   void updateOutputValues(const BOLTLinker &Linker);
+ 
+diff --git a/bolt/include/bolt/Rewrite/COFFRewriteInstance.h b/bolt/include/bolt/Rewrite/COFFRewriteInstance.h
+index f8f66d1e300a..a7365d6536ea 100644
+--- a/bolt/include/bolt/Rewrite/COFFRewriteInstance.h
++++ b/bolt/include/bolt/Rewrite/COFFRewriteInstance.h
+@@ -113,6 +113,10 @@ private:
+   /// Connect the parts of functions that the compiler has split.
+   void registerFragments();
+ 
++  /// Find the functions that only jump to a function of another image, so that
++  /// -plt can make their callers do it.
++  void findImportThunks();
++
+   /// Leave the block address map out of the output, where it would be wrong.
+   void removeBlockAddressMap();
+   /// Refuse functions with pointers to their insides.
+diff --git a/bolt/lib/Rewrite/COFFRewriteInstance.cpp b/bolt/lib/Rewrite/COFFRewriteInstance.cpp
+index 967d73b83264..cfe56327aed2 100644
+--- a/bolt/lib/Rewrite/COFFRewriteInstance.cpp
++++ b/bolt/lib/Rewrite/COFFRewriteInstance.cpp
+@@ -406,6 +406,29 @@ void COFFRewriteInstance::registerFragments() {
+   }
+ }
+ 
++void COFFRewriteInstance::findImportThunks() {
++  const data_directory *Directory = InputFile->getDataDirectory(COFF::IAT);
++  if (!Directory || !Directory->Size)
++    return;
++  const uint64_t Begin = ImageBase + Directory->RelativeVirtualAddress;
++  const uint64_t End = Begin + Directory->Size;
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    // jmpq *displacement(%rip)
++    constexpr size_t ThunkSize = 6;
++    ErrorOr<ArrayRef<uint8_t>> Code = BF.getData();
++    if (BF.getSize() != ThunkSize || !Code || (*Code)[0] != 0xff ||
++        (*Code)[1] != 0x25)
++      continue;
++    const uint64_t Pointer =
++        BF.getAddress() + ThunkSize +
++        static_cast<int32_t>(support::endian::read32le(&(*Code)[2]));
++    if (Pointer < Begin || Pointer >= End)
++      continue;
++    BF.setImportThunk(BC->getOrCreateGlobalSymbol(Pointer, "IMPORTat"));
++    refuse(BF, "import thunk");
++  }
++}
++
+ Error COFFRewriteInstance::checkPointers() {
+   for (const BaseRelocRef &Reloc : InputFile->base_relocs()) {
+     uint8_t Type;
+@@ -1304,6 +1327,7 @@ Error COFFRewriteInstance::run() {
+   if (Error E = discoverFunctions())
+     return E;
+   registerFragments();
++  findImportThunks();
+   if (Error E = checkPointers())
+     return E;
+   if (ProfileReader)
+diff --git a/bolt/test/X86/COFF/import-thunks.s b/bolt/test/X86/COFF/import-thunks.s
+new file mode 100644
+index 000000000000..7b3ce155b739
+--- /dev/null
++++ b/bolt/test/X86/COFF/import-thunks.s
+@@ -0,0 +1,56 @@
++## Check that -plt makes calls to functions of other images direct, and that the
++## import thunks stay.
++
++# REQUIRES: lld-link
++
++# RUN: split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple x86_64-pc-windows-msvc %t/a.s -o %t/a.obj
++# RUN: lld-link /nologo /lib /machine:x64 /def:%t/other.def /out:%t/other.lib
++# RUN: lld-link /nologo /dll /noentry /export:caller /debug:symtab \
++# RUN:   /out:%t/a.dll %t/a.obj %t/other.lib
++# RUN: llvm-bolt %t/a.dll -o %t/none.dll | FileCheck %s
++# RUN: llvm-objdump -d %t/none.dll | FileCheck %s --check-prefix=NONE
++# RUN: llvm-bolt %t/a.dll -o %t/all.dll -plt=all | \
++# RUN:   FileCheck %s --check-prefixes=CHECK,ALL
++# RUN: llvm-objdump -d %t/all.dll | FileCheck %s --check-prefix=DIRECT
++
++# CHECK: 1 of 2 functions will be moved
++# CHECK: not moved: 1 functions, 6 bytes: import thunk
++# ALL:   2 PLT calls in the binary were optimized
++
++# NONE:      [[#%x,THUNK:]] <imported>:
++# NONE-NEXT: jmpq *{{.*}}(%rip) # 0x[[#%x,POINTER:]]
++# NONE:      <caller>:
++# NONE:      callq 0x[[#THUNK]] <imported>
++# NONE:      popq %rbx
++# NONE-NEXT: jmp 0x[[#THUNK]] <imported>
++
++# DIRECT:      <imported>:
++# DIRECT-NEXT: jmpq *{{.*}}(%rip) # 0x[[#%x,POINTER:]]
++# DIRECT:      <caller>:
++# DIRECT:      callq *{{.*}}(%rip) # 0x[[#POINTER]]
++# DIRECT:      popq %rbx
++# DIRECT-NEXT: 48 ff 25 {{.*}} jmpq *{{.*}}(%rip) # 0x[[#POINTER]]
++
++#--- a.s
++        .text
++        .globl caller
++caller:
++        .seh_proc caller
++        pushq %rbx
++        .seh_pushreg %rbx
++        subq $32, %rsp
++        .seh_stackalloc 32
++        .seh_endprologue
++        movl %ecx, %ebx
++        callq imported
++        movl %ebx, %ecx
++        addq $32, %rsp
++        popq %rbx
++        jmp imported
++        .seh_endproc
++
++#--- other.def
++LIBRARY other.dll
++EXPORTS
++imported

@@ -1,0 +1,2200 @@
+From 3fe190634a1745d416024f0aea37392db7d404b3 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:25:30 -0800
+Subject: [PATCH 4/7] [BOLT] Rewrite x86-64 PE images
+
+COFFRewriteInstance moves functions to new sections behind the others. The rest
+of the image stays as it is, except for references to moved functions: branches
+and addresses in code, pointers with base relocations, exports and the entry
+point. The original functions start with a jump to the new ones, since there are
+references that can't be known, such as image-relative ones in data.
+
+No relocations are needed: code for x86-64 is position independent, so all
+references in code are known from the instructions. The functions come from the
+COFF symbol table, which lld-link writes with /debug:symtab, or from its map file
+(-coff-map).
+
+Functions that aren't understood stay where they are, together with the parts
+that the compiler has split off them. Signed images and those with Control Flow
+Guard tables are refused.
+---
+ bolt/include/bolt/Core/BinaryFunction.h       |    1 +
+ .../bolt/Rewrite/COFFRewriteInstance.h        |  169 +++
+ bolt/lib/Rewrite/BinaryPassManager.cpp        |    5 +-
+ bolt/lib/Rewrite/CMakeLists.txt               |    1 +
+ bolt/lib/Rewrite/COFFRewriteInstance.cpp      | 1328 +++++++++++++++++
+ bolt/lib/Rewrite/RewriteInstance.cpp          |   14 +-
+ bolt/test/X86/COFF/basic.s                    |  101 ++
+ bolt/test/X86/COFF/jump-tables.s              |  161 ++
+ bolt/test/X86/COFF/map-file.s                 |   58 +
+ bolt/test/X86/COFF/not-moved.s                |   82 +
+ bolt/test/X86/COFF/unsupported.s              |   64 +
+ bolt/test/lit.cfg.py                          |    6 +
+ bolt/tools/driver/llvm-bolt.cpp               |   13 +
+ 13 files changed, 1994 insertions(+), 9 deletions(-)
+ create mode 100644 bolt/include/bolt/Rewrite/COFFRewriteInstance.h
+ create mode 100644 bolt/lib/Rewrite/COFFRewriteInstance.cpp
+ create mode 100644 bolt/test/X86/COFF/basic.s
+ create mode 100644 bolt/test/X86/COFF/jump-tables.s
+ create mode 100644 bolt/test/X86/COFF/map-file.s
+ create mode 100644 bolt/test/X86/COFF/not-moved.s
+ create mode 100644 bolt/test/X86/COFF/unsupported.s
+
+diff --git a/bolt/include/bolt/Core/BinaryFunction.h b/bolt/include/bolt/Core/BinaryFunction.h
+index a8aa0b6ae327..c755d15ee100 100644
+--- a/bolt/include/bolt/Core/BinaryFunction.h
++++ b/bolt/include/bolt/Core/BinaryFunction.h
+@@ -733,6 +733,7 @@ private:
+   BinaryFunction &operator=(const BinaryFunction &) = delete;
+   BinaryFunction(const BinaryFunction &) = delete;
+ 
++  friend class COFFRewriteInstance;
+   friend class MachORewriteInstance;
+   friend class RewriteInstance;
+   friend class BinaryContext;
+diff --git a/bolt/include/bolt/Rewrite/COFFRewriteInstance.h b/bolt/include/bolt/Rewrite/COFFRewriteInstance.h
+new file mode 100644
+index 000000000000..f8f66d1e300a
+--- /dev/null
++++ b/bolt/include/bolt/Rewrite/COFFRewriteInstance.h
+@@ -0,0 +1,169 @@
++//===- bolt/Rewrite/COFFRewriteInstance.h - PE image rewriter ---*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Interface to control the instance of a rewriting process of a PE image, i.e.
++// a Windows executable or DLL. Only x86-64 is supported.
++//
++// The image keeps all it has. The new versions of functions go to new sections
++// behind the others, along with their jump tables and unwind data. References
++// to moved functions are changed where they are known: branches and addresses
++// in code that stays, pointers with base relocations, and exports. The original
++// functions start with a jump to the new ones, for references that can't be
++// known, such as image-relative ones in data. Otherwise the original code stays
++// as it is, hence code that isn't understood can't break.
++//
++// A linked image has no relocations for its code, but the compiler generates
++// position independent code for x86-64, so all references are known from the
++// instructions. Functions have to be known, from the COFF symbol table that
++// lld-link writes with /debug:symtab, or from its map file (/map).
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef BOLT_REWRITE_COFF_REWRITE_INSTANCE_H
++#define BOLT_REWRITE_COFF_REWRITE_INSTANCE_H
++
++#include "bolt/Core/BinaryContext.h"
++#include "bolt/Core/Linker.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/StringRef.h"
++#include "llvm/Support/Error.h"
++#include <memory>
++
++namespace llvm {
++namespace object {
++class COFFObjectFile;
++}
++
++namespace bolt {
++
++class ProfileReaderBase;
++
++class COFFRewriteInstance {
++public:
++  static Expected<std::unique_ptr<COFFRewriteInstance>>
++  create(object::COFFObjectFile *InputFile, StringRef ToolPath);
++  ~COFFRewriteInstance();
++
++  /// Set the profile to use with the image.
++  Error setProfile(StringRef Filename);
++
++  /// Run all the necessary steps to read, optimize and rewrite the image.
++  Error run();
++
++private:
++  /// A name of an address in code.
++  struct CodeSymbol {
++    uint64_t Address;
++    StringRef Name;
++    /// The object file it comes from, if known.
++    StringRef Object;
++    bool IsLocal;
++  };
++
++  /// A section to be added to the image.
++  struct NewSection {
++    StringRef Name;
++    uint32_t RVA;
++    uint32_t Characteristics;
++    SmallVector<char, 0> Contents;
++  };
++
++  object::COFFObjectFile *InputFile;
++  StringRef ToolPath;
++  const uint64_t ImageBase;
++  /// The section that isn't in the output, which is the last one, or null.
++  const object::coff_section *RemovedSection = nullptr;
++  std::unique_ptr<BinaryContext> BC;
++  std::unique_ptr<BOLTLinker> Linker;
++  std::unique_ptr<ProfileReaderBase> ProfileReader;
++
++  std::unique_ptr<MemoryBuffer> MapFile;
++  std::vector<CodeSymbol> Symbols;
++
++  /// Why functions stay where they are. The reasons are string literals.
++  DenseMap<const BinaryFunction *, const char *> Refusals;
++
++  /// Original functions that can't start with a jump, because there is a branch
++  /// to one of the bytes that it would overwrite.
++  DenseSet<const BinaryFunction *> UnpatchableEntries;
++
++  std::vector<NewSection> NewSections;
++
++  COFFRewriteInstance(object::COFFObjectFile *InputFile, StringRef ToolPath);
++
++  /// Create the context for the image.
++  Error initialize();
++
++  void adjustCommandLineOptions();
++  Error readSections();
++
++  /// Return an error if the image relies on tables that can't be updated.
++  Error checkImage() const;
++
++  /// \name Discovery of functions
++  /// @{
++  Error readMapFile();
++  Error readSymbolTable();
++  Error discoverFunctions();
++  /// Connect the parts of functions that the compiler has split.
++  void registerFragments();
++
++  /// Leave the block address map out of the output, where it would be wrong.
++  void removeBlockAddressMap();
++  /// Refuse functions with pointers to their insides.
++  Error checkPointers();
++  void selectFunctionsToProcess();
++  /// @}
++
++  /// Leave the function where it is, for \p Reason.
++  void refuse(BinaryFunction &BF, const char *Reason);
++
++  /// Refuse all functions that belong together with a refused one: those with
++  /// parts of the same function.
++  void refuseIncompleteFamilies();
++
++  void disassembleFunctions();
++
++  /// Return \p BF and all functions that the compiler split off it or that it
++  /// was split off.
++  SmallVector<BinaryFunction *, 4> getFamily(BinaryFunction &BF) const;
++
++  /// Find the jump tables of all indirect jumps that don't leave a function.
++  void resolveIndirectJumps();
++  /// Do so for the parts of one function. Return false if that isn't possible.
++  bool resolveIndirectJumps(ArrayRef<BinaryFunction *> Family);
++
++  /// Refuse functions with jump tables that seem to be longer than what has
++  /// been recognized.
++  void checkJumpTables();
++
++  void buildFunctionsCFG();
++  void processProfileData();
++  void postProcessFunctions();
++  void printStatistics();
++  void emitAndLink();
++  void mapSections(BOLTLinker::SectionMapper MapSection);
++  void emitUnwindInfo();
++  Error rewriteFile();
++
++  /// Return the first unused address behind the image's sections and those
++  /// that have been added.
++  uint32_t getNextRVA() const;
++
++  /// Return where \p RVA is in the input file.
++  Expected<uint32_t> getFileOffset(uint32_t RVA) const;
++
++  /// Return the new address of the function at \p Address, or 0 if there isn't
++  /// a function or it didn't move.
++  uint64_t getNewFunctionAddress(uint64_t Address) const;
++};
++
++} // namespace bolt
++} // namespace llvm
++
++#endif
+diff --git a/bolt/lib/Rewrite/BinaryPassManager.cpp b/bolt/lib/Rewrite/BinaryPassManager.cpp
+index b7856a0cab5c..64602d0e212e 100644
+--- a/bolt/lib/Rewrite/BinaryPassManager.cpp
++++ b/bolt/lib/Rewrite/BinaryPassManager.cpp
+@@ -529,8 +529,9 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
+   // memory profiling data.
+   Manager.registerPass(std::make_unique<ReorderData>());
+ 
+-  // Patch original function entries
+-  if (BC.HasRelocations)
++  // Patch original function entries. In PE images, the original code stays as
++  // it is and the rewriter adds jumps at the start of functions.
++  if (BC.HasRelocations && !BC.IsPE)
+     Manager.registerPass(std::make_unique<PatchEntries>());
+ 
+   if (BC.isAArch64()) {
+diff --git a/bolt/lib/Rewrite/CMakeLists.txt b/bolt/lib/Rewrite/CMakeLists.txt
+index bc1b2ed3c2e3..06b0e71c2d96 100644
+--- a/bolt/lib/Rewrite/CMakeLists.txt
++++ b/bolt/lib/Rewrite/CMakeLists.txt
+@@ -15,6 +15,7 @@ set(LLVM_LINK_COMPONENTS
+ add_llvm_library(LLVMBOLTRewrite
+   BinaryPassManager.cpp
+   BoltDiff.cpp
++  COFFRewriteInstance.cpp
+   DWARFRewriter.cpp
+   ExecutableFileMemoryManager.cpp
+   JITLinkLinker.cpp
+diff --git a/bolt/lib/Rewrite/COFFRewriteInstance.cpp b/bolt/lib/Rewrite/COFFRewriteInstance.cpp
+new file mode 100644
+index 000000000000..a2ae09c89648
+--- /dev/null
++++ b/bolt/lib/Rewrite/COFFRewriteInstance.cpp
+@@ -0,0 +1,1328 @@
++//===- bolt/Rewrite/COFFRewriteInstance.cpp - PE image rewriter -----------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "bolt/Rewrite/COFFRewriteInstance.h"
++#include "bolt/Core/BinaryContext.h"
++#include "bolt/Core/BinaryEmitter.h"
++#include "bolt/Core/BinaryFunction.h"
++#include "bolt/Core/MCPlusBuilder.h"
++#include "bolt/Core/ParallelUtilities.h"
++#include "bolt/Core/WinUnwind.h"
++#include "bolt/Profile/DataReader.h"
++#include "bolt/Profile/YAMLProfileReader.h"
++#include "bolt/Rewrite/BinaryPassManager.h"
++#include "bolt/Rewrite/ExecutableFileMemoryManager.h"
++#include "bolt/Rewrite/JITLinkLinker.h"
++#include "bolt/Rewrite/RewriteInstance.h"
++#include "bolt/Utils/CommandLineOpts.h"
++#include "bolt/Utils/NameResolver.h"
++#include "bolt/Utils/Utils.h"
++#include "llvm/ADT/IntEqClasses.h"
++#include "llvm/BinaryFormat/COFF.h"
++#include "llvm/MC/MCObjectStreamer.h"
++#include "llvm/Object/COFF.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/FileSystem.h"
++#include "llvm/Support/LineIterator.h"
++#include "llvm/Support/ToolOutputFile.h"
++#include <fstream>
++
++#define DEBUG_TYPE "bolt"
++
++using namespace llvm;
++using namespace object;
++using namespace bolt;
++
++namespace opts {
++
++extern cl::list<std::string> ForceFunctionNames;
++extern cl::opt<std::string> FunctionNamesFile;
++extern cl::opt<bolt::JumpTableSupportLevel> JumpTables;
++extern cl::opt<bool> KeepTmp;
++extern cl::opt<bool> Lite;
++extern cl::opt<unsigned> MaxFunctions;
++extern cl::opt<bool> PrintAll;
++extern cl::opt<bool> PrintCFG;
++extern cl::opt<bool> PrintDisasm;
++extern cl::opt<bool> PrintProfile;
++extern cl::list<std::string> SkipFunctionNames;
++extern cl::opt<std::string> SkipFunctionNamesFile;
++extern cl::opt<bool> TrapOldCode;
++
++static cl::opt<std::string>
++    COFFMapFile("coff-map",
++                cl::desc("the map file that lld-link has written along with "
++                         "the image (/map), to take the functions from "
++                         "instead of the COFF symbol table"),
++                cl::value_desc("file"), cl::cat(BoltCategory));
++
++} // namespace opts
++
++/// The size of the jump that replaces the start of a moved function.
++static constexpr uint64_t EntryPatchSize = 5;
++
++/// How an image is seen by those parts of BOLT that depend on the format.
++static constexpr char TripleName[] = "x86_64-pc-windows-elf";
++
++Expected<std::unique_ptr<COFFRewriteInstance>>
++COFFRewriteInstance::create(COFFObjectFile *InputFile, StringRef ToolPath) {
++  if (InputFile->getArch() != Triple::x86_64 || !InputFile->getPE32PlusHeader())
++    return createStringError("only x86-64 images are supported among PE files");
++  auto Instance = std::unique_ptr<COFFRewriteInstance>(
++      new COFFRewriteInstance(InputFile, ToolPath));
++  if (Error E = Instance->initialize())
++    return std::move(E);
++  return std::move(Instance);
++}
++
++COFFRewriteInstance::COFFRewriteInstance(COFFObjectFile *InputFile,
++                                         StringRef ToolPath)
++    : InputFile(InputFile), ToolPath(ToolPath),
++      ImageBase(InputFile->getImageBase()) {}
++
++COFFRewriteInstance::~COFFRewriteInstance() = default;
++
++Error COFFRewriteInstance::initialize() {
++  const Triple TheTriple(TripleName);
++  Relocation::Arch = TheTriple.getArch();
++  auto BCOrErr = BinaryContext::createBinaryContext(
++      TheTriple, std::make_shared<orc::SymbolStringPool>(),
++      InputFile->getFileName(), nullptr, /*IsPIC=*/true,
++      DWARFContext::create(*InputFile), {outs(), errs()});
++  if (!BCOrErr)
++    return BCOrErr.takeError();
++  BC = std::move(*BCOrErr);
++  BC->initializeTarget(std::unique_ptr<MCPlusBuilder>(
++      createMCPlusBuilder(BC->TheTriple->getArch(), BC->MIA.get(),
++                          BC->MII.get(), BC->MRI.get(), BC->STI.get())));
++  BC->IsPE = true;
++  // Functions can grow and move.
++  BC->HasRelocations = true;
++  BC->WinUnwind = std::make_unique<WinUnwindInfo>(*BC, ImageBase);
++  return Error::success();
++}
++
++Error COFFRewriteInstance::setProfile(StringRef Filename) {
++  if (!sys::fs::exists(Filename))
++    return errorCodeToError(make_error_code(errc::no_such_file_or_directory));
++  if (ProfileReader)
++    return createStringError("multiple profiles specified: " +
++                             ProfileReader->getFilename() + " and " + Filename);
++  if (YAMLProfileReader::isYAML(Filename))
++    ProfileReader = std::make_unique<YAMLProfileReader>(Filename);
++  else
++    ProfileReader = std::make_unique<DataReader>(Filename);
++  return Error::success();
++}
++
++void COFFRewriteInstance::adjustCommandLineOptions() {
++  // The jump tables of the original functions stay in use.
++  opts::JumpTables = JTS_MOVE;
++  if (!opts::Lite.getNumOccurrences())
++    opts::Lite = ProfileReader != nullptr;
++  if (!opts::AlignText.getNumOccurrences())
++    opts::AlignText = InputFile->getPE32PlusHeader()->SectionAlignment;
++  if (opts::AlignText < opts::AlignFunctions)
++    opts::AlignText = (unsigned)opts::AlignFunctions;
++  // There are no symbols for others to find the hot code by.
++  opts::HotText = false;
++
++  // Mirror alignment-related command line options onto BinaryContext so passes
++  // and the emitter can read them via BC instead of touching opts::*.
++  BC->AlignText = opts::AlignText;
++  BC->AlignFunctions = opts::AlignFunctions;
++  BC->AlignBlocks = opts::AlignBlocks;
++  BC->AlignBlocksMinSize = opts::AlignBlocksMinSize;
++  BC->AlignBlocksThreshold = opts::AlignBlocksThreshold;
++  BC->AlignFunctionsMaxBytes = opts::AlignFunctionsMaxBytes;
++  BC->BlockAlignment = opts::BlockAlignment;
++  BC->PreserveBlocksAlignment = opts::PreserveBlocksAlignment;
++  BC->UseCompactAligner = opts::UseCompactAligner;
++  BC->X86AlignBranchBoundaryHotOnly = opts::X86AlignBranchBoundaryHotOnly;
++}
++
++Error COFFRewriteInstance::readSections() {
++  for (const SectionRef &Section : InputFile->sections())
++    BC->registerSection(Section);
++  if (opts::PrintSections) {
++    BC->outs() << "BOLT-INFO: Sections from original binary:\n";
++    BC->printSections(BC->outs());
++  }
++  return BC->WinUnwind->read(*InputFile);
++}
++
++Error COFFRewriteInstance::checkImage() const {
++  if (const data_directory *Security =
++          InputFile->getDataDirectory(COFF::CERTIFICATE_TABLE);
++      Security && Security->Size)
++    return createStringError("the image is signed");
++  // The tables have the addresses of functions that may be called indirectly.
++  if (const coff_load_configuration64 *Config = InputFile->getLoadConfig64();
++      Config &&
++      Config->Size >= offsetof(coff_load_configuration64, CodeIntegrity) &&
++      Config->GuardFlags &
++          uint32_t(COFF::GuardFlags::CF_FUNCTION_TABLE_PRESENT))
++    return createStringError("the image has Control Flow Guard tables. Link "
++                             "it with /guard:no");
++  return Error::success();
++}
++
++void COFFRewriteInstance::removeBlockAddressMap() {
++  // Without the last section, all others stay as they are.
++  const coff_section *Last = nullptr;
++  StringRef LastName;
++  for (const SectionRef &Section : InputFile->sections()) {
++    const coff_section *S = InputFile->getCOFFSection(Section);
++    if (Last && S->VirtualAddress < Last->VirtualAddress)
++      return;
++    Last = S;
++    LastName = cantFail(Section.getName());
++  }
++  if (LastName == ".llvm_bb_addr_map")
++    RemovedSection = Last;
++}
++
++//===----------------------------------------------------------------------===//
++// Discovery of functions
++//===----------------------------------------------------------------------===//
++
++Error COFFRewriteInstance::readMapFile() {
++  ErrorOr<std::unique_ptr<MemoryBuffer>> BufferOrErr =
++      MemoryBuffer::getFile(opts::COFFMapFile);
++  if (std::error_code EC = BufferOrErr.getError())
++    return createFileError(opts::COFFMapFile, EC);
++  MapFile = std::move(*BufferOrErr);
++
++  // Lines of symbols look like
++  //  0001:00000760       name                       0000000180001760     a.obj
++  // first those of external symbols, then the others.
++  bool IsLocal = false;
++  bool SeenBase = false;
++  for (line_iterator Line(*MapFile); !Line.is_at_eof(); ++Line) {
++    StringRef Rest = Line->ltrim();
++    const bool IsTimestamp = Rest.consume_front("Timestamp is ");
++    if (IsTimestamp || Rest.consume_front("Preferred load address is ")) {
++      auto [Digits, Note] = Rest.rtrim().split(' ');
++      SeenBase |= !IsTimestamp;
++      // With /Brepro, the timestamp of the image is a hash of it.
++      if (IsTimestamp && Note == "(Repro mode)")
++        continue;
++      uint64_t Value;
++      if (Digits.getAsInteger(16, Value) ||
++          Value != (IsTimestamp ? InputFile->getTimeDateStamp() : ImageBase))
++        return createFileError(
++            opts::COFFMapFile,
++            createStringError("the map file belongs to another image"));
++      continue;
++    }
++    if (Rest.starts_with("Static symbols")) {
++      IsLocal = true;
++      continue;
++    }
++    auto [Position, AfterPosition] = Rest.split(' ');
++    if (Position.size() != 13 || Position[4] != ':')
++      continue;
++    auto [Name, AfterName] = AfterPosition.ltrim().split(' ');
++    auto [AddressText, Object] = AfterName.ltrim().split(' ');
++    uint64_t Address;
++    if (AddressText.size() != 16 || AddressText.getAsInteger(16, Address))
++      continue;
++    ErrorOr<BinarySection &> Section = BC->getSectionForAddress(Address);
++    if (Section && Section->isText())
++      Symbols.push_back({Address, Name, Object.trim(), IsLocal});
++  }
++  if (!SeenBase)
++    return createFileError(opts::COFFMapFile,
++                           createStringError("not a map file of lld-link"));
++  return Error::success();
++}
++
++Error COFFRewriteInstance::readSymbolTable() {
++  for (const SymbolRef &Symbol : InputFile->symbols()) {
++    const COFFSymbolRef S = InputFile->getCOFFSymbol(Symbol);
++    if (S.getSectionNumber() <= 0 || S.isSectionDefinition() ||
++        S.isFileRecord())
++      continue;
++    Expected<StringRef> Name = Symbol.getName();
++    if (!Name)
++      return Name.takeError();
++    Expected<uint64_t> Address = Symbol.getAddress();
++    if (!Address)
++      return Address.takeError();
++    ErrorOr<BinarySection &> Section = BC->getSectionForAddress(*Address);
++    if (Section && Section->isText())
++      Symbols.push_back({*Address, *Name, StringRef(), !S.isExternal()});
++  }
++  return Error::success();
++}
++
++Error COFFRewriteInstance::discoverFunctions() {
++  if (Error E = opts::COFFMapFile.empty() ? readSymbolTable() : readMapFile())
++    return E;
++  if (Symbols.empty())
++    return createStringError(
++        "the image has no symbols for its functions. Link it with "
++        "/debug:symtab, or with /map and pass the map file with --coff-map");
++  llvm::stable_sort(Symbols, [](const CodeSymbol &A, const CodeSymbol &B) {
++    return A.Address < B.Address;
++  });
++
++  NameResolver Names;
++  StringSet<> Globals;
++  for (auto It = Symbols.begin(), End = Symbols.end(); It != End;) {
++    const uint64_t Address = It->Address;
++    auto Next = std::find_if(
++        It, End, [&](const CodeSymbol &S) { return S.Address != Address; });
++    BinarySection &Section = *BC->getSectionForAddress(Address);
++    uint64_t MaxSize = Section.getEndAddress() - Address;
++    if (Next != End)
++      MaxSize = std::min(MaxSize, Next->Address - Address);
++
++    // The linker fills gaps with breakpoints. One behind a call belongs to the
++    // function.
++    StringRef Bytes =
++        Section.getContents().substr(Address - Section.getAddress(), MaxSize);
++    uint64_t Size = Bytes.rtrim('\xcc').size();
++    ArrayRef Entries =
++        BC->WinUnwind->entriesInRange(Address, Address + MaxSize);
++    if (!Entries.empty())
++      Size = std::max(
++          Size, std::min(MaxSize, ImageBase + Entries.back().End - Address));
++    Size = std::max(Size, uint64_t(1));
++
++    BinaryFunction *BF = nullptr;
++    for (; It != Next; ++It) {
++      // Names of external symbols are unique, unless the image has been made
++      // from inputs with errors.
++      std::string Name = It->Name.str();
++      if (It->IsLocal || !Globals.insert(Name).second)
++        Name = Names.uniquify(Name);
++      if (!BF) {
++        BF = BC->createBinaryFunction(Name, Section, Address, Size);
++        BF->setMaxSize(MaxSize);
++      } else {
++        BC->registerNameAtAddress(Name, Address, Size, 1);
++        BF->addAlternativeName(Name);
++      }
++      // Tell local functions of different files from each other, like those of
++      // other formats.
++      if (It->IsLocal && !It->Object.empty())
++        BF->addAlternativeName(Names.uniquify(
++            (It->Name + "/" + It->Object.substr(It->Object.rfind(':') + 1))
++                .str()));
++    }
++  }
++  return Error::success();
++}
++
++/// If \p Name is that of a part that the compiler split off a function, return
++/// the function's name.
++static std::optional<StringRef> getParentName(StringRef Name) {
++  StringRef Parent = Name;
++  if (Parent.consume_back(".cold") || Parent.consume_back(".eh"))
++    return Parent;
++  size_t Pos = Name.rfind(".__part.");
++  if (Pos == StringRef::npos ||
++      !all_of(Name.drop_front(Pos + strlen(".__part.")), isDigit))
++    return std::nullopt;
++  return Name.take_front(Pos);
++}
++
++void COFFRewriteInstance::registerFragments() {
++  DenseMap<StringRef, SmallVector<const CodeSymbol *, 1>> SymbolsByName;
++  for (const CodeSymbol &S : Symbols)
++    SymbolsByName[S.Name].push_back(&S);
++
++  // What each symbol belongs to: the function itself or the one that it is a
++  // part of.
++  MapVector<BinaryFunction *, SmallPtrSet<BinaryFunction *, 1>> Owners;
++  for (const CodeSymbol &S : Symbols) {
++    BinaryFunction &BF = *BC->getBinaryFunctionAtAddress(S.Address);
++    std::optional<StringRef> ParentName = getParentName(S.Name);
++    if (!ParentName) {
++      Owners[&BF].insert(&BF);
++      continue;
++    }
++    SmallVector<const CodeSymbol *, 1> Candidates =
++        SymbolsByName.lookup(*ParentName);
++    // Local functions of different files can have the same name.
++    if (Candidates.size() > 1 && !S.Object.empty())
++      erase_if(Candidates, [&](const CodeSymbol *Candidate) {
++        return Candidate->Object != S.Object;
++      });
++    // The unwind data connects parts, too.
++    if (Candidates.size() > 1) {
++      SmallVector<const CodeSymbol *, 1> Connected;
++      for (const WinUnwindInfo::Entry &E : BC->WinUnwind->entriesInRange(
++               BF.getAddress(), BF.getAddress() + BF.getSize())) {
++        const uint64_t Primary =
++            ImageBase + BC->WinUnwind->getFrame(E.Frame).Primary.Begin;
++        const BinaryFunction *Owner =
++            BC->getBinaryFunctionContainingAddress(Primary);
++        for (const CodeSymbol *Candidate : Candidates)
++          if (Owner && Owner->getAddress() == Candidate->Address)
++            Connected.push_back(Candidate);
++      }
++      if (!Connected.empty())
++        Candidates.assign(1, Connected.front());
++    }
++
++    if (Candidates.size() == 1) {
++      Owners[&BF].insert(
++          BC->getBinaryFunctionAtAddress(Candidates.front()->Address));
++      continue;
++    }
++    BF.IsFragment = true;
++    refuse(BF, "part of an unknown function");
++    for (const CodeSymbol *Candidate : Candidates)
++      refuse(*BC->getBinaryFunctionAtAddress(Candidate->Address),
++             "function whose parts aren't known");
++  }
++
++  for (auto &[BF, BFOwners] : Owners) {
++    if (BF->IsFragment)
++      continue;
++    // The linker folds identical parts of different functions. Such code stays
++    // where it is: it goes with none of them.
++    if (BFOwners.size() > 1) {
++      BF->IsSharedPart = true;
++      refuse(*BF, "code that several functions share");
++      continue;
++    }
++    BinaryFunction *Parent = *BFOwners.begin();
++    if (Parent == BF)
++      continue;
++    BF->IsFragment = true;
++    BC->HasSplitFunctions = true;
++    BC->registerFragment(*BF, *Parent);
++  }
++}
++
++Error COFFRewriteInstance::checkPointers() {
++  for (const BaseRelocRef &Reloc : InputFile->base_relocs()) {
++    uint8_t Type;
++    uint32_t RVA;
++    if (Error E = Reloc.getType(Type))
++      return E;
++    if (Error E = Reloc.getRVA(RVA))
++      return E;
++    if (Type == COFF::IMAGE_REL_BASED_ABSOLUTE)
++      continue;
++    if (Type != COFF::IMAGE_REL_BASED_DIR64)
++      return createStringError("unsupported base relocation of type " +
++                               Twine(unsigned(Type)));
++    if (BinaryFunction *BF =
++            BC->getBinaryFunctionContainingAddress(ImageBase + RVA))
++      refuse(*BF, "absolute address in code");
++    ErrorOr<uint64_t> Pointer = BC->getPointerAtAddress(ImageBase + RVA);
++    if (!Pointer)
++      continue;
++    BinaryFunction *BF = BC->getBinaryFunctionContainingAddress(*Pointer);
++    if (BF && BF->getAddress() != *Pointer)
++      refuse(*BF, "pointer to the inside of a function");
++  }
++  return Error::success();
++}
++
++void COFFRewriteInstance::selectFunctionsToProcess() {
++  auto readNames = [](const std::string &File, cl::list<std::string> &Names) {
++    if (File.empty())
++      return;
++    std::ifstream Stream(File);
++    std::string Name;
++    while (std::getline(Stream, Name))
++      Names.push_back(Name);
++  };
++  readNames(opts::FunctionNamesFile, opts::ForceFunctionNames);
++  readNames(opts::SkipFunctionNamesFile, opts::SkipFunctionNames);
++
++  auto matches = [](const BinaryFunction &BF,
++                    const cl::list<std::string> &Names) {
++    return any_of(Names, [&](const std::string &Name) {
++      return BF.hasNameRegex(Name).has_value();
++    });
++  };
++  auto shouldProcess = [&](const BinaryFunction &BF) {
++    if (matches(BF, opts::SkipFunctionNames))
++      return false;
++    if (!opts::ForceFunctionNames.empty())
++      return matches(BF, opts::ForceFunctionNames);
++    return !opts::Lite || !ProfileReader ||
++           ProfileReader->mayHaveProfileData(BF);
++  };
++
++  unsigned NumSelected = 0;
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    if (BF.isFragment() && !BF.ParentFragments.empty())
++      continue;
++    if ((opts::MaxFunctions.getNumOccurrences() &&
++         NumSelected >= opts::MaxFunctions) ||
++        !shouldProcess(BF))
++      refuse(BF, "not selected");
++    else
++      ++NumSelected;
++  }
++  // The parts of a function follow it.
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions()))
++    if (BF.isFragment() && !BF.ParentFragments.empty() &&
++        all_of(BF.ParentFragments, [&](const BinaryFunction *Parent) {
++          return StringRef(Refusals.lookup(Parent)) == "not selected";
++        }))
++      refuse(BF, "not selected");
++}
++
++//===----------------------------------------------------------------------===//
++// Analysis of functions
++//===----------------------------------------------------------------------===//
++
++void COFFRewriteInstance::refuse(BinaryFunction &BF, const char *Reason) {
++  Refusals.try_emplace(&BF, Reason);
++  if (!BF.isIgnored())
++    BF.setIgnored();
++}
++
++void COFFRewriteInstance::refuseIncompleteFamilies() {
++  // Number the functions, then join those that belong together.
++  DenseMap<const BinaryFunction *, unsigned> Indices;
++  for (const BinaryFunction &BF : make_second_range(BC->getBinaryFunctions()))
++    Indices.try_emplace(&BF, Indices.size());
++  IntEqClasses Families(Indices.size());
++
++  for (const BinaryFunction &BF : make_second_range(BC->getBinaryFunctions()))
++    for (const BinaryFunction *Parent : BF.ParentFragments)
++      Families.join(Indices.at(&BF), Indices.at(Parent));
++
++  std::vector<std::optional<unsigned>> Owners(BC->WinUnwind->getNumFrames());
++  for (const WinUnwindInfo::Entry &E : BC->WinUnwind->entries()) {
++    const BinaryFunction *BF =
++        BC->getBinaryFunctionContainingAddress(ImageBase + E.Begin);
++    if (!BF)
++      continue;
++    std::optional<unsigned> &Owner = Owners[E.Frame];
++    if (Owner)
++      Families.join(Indices.at(BF), *Owner);
++    else
++      Owner = Indices.at(BF);
++  }
++  Families.compress();
++
++  BitVector Refused(Families.getNumClasses());
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions()))
++    if (BF.isIgnored())
++      Refused.set(Families[Indices.at(&BF)]);
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions()))
++    if (Refused.test(Families[Indices.at(&BF)]) && !BF.isIgnored())
++      refuse(BF, "function with a refused part");
++}
++
++SmallVector<BinaryFunction *, 4>
++COFFRewriteInstance::getFamily(BinaryFunction &BF) const {
++  SmallVector<BinaryFunction *, 4> Family(1, &BF);
++  for (size_t I = 0; I < Family.size(); ++I)
++    for (const auto *Related :
++         {&Family[I]->ParentFragments, &Family[I]->Fragments})
++      for (BinaryFunction *Other : *Related)
++        if (!is_contained(Family, Other))
++          Family.push_back(Other);
++  return Family;
++}
++
++void COFFRewriteInstance::resolveIndirectJumps() {
++  DenseSet<const BinaryFunction *> Visited;
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions()))
++    if (!BF.isPseudo() && !Visited.contains(&BF)) {
++      const SmallVector<BinaryFunction *, 4> Family = getFamily(BF);
++      Visited.insert_range(Family);
++      if (none_of(Family, std::mem_fn(&BinaryFunction::isIgnored)) &&
++          !resolveIndirectJumps(Family))
++        for (BinaryFunction *Part : Family)
++          refuse(*Part, "indirect jump that isn't understood");
++    }
++}
++
++bool COFFRewriteInstance::resolveIndirectJumps(
++    ArrayRef<BinaryFunction *> Family) {
++  const MCPlusBuilder &MIB = *BC->MIB;
++
++  // The tables that the code refers to, and the places that they lead to.
++  std::set<uint64_t> Tables, Targets;
++  for (const BinaryFunction *Part : Family)
++    for (uint64_t Address : make_first_range(Part->JumpTables))
++      if (Tables.insert(Address).second) {
++        JumpTable::AddressesType TableTargets;
++        BC->analyzeJumpTable(Address, JumpTable::JTT_PIC, *Part, 0,
++                             &TableTargets);
++        Targets.insert(TableTargets.begin(), TableTargets.end());
++      }
++  auto getTable = [&](const MCInst &Load) -> std::optional<uint64_t> {
++    if (!MIB.isLEA64r(Load))
++      return std::nullopt;
++    for (unsigned I = 0; I != MCPlus::getNumPrimeOperands(Load); ++I)
++      if (const MCSymbol *Symbol = MIB.getTargetSymbol(Load, I))
++        if (const BinaryData *BD = BC->getBinaryDataByName(Symbol->getName());
++            BD && Tables.count(BD->getAddress()))
++          return BD->getAddress();
++    return std::nullopt;
++  };
++
++  // The jumps, each with the tables that its target can come from.
++  struct Jump {
++    BinaryFunction *Part;
++    uint64_t Offset;
++    std::set<uint64_t> Tables;
++    /// Whether the table is known for sure, since its address is loaded in the
++    /// same block.
++    bool IsCertain;
++  };
++  SmallVector<Jump, 4> Jumps;
++  std::set<uint64_t> Unused = Tables;
++  for (BinaryFunction *Part : Family)
++    for (uint64_t Offset : Part->UnknownIndirectBranchOffsets) {
++      Jump &J = Jumps.emplace_back(Jump{Part, Offset, {}, false});
++
++      // Where the block starts.
++      auto Label = Part->Labels.upper_bound(Offset);
++      uint64_t Begin = std::prev(Label)->first;
++      auto Target = Targets.upper_bound(Part->getAddress() + Offset);
++      if (Target != Targets.begin() &&
++          *std::prev(Target) >= Part->getAddress() + Begin)
++        Begin = *std::prev(Target) - Part->getAddress();
++
++      auto Inst = Part->Instructions.find(Offset);
++      MCInst *TableLoad = nullptr;
++      const MCRegister Base = MIB.analyzePICJump(
++          Inst->second,
++          MCPlusBuilder::InstructionIterator(
++              Part->Instructions.lower_bound(Begin)),
++          MCPlusBuilder::InstructionIterator(Inst), TableLoad);
++      if (std::optional<uint64_t> Table =
++              TableLoad ? getTable(*TableLoad) : std::nullopt) {
++        J.IsCertain = true;
++        J.Tables.insert(*Table);
++      } else if (Base) {
++        // Look for everything that can put a table's address into the register.
++        for (const BinaryFunction *Other : Family)
++          for (const MCInst &I : make_second_range(Other->Instructions)) {
++            if (!BC->MII->get(I.getOpcode()).hasDefOfPhysReg(I, Base, *BC->MRI))
++              continue;
++            MCPhysReg From, To;
++            if (std::optional<uint64_t> Table = getTable(I))
++              J.Tables.insert(*Table);
++            else if (MIB.isMoveMem2Reg(I) || MIB.isRegToRegMove(I, From, To))
++              J.Tables = Tables;
++          }
++      }
++      // The target itself can have been spilled.
++      if (J.Tables.empty())
++        J.Tables = Tables;
++      if (J.Tables.empty())
++        return false;
++      for (uint64_t Address : J.Tables)
++        Unused.erase(Address);
++    }
++
++  // There can't be tables without a jump.
++  if (!Unused.empty()) {
++    if (all_of(Jumps, [](const Jump &J) { return J.IsCertain; }))
++      return false;
++    for (Jump &J : Jumps)
++      if (!J.IsCertain)
++        J.Tables = Tables;
++  }
++
++  for (const Jump &J : Jumps) {
++    BinaryFunction &Part = *J.Part;
++    if (J.Tables.size() == 1)
++      BC->MIB->setJumpTable(Part.Instructions.at(J.Offset), *J.Tables.begin(),
++                            0);
++    else
++      Part.HasUnknownControlFlow = true;
++    for (uint64_t Address : J.Tables) {
++      BC->getOrCreateJumpTable(Part, Address, JumpTable::JTT_PIC);
++      Part.JTSites.emplace_back(J.Offset, Address);
++    }
++    Part.UnknownIndirectBranchOffsets.erase(J.Offset);
++  }
++  return true;
++}
++
++void COFFRewriteInstance::checkJumpTables() {
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    if (BF.isPseudo() || BF.isIgnored() || BF.JumpTables.empty())
++      continue;
++    const SmallVector<BinaryFunction *, 4> Family = getFamily(BF);
++    for (const JumpTable *JT : make_second_range(BF.JumpTables)) {
++      // The table ends where an entry isn't that of a place in the function.
++      const uint64_t End = JT->getAddress() + JT->EntriesAsAddress.size() * 4;
++      if (BC->getJumpTableContainingAddress(End))
++        continue;
++      ErrorOr<int64_t> Next = BC->getSignedValueAtAddress(End, 4);
++      if (!Next)
++        continue;
++      const uint64_t Target = JT->getAddress() + *Next;
++      if (any_of(Family, [&](const BinaryFunction *Part) {
++            return Target >= Part->getAddress() &&
++                   Target <= Part->getAddress() + Part->getMaxSize();
++          })) {
++        refuse(BF, "jump table with an unknown end");
++        break;
++      }
++    }
++  }
++}
++
++void COFFRewriteInstance::disassembleFunctions() {
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    if (BF.isPseudo() || BF.isIgnored())
++      continue;
++    if (const char *Reason = BC->WinUnwind->checkFunction(BF))
++      refuse(BF, Reason);
++  }
++  refuseIncompleteFamilies();
++
++  const auto *FileBegin =
++      reinterpret_cast<const uint8_t *>(InputFile->getData().data());
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    if (BF.isPseudo())
++      continue;
++    ErrorOr<ArrayRef<uint8_t>> Data = BF.getData();
++    if (!Data) {
++      refuse(BF, "function without contents");
++      continue;
++    }
++    BF.setFileOffset(Data->begin() - FileBegin);
++    if (BF.isIgnored()) {
++      BF.scanExternalRefs();
++      continue;
++    }
++    handleAllErrors(BF.disassemble(), [&](const BOLTError &E) {
++      if (E.isFatal()) {
++        E.log(BC->errs());
++        exit(1);
++      }
++      BF.scanExternalRefs();
++      refuse(BF, "disassembly failed");
++    });
++    if (!BF.isIgnored() && (opts::PrintAll || opts::PrintDisasm))
++      BF.print(BC->outs(), "after disassembly");
++  }
++
++  BC->processInterproceduralReferences();
++  resolveIndirectJumps();
++  BC->populateJumpTables();
++  checkJumpTables();
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    if (BF.isPseudo() || BF.isIgnored())
++      continue;
++    BF.validateInternalBranches();
++    BF.postProcessEntryPoints();
++    BF.postProcessJumpTables();
++  }
++  BC->clearJumpTableTempData();
++  BC->adjustCodePadding();
++  BC->skipMarkedFragments();
++  BC->clearFragmentsToSkip();
++
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    if (BF.isPseudo())
++      continue;
++    if (BF.isIgnored()) {
++      // Something above has given up on it.
++      refuse(BF, "unexpected code or references");
++      continue;
++    }
++    if (!BF.isSimple())
++      refuse(BF, "unexpected code or references");
++    else if (const char *Reason = BC->WinUnwind->splitAtRanges(BF))
++      refuse(BF, Reason);
++  }
++}
++
++/// Whether control can leave the function through its end.
++static bool canFallOffEnd(const BinaryFunction &BF) {
++  const MCPlusBuilder &MIB = *BF.getBinaryContext().MIB;
++  const BinaryBasicBlock *Last = nullptr;
++  for (const BinaryBasicBlock &BB : BF) {
++    // Assemblers fill gaps between functions with instructions that do nothing.
++    const bool IsPadding =
++        BB.pred_empty() && !BB.isEntryPoint() &&
++        all_of(BB, [&](const MCInst &Inst) { return MIB.isNoop(Inst); });
++    if (!IsPadding)
++      Last = &BB;
++  }
++  const MCInst *Inst = Last ? Last->getLastNonPseudoInstr() : nullptr;
++  if (!Inst)
++    return true;
++  // Calls that don't return. Those in functions with a frame have a breakpoint
++  // behind them.
++  if ((MIB.isCall(*Inst) && !MIB.isConditionalBranch(*Inst)) ||
++      MIB.isBreakpoint(*Inst))
++    return false;
++  return !MIB.isTerminator(*Inst) || MIB.isConditionalBranch(*Inst);
++}
++
++void COFFRewriteInstance::buildFunctionsCFG() {
++  // Create annotation indices to allow lock-free execution
++  BC->MIB->getOrCreateAnnotationIndex("JTIndexReg");
++  BC->MIB->getOrCreateAnnotationIndex("NOP");
++
++  ParallelUtilities::runOnEachFunctionWithUniqueAllocId(
++      *BC, ParallelUtilities::SchedulingPolicy::SP_INST_LINEAR,
++      [&](BinaryFunction &BF, MCPlusBuilder::AllocatorIdTy AllocId) {
++        BC->logBOLTErrorsAndQuitOnFatal(BF.buildCFG(AllocId));
++      },
++      [](const BinaryFunction &BF) {
++        return BF.isPseudo() || BF.isIgnored() || !BF.isSimple();
++      },
++      "disassembleFunctions-buildCFG", /*ForceSequential=*/opts::PrintAll);
++  BC->postProcessSymbolTable();
++
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    if (BF.isPseudo() || BF.isIgnored())
++      continue;
++    if (!BF.isSimple())
++      refuse(BF, "indirect jump that isn't understood");
++    else if (canFallOffEnd(BF))
++      refuse(BF, "function that continues in the next one");
++  }
++  refuseIncompleteFamilies();
++
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    if (BF.isPseudo() || BF.isIgnored())
++      continue;
++    BC->WinUnwind->assignFrames(BF);
++    if (BF.getMaxSize() < EntryPatchSize ||
++        any_of(BF, [](const BinaryBasicBlock &BB) {
++          return BB.getInputOffset() && BB.getInputOffset() < EntryPatchSize;
++        }))
++      UnpatchableEntries.insert(&BF);
++  }
++}
++
++void COFFRewriteInstance::processProfileData() {
++  if (!ProfileReader)
++    return;
++  if (Error E = ProfileReader->readProfile(*BC))
++    report_error("cannot read profile", std::move(E));
++  if (opts::PrintProfile || opts::PrintAll)
++    for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions()))
++      if (!BF.empty())
++        BF.print(BC->outs(), "after attaching profile");
++  ProfileReader.reset();
++}
++
++void COFFRewriteInstance::postProcessFunctions() {
++  BC->TotalScore = 0;
++  BC->SumExecutionCount = 0;
++  for (BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    if (BF.empty())
++      continue;
++    BF.postProcessCFG();
++    if (opts::PrintAll || opts::PrintCFG)
++      BF.print(BC->outs(), "after building cfg");
++    BC->TotalScore += BF.getFunctionScore();
++    BC->SumExecutionCount += BF.getKnownExecutionCount();
++  }
++}
++
++void COFFRewriteInstance::printStatistics() {
++  struct Total {
++    unsigned Functions = 0;
++    uint64_t Bytes = 0;
++    void add(const BinaryFunction &BF) {
++      ++Functions;
++      Bytes += BF.getSize();
++    }
++  };
++  Total All, Moved;
++  MapVector<StringRef, Total> Refused;
++  for (const BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    if (BF.isPseudo())
++      continue;
++    All.add(BF);
++    if (BC->shouldEmit(BF))
++      Moved.add(BF);
++    else
++      Refused[Refusals.lookup(&BF)].add(BF);
++  }
++  BC->outs() << "BOLT-INFO: " << Moved.Functions << " of " << All.Functions
++             << " functions will be moved, " << Moved.Bytes << " of "
++             << All.Bytes << " bytes\n";
++  auto Reasons = Refused.takeVector();
++  llvm::stable_sort(Reasons, [](const auto &A, const auto &B) {
++    return A.second.Bytes > B.second.Bytes;
++  });
++  for (const auto &[Reason, Count] : Reasons)
++    BC->outs() << "BOLT-INFO:   not moved: " << Count.Functions
++               << " functions, " << Count.Bytes << " bytes: " << Reason << '\n';
++}
++
++//===----------------------------------------------------------------------===//
++// Output
++//===----------------------------------------------------------------------===//
++
++uint32_t COFFRewriteInstance::getNextRVA() const {
++  const pe32plus_header *Header = InputFile->getPE32PlusHeader();
++  uint64_t End = RemovedSection ? uint64_t(RemovedSection->VirtualAddress)
++                                : uint64_t(Header->SizeOfImage);
++  if (!NewSections.empty())
++    End = NewSections.back().RVA + NewSections.back().Contents.size();
++  return alignTo(End, Header->SectionAlignment);
++}
++
++void COFFRewriteInstance::mapSections(BOLTLinker::SectionMapper MapSection) {
++  BC->deregisterUnusedSections();
++
++  std::vector<BinarySection *> Code, Data;
++  for (BinarySection &Section : BC->allocatableSections()) {
++    if (Section.isLinkOnly() || !Section.hasValidSectionID() ||
++        Section.hasSectionRef())
++      continue;
++    if (Section.isWritable())
++      report_fatal_error("unexpected writable section in the output");
++    (Section.isText() ? Code : Data).push_back(&Section);
++  }
++  // The hot code comes first.
++  std::stable_partition(
++      Code.begin(), Code.end(), [&](const BinarySection *Section) {
++        return Section->getName() == BC->getMainCodeSectionName();
++      });
++
++  auto add = [&](StringRef Name, uint32_t Characteristics,
++                 ArrayRef<BinarySection *> Sections) {
++    if (Sections.empty())
++      return;
++    NewSection New{Name, getNextRVA(), Characteristics, {}};
++    uint64_t Size = 0;
++    for (BinarySection *Section : Sections) {
++      Size = alignTo(Size, Section->getAlignment());
++      const uint64_t Address = ImageBase + New.RVA + Size;
++      Section->setOutputAddress(Address);
++      MapSection(*Section, Address);
++      Size += Section->getOutputSize();
++    }
++    New.Contents.resize(Size);
++    NewSections.push_back(std::move(New));
++  };
++  add(".text.b",
++      COFF::IMAGE_SCN_CNT_CODE | COFF::IMAGE_SCN_MEM_EXECUTE |
++          COFF::IMAGE_SCN_MEM_READ,
++      Code);
++  add(".rdata.b",
++      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ, Data);
++}
++
++void COFFRewriteInstance::emitAndLink() {
++  SmallString<0> ObjectBuffer;
++  raw_svector_ostream OS(ObjectBuffer);
++  std::unique_ptr<MCStreamer> Streamer = BC->createStreamer(OS);
++  emitBinaryContext(*Streamer, *BC, ".bolt.org");
++  Streamer->finish();
++  if (Streamer->getContext().hadError()) {
++    BC->errs() << "BOLT-ERROR: Emission failed.\n";
++    exit(1);
++  }
++  if (opts::KeepTmp) {
++    SmallString<128> Path;
++    sys::fs::getPotentiallyUniqueTempFileName("output", "o", Path);
++    std::error_code EC;
++    raw_fd_ostream(Path, EC) << ObjectBuffer;
++    check_error(EC, "cannot create output object file");
++    BC->outs() << "BOLT-INFO: intermediary output object file saved for "
++                  "debugging purposes: "
++               << Path << "\n";
++  }
++
++  // Make room for a new section with the name.
++  if (ErrorOr<BinarySection &> Text =
++          BC->getUniqueSectionByName(BC->getMainCodeSectionName()))
++    BC->renameSection(*Text, Twine(".bolt.org") + BC->getMainCodeSectionName());
++
++  std::unique_ptr<MemoryBuffer> Object =
++      MemoryBuffer::getMemBuffer(ObjectBuffer, "in-memory object file", false);
++  auto EFMM = std::make_unique<ExecutableFileMemoryManager>(*BC);
++  EFMM->setNewSecPrefix(".bolt.new");
++  EFMM->setOrgSecPrefix(".bolt.org");
++  Linker = std::make_unique<JITLinkLinker>(*BC, std::move(EFMM));
++  Linker->loadObject(Object->getMemBufferRef(),
++                     [this](auto MapSection) { mapSections(MapSection); });
++
++  // Copy the contents, now that relocations have been applied.
++  for (NewSection &New : NewSections) {
++    const uint64_t Begin = ImageBase + New.RVA;
++    const uint64_t End = Begin + New.Contents.size();
++    const bool IsText = New.Characteristics & COFF::IMAGE_SCN_CNT_CODE;
++    if (IsText)
++      llvm::fill(New.Contents, '\xcc');
++    for (const BinarySection &Section : BC->allocatableSections()) {
++      const uint64_t Address = Section.getOutputAddress();
++      if (Section.hasSectionRef() || Address < Begin || Address >= End)
++        continue;
++      llvm::copy(Section.getOutputContents(),
++                 New.Contents.begin() + (Address - Begin));
++    }
++  }
++
++  if (std::optional<AddressMap> Map = AddressMap::parse(*BC))
++    BC->setIOAddressMap(std::move(*Map));
++  for (BinaryFunction *BF : BC->getAllBinaryFunctions())
++    if (!BF->isPseudo())
++      BF->updateOutputValues(*Linker);
++}
++
++void COFFRewriteInstance::emitUnwindInfo() {
++  if (NewSections.empty())
++    return;
++  WinUnwindInfo &Unwind = *BC->WinUnwind;
++  // The code is in the first section.
++  const NewSection &Text = NewSections.front();
++  for (const BinaryFunction &BF : make_second_range(BC->getBinaryFunctions()))
++    if (BF.isEmitted())
++      Unwind.addOutputRanges(
++          BF, StringRef(Text.Contents.data(), Text.Contents.size()),
++          ImageBase + Text.RVA);
++  if (!Unwind.getNumNewEntries())
++    return;
++
++  // The new records follow the other data. The directory is a section of its
++  // own, which replaces the old one. New code is behind the old code, so the
++  // new entries follow the old ones.
++  SmallVector<char, 0> Directory;
++  if (const data_directory *Old =
++          InputFile->getDataDirectory(COFF::EXCEPTION_TABLE);
++      Old && Old->Size) {
++    ArrayRef<uint8_t> Bytes;
++    if (Error E = InputFile->getRvaAndSizeAsBytes(Old->RelativeVirtualAddress,
++                                                  Old->Size, Bytes))
++      report_error("cannot read the exception directory", std::move(E));
++    Directory.append(Bytes.begin(), Bytes.end());
++  }
++  if (NewSections.size() == 1)
++    NewSections.push_back(
++        {".rdata.b",
++         getNextRVA(),
++         COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
++         {}});
++  NewSection &Data = NewSections.back();
++  Data.Contents.resize(alignTo(Data.Contents.size(), 4));
++  Unwind.emit(Data.RVA, Data.Contents, Directory);
++  if (Data.Contents.empty())
++    NewSections.pop_back();
++  NewSections.push_back(
++      {".pdata", getNextRVA(),
++       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ,
++       std::move(Directory)});
++  BC->outs() << "BOLT-INFO: " << Unwind.getNumNewEntries()
++             << " new unwind entries, " << Unwind.getNumChangedPrologs()
++             << " prologues of another size, " << Unwind.getNumAddedTraps()
++             << " traps added behind calls\n";
++}
++
++Expected<uint32_t> COFFRewriteInstance::getFileOffset(uint32_t RVA) const {
++  uintptr_t Pointer;
++  if (Error E = InputFile->getRvaPtr(RVA, Pointer))
++    return std::move(E);
++  return Pointer - reinterpret_cast<uintptr_t>(InputFile->getData().data());
++}
++
++uint64_t COFFRewriteInstance::getNewFunctionAddress(uint64_t Address) const {
++  const BinaryFunction *BF = BC->getBinaryFunctionAtAddress(Address);
++  if (BF && BF->isFolded())
++    BF = BF->getFoldedIntoFunction();
++  return BF && BF->isEmitted() ? BF->getOutputAddress() : 0;
++}
++
++/// Compute the checksum of an image.
++static uint32_t computeChecksum(ArrayRef<char> Image, size_t ChecksumOffset) {
++  uint64_t Sum = 0;
++  for (size_t I = 0; I < Image.size(); I += 2) {
++    if (I == ChecksumOffset || I == ChecksumOffset + 2)
++      continue;
++    Sum += I + 1 < Image.size() ? support::endian::read16le(&Image[I])
++                                : uint8_t(Image[I]);
++    Sum = (Sum & 0xffff) + (Sum >> 16);
++  }
++  return Sum + Image.size();
++}
++
++Error COFFRewriteInstance::rewriteFile() {
++  using namespace support::endian;
++  StringRef Input = InputFile->getData();
++  SmallVector<char, 0> Image(Input.begin(), Input.end());
++
++  // References from code that stays.
++  {
++    raw_svector_ostream OS(Image);
++    for (BinarySection &Section : BC->allocatableSections())
++      if (Section.hasSectionRef())
++        Section.flushPendingRelocations(OS, [&](const MCSymbol *S) -> uint64_t {
++          if (auto Info = Linker->lookupSymbolInfo(S->getName()))
++            return Info->Address;
++          const BinaryData *BD = BC->getBinaryDataByName(S->getName());
++          if (!BD)
++            report_fatal_error("unknown symbol " + S->getName());
++          return BD->getAddress();
++        });
++  }
++
++  // Jumps to the new functions.
++  unsigned NumPatched = 0, NumUnpatched = 0;
++  for (const BinaryFunction &BF : make_second_range(BC->getBinaryFunctions())) {
++    if (!BF.isEmitted())
++      continue;
++    char *Code = &Image[BF.getFileOffset()];
++    if (opts::TrapOldCode)
++      std::fill_n(Code, BF.getSize(), '\xcc');
++    if (UnpatchableEntries.count(&BF)) {
++      ++NumUnpatched;
++      continue;
++    }
++    ++NumPatched;
++    Code[0] = '\xe9';
++    write32le(Code + 1,
++              BF.getOutputAddress() - (BF.getAddress() + EntryPatchSize));
++  }
++  BC->outs() << "BOLT-INFO: " << NumPatched
++             << " original functions jump to the new ones, " << NumUnpatched
++             << " can't\n";
++
++  // Pointers.
++  unsigned NumPointers = 0;
++  for (const BaseRelocRef &Reloc : InputFile->base_relocs()) {
++    uint8_t Type;
++    uint32_t RVA;
++    cantFail(Reloc.getType(Type));
++    cantFail(Reloc.getRVA(RVA));
++    if (Type != COFF::IMAGE_REL_BASED_DIR64 ||
++        (RemovedSection && RVA >= RemovedSection->VirtualAddress))
++      continue;
++    Expected<uint32_t> Offset = getFileOffset(RVA);
++    if (!Offset)
++      return Offset.takeError();
++    if (uint64_t New = getNewFunctionAddress(read64le(&Image[*Offset]))) {
++      write64le(&Image[*Offset], New);
++      ++NumPointers;
++    }
++  }
++
++  // Exports.
++  unsigned NumExports = 0;
++  if (const data_directory *Directory =
++          InputFile->getDataDirectory(COFF::EXPORT_TABLE);
++      Directory && Directory->Size) {
++    Expected<uint32_t> Offset =
++        getFileOffset(Directory->RelativeVirtualAddress);
++    if (!Offset)
++      return Offset.takeError();
++    auto *Table = reinterpret_cast<const export_directory_table_entry *>(
++        Input.data() + *Offset);
++    if (Table->AddressTableEntries) {
++      Expected<uint32_t> Entries = getFileOffset(Table->ExportAddressTableRVA);
++      if (!Entries)
++        return Entries.takeError();
++      for (uint32_t I = 0; I != Table->AddressTableEntries; ++I) {
++        char *Entry = &Image[*Entries + I * 4];
++        if (uint64_t New = getNewFunctionAddress(ImageBase + read32le(Entry))) {
++          write32le(Entry, New - ImageBase);
++          ++NumExports;
++        }
++      }
++    }
++  }
++  BC->outs() << "BOLT-INFO: changed " << NumPointers << " pointers and "
++             << NumExports << " exports\n";
++
++  // Headers.
++  const pe32plus_header *Header = InputFile->getPE32PlusHeader();
++  const coff_file_header *FileHeader = InputFile->getCOFFHeader();
++  auto offsetOf = [&](const void *Pointer) -> size_t {
++    return reinterpret_cast<const char *>(Pointer) - Input.data();
++  };
++  const size_t FileHeaderOffset = offsetOf(FileHeader);
++  const size_t HeaderOffset = offsetOf(Header);
++  const unsigned NumOldSections =
++      FileHeader->NumberOfSections - (RemovedSection ? 1 : 0);
++  const size_t SectionTableEnd = HeaderOffset +
++                                 FileHeader->SizeOfOptionalHeader +
++                                 NumOldSections * sizeof(coff_section);
++  size_t FirstData = Header->SizeOfHeaders, DataEnd = Header->SizeOfHeaders;
++  size_t KeptEnd = Header->SizeOfHeaders;
++  for (const SectionRef &Section : InputFile->sections()) {
++    const coff_section *S = InputFile->getCOFFSection(Section);
++    if (!S->SizeOfRawData)
++      continue;
++    FirstData = std::min<size_t>(FirstData, S->PointerToRawData);
++    const size_t End = S->PointerToRawData + uint64_t(S->SizeOfRawData);
++    DataEnd = std::max(DataEnd, End);
++    if (S != RemovedSection)
++      KeptEnd = std::max(KeptEnd, End);
++  }
++  if (SectionTableEnd + NewSections.size() * sizeof(coff_section) > FirstData)
++    return createStringError("no space for new section headers");
++
++  // Whatever follows the sections, such as the symbol table, stays at the end.
++  DataEnd = std::min(DataEnd, Image.size());
++  const SmallVector<char, 0> Rest(Image.begin() + DataEnd, Image.end());
++  Image.resize(std::min(DataEnd, KeptEnd));
++  Image.resize(alignTo(Image.size(), Header->FileAlignment));
++
++  uint64_t CodeSize = Header->SizeOfCode;
++  uint64_t DataSize = Header->SizeOfInitializedData;
++  std::vector<coff_section> Headers;
++  for (const NewSection &New : NewSections) {
++    coff_section S = {};
++    assert(New.Name.size() <= COFF::NameSize);
++    llvm::copy(New.Name, S.Name);
++    S.VirtualSize = New.Contents.size();
++    S.VirtualAddress = New.RVA;
++    S.SizeOfRawData = alignTo(New.Contents.size(), Header->FileAlignment);
++    S.PointerToRawData = Image.size();
++    S.Characteristics = New.Characteristics;
++    Headers.push_back(S);
++    (New.Characteristics & COFF::IMAGE_SCN_CNT_CODE ? CodeSize : DataSize) +=
++        S.SizeOfRawData;
++    Image.append(New.Contents.begin(), New.Contents.end());
++    Image.resize(alignTo(Image.size(), Header->FileAlignment));
++  }
++  const size_t RestOffset = Image.size();
++  Image.append(Rest.begin(), Rest.end());
++
++  if (RemovedSection)
++    std::fill_n(&Image[SectionTableEnd], sizeof(coff_section), 0);
++  std::memcpy(&Image[SectionTableEnd], Headers.data(),
++              Headers.size() * sizeof(coff_section));
++  auto &OutFileHeader =
++      *reinterpret_cast<coff_file_header *>(&Image[FileHeaderOffset]);
++  auto &OutHeader = *reinterpret_cast<pe32plus_header *>(&Image[HeaderOffset]);
++  OutFileHeader.NumberOfSections = NumOldSections + NewSections.size();
++  OutHeader.SizeOfCode = CodeSize;
++  OutHeader.SizeOfInitializedData = DataSize;
++  OutHeader.SizeOfImage = getNextRVA();
++  if (uint64_t New =
++          getNewFunctionAddress(ImageBase + Header->AddressOfEntryPoint))
++    OutHeader.AddressOfEntryPoint = New - ImageBase;
++  auto *Directories = reinterpret_cast<data_directory *>(&OutHeader + 1);
++  if (RemovedSection) {
++    // The relocations are in the order of their pages.
++    if (const data_directory *Relocs =
++            InputFile->getDataDirectory(COFF::BASE_RELOCATION_TABLE);
++        Relocs && Relocs->Size) {
++      Expected<uint32_t> Table = getFileOffset(Relocs->RelativeVirtualAddress);
++      if (!Table)
++        return Table.takeError();
++      uint32_t Size = 0;
++      while (Size < Relocs->Size &&
++             read32le(&Image[*Table + Size]) < RemovedSection->VirtualAddress)
++        Size += read32le(&Image[*Table + Size + 4]);
++      std::fill_n(&Image[*Table + Size], Relocs->Size - Size, 0);
++      Directories[COFF::BASE_RELOCATION_TABLE].Size = Size;
++    }
++    OutHeader.SizeOfInitializedData =
++        OutHeader.SizeOfInitializedData - RemovedSection->SizeOfRawData;
++  }
++  if (!NewSections.empty() && NewSections.back().Name == ".pdata") {
++    // Tools look for the directory by the name of the section.
++    MutableArrayRef OldHeaders(
++        reinterpret_cast<coff_section *>(&Image[SectionTableEnd]) -
++            NumOldSections,
++        NumOldSections);
++    for (coff_section &S : OldHeaders)
++      if (StringRef(S.Name, sizeof(S.Name)).rtrim('\0') == ".pdata")
++        llvm::copy(StringRef(".pdata.o"), S.Name);
++    Directories[COFF::EXCEPTION_TABLE].RelativeVirtualAddress =
++        NewSections.back().RVA;
++    Directories[COFF::EXCEPTION_TABLE].Size =
++        NewSections.back().Contents.size();
++  }
++
++  // The symbol table.
++  if (FileHeader->PointerToSymbolTable >= DataEnd &&
++      FileHeader->NumberOfSymbols) {
++    const size_t Table =
++        FileHeader->PointerToSymbolTable - DataEnd + RestOffset;
++    OutFileHeader.PointerToSymbolTable = Table;
++    for (size_t I = 0; I < FileHeader->NumberOfSymbols; ++I) {
++      auto &S = *reinterpret_cast<coff_symbol16 *>(
++          &Image[Table + I * sizeof(coff_symbol16)]);
++      I += S.NumberOfAuxSymbols;
++      const int32_t Number = static_cast<int16_t>(S.SectionNumber);
++      if (Number <= 0)
++        continue;
++      if (RemovedSection && Number > int32_t(NumOldSections)) {
++        S.SectionNumber = COFF::IMAGE_SYM_ABSOLUTE;
++        continue;
++      }
++      Expected<const coff_section *> Section = InputFile->getSection(Number);
++      if (!Section)
++        return Section.takeError();
++      if (uint64_t New = getNewFunctionAddress(
++              ImageBase + (*Section)->VirtualAddress + S.Value)) {
++        S.SectionNumber = NumOldSections + 1;
++        S.Value = New - ImageBase - NewSections.front().RVA;
++      }
++    }
++  }
++
++  if (Header->CheckSum)
++    OutHeader.CheckSum = computeChecksum(Image, offsetOf(&Header->CheckSum));
++
++  std::error_code EC;
++  ToolOutputFile Out(opts::OutputFilename, EC, sys::fs::OF_None);
++  if (EC)
++    return createFileError(opts::OutputFilename, EC);
++  Out.os().write(Image.data(), Image.size());
++  Out.os().close();
++  if (Out.os().has_error()) {
++    EC = Out.os().error();
++    Out.os().clear_error();
++    return createFileError(opts::OutputFilename, EC);
++  }
++  Out.keep();
++  return errorCodeToError(sys::fs::setPermissions(
++      opts::OutputFilename,
++      static_cast<sys::fs::perms>(sys::fs::perms::all_all &
++                                  ~sys::fs::getUmask())));
++}
++
++Error COFFRewriteInstance::run() {
++  BC->outs() << "BOLT-INFO: Target architecture: x86_64 (PE image)\n";
++  BC->outs() << "BOLT-INFO: BOLT version: " << BoltRevision << "\n";
++  if (Error E = checkImage())
++    return E;
++  adjustCommandLineOptions();
++  if (Error E = readSections())
++    return E;
++  removeBlockAddressMap();
++  if (Error E = discoverFunctions())
++    return E;
++  registerFragments();
++  if (Error E = checkPointers())
++    return E;
++  if (ProfileReader)
++    if (Error E = ProfileReader->preprocessProfile(*BC))
++      return E;
++  selectFunctionsToProcess();
++
++  disassembleFunctions();
++  if (ProfileReader)
++    if (Error E = ProfileReader->readProfilePreCFG(*BC))
++      return E;
++  buildFunctionsCFG();
++  processProfileData();
++  postProcessFunctions();
++  printStatistics();
++
++  BC->logBOLTErrorsAndQuitOnFatal(BinaryFunctionPassManager::runAllPasses(*BC));
++  emitAndLink();
++  emitUnwindInfo();
++  if (opts::OutputFilename == "/dev/null") {
++    BC->outs() << "BOLT-INFO: skipping writing final binary to disk\n";
++    return Error::success();
++  }
++  return rewriteFile();
++}
+diff --git a/bolt/lib/Rewrite/RewriteInstance.cpp b/bolt/lib/Rewrite/RewriteInstance.cpp
+index a12b83859669..71da69e60ff7 100644
+--- a/bolt/lib/Rewrite/RewriteInstance.cpp
++++ b/bolt/lib/Rewrite/RewriteInstance.cpp
+@@ -149,7 +149,7 @@ bool shouldDumpDot(const bolt::BinaryFunction &Function) {
+   return false;
+ }
+ 
+-static cl::list<std::string>
++cl::list<std::string>
+ ForceFunctionNames("funcs",
+   cl::CommaSeparated,
+   cl::desc("limit optimizations to functions from the list"),
+@@ -157,7 +157,7 @@ ForceFunctionNames("funcs",
+   cl::Hidden,
+   cl::cat(BoltCategory));
+ 
+-static cl::opt<std::string>
++cl::opt<std::string>
+ FunctionNamesFile("funcs-file",
+   cl::desc("file with list of functions to optimize"),
+   cl::Hidden,
+@@ -197,7 +197,7 @@ static cl::opt<unsigned> LiteThresholdCount(
+              "executed at least the specified number of times."),
+     cl::init(0), cl::Hidden, cl::cat(BoltOptCategory));
+ 
+-static cl::opt<unsigned>
++cl::opt<unsigned>
+     MaxFunctions("max-funcs",
+                  cl::desc("maximum number of functions to process"), cl::Hidden,
+                  cl::cat(BoltCategory));
+@@ -211,7 +211,7 @@ cl::opt<bool> PrintAll("print-all",
+                        cl::desc("print functions after each stage"), cl::Hidden,
+                        cl::cat(BoltCategory));
+ 
+-static cl::opt<bool>
++cl::opt<bool>
+     PrintProfile("print-profile",
+                  cl::desc("print functions after attaching profile"),
+                  cl::Hidden, cl::cat(BoltCategory));
+@@ -241,7 +241,7 @@ static cl::opt<cl::boolOrDefault> RelocationMode(
+ 
+ extern cl::opt<std::string> SaveProfile;
+ 
+-static cl::list<std::string>
++cl::list<std::string>
+ SkipFunctionNames("skip-funcs",
+   cl::CommaSeparated,
+   cl::desc("list of functions to skip"),
+@@ -249,13 +249,13 @@ SkipFunctionNames("skip-funcs",
+   cl::Hidden,
+   cl::cat(BoltCategory));
+ 
+-static cl::opt<std::string>
++cl::opt<std::string>
+ SkipFunctionNamesFile("skip-funcs-file",
+   cl::desc("file with list of functions to skip"),
+   cl::Hidden,
+   cl::cat(BoltCategory));
+ 
+-static cl::opt<bool> TrapOldCode(
++cl::opt<bool> TrapOldCode(
+     "trap-old-code",
+     cl::desc("insert traps in old function bodies (relocation mode)"),
+     cl::Hidden, cl::cat(BoltCategory));
+diff --git a/bolt/test/X86/COFF/basic.s b/bolt/test/X86/COFF/basic.s
+new file mode 100644
+index 000000000000..826db12a2e90
+--- /dev/null
++++ b/bolt/test/X86/COFF/basic.s
+@@ -0,0 +1,101 @@
++## Check that the functions of a PE image move to a new section, and that jumps,
++## pointers, exports, the symbol table, and the unwind data lead to them.
++
++# REQUIRES: lld-link
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-pc-windows-msvc %s -o %t.obj
++# RUN: lld-link /nologo /dll /entry:entry /export:callee /debug:symtab \
++# RUN:   /out:%t.dll %t.obj
++# RUN: llvm-bolt %t.dll -o %t.bolt.dll -trap-old-code | \
++# RUN:   FileCheck %s --check-prefix=BOLT
++# RUN: llvm-objdump -d %t.bolt.dll | FileCheck %s --check-prefix=CODE
++# RUN: llvm-nm %t.bolt.dll | FileCheck %s --check-prefix=SYMBOLS
++# RUN: llvm-readobj --file-headers --sections --unwind --coff-exports \
++# RUN:   --coff-basereloc %t.bolt.dll | FileCheck %s --check-prefix=IMAGE
++# RUN: llvm-objdump -s -j .data %t.bolt.dll | FileCheck %s --check-prefix=DATA
++
++# BOLT: BOLT-INFO: Target architecture: x86_64 (PE image)
++# BOLT: BOLT-INFO: 3 of 3 functions will be moved, 49 of 49 bytes
++# BOLT: BOLT-INFO: 1 new unwind entries, 0 prologues of another size, 0 traps
++# BOLT: BOLT-INFO: 2 original functions jump to the new ones, 1 can't
++# BOLT: BOLT-INFO: changed 1 pointers and 1 exports
++
++## Nothing refers to the old functions anymore, but there may be references that
++## BOLT can't see. One function is too short for a jump.
++# CODE:      <.text>:
++# CODE-NEXT: 180001000: {{.*}} jmp 0x180006000 <entry>
++# CODE-NEXT: int3
++# CODE:      180001020: {{.*}} jmp 0x180006016 <callee>
++# CODE-NEXT: int3
++# CODE:      <entry>:
++# CODE-NEXT: subq $0x28, %rsp
++# CODE-NEXT: leaq {{.*}}(%rip), %rax # 0x180006016 <callee>
++# CODE-NEXT: callq 0x180006016 <callee>
++# CODE-NEXT: addq $0x28, %rsp
++# CODE-NEXT: jmp 0x18000601e <tiny>
++# CODE:      <callee>:
++# CODE-NEXT: movl {{.*}}(%rip), %eax # 0x180002000 <value>
++# CODE-NEXT: retq
++# CODE:      <tiny>:
++# CODE-NEXT: retq
++
++# SYMBOLS: 180006016 T callee
++# SYMBOLS: 180006000 T entry
++# SYMBOLS: 18000601e T tiny
++
++# IMAGE:       SectionCount: 7
++# IMAGE:       AddressOfEntryPoint: 0x6000
++# IMAGE:       SizeOfImage: 32768
++# IMAGE:       ExceptionTableRVA: 0x7000
++# IMAGE-NEXT:  ExceptionTableSize: 0x18
++# IMAGE:       Name: .pdata.o
++# IMAGE:       Name: .text.b
++# IMAGE:       VirtualAddress: 0x6000
++# IMAGE:       Characteristics [ (0x60000020)
++# IMAGE:       Name: .pdata (
++# IMAGE:       VirtualAddress: 0x7000
++# IMAGE:       Characteristics [ (0x40000040)
++# IMAGE:       RuntimeFunction {
++# IMAGE-NEXT:    StartAddress: {{.*}}(0x180001000)
++# IMAGE-NEXT:    EndAddress: {{.*}}(0x180001016)
++# IMAGE-NEXT:    UnwindInfoAddress: {{.*}}([[INFO:0x[0-9A-F]+]])
++# IMAGE:       RuntimeFunction {
++# IMAGE-NEXT:    StartAddress: entry (0x180006000)
++# IMAGE-NEXT:    EndAddress: {{.*}}(0x180006016)
++# IMAGE-NEXT:    UnwindInfoAddress: {{.*}}([[INFO]])
++# IMAGE:       Name: callee
++# IMAGE-NEXT:  RVA: 0x6016
++
++# DATA: 180003000 16600080 01000000
++
++        .text
++        .globl entry
++        .p2align 4
++entry:
++        .seh_proc entry
++        subq $40, %rsp
++        .seh_stackalloc 40
++        .seh_endprologue
++        leaq callee(%rip), %rax
++        callq callee
++        addq $40, %rsp
++        jmp tiny
++        .seh_endproc
++
++        .globl callee
++        .p2align 4
++callee:
++        movl value(%rip), %eax
++        retq
++
++        .globl tiny
++        .p2align 4
++tiny:
++        retq
++
++        .section .rdata,"dr"
++value:
++        .long 42
++
++        .data
++        .quad callee
+diff --git a/bolt/test/X86/COFF/jump-tables.s b/bolt/test/X86/COFF/jump-tables.s
+new file mode 100644
+index 000000000000..f9957c3f1a3f
+--- /dev/null
++++ b/bolt/test/X86/COFF/jump-tables.s
+@@ -0,0 +1,161 @@
++## Check the jump tables of PE images. Their entries are relative to the table,
++## and there are no relocations for them.
++
++# REQUIRES: lld-link
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-pc-windows-msvc %s -o %t.obj
++# RUN: lld-link /nologo /dll /noentry /export:simple /export:spilled \
++# RUN:   /export:two /export:unused /debug:symtab /out:%t.dll %t.obj
++# RUN: llvm-bolt %t.dll -o %t.bolt.dll -print-cfg | FileCheck %s
++# RUN: llvm-objdump -d %t.bolt.dll | FileCheck %s --check-prefix=CODE
++# RUN: llvm-objdump -s -j .rdata.b %t.bolt.dll | \
++# RUN:   FileCheck %s --check-prefix=TABLES
++
++# CHECK-LABEL: Binary Function "simple" after building cfg
++# CHECK:       jmpq *%rcx # JUMPTABLE @0x180002000
++# CHECK-NEXT:  Successors: [[A:.Ltmp[0-9]+]], [[B:.Ltmp[0-9]+]]
++# CHECK:       PIC Jump table {{.*}} for function simple at 0x180002000
++# CHECK-NEXT:    0x0000 : [[A]]
++# CHECK-NEXT:    0x0004 : [[B]]
++# CHECK-NEXT:    0x0008 : [[A]]
++# CHECK-LABEL: Binary Function "spilled" after building cfg
++# CHECK:       jmpq *0x20(%rsp) # JUMPTABLE @0x180002010
++# CHECK-NEXT:  Successors: [[A:.Ltmp[0-9]+]], [[B:.Ltmp[0-9]+]]
++# CHECK-LABEL: Binary Function "two" after building cfg
++# CHECK:       jmpq *%rcx # UNKNOWN CONTROL FLOW
++# CHECK-NEXT:  Successors: [[A:.Ltmp[0-9]+]], [[B:.Ltmp[0-9]+]]
++# CHECK:       PIC Jump table {{.*}} for function two at 0x180002020
++# CHECK-NEXT:    0x0000 : [[A]]
++# CHECK-NEXT:    0x0004 : [[B]]
++# CHECK:       PIC Jump table {{.*}} for function two at 0x18000202c
++# CHECK-NEXT:    0x0000 : [[B]]
++# CHECK-NEXT:    0x0004 : [[A]]
++# CHECK-NOT:   Binary Function "unused"
++# CHECK:       BOLT-INFO: 3 of 4 functions will be moved
++# CHECK-NEXT:  not moved: 1 functions, 35 bytes: indirect jump that isn't
++# CHECK-SAME:    understood
++
++## The new tables lead to the new code.
++# CODE:       <simple>:
++# CODE:       leaq {{.*}}(%rip), %rdx # 0x180005000
++# CODE-NEXT:  movslq (%rdx,%rax,4), %rcx
++# CODE-NEXT:  addq %rdx, %rcx
++# CODE-NEXT:  jmpq *%rcx
++# CODE-NEXT:  180004017: {{.*}} movl $0x1, %eax
++# CODE-NEXT:  retq
++# CODE-NEXT:  18000401d: {{.*}} movl $0x2, %eax
++# TABLES:     180005000 17f0ffff 1df0ffff 17f0ffff
++
++        .text
++        .globl simple
++simple:
++        cmpl $2, %ecx
++        ja .Lout
++        movl %ecx, %eax
++        leaq .Ltable1(%rip), %rdx
++        movslq (%rdx,%rax,4), %rcx
++        addq %rdx, %rcx
++        jmpq *%rcx
++.La:
++        movl $1, %eax
++        retq
++.Lb:
++        movl $2, %eax
++        retq
++.Lout:
++        xorl %eax, %eax
++        retq
++
++## The address of the table is loaded in another block, and the target is on the
++## stack for a while.
++        .p2align 4
++        .globl spilled
++spilled:
++        .seh_proc spilled
++        subq $40, %rsp
++        .seh_stackalloc 40
++        .seh_endprologue
++        leaq .Ltable2(%rip), %rdx
++        testl %ecx, %ecx
++        je .Lspilled_end
++.Lloop:
++        movl %ecx, %eax
++        movslq (%rdx,%rax,4), %rax
++        addq %rdx, %rax
++        movq %rax, 32(%rsp)
++        jmpq *32(%rsp)
++.Lc:
++        decl %ecx
++        jmp .Lloop
++.Ld:
++        movl $3, %eax
++.Lspilled_end:
++        addq $40, %rsp
++        retq
++        .seh_endproc
++
++## Two tables for a jump.
++        .p2align 4
++        .globl two
++two:
++        leaq .Ltable3(%rip), %rdx
++        testl %r8d, %r8d
++        je .Ldispatch
++        leaq .Ltable4(%rip), %rdx
++.Ldispatch:
++        movl %ecx, %eax
++        movslq (%rdx,%rax,4), %rcx
++        addq %rdx, %rcx
++        jmpq *%rcx
++.Le:
++        movl $4, %eax
++        retq
++.Lf:
++        movl $5, %eax
++        retq
++
++## A table that no jump uses: something isn't understood.
++        .p2align 4
++        .globl unused
++unused:
++        leaq .Ltable5(%rip), %r9
++        movl %ecx, %eax
++        leaq .Ltable6(%rip), %rdx
++        movslq (%rdx,%rax,4), %rcx
++        addq %rdx, %rcx
++        jmpq *%rcx
++.Lg:
++        movl $6, %eax
++        retq
++.Lh:
++        movl (%r9), %eax
++        retq
++
++        .section .rdata,"dr"
++        .p2align 2
++.Ltable1:
++        .long .La-.Ltable1
++        .long .Lb-.Ltable1
++        .long .La-.Ltable1
++        .long 0
++.Ltable2:
++        .long .Lc-.Ltable2
++        .long .Ld-.Ltable2
++        .long .Lc-.Ltable2
++        .long 0
++.Ltable3:
++        .long .Le-.Ltable3
++        .long .Lf-.Ltable3
++        .long 0
++.Ltable4:
++        .long .Lf-.Ltable4
++        .long .Le-.Ltable4
++        .long 0
++.Ltable5:
++        .long .Lg-.Ltable5
++        .long .Lh-.Ltable5
++        .long 0
++.Ltable6:
++        .long .Lg-.Ltable6
++        .long .Lh-.Ltable6
++        .long 0
+diff --git a/bolt/test/X86/COFF/map-file.s b/bolt/test/X86/COFF/map-file.s
+new file mode 100644
+index 000000000000..b528b7aff9aa
+--- /dev/null
++++ b/bolt/test/X86/COFF/map-file.s
+@@ -0,0 +1,58 @@
++## Check that the functions of a PE image without a symbol table can come from
++## the linker's map file, and what happens without either.
++
++# REQUIRES: lld-link
++
++# RUN: split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple x86_64-pc-windows-msvc %t/a.s -o %t/a.obj
++# RUN: llvm-mc -filetype=obj -triple x86_64-pc-windows-msvc %t/b.s -o %t/b.obj
++# RUN: lld-link /nologo /dll /noentry /export:external /map:%t/a.map \
++# RUN:   /out:%t/a.dll %t/a.obj %t/b.obj
++# RUN: llvm-bolt %t/a.dll -o %t/out.dll -coff-map=%t/a.map -print-cfg | \
++# RUN:   FileCheck %s
++# RUN: not llvm-bolt %t/a.dll -o %t/out.dll 2>&1 | \
++# RUN:   FileCheck %s --check-prefix=NONE
++# RUN: lld-link /nologo /dll /noentry /export:external /map:%t/time.map \
++# RUN:   /timestamp:1 /out:%t/time.dll %t/a.obj %t/b.obj
++# RUN: not llvm-bolt %t/a.dll -o %t/out.dll -coff-map=%t/time.map 2>&1 | \
++# RUN:   FileCheck %s --check-prefix=OTHER -DMAP=time
++# RUN: lld-link /nologo /dll /noentry /export:external /map:%t/base.map \
++# RUN:   /timestamp:1 /base:0x190000000 /out:%t/base.dll %t/a.obj %t/b.obj
++# RUN: not llvm-bolt %t/time.dll -o %t/out.dll -coff-map=%t/base.map 2>&1 | \
++# RUN:   FileCheck %s --check-prefix=OTHER -DMAP=base
++## With /Brepro there is no timestamp to compare.
++# RUN: lld-link /nologo /dll /noentry /export:external /map:%t/repro.map \
++# RUN:   /Brepro /out:%t/repro.dll %t/a.obj %t/b.obj
++# RUN: llvm-bolt %t/repro.dll -o %t/out.dll -coff-map=%t/repro.map -print-cfg | \
++# RUN:   FileCheck %s
++
++# CHECK:     Binary Function "external" after building cfg
++# CHECK:     Binary Function "local/1(*2)" after building cfg
++# CHECK:     All names : local/1
++# CHECK:     local/a.obj/1
++# CHECK:     Binary Function "local/2(*2)" after building cfg
++# CHECK:     All names : local/2
++# CHECK:     local/b.obj/1
++# CHECK:     3 of 3 functions will be moved
++
++# NONE: the image has no symbols for its functions. Link it with /debug:symtab,
++# NONE-SAME: or with /map and pass the map file with --coff-map
++# OTHER: [[MAP]].map': the map file belongs to another image
++
++#--- a.s
++        .text
++        .globl external
++        .p2align 4
++external:
++        jmp local
++        .p2align 4
++local:
++        movl $1, %eax
++        retq
++
++#--- b.s
++        .text
++        .p2align 4
++local:
++        movl $2, %eax
++        retq
+diff --git a/bolt/test/X86/COFF/not-moved.s b/bolt/test/X86/COFF/not-moved.s
+new file mode 100644
+index 000000000000..0b0b1b54fad1
+--- /dev/null
++++ b/bolt/test/X86/COFF/not-moved.s
+@@ -0,0 +1,82 @@
++## Check which functions of a PE image stay where they are, and that references
++## in their code lead to those that moved.
++
++# REQUIRES: lld-link
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-pc-windows-msvc %s -o %t.obj
++# RUN: lld-link /nologo /dll /noentry /export:handler /export:inside \
++# RUN:   /export:a /export:b /debug:symtab /out:%t.dll %t.obj
++# RUN: llvm-bolt %t.dll -o %t.bolt.dll | FileCheck %s
++# RUN: llvm-objdump -d %t.bolt.dll | FileCheck %s --check-prefix=CODE
++
++# CHECK:     BOLT-INFO: 3 of 7 functions will be moved
++# CHECK-DAG: not moved: 1 functions, {{.*}} bytes: exception handler
++# CHECK-DAG: not moved: 1 functions, {{.*}} bytes: pointer to the inside of a
++# CHECK-DAG: not moved: 1 functions, {{.*}} bytes: code that several functions
++# CHECK-DAG: not moved: 1 functions, {{.*}} bytes: function that continues in
++
++# CODE:      <handler>:
++# CODE-NEXT: subq $0x28, %rsp
++# CODE-NEXT: callq 0x[[#%x,A:]] <a>
++# CODE:      [[#%x,COLD:]] <b.cold>:
++# CODE-NEXT: jmp 0x[[#%x,CALLEE:]] <callee>
++# CODE:      section .text.b:
++# CODE:      [[#A]] <a>:
++# CODE-NEXT: testl %ecx, %ecx
++# CODE-NEXT: je 0x[[#COLD]] <b.cold>
++# CODE:      [[#CALLEE]] <callee>:
++
++        .text
++        .globl handler
++        .p2align 4
++handler:
++        .seh_proc handler
++        .seh_handler personality, @except
++        subq $40, %rsp
++        .seh_stackalloc 40
++        .seh_endprologue
++        callq a
++        nop
++        addq $40, %rsp
++        retq
++        .seh_endproc
++
++        .globl inside
++        .p2align 4
++inside:
++        movl $1, %eax
++.Linside:
++        movl $2, %eax
++        retq
++
++## The linker has folded the cold parts of these functions.
++        .globl a
++        .p2align 4
++a:
++        testl %ecx, %ecx
++        je a.cold
++        retq
++        .globl b
++        .p2align 4
++b:
++        testl %edx, %edx
++        je b.cold
++        retq
++        .p2align 4
++a.cold:
++b.cold:
++        jmp callee
++
++        .section .text$callee,"xr"
++        .p2align 4
++callee:
++        movl $3, %eax
++        retq
++
++        .section .text$last,"xr"
++        .p2align 4
++personality:
++        movl $4, %eax
++
++        .data
++        .quad .Linside
+diff --git a/bolt/test/X86/COFF/unsupported.s b/bolt/test/X86/COFF/unsupported.s
+new file mode 100644
+index 000000000000..0bd881e481cb
+--- /dev/null
++++ b/bolt/test/X86/COFF/unsupported.s
+@@ -0,0 +1,64 @@
++## Check that PE images are refused if their tables can't be updated.
++
++# REQUIRES: lld-link
++
++# RUN: split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple x86_64-pc-windows-msvc %t/a.s -o %t/a.obj
++# RUN: lld-link /nologo /dll /noentry /debug:symtab /export:f /guard:cf \
++# RUN:   /out:%t/guard.dll %t/a.obj
++# RUN: not llvm-bolt %t/guard.dll -o %t/out.dll 2>&1 | \
++# RUN:   FileCheck %s --check-prefix=GUARD
++# RUN: yaml2obj %t/arm64.yaml -o %t/arm64.dll
++# RUN: not llvm-bolt %t/arm64.dll -o %t/out.dll 2>&1 | \
++# RUN:   FileCheck %s --check-prefix=ARCH
++
++# GUARD: the image has Control Flow Guard tables. Link it with /guard:no
++# ARCH: only x86-64 images are supported among PE files
++
++#--- a.s
++        .globl @feat.00
++.set @feat.00, 0x800
++        .text
++        .globl f
++f:
++        retq
++        .section .rdata,"dr"
++        .globl _load_config_used
++        .p2align 3
++_load_config_used:
++        .long 312
++        .fill 124, 1, 0
++        .quad __guard_fids_table
++        .quad __guard_fids_count
++        .long __guard_flags
++        .fill 312-148, 1, 0
++
++#--- arm64.yaml
++--- !COFF
++OptionalHeader:
++  ImageBase:       0x180000000
++  SectionAlignment: 4096
++  FileAlignment:   512
++  MajorOperatingSystemVersion: 6
++  MinorOperatingSystemVersion: 0
++  MajorImageVersion: 0
++  MinorImageVersion: 0
++  MajorSubsystemVersion: 6
++  MinorSubsystemVersion: 0
++  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
++  DLLCharacteristics: [ ]
++  SizeOfStackReserve: 1048576
++  SizeOfStackCommit: 4096
++  SizeOfHeapReserve: 1048576
++  SizeOfHeapCommit: 4096
++header:
++  Machine:         IMAGE_FILE_MACHINE_ARM64
++  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_DLL ]
++sections:
++  - Name:            .text
++    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
++    VirtualAddress:  4096
++    VirtualSize:     4
++    SectionData:     C0035FD6
++symbols:         []
++...
+diff --git a/bolt/test/lit.cfg.py b/bolt/test/lit.cfg.py
+index a3a49444156b..f289f201e1b1 100644
+--- a/bolt/test/lit.cfg.py
++++ b/bolt/test/lit.cfg.py
+@@ -96,6 +96,12 @@ ld_lld = llvm_config.use_llvm_tool("ld.lld", required=True, search_env="LD_LLD")
+ llvm_config.config.available_features.add("ld.lld")
+ llvm_config.add_tool_substitutions([ToolSubst(r"ld\.lld", command=ld_lld)])
+ 
++# lld is one program with a name for each object format.
++lld_link = os.path.join(os.path.dirname(ld_lld), "lld-link")
++if os.path.exists(lld_link):
++    llvm_config.config.available_features.add("lld-link")
++    llvm_config.add_tool_substitutions([ToolSubst("lld-link", command=lld_link)])
++
+ config.substitutions.append(("%cflags", ""))
+ config.substitutions.append(("%cxxflags", ""))
+ 
+diff --git a/bolt/tools/driver/llvm-bolt.cpp b/bolt/tools/driver/llvm-bolt.cpp
+index cc8e6d70001e..db14a2f7bce6 100644
+--- a/bolt/tools/driver/llvm-bolt.cpp
++++ b/bolt/tools/driver/llvm-bolt.cpp
+@@ -13,6 +13,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "bolt/Profile/DataAggregator.h"
++#include "bolt/Rewrite/COFFRewriteInstance.h"
+ #include "bolt/Rewrite/MachORewriteInstance.h"
+ #include "bolt/Rewrite/RewriteInstance.h"
+ #include "bolt/Utils/CommandLineOpts.h"
+@@ -259,6 +260,18 @@ int main(int argc, char **argv) {
+           report_error(opts::InputDataFilename, std::move(E));
+ 
+       MachORI.run();
++    } else if (auto *O = dyn_cast<COFFObjectFile>(&Binary)) {
++      auto COFFRIOrErr = COFFRewriteInstance::create(O, ToolPath);
++      if (Error E = COFFRIOrErr.takeError())
++        report_error(opts::InputFilename, std::move(E));
++      COFFRewriteInstance &COFFRI = *COFFRIOrErr.get();
++
++      if (!opts::InputDataFilename.empty())
++        if (Error E = COFFRI.setProfile(opts::InputDataFilename))
++          report_error(opts::InputDataFilename, std::move(E));
++
++      if (Error E = COFFRI.run())
++        report_error(opts::InputFilename, std::move(E));
+     } else {
+       report_error(opts::InputFilename, object_error::invalid_file_type);
+     }

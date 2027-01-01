@@ -1,0 +1,6 @@
+upstream: https://github.com/llvm/llvm-project.git
+base: 8827b53b453233b7a3ba735654585ec6cd704b81
+branch: coff_bolts/20261231/1
+head: 31501e0e82dca6784185a3ba7728f3dea6da8b11
+commits: 7
+exported: 2027-01-01T15:20:05Z

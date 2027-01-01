@@ -1,0 +1,62 @@
+From d0a3375d469e17d805a69a14d8d636d78ba3fa57 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:25:26 -0800
+Subject: [PATCH 1/7] [BOLT] Allow sections of COFF objects and output
+ addresses of 64 bits
+
+This prepares for rewriting PE images. They are loaded above 4 GB, so the output
+addresses of basic blocks need more than 32 bits, even though functions aren't
+that large. The characteristics of COFF sections are expressed as ELF flags.
+---
+ bolt/include/bolt/Core/BinaryBasicBlock.h |  2 +-
+ bolt/include/bolt/Core/BinarySection.h    | 14 +++++++++++++-
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/bolt/include/bolt/Core/BinaryBasicBlock.h b/bolt/include/bolt/Core/BinaryBasicBlock.h
+index be13914fda21..0d0f17428b44 100644
+--- a/bolt/include/bolt/Core/BinaryBasicBlock.h
++++ b/bolt/include/bolt/Core/BinaryBasicBlock.h
+@@ -89,7 +89,7 @@ private:
+   MCSymbol *Label{nullptr};
+ 
+   /// [Begin, End) address range for this block in the output binary.
+-  std::pair<uint32_t, uint32_t> OutputAddressRange = {0, 0};
++  std::pair<uint64_t, uint64_t> OutputAddressRange = {0, 0};
+ 
+   /// Original offset range of the basic block in the function.
+   std::pair<uint32_t, uint32_t> InputRange = {INVALID_OFFSET, INVALID_OFFSET};
+diff --git a/bolt/include/bolt/Core/BinarySection.h b/bolt/include/bolt/Core/BinarySection.h
+index 69da629c7395..1a82bbfff2e4 100644
+--- a/bolt/include/bolt/Core/BinarySection.h
++++ b/bolt/include/bolt/Core/BinarySection.h
+@@ -18,7 +18,9 @@
+ #include "bolt/Core/DebugData.h"
+ #include "bolt/Core/Relocation.h"
+ #include "llvm/ADT/ArrayRef.h"
++#include "llvm/BinaryFormat/COFF.h"
+ #include "llvm/BinaryFormat/ELF.h"
++#include "llvm/Object/COFF.h"
+ #include "llvm/Object/ELFObjectFile.h"
+ #include "llvm/Object/MachO.h"
+ #include "llvm/Object/ObjectFile.h"
+@@ -159,7 +161,17 @@ public:
+         Contents(getContentsOrQuit(Section)), Address(Section.getAddress()),
+         Size(Section.getSize()), Alignment(Section.getAlignment().value()),
+         OutputName(Name), SectionNumber(++Count) {
+-    if (isELF()) {
++    if (auto *O = dyn_cast<COFFObjectFile>(Section.getObject())) {
++      // PE images are processed with an ELF target triple. Express the
++      // characteristics of the section with the equivalent ELF flags.
++      const coff_section *Header = O->getCOFFSection(Section);
++      ELFType = ELF::SHT_PROGBITS;
++      ELFFlags = getFlags(
++          /*IsReadOnly=*/!(Header->Characteristics & COFF::IMAGE_SCN_MEM_WRITE),
++          /*IsText=*/Header->Characteristics & COFF::IMAGE_SCN_MEM_EXECUTE,
++          /*IsAllocatable=*/true);
++      InputFileOffset = Header->PointerToRawData;
++    } else if (isELF()) {
+       ELFType = ELFSectionRef(Section).getType();
+       ELFFlags = ELFSectionRef(Section).getFlags();
+       InputFileOffset = ELFSectionRef(Section).getOffset();
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
