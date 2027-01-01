@@ -76,7 +76,7 @@ The compile commands of the release build were not run with these:
 | Stricter threshold for hot blocks | none | not measured | closed | `block-layout-hot-threshold` |
 | Path cloning, on the block counts | -0.1% | not measured | closed | `path-cloning-block-counts` |
 | Block counts for earlier passes | -0.1% modelled | -0.1% modelled | stopped | `early-block-counts` |
-| Contextual PGO: a profile for each path of calls | -0.1% modelled for code generation, less on the block counts | not estimated | built for LLVM's code generation, being measured | not yet published |
+| Contextual PGO of LLVM's code generation: a profile for each path of calls, with ThinLTO | +0.8%/+1.1% (debug/release) | not measured | slower: larger code | `contextual-pgo-windows` |
 | Code prefetched where a profile says so | at most -0.1% modelled | the processor ignores it | written and tested, not measured: see there | `code-prefetch` |
 | Function order for the start of a process, for code that rarely runs | 0.0%/-0.1% (debug/release) | not measured | no gain | `startup-function-order` |
 | Targets of indirect calls that the profile runtime lost | +0.1%/0.0% (debug/release) | -0.2%/0.0% | a fix without a gain shown | `indirect-call-targets` |
