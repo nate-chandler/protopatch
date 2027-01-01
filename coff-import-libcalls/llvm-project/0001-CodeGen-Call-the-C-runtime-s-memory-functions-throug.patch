@@ -1,0 +1,729 @@
+From 220943bffe2f7198b1dc48766b8f9d5e551d16d8 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 05:04:38 -0800
+Subject: [PATCH] [CodeGen] Call the C runtime's memory functions through
+ __imp_ on Windows
+
+memcpy, memcmp, strlen and similar functions are builtins, so the compiler
+calls them without a dllimport declaration, and often makes the calls
+itself. In an image that uses the C runtime as a DLL, each of these calls
+goes to a thunk of the linker, which jumps through the import address
+table.
+
+With -coff-import-libcalls, a late pass turns them into calls through the
+import address table, as for functions declared with dllimport: one jump
+less for each call. On x86-64 it is `call *__imp_memcpy(%rip)`, on AArch64
+adrp, ldr and blr with x16, the register that the thunk uses, too. The pass
+runs after the blocks have got their sections, so cold code keeps the short
+calls, and the block hashes, and with them block profiles, stay the same.
+
+The option is off by default. It is meant for code that uses the runtime's
+DLLs. Arm64EC, hardened code and the other code models keep direct calls.
+---
+ llvm/include/llvm/CodeGen/Passes.h            |   4 +
+ llvm/include/llvm/CodeGen/TargetInstrInfo.h   |   7 +
+ llvm/include/llvm/InitializePasses.h          |   1 +
+ llvm/lib/CodeGen/CMakeLists.txt               |   1 +
+ llvm/lib/CodeGen/COFFImportLibcalls.cpp       | 154 ++++++++++++++++++
+ llvm/lib/CodeGen/CodeGen.cpp                  |   1 +
+ llvm/lib/CodeGen/TargetPassConfig.cpp         |  11 ++
+ llvm/lib/Target/AArch64/AArch64InstrInfo.cpp  |  58 +++++++
+ llvm/lib/Target/AArch64/AArch64InstrInfo.h    |   2 +
+ llvm/lib/Target/X86/X86InstrInfo.cpp          |  41 +++++
+ llvm/lib/Target/X86/X86InstrInfo.h            |   2 +
+ .../CodeGen/AArch64/coff-import-libcalls.ll   | 145 +++++++++++++++++
+ llvm/test/CodeGen/X86/coff-import-libcalls.ll | 125 ++++++++++++++
+ 13 files changed, 552 insertions(+)
+ create mode 100644 llvm/lib/CodeGen/COFFImportLibcalls.cpp
+ create mode 100644 llvm/test/CodeGen/AArch64/coff-import-libcalls.ll
+ create mode 100644 llvm/test/CodeGen/X86/coff-import-libcalls.ll
+
+diff --git a/llvm/include/llvm/CodeGen/Passes.h b/llvm/include/llvm/CodeGen/Passes.h
+index d48e1770a4d8..0abe5446a86c 100644
+--- a/llvm/include/llvm/CodeGen/Passes.h
++++ b/llvm/include/llvm/CodeGen/Passes.h
+@@ -576,6 +576,10 @@ LLVM_ABI FunctionPass *createCFIInstrInserter();
+ /// \see CFGuardLongjmp.cpp
+ LLVM_ABI FunctionPass *createCFGuardLongjmpPass();
+ 
++/// createCOFFImportLibcallsPass - This pass calls functions of the C runtime
++/// DLLs through the import address table.
++LLVM_ABI MachineFunctionPass *createCOFFImportLibcallsPass();
++
+ /// Creates Windows EH Continuation Guard target identification pass.
+ /// \see EHContGuardTargets.cpp
+ LLVM_ABI FunctionPass *createEHContGuardTargetsPass();
+diff --git a/llvm/include/llvm/CodeGen/TargetInstrInfo.h b/llvm/include/llvm/CodeGen/TargetInstrInfo.h
+index 8f381c5efe2e..39a80dc3a3f1 100644
+--- a/llvm/include/llvm/CodeGen/TargetInstrInfo.h
++++ b/llvm/include/llvm/CodeGen/TargetInstrInfo.h
+@@ -709,6 +709,13 @@ public:
+     llvm_unreachable("target did not implement");
+   }
+ 
++  /// Replace \p MI, a direct call or tail call, by one to the address stored at
++  /// the symbol \p Pointer. This is used after register allocation.
++  /// \returns false, with nothing changed, if that isn't possible.
++  virtual bool callThroughPointer(MachineInstr &MI, const char *Pointer) const {
++    return false;
++  }
++
+   /// Analyze the branching code at the end of MBB, returning
+   /// true if it cannot be understood (e.g. it's a switch dispatch or isn't
+   /// implemented for a target).  Upon success, this returns false and returns
+diff --git a/llvm/include/llvm/InitializePasses.h b/llvm/include/llvm/InitializePasses.h
+index a04bf13015e0..7872d6a37375 100644
+--- a/llvm/include/llvm/InitializePasses.h
++++ b/llvm/include/llvm/InitializePasses.h
+@@ -76,6 +76,7 @@ LLVM_ABI void initializeCanonicalizeFreezeInLoopsPass(PassRegistry &);
+ LLVM_ABI void initializeCFGSimplifyPassPass(PassRegistry &);
+ LLVM_ABI void initializeCFGuardPass(PassRegistry &);
+ LLVM_ABI void initializeCFGuardLongjmpPass(PassRegistry &);
++LLVM_ABI void initializeCOFFImportLibcallsPass(PassRegistry &);
+ LLVM_ABI void initializeCFIFixupLegacyPass(PassRegistry &);
+ LLVM_ABI void initializeCFIInstrInserterPass(PassRegistry &);
+ LLVM_ABI void initializeCallGraphDOTPrinterPass(PassRegistry &);
+diff --git a/llvm/lib/CodeGen/CMakeLists.txt b/llvm/lib/CodeGen/CMakeLists.txt
+index d190ea82f77e..9c64a4c69a3f 100644
+--- a/llvm/lib/CodeGen/CMakeLists.txt
++++ b/llvm/lib/CodeGen/CMakeLists.txt
+@@ -41,6 +41,7 @@ add_llvm_component_library(LLVMCodeGen
+   CFGuardLongjmp.cpp
+   CFIFixup.cpp
+   CFIInstrInserter.cpp
++  COFFImportLibcalls.cpp
+   CodeGen.cpp
+   CodeGenCommonISel.cpp
+   CodeGenPrepare.cpp
+diff --git a/llvm/lib/CodeGen/COFFImportLibcalls.cpp b/llvm/lib/CodeGen/COFFImportLibcalls.cpp
+new file mode 100644
+index 000000000000..2adfe8da1648
+--- /dev/null
++++ b/llvm/lib/CodeGen/COFFImportLibcalls.cpp
+@@ -0,0 +1,154 @@
++//===- COFFImportLibcalls.cpp - Call the C runtime through __imp_ ---------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// A call of a function that another DLL defines goes through a thunk which the
++// linker makes, unless the caller loads the address from the import address
++// table itself:
++//
++//   call memcpy            instead of      call *__imp_memcpy(%rip)
++//   ...
++//   memcpy: jmp *__imp_memcpy(%rip)
++//
++// Functions declared with __declspec(dllimport) are called without the thunk.
++// The memory and string functions of the C runtime usually aren't: the compiler
++// knows them without a declaration, and often makes the calls itself.
++//
++// With -coff-import-libcalls, this pass makes those calls use the import
++// address table. It is for code which uses the C runtime as a DLL. Where the
++// image defines the function after all, the linker supplies a pointer to it
++// (and warns, LNK4217), so the call is slower but still right. A reference to
++// the pointer doesn't make the linker load the function from a static library,
++// though: if nothing else does, the link fails with an undefined symbol.
++//
++// The pass runs after the blocks have their sections, so that
++//   - it sees all calls, no matter what made them,
++//   - calls in cold code keep the short form,
++//   - block hashes are those of the direct calls, so a block profile holds
++//     with and without the option.
++//
++//===----------------------------------------------------------------------===//
++
++#include "llvm/ADT/Statistic.h"
++#include "llvm/ADT/StringSwitch.h"
++#include "llvm/CodeGen/MachineFunction.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/Passes.h"
++#include "llvm/CodeGen/TargetInstrInfo.h"
++#include "llvm/CodeGen/TargetSubtargetInfo.h"
++#include "llvm/IR/Module.h"
++#include "llvm/InitializePasses.h"
++#include "llvm/MC/MCSymbol.h"
++#include "llvm/Target/TargetMachine.h"
++
++using namespace llvm;
++
++#define DEBUG_TYPE "coff-import-calls"
++
++STATISTIC(NumCalls, "Number of calls made through the import address table");
++
++namespace {
++class COFFImportLibcalls : public MachineFunctionPass {
++public:
++  static char ID;
++
++  COFFImportLibcalls() : MachineFunctionPass(ID) {}
++
++  StringRef getPassName() const override { return "COFF Import Library Calls"; }
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.setPreservesCFG();
++    MachineFunctionPass::getAnalysisUsage(AU);
++  }
++
++  bool runOnMachineFunction(MachineFunction &MF) override;
++};
++} // end anonymous namespace
++
++char COFFImportLibcalls::ID = 0;
++
++INITIALIZE_PASS(COFFImportLibcalls, DEBUG_TYPE, "COFF Import Library Calls",
++                false, false)
++
++MachineFunctionPass *llvm::createCOFFImportLibcallsPass() {
++  return new COFFImportLibcalls();
++}
++
++/// \returns true if \p Name is a function that the C runtime DLLs export and
++/// that is called often enough to matter. This leaves out what is linked
++/// statically even with those DLLs, such as operator new and __chkstk, and the
++/// allocation functions, which programs like to replace.
++static bool isImportedLibcall(StringRef Name) {
++  return StringSwitch<bool>(Name)
++      .Cases({"memchr", "memcmp", "memcpy", "memmove", "memset"}, true)
++      .Cases({"strchr", "strcmp", "strlen", "strncmp", "strrchr", "strstr"},
++             true)
++      .Default(false);
++}
++
++/// \returns the name of the function that \p MI calls directly if the call
++/// should go through the import address table, or an empty string.
++static StringRef getImportedCallee(const MachineInstr &MI, const Module &M) {
++  for (const MachineOperand &MO : MI.explicit_operands()) {
++    const GlobalValue *GV = nullptr;
++    StringRef Name;
++    if (MO.isGlobal() && MO.getOffset() == 0) {
++      GV = MO.getGlobal();
++      Name = GV->getName();
++    } else if (MO.isSymbol() && MO.getOffset() == 0) {
++      Name = MO.getSymbolName();
++      GV = M.getNamedValue(Name);
++    } else if (MO.isMCSymbol()) {
++      Name = MO.getMCSymbol()->getName();
++      GV = M.getNamedValue(Name);
++    } else {
++      continue;
++    }
++    // The module may define the function itself. A weak one may not exist.
++    if (!isImportedLibcall(Name) ||
++        (GV && (!GV->isDeclarationForLinker() || GV->hasExternalWeakLinkage())))
++      return {};
++    return Name;
++  }
++  return {};
++}
++
++bool COFFImportLibcalls::runOnMachineFunction(MachineFunction &MF) {
++  const Function &F = MF.getFunction();
++  const Module &M = *F.getParent();
++  const Triple &TT = MF.getTarget().getTargetTriple();
++  if (!TT.isOSBinFormatCOFF() || TT.isWindowsArm64EC())
++    return false;
++
++  // An import call needs more bytes. Where time doesn't matter, keep the direct
++  // one. Code that wants its import calls recorded has to declare them.
++  if (F.hasOptSize() || F.hasFnAttribute(Attribute::Cold) ||
++      F.getSectionPrefix() == "unlikely" ||
++      M.getModuleFlag("import-call-optimization"))
++    return false;
++
++  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
++  bool Changed = false;
++  for (MachineBasicBlock &MBB : MF) {
++    if (MBB.getSectionID() == MBBSectionID::ColdSectionID)
++      continue;
++    for (MachineInstr &MI : make_early_inc_range(MBB)) {
++      if (!MI.isCall())
++        continue;
++      StringRef Callee = getImportedCallee(MI, M);
++      if (Callee.empty())
++        continue;
++      const char *Pointer =
++          MF.createExternalSymbolName(("__imp_" + Callee).str());
++      if (!TII.callThroughPointer(MI, Pointer))
++        continue;
++      ++NumCalls;
++      Changed = true;
++    }
++  }
++  return Changed;
++}
+diff --git a/llvm/lib/CodeGen/CodeGen.cpp b/llvm/lib/CodeGen/CodeGen.cpp
+index e0ed5731144b..f63a3b8507de 100644
+--- a/llvm/lib/CodeGen/CodeGen.cpp
++++ b/llvm/lib/CodeGen/CodeGen.cpp
+@@ -30,6 +30,7 @@ void llvm::initializeCodeGen(PassRegistry &Registry) {
+   initializeCFGuardLongjmpPass(Registry);
+   initializeCFIFixupLegacyPass(Registry);
+   initializeCFIInstrInserterPass(Registry);
++  initializeCOFFImportLibcallsPass(Registry);
+   initializeCheckDebugMachineModuleLegacyPass(Registry);
+   initializeCodeGenPrepareLegacyPassPass(Registry);
+   initializeComplexDeinterleavingLegacyPassPass(Registry);
+diff --git a/llvm/lib/CodeGen/TargetPassConfig.cpp b/llvm/lib/CodeGen/TargetPassConfig.cpp
+index 0a63857e92f4..e24f24646e9a 100644
+--- a/llvm/lib/CodeGen/TargetPassConfig.cpp
++++ b/llvm/lib/CodeGen/TargetPassConfig.cpp
+@@ -268,6 +268,12 @@ static cl::opt<bool> DisableSelectOptimize(
+     "disable-select-optimize", cl::init(true), cl::Hidden,
+     cl::desc("Disable the select-optimization pass from running"));
+ 
++/// Call the C runtime without the linker's import thunks.
++static cl::opt<bool> COFFImportLibcalls(
++    "coff-import-libcalls", cl::init(false), cl::Hidden,
++    cl::desc("Call the memory and string functions of the C runtime through "
++             "the import address table (for code using the runtime's DLLs)"));
++
+ /// Enable garbage-collecting empty basic blocks.
+ static cl::opt<bool> EnableGCEmptyBlocks(
+     "enable-gc-empty-basic-blocks", cl::init(false), cl::Hidden,
+@@ -1310,6 +1316,11 @@ void TargetPassConfig::addMachinePasses() {
+     addPass(llvm::createBasicBlockSectionsPass());
+   }
+ 
++  // This needs the sections to tell hot from cold code, and must come before
++  // anything that depends on the size of the code.
++  if (COFFImportLibcalls && TM->getTargetTriple().isOSBinFormatCOFF())
++    addPass(llvm::createCOFFImportLibcallsPass());
++
+   addPostBBSections();
+ 
+   if (!DisableCFIFixup && TM->Options.EnableCFIFixup)
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+index 4e824bdff8dc..dbadef9606dd 100644
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+@@ -417,6 +417,64 @@ AArch64InstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
+   }
+ }
+ 
++bool AArch64InstrInfo::callThroughPointer(MachineInstr &MI,
++                                          const char *Pointer) const {
++  bool IsTailCall = MI.getOpcode() == AArch64::TCRETURNdi;
++  if (!IsTailCall && MI.getOpcode() != AArch64::BL)
++    return false;
++
++  // The address goes to X16, which a thunk uses too. Leave alone calls that
++  // give the register another meaning, and code that must not have indirect
++  // calls or must not make them with this register.
++  MachineBasicBlock &MBB = *MI.getParent();
++  MachineFunction &MF = *MBB.getParent();
++  if (MI.isBundled() || MI.readsRegister(AArch64::X16, &RI) ||
++      !MI.modifiesRegister(AArch64::X16, &RI) || Subtarget.hardenSlsBlr() ||
++      Subtarget.hardenSlsRetBr() ||
++      MF.getFunction().hasFnAttribute(Attribute::SpeculativeLoadHardening) ||
++      MF.getTarget().getCodeModel() != CodeModel::Small)
++    return false;
++
++  // The unwind codes of a Windows epilogue describe each of its instructions,
++  // and the jump follows them directly. So load the address before it.
++  MachineBasicBlock::iterator LoadPos = MI;
++  if (IsTailCall) {
++    MachineBasicBlock::iterator Prev = MI;
++    while (Prev != MBB.begin() && std::prev(Prev)->isDebugInstr())
++      --Prev;
++    if (Prev != MBB.begin() &&
++        std::prev(Prev)->getOpcode() == AArch64::SEH_EpilogEnd) {
++      do {
++        if (Prev == MBB.begin())
++          return false;
++        --Prev;
++        if (Prev->isCall() || Prev->readsRegister(AArch64::X16, &RI) ||
++            Prev->modifiesRegister(AArch64::X16, &RI))
++          return false;
++      } while (Prev->getOpcode() != AArch64::SEH_EpilogStart);
++      LoadPos = Prev;
++    }
++  }
++
++  DebugLoc DL = MI.getDebugLoc();
++  BuildMI(MBB, LoadPos, DL, get(AArch64::ADRP), AArch64::X16)
++      .addExternalSymbol(Pointer, AArch64II::MO_PAGE);
++  BuildMI(MBB, LoadPos, DL, get(AArch64::LDRXui), AArch64::X16)
++      .addReg(AArch64::X16, RegState::Kill)
++      .addExternalSymbol(Pointer, AArch64II::MO_PAGEOFF | AArch64II::MO_NC);
++  MachineInstrBuilder MIB =
++      BuildMI(MBB, MI, DL, get(IsTailCall ? AArch64::TCRETURNri : AArch64::BLR))
++          .addReg(AArch64::X16, RegState::Kill);
++  // Keep the rest: the register mask and the implicit operands.
++  for (const MachineOperand &MO : drop_begin(MI.operands()))
++    MIB.add(MO);
++  MIB->setFlags(MI.getFlags());
++  if (MI.isCandidateForAdditionalCallInfo())
++    MF.moveAdditionalCallInfo(&MI, MIB);
++  MI.eraseFromParent();
++  return true;
++}
++
+ void AArch64InstrInfo::insertIndirectBranch(MachineBasicBlock &MBB,
+                                             MachineBasicBlock &NewDestBB,
+                                             MachineBasicBlock &RestoreBB,
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.h b/llvm/lib/Target/AArch64/AArch64InstrInfo.h
+index d9e34365479f..d6d9afeb89ba 100644
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.h
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.h
+@@ -397,6 +397,8 @@ public:
+   bool isBranchOffsetInRange(unsigned BranchOpc,
+                              int64_t BrOffset) const override;
+ 
++  bool callThroughPointer(MachineInstr &MI, const char *Pointer) const override;
++
+   MachineBasicBlock *getBranchDestBlock(const MachineInstr &MI) const override;
+ 
+   void insertIndirectBranch(MachineBasicBlock &MBB,
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.cpp b/llvm/lib/Target/X86/X86InstrInfo.cpp
+index 64c60c8b36f7..3345a821a7e0 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.cpp
++++ b/llvm/lib/Target/X86/X86InstrInfo.cpp
+@@ -10942,6 +10942,47 @@ void X86InstrInfo::getFrameIndexOperands(SmallVectorImpl<MachineOperand> &Ops,
+   M.getFullAddress(Ops);
+ }
+ 
++bool X86InstrInfo::callThroughPointer(MachineInstr &MI,
++                                      const char *Pointer) const {
++  unsigned Opc;
++  switch (MI.getOpcode()) {
++  case X86::CALL64pcrel32:
++    Opc = X86::CALL64m;
++    break;
++  case X86::TAILJMPd64:
++    // The Windows unwinder takes only a jump with a REX prefix for the end of
++    // an epilogue.
++    Opc = Subtarget.isOSWindows() ? X86::TAILJMPm64_REX : X86::TAILJMPm64;
++    break;
++  default:
++    return false;
++  }
++
++  // Indirect calls must not be made where they are hardened, and the pointer
++  // must be in reach.
++  MachineBasicBlock &MBB = *MI.getParent();
++  MachineFunction &MF = *MBB.getParent();
++  if (MI.isBundled() || Subtarget.useIndirectThunkCalls() ||
++      Subtarget.useIndirectThunkBranches() ||
++      MF.getTarget().getCodeModel() == CodeModel::Large)
++    return false;
++
++  MachineInstrBuilder MIB = BuildMI(MBB, MI, MI.getDebugLoc(), get(Opc))
++                                .addReg(X86::RIP)
++                                .addImm(1)
++                                .addReg(X86::NoRegister)
++                                .addExternalSymbol(Pointer)
++                                .addReg(X86::NoRegister);
++  // Keep the register mask and the implicit operands.
++  for (const MachineOperand &MO : drop_begin(MI.operands()))
++    MIB.add(MO);
++  MIB->setFlags(MI.getFlags());
++  if (MI.isCandidateForAdditionalCallInfo())
++    MF.moveAdditionalCallInfo(&MI, MIB);
++  MI.eraseFromParent();
++  return true;
++}
++
+ MachineInstr *
+ X86InstrInfo::insertCodePrefetchInstr(MachineBasicBlock &MBB,
+                                       MachineBasicBlock::iterator InsertBefore,
+diff --git a/llvm/lib/Target/X86/X86InstrInfo.h b/llvm/lib/Target/X86/X86InstrInfo.h
+index 2db0731da3c5..00c97a8bab70 100644
+--- a/llvm/lib/Target/X86/X86InstrInfo.h
++++ b/llvm/lib/Target/X86/X86InstrInfo.h
+@@ -654,6 +654,8 @@ public:
+                           MachineBasicBlock::iterator Iter, DebugLoc &DL,
+                           bool AllowSideEffects = true) const override;
+ 
++  bool callThroughPointer(MachineInstr &MI, const char *Pointer) const override;
++
+   bool verifyInstruction(const MachineInstr &MI,
+                          StringRef &ErrInfo) const override;
+ #define GET_INSTRINFO_HELPER_DECLS
+diff --git a/llvm/test/CodeGen/AArch64/coff-import-libcalls.ll b/llvm/test/CodeGen/AArch64/coff-import-libcalls.ll
+new file mode 100644
+index 000000000000..bdc92fbf435d
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/coff-import-libcalls.ll
+@@ -0,0 +1,145 @@
++; Calls of the C runtime's memory and string functions through the import
++; address table.
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -coff-import-libcalls | FileCheck %s --check-prefixes=CHECK,IMP
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc | FileCheck %s --check-prefixes=CHECK,DIRECT
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -O0 -fast-isel -global-isel=0 -coff-import-libcalls | FileCheck %s --check-prefix=O0
++; RUN: llc < %s -mtriple=aarch64-pc-windows-msvc -O0 -global-isel -coff-import-libcalls | FileCheck %s --check-prefix=O0
++; RUN: llc < %s -mtriple=arm64ec-pc-windows-msvc -coff-import-libcalls | FileCheck %s --check-prefix=EC
++; RUN: llc < %s -mtriple=aarch64-unknown-linux-gnu -coff-import-libcalls | FileCheck %s --check-prefix=LINUX
++; Speculative load hardening breaks the unwind information by itself.
++; RUN: sed -e '/^define.*@speculation/,/^}/d' %s > %t.ll
++; RUN: llc < %t.ll -mtriple=aarch64-pc-windows-msvc -coff-import-libcalls -filetype=obj -o - | llvm-readobj --unwind - | FileCheck %s --check-prefix=UNWIND
++
++; EC-NOT: __imp_memcpy
++; LINUX-NOT: __imp_
++
++declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
++declare i32 @memcmp(ptr, ptr, i64)
++declare i64 @strlen(ptr)
++declare dllimport ptr @strchr(ptr, i32)
++declare extern_weak ptr @memchr(ptr, i32, i64)
++declare ptr @malloc(i64)
++declare void @use(ptr)
++
++; The code generator makes this call itself.
++; CHECK-LABEL: copy:
++; IMP:           adrp x16, __imp_memcpy
++; IMP-NEXT:      ldr x16, [x16, :lo12:__imp_memcpy]
++; IMP-NEXT:      blr x16
++; DIRECT:        bl memcpy
++; O0-LABEL:    copy:
++; O0:            adrp x16, __imp_memcpy
++; O0-NEXT:       ldr x16, [x16, :lo12:__imp_memcpy]
++; O0-NEXT:       blr x16
++define i32 @copy(ptr %d, ptr %s, i64 %n) {
++  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 %n, i1 false)
++  ret i32 1
++}
++
++; CHECK-LABEL: compare:
++; IMP:           adrp x16, __imp_memcmp
++; IMP-NEXT:      ldr x16, [x16, :lo12:__imp_memcmp]
++; IMP-NEXT:      blr x16
++; IMP:           adrp x16, __imp_strlen
++; IMP-NEXT:      ldr x16, [x16, :lo12:__imp_strlen]
++; IMP-NEXT:      blr x16
++; DIRECT:        bl memcmp
++; DIRECT:        bl strlen
++define i64 @compare(ptr %a, ptr %b, i64 %n) {
++  %c = call i32 @memcmp(ptr %a, ptr %b, i64 %n)
++  %l = call i64 @strlen(ptr %a)
++  %e = sext i32 %c to i64
++  %r = add i64 %e, %l
++  ret i64 %r
++}
++
++; CHECK-LABEL: tail:
++; IMP:           adrp x16, __imp_strlen
++; IMP-NEXT:      ldr x16, [x16, :lo12:__imp_strlen]
++; IMP-NEXT:      br x16
++; DIRECT:        b strlen
++define i64 @tail(ptr %a) {
++  %l = tail call i64 @strlen(ptr %a)
++  ret i64 %l
++}
++
++; The unwind codes describe every instruction of an epilogue, so the address is
++; loaded before it.
++; CHECK-LABEL: tail_with_frame:
++; CHECK:         bl use
++; IMP:           adrp x16, __imp_memcmp
++; IMP-NEXT:      ldr x16, [x16, :lo12:__imp_memcmp]
++; IMP-NEXT:      .seh_startepilogue
++; DIRECT:        .seh_startepilogue
++; CHECK:         .seh_endepilogue
++; IMP-NEXT:      br x16
++; DIRECT-NEXT:   b memcmp
++; CHECK:         .seh_endfunclet
++define i32 @tail_with_frame(ptr %a, ptr %b, i64 %n) {
++  call void @use(ptr %a)
++  %c = tail call i32 @memcmp(ptr %a, ptr %b, i64 %n)
++  ret i32 %c
++}
++; The packed form needs an epilogue that mirrors the prologue.
++; UNWIND:      Function: tail_with_frame
++; UNWIND-NEXT: Fragment: No
++; UNWIND-NEXT: FunctionLength: 56
++; UNWIND-NEXT: RegF: 0
++; UNWIND-NEXT: RegI: 3
++
++; Only the C runtime's functions, and only if they aren't imported already.
++; CHECK-LABEL: others:
++; CHECK:         bl malloc
++; CHECK:         ldr [[R:x[0-9]+]], [{{x[0-9]+}}, :lo12:__imp_strchr]
++; CHECK-NOT:     __imp_memchr
++; CHECK:         .refptr.memchr
++define i64 @others(ptr %a, i64 %n) {
++  %m = call ptr @malloc(i64 %n)
++  %s = call ptr @strchr(ptr %a, i32 47)
++  %c = call ptr @memchr(ptr %a, i32 47, i64 %n)
++  %x = ptrtoint ptr %m to i64
++  %y = ptrtoint ptr %s to i64
++  %z = ptrtoint ptr %c to i64
++  %1 = add i64 %x, %y
++  %r = add i64 %1, %z
++  ret i64 %r
++}
++
++; A definition in the module is called directly.
++; CHECK-LABEL: calls_own:
++; CHECK:         bl strcmp
++define i32 @calls_own(ptr %a, ptr %b) {
++  %c = call i32 @strcmp(ptr %a, ptr %b)
++  %r = add i32 %c, 1
++  ret i32 %r
++}
++
++define i32 @strcmp(ptr %a, ptr %b) noinline {
++  ret i32 0
++}
++
++; Code that isn't hot keeps the short form.
++; CHECK-LABEL: cold_code:
++; CHECK:         bl strlen
++define i64 @cold_code(ptr %a) cold {
++  %l = call i64 @strlen(ptr %a)
++  %r = add i64 %l, 1
++  ret i64 %r
++}
++
++; Hardened code must not get an indirect call, or uses X16 itself.
++; CHECK-LABEL: hardened:
++; CHECK:         bl strlen
++define i64 @hardened(ptr %a) "target-features"="+harden-sls-blr" {
++  %l = call i64 @strlen(ptr %a)
++  %r = add i64 %l, 1
++  ret i64 %r
++}
++
++; CHECK-LABEL: speculation:
++; CHECK:         bl strlen
++define i64 @speculation(ptr %a) speculative_load_hardening {
++  %l = call i64 @strlen(ptr %a)
++  %r = add i64 %l, 1
++  ret i64 %r
++}
+diff --git a/llvm/test/CodeGen/X86/coff-import-libcalls.ll b/llvm/test/CodeGen/X86/coff-import-libcalls.ll
+new file mode 100644
+index 000000000000..121731beeca7
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/coff-import-libcalls.ll
+@@ -0,0 +1,125 @@
++; Calls of the C runtime's memory and string functions through the import
++; address table.
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -coff-import-libcalls | FileCheck %s --check-prefixes=CHECK,IMP
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc | FileCheck %s --check-prefixes=CHECK,DIRECT
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -O0 -coff-import-libcalls | FileCheck %s --check-prefix=O0
++; RUN: llc < %s -mtriple=x86_64-pc-linux-gnu -coff-import-libcalls | FileCheck %s --check-prefix=LINUX
++; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc -coff-import-libcalls -code-model=large | FileCheck %s --check-prefix=LARGE
++
++; LINUX-NOT: __imp_
++; LARGE-NOT: *__imp_memcpy(%rip)
++
++declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
++declare i32 @memcmp(ptr, ptr, i64)
++declare i64 @strlen(ptr)
++declare dllimport ptr @strchr(ptr, i32)
++declare extern_weak ptr @memchr(ptr, i32, i64)
++declare ptr @malloc(i64)
++declare void @use(ptr)
++
++; The code generator makes this call itself.
++; CHECK-LABEL: copy:
++; IMP:           callq *__imp_memcpy(%rip)
++; DIRECT:        callq memcpy
++; CHECK:         .seh_startepilogue
++; O0-LABEL:    copy:
++; O0:            callq *__imp_memcpy(%rip)
++define i32 @copy(ptr %d, ptr %s, i64 %n) {
++  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 %n, i1 false)
++  ret i32 1
++}
++
++; CHECK-LABEL: compare:
++; IMP:           callq *__imp_memcmp(%rip)
++; IMP:           callq *__imp_strlen(%rip)
++; DIRECT:        callq memcmp
++; DIRECT:        callq strlen
++; O0-LABEL:    compare:
++; O0:            callq *__imp_memcmp(%rip)
++; O0:            callq *__imp_strlen(%rip)
++define i64 @compare(ptr %a, ptr %b, i64 %n) {
++  %c = call i32 @memcmp(ptr %a, ptr %b, i64 %n)
++  %l = call i64 @strlen(ptr %a)
++  %e = sext i32 %c to i64
++  %r = add i64 %e, %l
++  ret i64 %r
++}
++
++; The unwinder takes a jump through memory for the end of an epilogue if it has
++; a REX prefix.
++; CHECK-LABEL: tail:
++; IMP:           rex64 jmpq *__imp_strlen(%rip)
++; DIRECT:        jmp strlen
++define i64 @tail(ptr %a) {
++  %l = tail call i64 @strlen(ptr %a)
++  ret i64 %l
++}
++
++; CHECK-LABEL: tail_with_frame:
++; CHECK:         .seh_startepilogue
++; CHECK:         popq
++; CHECK:         .seh_endepilogue
++; IMP-NEXT:      rex64 jmpq *__imp_memcmp(%rip)
++; DIRECT-NEXT:   jmp memcmp
++define i32 @tail_with_frame(ptr %a, ptr %b, i64 %n) {
++  call void @use(ptr %a)
++  %c = tail call i32 @memcmp(ptr %a, ptr %b, i64 %n)
++  ret i32 %c
++}
++
++; Only the C runtime's functions, and only if they aren't imported already.
++; CHECK-LABEL: others:
++; CHECK:         callq malloc
++; CHECK:         callq *__imp_strchr(%rip)
++; CHECK-NOT:     __imp_memchr
++; CHECK:         callq *.refptr.memchr(%rip)
++define i64 @others(ptr %a, i64 %n) {
++  %m = call ptr @malloc(i64 %n)
++  %s = call ptr @strchr(ptr %a, i32 47)
++  %c = call ptr @memchr(ptr %a, i32 47, i64 %n)
++  %x = ptrtoint ptr %m to i64
++  %y = ptrtoint ptr %s to i64
++  %z = ptrtoint ptr %c to i64
++  %1 = add i64 %x, %y
++  %r = add i64 %1, %z
++  ret i64 %r
++}
++
++; A definition in the module is called directly.
++; CHECK-LABEL: calls_own:
++; CHECK:         callq strcmp
++define i32 @calls_own(ptr %a, ptr %b) {
++  %c = call i32 @strcmp(ptr %a, ptr %b)
++  %r = add i32 %c, 1
++  ret i32 %r
++}
++
++define i32 @strcmp(ptr %a, ptr %b) noinline {
++  ret i32 0
++}
++
++; Code that isn't hot keeps the short form.
++; CHECK-LABEL: cold_code:
++; CHECK:         callq strlen
++define i64 @cold_code(ptr %a) cold {
++  %l = call i64 @strlen(ptr %a)
++  %r = add i64 %l, 1
++  ret i64 %r
++}
++
++; CHECK-LABEL: small_code:
++; CHECK:         callq strlen
++define i64 @small_code(ptr %a) optsize {
++  %l = call i64 @strlen(ptr %a)
++  %r = add i64 %l, 1
++  ret i64 %r
++}
++
++; Hardened code must not get an indirect call.
++; CHECK-LABEL: hardened:
++; CHECK:         callq strlen
++define i64 @hardened(ptr %a) "target-features"="+retpoline-indirect-calls,+retpoline-indirect-branches" {
++  %l = call i64 @strlen(ptr %a)
++  %r = add i64 %l, 1
++  ret i64 %r
++}
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81
