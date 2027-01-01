@@ -58,7 +58,7 @@ their x86-64 debug figures are uncertain by about 1%. Those marked **** are like
 | Slow paths split off by the compiler, everywhere | -0.9%**** | -1.1%**** | -0.4%**** | -0.4%**** | keep | `automatic-slow-path-splitting` |
 | Faster start of swift-frontend: one search for Visual Studio, swift-syntax linked statically | -1.3%***** | -0.9%***** | -1.3%***** | -0.8%***** | keep | `windows-compiler-start` |
 | Cold calls made cheap, hot and cold data apart, no thunks for C runtime calls, import hints: all four together | -0.7%***** | -0.6%***** | -0.5%***** | -0.4%***** | small gain | `cheap-cold-calls`, `coff-static-data-groups`, `coff-import-libcalls`, `coff-import-hints` |
-| BOLT for the compilers' images, on the block counts and the faster start | not built | not built | -0.4%***** | -0.3%***** | small gain, for Swift only | `bolt-pe` |
+| BOLT for the compilers' images, on the block counts and the faster start; on the fourth combined toolchain -0.7% (debug), -0.4% (release) | not built | not built | -0.4%***** | -0.3%***** | small gain, for Swift only | `bolt-pe` |
 | Stricter threshold for hot code in all of LLVM | +0.4%***** | +0.8%***** | -0.3%***** | +0.2%***** | no use | option `profile-summary-cutoff-hot=999000` |
 
 The compile commands of the release build were not run with these:
@@ -120,7 +120,7 @@ The rows marked *** except `identifier-checks`, all together on top of it: -2.9%
 (debug) and -2.3% (release) on ARM64, -3.9% and -2.8% on x86-64. Most of that is
 `llvm-ir-verifier`.
 
-The third and last combined toolchain has those rows and the split slow paths as
+The third combined toolchain has those rows and the split slow paths as
 well, and was trained anew, which gave another -1.7% (debug) and -1.9% (release)
 on ARM64 and -0.8% on x86-64. Against compilers without PGO, three copies of each
 for the processor time and two builds of each for the wall time:
@@ -135,6 +135,18 @@ for the processor time and two builds of each for the wall time:
 
 The builds behind these wall times don't write an index store, those of the
 second toolchain did: the two tables' wall times can't be compared.
+
+The fourth combined toolchain adds the two rows marked ***** with the faster start and the
+four small changes. Against the third, three copies of each: -1.4% (debug) and -1.0%
+(release) on ARM64, -1.1% and -0.9% on x86-64. That is less than the two rows
+together, on both: on top of the faster start the small changes still help clang, but
+hardly swift-frontend. Why isn't known. Together with the third toolchain's figures that
+makes, against compilers without PGO:
+
+| Processor time | ARM64 | x86-64 | x86-64, with BOLT |
+|---|---|---|---|
+| Debug build | -32% | -29% | -30% |
+| Release build | -43% | -39% | -39% |
 
 Compilers with assertions gain as much from a profile recorded with them:
 wall time of a clean debug and release build -24% and -21% on ARM64, -14% and
