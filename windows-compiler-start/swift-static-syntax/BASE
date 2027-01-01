@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift.git
+base: 3e5bd8df1d29f4494e1a08c68824536216327372
+branch: static-syntax/20261231/1
+head: 40fcd12f9cde317bd747ffb539455c200e49c06c
+commits: 1
+exported: 2027-01-01T13:11:58Z

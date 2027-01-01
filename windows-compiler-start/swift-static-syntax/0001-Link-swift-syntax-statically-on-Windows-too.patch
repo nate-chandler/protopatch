@@ -1,0 +1,56 @@
+From 40fcd12f9cde317bd747ffb539455c200e49c06c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 07:46:27 -0800
+Subject: [PATCH] Link swift-syntax statically on Windows, too
+
+40d95de2813 did this everywhere else, for faster compiler startup. On Windows
+the compiler still loaded 14 DLLs in every process, bound their thousands of
+imports and registered their contents with the runtime one by one.
+
+The images that contain ASTGen (the compiler and its aliases, SourceKit, the
+scanner library and LLDB) grow, and the `_CompilerSwift*.dll` libraries are gone
+from the toolchain. The installer has to stop packaging them.
+
+Keep the DLLs for ARM64 compilers built with cl.exe. Those are linked by
+link.exe, which can't link swift-syntax (#90100). With clang-cl, CMake uses
+lld-link.
+---
+ lib/CompilerSwiftSyntax/CMakeLists.txt | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/lib/CompilerSwiftSyntax/CMakeLists.txt b/lib/CompilerSwiftSyntax/CMakeLists.txt
+index ae3ebfb61e2..5a87a08dbfc 100644
+--- a/lib/CompilerSwiftSyntax/CMakeLists.txt
++++ b/lib/CompilerSwiftSyntax/CMakeLists.txt
+@@ -13,12 +13,15 @@ function(includeSwiftSyntax)
+   set(CMAKE_C_COMPILER_TARGET ${SWIFT_HOST_TRIPLE})
+   set(CMAKE_CXX_COMPILER_TARGET ${SWIFT_HOST_TRIPLE})
+   set(CMAKE_Swift_COMPILER_TARGET ${SWIFT_HOST_TRIPLE})
+-  if(SWIFT_HOST_VARIANT_SDK STREQUAL "WINDOWS")
+-    # Dynamic linking for smaller code size.
+-    # This was the old approach; keep it on Windows for now
++  if(SWIFT_HOST_VARIANT_SDK STREQUAL "WINDOWS" AND
++     SWIFT_HOST_VARIANT_ARCH STREQUAL "aarch64" AND
++     CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
++    # FIXME(https://github.com/swiftlang/swift/issues/90100): 'link.exe' can't
++    # link swift-syntax for ARM64, see below. A compiler built with 'cl.exe' is
++    # linked by it, so that swift-syntax has to stay in DLLs of its own.
+     set(BUILD_SHARED_LIBS ON)
+   else()
+-    # Everywhere else, use static swift-syntax for faster compiler startup
++    # Use static swift-syntax for faster compiler startup
+     set(BUILD_SHARED_LIBS OFF)
+   endif()
+   set(SWIFT_COMPILER_SWIFT_SYNTAX_SHARED ${BUILD_SHARED_LIBS} PARENT_SCOPE)
+@@ -71,7 +74,8 @@ endforeach()
+ # MSVC linker 'link.exe' aborts with LNK1322 (Cortex-A53 erratum #843419
+ # hazard) while linking SyntaxVisitor.swift.obj. Link swift-syntax with
+ # lld-link, which emits the hazard workaround.
+-if(SWIFT_HOST_VARIANT_SDK STREQUAL "WINDOWS" AND
++if(SWIFT_COMPILER_SWIFT_SYNTAX_SHARED AND
++   SWIFT_HOST_VARIANT_SDK STREQUAL "WINDOWS" AND
+    SWIFT_HOST_VARIANT_ARCH STREQUAL "aarch64" AND
+    NOT LLVM_ENABLE_LTO)
+   foreach(lib ${compiler_swiftsyntax_libs})
+
+base-commit: 3e5bd8df1d29f4494e1a08c68824536216327372
