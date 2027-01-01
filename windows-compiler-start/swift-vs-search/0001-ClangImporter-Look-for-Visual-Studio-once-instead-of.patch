@@ -1,0 +1,235 @@
+From dcbd43c8cf3f838a4f20ae0c4a0bcad9fea1271d Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 07:46:09 -0800
+Subject: [PATCH] [ClangImporter] Look for Visual Studio once instead of three
+ times
+
+For Windows targets, every frontend that imports Clang modules queried the
+Visual Studio installations three times unless the environment or an option
+names the Visual C++ tools:
+
+- GetWindowsFileMappings created a Clang toolchain just to get at its file
+  system, and the constructor of the MSVC toolchain searches for the tools.
+- It then searched for them itself.
+- createClangInvocation runs Clang's driver to compute the cc1 arguments. The
+  driver creates another toolchain, which searched once more.
+
+A query isn't cheap. It initializes COM, enumerates the installations and
+reads files of the newest one, in every process.
+
+Use the file system that was passed in instead of creating a toolchain, and
+tell the driver the directory that the search has found.
+
+The driver isn't told if that could change the arguments it computes: naming
+the directory makes it ignore the include paths in %INCLUDE% and
+%EXTERNAL_INCLUDE%, and it would take precedence over what `-Xcc` options say
+about the tools. The cc1 arguments, and with them the hashes of the module
+cache, stay the same.
+---
+ include/swift/ClangImporter/ClangImporter.h   |  5 +++
+ lib/ClangImporter/ClangImporter.cpp           | 33 +++++++++++++++++++
+ lib/ClangImporter/ClangIncludePaths.cpp       | 24 +++++---------
+ .../without-visual-studio-environment.py      | 21 ++++++++++++
+ .../windows-visual-studio-query.swift         | 33 +++++++++++++++++++
+ 5 files changed, 101 insertions(+), 15 deletions(-)
+ create mode 100644 test/ClangImporter/Inputs/without-visual-studio-environment.py
+ create mode 100644 test/ClangImporter/windows-visual-studio-query.swift
+
+diff --git a/include/swift/ClangImporter/ClangImporter.h b/include/swift/ClangImporter/ClangImporter.h
+index 1959d89f5e8..372bad74a72 100644
+--- a/include/swift/ClangImporter/ClangImporter.h
++++ b/include/swift/ClangImporter/ClangImporter.h
+@@ -160,6 +160,11 @@ struct ClangInvocationFileMapping {
+   SmallVector<std::unique_ptr<llvm::MemoryBuffer>, 2> overridenFiles;
+ 
+   bool requiresBuiltinHeadersInSystemModules = false;
++
++  /// The directory of the Visual C++ tools, if finding it took a query of the
++  /// Visual Studio installations. Empty if it was named by an option or the
++  /// environment, or if there is none.
++  std::string queriedVCToolsRoot;
+ };
+ 
+ /// An owning, copyable snapshot of everything
+diff --git a/lib/ClangImporter/ClangImporter.cpp b/lib/ClangImporter/ClangImporter.cpp
+index 863a52a8d23..9c04915b006 100644
+--- a/lib/ClangImporter/ClangImporter.cpp
++++ b/lib/ClangImporter/ClangImporter.cpp
+@@ -91,6 +91,7 @@
+ #include "clang/Index/IndexingAction.h"
+ #include "clang/Lex/Preprocessor.h"
+ #include "clang/Lex/PreprocessorOptions.h"
++#include "clang/Options/Options.h"
+ #include "clang/Parse/Parser.h"
+ #include "clang/Rewrite/Frontend/Rewriters.h"
+ #include "clang/Sema/DelayedDiagnostic.h"
+@@ -115,6 +116,7 @@
+ #include "llvm/ADT/TypeSwitch.h"
+ #include "llvm/CAS/CASReference.h"
+ #include "llvm/CAS/ObjectStore.h"
++#include "llvm/Option/ArgList.h"
+ #include "llvm/Support/Casting.h"
+ #include "llvm/Support/CrashRecoveryContext.h"
+ #include "llvm/Support/Error.h"
+@@ -125,6 +127,7 @@
+ #include "llvm/Support/Memory.h"
+ #include "llvm/Support/Path.h"
+ #include "llvm/Support/PrefixMapper.h"
++#include "llvm/Support/Process.h"
+ #include "llvm/Support/VirtualFileSystem.h"
+ #include "llvm/TextAPI/InterfaceFile.h"
+ #include "llvm/TextAPI/TextAPIReader.h"
+@@ -1477,6 +1480,29 @@ ClangImporter::getClangDriverArguments(ASTContext &ctx, bool ignoreClangTarget)
+   return invocationArgStrs;
+ }
+ 
++/// Whether Clang's driver, left to itself, would query the Visual Studio
++/// installations just as Swift has done, so that it can be told the result.
++///
++/// Naming the directory of the tools takes precedence over what `-Xcc` options
++/// say about them and makes the driver ignore the include paths in the
++/// environment. In those cases the driver has to find its own way.
++static bool
++wouldClangQueryVCToolsRoot(const ClangImporterOptions &importerOpts) {
++  for (const char *variable : {"INCLUDE", "EXTERNAL_INCLUDE"})
++    if (llvm::sys::Process::GetEnv(variable))
++      return false;
++
++  llvm::SmallVector<const char *, 16> extraArgs;
++  for (const auto &arg : importerOpts.ExtraArgs)
++    extraArgs.push_back(arg.c_str());
++  unsigned missingArgIndex, missingArgCount;
++  auto args = clang::getDriverOptTable().ParseArgs(extraArgs, missingArgIndex,
++                                                   missingArgCount);
++  return !args.hasArg(clang::options::OPT__SLASH_vctoolsdir,
++                      clang::options::OPT__SLASH_vctoolsversion,
++                      clang::options::OPT__SLASH_winsysroot);
++}
++
+ std::unique_ptr<clang::CompilerInvocation> ClangImporter::createClangInvocation(
+     ASTContext &ctx, llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs,
+     bool forCodeGen) {
+@@ -1547,6 +1573,13 @@ std::unique_ptr<clang::CompilerInvocation> ClangImporter::createClangInvocation(
+     // Otherwise, create cc1 arguments from driver args.
+     auto driverArgs = getClangDriverArguments(ctx, forCodeGen);
+ 
++    // Spare the driver a second query of the Visual Studio installations.
++    if (!clangFileMapping.queriedVCToolsRoot.empty() &&
++        wouldClangQueryVCToolsRoot(ctx.ClangImporterOpts))
++      driverArgs.insert(driverArgs.begin() + 1,
++                        {"-Xmicrosoft-visualc-tools-root",
++                         clangFileMapping.queriedVCToolsRoot});
++
+     llvm::SmallVector<const char *> invocationArgs;
+     invocationArgs.reserve(driverArgs.size());
+     llvm::for_each(driverArgs, [&](const std::string &Arg) {
+diff --git a/lib/ClangImporter/ClangIncludePaths.cpp b/lib/ClangImporter/ClangIncludePaths.cpp
+index 3bfb1e3bcd7..818f50d8442 100644
+--- a/lib/ClangImporter/ClangIncludePaths.cpp
++++ b/lib/ClangImporter/ClangIncludePaths.cpp
+@@ -538,18 +538,9 @@ void GetWindowsFileMappings(
+   if (!Triple.isWindowsMSVCEnvironment())
+     return;
+ 
+-  auto [Driver, clangDiagEngine, clangDiagOpts] =
+-      ClangImporter::createClangDriver(Context.LangOpts,
+-                                       Context.ClangImporterOpts, driverVFS);
+-  const llvm::opt::InputArgList Args = ClangImporter::createClangArgs(
+-      Context.ClangImporterOpts, Context.SearchPathOpts, Driver);
+-  const clang::driver::ToolChain *ToolChain = nullptr;
+-  {
+-    // The Clang driver is not sandboxed, as in clang.
+-    auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
+-    ToolChain = &Driver.getToolChain(Args, llvm::Triple(Triple.normalize()));
+-  }
+-  llvm::vfs::FileSystem &VFS = ToolChain->getVFS();
++  // Don't create a Clang toolchain here: its constructor searches for Visual
++  // Studio, too.
++  llvm::vfs::FileSystem &VFS = *driverVFS;
+ 
+   struct {
+     std::string Path;
+@@ -659,9 +650,12 @@ void GetWindowsFileMappings(
+         // Like the Clang driver, which is not sandboxed, this reads the
+         // default tools version of the Visual Studio installation from disk.
+         auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
+-        return llvm::findVCToolChainViaSetupConfig(
+-            VFS, SearchPathOpts.getVCToolsVersion(), VCTools.Path,
+-            VCTools.Layout);
++        if (!llvm::findVCToolChainViaSetupConfig(
++                VFS, SearchPathOpts.getVCToolsVersion(), VCTools.Path,
++                VCTools.Layout))
++          return false;
++        fileMapping.queriedVCToolsRoot = VCTools.Path;
++        return true;
+       }()) {
+     assert(VCTools.Layout == llvm::ToolsetLayout::VS2017OrNewer &&
+            "unsupported toolset layout (VS2017+ required)");
+diff --git a/test/ClangImporter/Inputs/without-visual-studio-environment.py b/test/ClangImporter/Inputs/without-visual-studio-environment.py
+new file mode 100644
+index 00000000000..cccd7f86458
+--- /dev/null
++++ b/test/ClangImporter/Inputs/without-visual-studio-environment.py
+@@ -0,0 +1,21 @@
++"""Runs a command as from a shell that doesn't know of Visual Studio.
++
++Usage: without-visual-studio-environment.py [NAME=VALUE]... COMMAND [ARG]...
++"""
++
++import os
++import subprocess
++import sys
++
++env = {name: value for name, value in os.environ.items()
++       if name.upper() not in ("VCTOOLSINSTALLDIR", "VCINSTALLDIR",
++                               "INCLUDE", "EXTERNAL_INCLUDE")}
++env["PATH"] = os.pathsep.join(
++    directory for directory in env.get("PATH", "").split(os.pathsep)
++    if not os.path.exists(os.path.join(directory, "cl.exe")))
++
++command = sys.argv[1:]
++while "=" in command[0]:
++    name, value = command.pop(0).split("=", 1)
++    env[name] = value
++sys.exit(subprocess.call(command, env=env))
+diff --git a/test/ClangImporter/windows-visual-studio-query.swift b/test/ClangImporter/windows-visual-studio-query.swift
+new file mode 100644
+index 00000000000..83ecf7cf808
+--- /dev/null
++++ b/test/ClangImporter/windows-visual-studio-query.swift
+@@ -0,0 +1,33 @@
++// The directory of the Visual C++ tools that Swift finds by querying the Visual
++// Studio installations is handed to Clang's driver, unless that would change
++// what the driver does.
++
++// REQUIRES: OS=windows-msvc
++
++// RUN: %empty-directory(%t)
++// RUN: %{python} %S/Inputs/without-visual-studio-environment.py %target-swift-frontend -typecheck %s -parse-stdlib -dump-clang-diagnostics 2>&1 | %FileCheck %s -check-prefix QUERY
++
++// QUERY: clang importer driver args: '{{[^']*}}' '-Xmicrosoft-visualc-tools-root' '[[ROOT:[^']*]]'
++// QUERY: clang importer cc1 args: '{{.*}}' '-isystem' '[[ROOT]]\include'
++
++// The environment names other include paths, which the driver has to respect.
++
++// RUN: %{python} %S/Inputs/without-visual-studio-environment.py INCLUDE=%t %target-swift-frontend -typecheck %s -parse-stdlib -dump-clang-diagnostics 2>&1 | %FileCheck %s -check-prefix OTHER
++
++// The environment or an option names the tools: there was no query.
++
++// RUN: %{python} %S/Inputs/without-visual-studio-environment.py VCToolsInstallDir=%t %target-swift-frontend -typecheck %s -parse-stdlib -dump-clang-diagnostics 2>&1 | %FileCheck %s -check-prefix OTHER
++// RUN: %{python} %S/Inputs/without-visual-studio-environment.py %target-swift-frontend -typecheck %s -parse-stdlib -dump-clang-diagnostics -visualc-tools-root %t 2>&1 | %FileCheck %s -check-prefix OPTION
++
++// Clang's own options say something different about the tools.
++
++// RUN: %{python} %S/Inputs/without-visual-studio-environment.py %target-swift-frontend -typecheck %s -parse-stdlib -dump-clang-diagnostics -Xcc -Xmicrosoft-visualc-tools-version -Xcc 14.0 2>&1 | %FileCheck %s -check-prefix OTHER
++
++// OTHER: clang importer driver args:
++// OTHER-NOT: '-Xmicrosoft-visualc-tools-root'
++// OTHER: clang importer cc1 args:
++
++// OPTION: clang importer driver args:
++// OPTION: '-Xmicrosoft-visualc-tools-root'
++// OPTION-NOT: '-Xmicrosoft-visualc-tools-root'
++// OPTION: clang importer cc1 args:
+
+base-commit: 3e5bd8df1d29f4494e1a08c68824536216327372

@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift.git
+base: 3e5bd8df1d29f4494e1a08c68824536216327372
+branch: vs-search/20261231/1
+head: dcbd43c8cf3f838a4f20ae0c4a0bcad9fea1271d
+commits: 1
+exported: 2027-01-01T13:11:53Z
