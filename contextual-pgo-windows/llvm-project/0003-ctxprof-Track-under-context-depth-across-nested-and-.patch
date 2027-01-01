@@ -1,0 +1,391 @@
+From ba194e538dbe140b85206bf5fc5428afea8379ff Mon Sep 17 00:00:00 2001
+From: Mircea Trofin <mtrofin@google.com>
+Date: Fri, 4 Dec 2026 13:05:34 -0800
+Subject: [PATCH 03/24] [ctxprof] Track under-context depth across nested and
+ contended roots (#244042)
+
+Entering a root marks the thread as under a root regardless of whether
+the thread acquires the root's collection lock, but exiting cleared that
+state only when the thread held the lock. Track a per-thread root entry
+depth instead, so flat profiling resumes once a contended root exits and
+stays suppressed across nested or recursive root activations until the
+outermost root exits.
+
+A function the root auto-detector promotes while one of its activations
+is already running exits that activation without a matching entry. The
+depth does not go below zero, but if that activation runs under another
+root, flat profiling resumes on that thread before the outer root exits.
+This affects only activations in flight at promotion time; explicitly
+stated roots are not affected.
+
+Assisted-by: agy
+
+(cherry picked from commit b83657c333438184633a00229b032a760ede9ac3)
+---
+ .../lib/ctx_profile/CtxInstrProfiling.cpp     |  37 ++-
+ .../tests/CtxInstrProfilingTest.cpp           | 266 ++++++++++++++++++
+ 2 files changed, 295 insertions(+), 8 deletions(-)
+
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+index 2b61fc62fa30..9faca480705a 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+@@ -39,9 +39,9 @@ Arena *FlatCtxArenaHead = nullptr;
+ SANITIZER_GUARDED_BY(FlatCtxArenaMutex)
+ Arena *FlatCtxArena = nullptr;
+ 
+-// Set to true when we enter a root, and false when we exit - regardless if this
+-// thread collects a contextual profile for that root.
+-__thread bool IsUnderContext = false;
++// Depth of active root entries on this thread, regardless of whether this
++// thread collects a contextual profile for those roots.
++__thread uint32_t UnderContextDepth = 0;
+ __sanitizer::atomic_uint8_t ProfilingStarted = {};
+ 
+ __sanitizer::atomic_uintptr_t RootDetector = {};
+@@ -290,7 +290,8 @@ ContextRoot *FunctionData::getOrAllocateContextRoot() {
+ ContextNode *tryStartContextGivenRoot(ContextRoot *Root, GUID Guid,
+                                       uint32_t Counters, uint32_t Callsites)
+     SANITIZER_NO_THREAD_SAFETY_ANALYSIS {
+-  IsUnderContext = true;
++  assert(UnderContextDepth < UINT32_MAX);
++  ++UnderContextDepth;
+   __sanitizer::atomic_fetch_add(&Root->TotalEntries, 1,
+                                 __sanitizer::memory_order_relaxed);
+   if (!Root->FirstMemBlock) {
+@@ -328,13 +329,20 @@ ContextNode *getUnhandledContext(FunctionData &Data, void *Callee, GUID Guid,
+   // profiling starts - because profiling should start after the server is up
+   // and running (which is equivalent to "message pumps are set up").
+   if (!CtxRoot) {
+-    if (auto *RAD = getRootDetector())
++    if (auto *RAD = getRootDetector()) {
+       RAD->sample();
+-    else if (auto *CR = Data.CtxRoot) {
++      // Keep UnderContextDepth balanced with __llvm_ctx_profile_release_context
++      // if this function already has a ContextRoot while auto-detection runs.
++      if (auto *CR = Data.CtxRoot; CR && canBeRoot(CR)) {
++        assert(UnderContextDepth < UINT32_MAX);
++        ++UnderContextDepth;
++      }
++    } else if (auto *CR = Data.CtxRoot) {
+       if (canBeRoot(CR))
+         return tryStartContextGivenRoot(CR, Guid, NumCounters, NumCallsites);
+     }
+-    if (IsUnderContext || !__sanitizer::atomic_load_relaxed(&ProfilingStarted))
++    if (UnderContextDepth > 0 ||
++        !__sanitizer::atomic_load_relaxed(&ProfilingStarted))
+       return TheScratchContext;
+     else
+       return markAsScratch(
+@@ -355,6 +363,10 @@ ContextNode *__llvm_ctx_profile_get_context(FunctionData *Data, void *Callee,
+   if (!CtxRoot)
+     return getUnhandledContext(*Data, Callee, Guid, NumCounters, NumCallsites,
+                                nullptr);
++  if (auto *CR = Data->CtxRoot; CR && canBeRoot(CR)) {
++    assert(UnderContextDepth < UINT32_MAX);
++    ++UnderContextDepth;
++  }
+ 
+   // also fast "out" if the caller is scratch. We can see if it's scratch by
+   // looking at the interior pointer into the subcontexts vector that the caller
+@@ -417,9 +429,14 @@ void __llvm_ctx_profile_release_context(FunctionData *FData)
+     SANITIZER_NO_THREAD_SAFETY_ANALYSIS {
+   const auto *CurrentRoot = __llvm_ctx_profile_current_context_root;
+   auto *CR = FData->CtxRoot;
++  // Every instrumented function releases its context on return. Only a root
++  // has a ContextRoot, and its exit ends an active root entry whether or not
++  // this thread took the root's collection lock. Guard against underflow in
++  // case a function was promoted to root while already on the stack.
++  if (CR && canBeRoot(CR) && UnderContextDepth > 0)
++    --UnderContextDepth;
+   if (!CurrentRoot || CR != CurrentRoot)
+     return;
+-  IsUnderContext = false;
+   assert(CR && canBeRoot(CR));
+   __llvm_ctx_profile_current_context_root = nullptr;
+   CR->Taken.Unlock();
+@@ -499,6 +516,10 @@ bool __llvm_ctx_profile_fetch(ProfileWriter &Writer) {
+ 
+ void __llvm_ctx_profile_free() {
+   __sanitizer::atomic_store_relaxed(&ProfilingStarted, false);
++  // Reset TLS state for the calling thread (other threads are expected to have
++  // exited their active contexts before freeing).
++  __llvm_ctx_profile_current_context_root = nullptr;
++  UnderContextDepth = 0;
+   {
+     __sanitizer::GenericScopedLock<__sanitizer::SpinMutex> Lock(
+         &AllContextsMutex);
+diff --git a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+index 3791a34ae4a4..efe4635ff181 100644
+--- a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
++++ b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+@@ -359,3 +359,269 @@ TEST_F(ContextTest, FlatProfileWrittenForNonRootableFunction) {
+   EXPECT_EQ(W.FlatProfiles[0].first, 42U);
+   EXPECT_EQ(W.FlatProfiles[0].second, (std::vector<uint64_t>{1, 0, 0}));
+ }
++
++TEST_F(ContextTest, FlatProfileAfterContendedRootExit) {
++  __llvm_ctx_profile_start_collection();
++  __sanitizer::Semaphore RootLocked;
++  __sanitizer::Semaphore ReleaseHolder;
++
++  std::thread Holder([&]() {
++    auto *Ctx = __llvm_ctx_profile_start_context(&Root, 1, 10, 4);
++    EXPECT_FALSE(isScratch(Ctx));
++    RootLocked.Post();
++    ReleaseHolder.Wait();
++    __llvm_ctx_profile_release_context(&Root);
++  });
++
++  RootLocked.Wait();
++  auto *ContendedCtx = __llvm_ctx_profile_start_context(&Root, 1, 10, 4);
++  EXPECT_TRUE(isScratch(ContendedCtx));
++  EXPECT_EQ(__llvm_ctx_profile_current_context_root, nullptr);
++
++  int CalleeAddr1 = 0;
++  FunctionData UnderRootCallee;
++  auto *CalleeCtx =
++      __llvm_ctx_profile_get_context(&UnderRootCallee, &CalleeAddr1, 2, 3, 0);
++  EXPECT_TRUE(isScratch(CalleeCtx));
++  EXPECT_EQ(UnderRootCallee.FlatCtx, nullptr);
++
++  // Releasing a non-root or musttail function must not clear under-context
++  // state.
++  __llvm_ctx_profile_release_context(&UnderRootCallee);
++  FunctionData MusttailFunc;
++  MusttailFunc.CtxRoot = reinterpret_cast<ContextRoot *>(1U);
++  __llvm_ctx_profile_release_context(&MusttailFunc);
++
++  int CalleeAddr2 = 0;
++  FunctionData StillUnderRootCallee;
++  auto *StillUnderCtx = __llvm_ctx_profile_get_context(&StillUnderRootCallee,
++                                                       &CalleeAddr2, 3, 3, 0);
++  EXPECT_TRUE(isScratch(StillUnderCtx));
++  EXPECT_EQ(StillUnderRootCallee.FlatCtx, nullptr);
++
++  __llvm_ctx_profile_release_context(&Root);
++
++  int CalleeAddr3 = 0;
++  FunctionData PostRootFunc;
++  auto *PostRootCtx =
++      __llvm_ctx_profile_get_context(&PostRootFunc, &CalleeAddr3, 4, 3, 0);
++  EXPECT_TRUE(isScratch(PostRootCtx));
++  ASSERT_NE(PostRootFunc.FlatCtx, nullptr);
++  EXPECT_EQ(PostRootFunc.FlatCtx->entrycount(), 1U);
++
++  // Also verify contended autodetected root entry via get_context.
++  int RootAddr = 0;
++  auto *AutoContendedCtx =
++      __llvm_ctx_profile_get_context(&Root, &RootAddr, 1, 10, 4);
++  EXPECT_TRUE(isScratch(AutoContendedCtx));
++  EXPECT_EQ(__llvm_ctx_profile_current_context_root, nullptr);
++
++  int CalleeAddr4 = 0;
++  FunctionData UnderAutoRootCallee;
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_get_context(&UnderAutoRootCallee,
++                                                       &CalleeAddr4, 5, 3, 0)));
++  EXPECT_EQ(UnderAutoRootCallee.FlatCtx, nullptr);
++
++  __llvm_ctx_profile_release_context(&Root);
++
++  int CalleeAddr5 = 0;
++  FunctionData PostAutoRootFunc;
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_get_context(&PostAutoRootFunc,
++                                                       &CalleeAddr5, 6, 3, 0)));
++  ASSERT_NE(PostAutoRootFunc.FlatCtx, nullptr);
++  EXPECT_EQ(PostAutoRootFunc.FlatCtx->entrycount(), 1U);
++
++  ReleaseHolder.Post();
++  Holder.join();
++}
++
++TEST_F(ContextTest, FlatProfileUnderRecursiveAndNestedContendedRoots) {
++  __llvm_ctx_profile_start_collection();
++
++  // An unmatched root release (e.g. a function promoted while already on the
++  // stack) must not underflow the depth counter.
++  __llvm_ctx_profile_release_context(&Root);
++  FunctionData DepthZeroFunc;
++  int DepthZeroAddr = 0;
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_get_context(
++      &DepthZeroFunc, &DepthZeroAddr, 10, 2, 0)));
++  ASSERT_NE(DepthZeroFunc.FlatCtx, nullptr);
++  EXPECT_EQ(DepthZeroFunc.FlatCtx->entrycount(), 1U);
++
++  FunctionData Root2;
++  Root2.getOrAllocateContextRoot();
++  __sanitizer::Semaphore RootsLocked;
++  __sanitizer::Semaphore ReleaseHolders;
++
++  std::thread Holder1([&]() {
++    EXPECT_FALSE(isScratch(__llvm_ctx_profile_start_context(&Root, 1, 10, 4)));
++    RootsLocked.Post();
++    ReleaseHolders.Wait();
++    __llvm_ctx_profile_release_context(&Root);
++  });
++  std::thread Holder2([&]() {
++    EXPECT_FALSE(isScratch(__llvm_ctx_profile_start_context(&Root2, 2, 10, 4)));
++    RootsLocked.Post();
++    ReleaseHolders.Wait();
++    __llvm_ctx_profile_release_context(&Root2);
++  });
++  RootsLocked.Wait();
++  RootsLocked.Wait();
++
++  // Recursive contended root: flat profiling stays suppressed until the
++  // outermost exit.
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_start_context(&Root, 1, 10, 4)));
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_start_context(&Root, 1, 10, 4)));
++  __llvm_ctx_profile_release_context(&Root);
++
++  FunctionData BetweenRecursiveExits;
++  int Addr1 = 0;
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_get_context(&BetweenRecursiveExits,
++                                                       &Addr1, 11, 2, 0)));
++  EXPECT_EQ(BetweenRecursiveExits.FlatCtx, nullptr);
++
++  __llvm_ctx_profile_release_context(&Root);
++  FunctionData AfterRecursiveExit;
++  int Addr2 = 0;
++  EXPECT_TRUE(isScratch(
++      __llvm_ctx_profile_get_context(&AfterRecursiveExit, &Addr2, 12, 2, 0)));
++  ASSERT_NE(AfterRecursiveExit.FlatCtx, nullptr);
++  EXPECT_EQ(AfterRecursiveExit.FlatCtx->entrycount(), 1U);
++
++  // Nested contended roots: exiting the inner root keeps flat profiling
++  // suppressed under the outer contended root.
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_start_context(&Root, 1, 10, 4)));
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_start_context(&Root2, 2, 10, 4)));
++  __llvm_ctx_profile_release_context(&Root2);
++
++  FunctionData BetweenNestedExits;
++  int Addr3 = 0;
++  EXPECT_TRUE(isScratch(
++      __llvm_ctx_profile_get_context(&BetweenNestedExits, &Addr3, 13, 2, 0)));
++  EXPECT_EQ(BetweenNestedExits.FlatCtx, nullptr);
++
++  __llvm_ctx_profile_release_context(&Root);
++  FunctionData AfterNestedExit;
++  int Addr4 = 0;
++  EXPECT_TRUE(isScratch(
++      __llvm_ctx_profile_get_context(&AfterNestedExit, &Addr4, 14, 2, 0)));
++  ASSERT_NE(AfterNestedExit.FlatCtx, nullptr);
++  EXPECT_EQ(AfterNestedExit.FlatCtx->entrycount(), 1U);
++
++  // Nested uncontended inner root under a contended outer root: exiting the
++  // inner root still keeps flat profiling suppressed until the outer root
++  // exits.
++  FunctionData Root3;
++  Root3.getOrAllocateContextRoot();
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_start_context(&Root, 1, 10, 4)));
++  EXPECT_FALSE(isScratch(__llvm_ctx_profile_start_context(&Root3, 3, 10, 4)));
++  __llvm_ctx_profile_release_context(&Root3);
++
++  FunctionData UnderOuterAfterInnerUnlock;
++  int Addr5 = 0;
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_get_context(
++      &UnderOuterAfterInnerUnlock, &Addr5, 15, 2, 0)));
++  EXPECT_EQ(UnderOuterAfterInnerUnlock.FlatCtx, nullptr);
++
++  __llvm_ctx_profile_release_context(&Root);
++  FunctionData AfterOuterExit;
++  int Addr6 = 0;
++  EXPECT_TRUE(isScratch(
++      __llvm_ctx_profile_get_context(&AfterOuterExit, &Addr6, 16, 2, 0)));
++  ASSERT_NE(AfterOuterExit.FlatCtx, nullptr);
++  EXPECT_EQ(AfterOuterExit.FlatCtx->entrycount(), 1U);
++
++  // Nested autodetected inner root entered via get_context under a held outer
++  // root must balance UnderContextDepth so flat profiling stays suppressed even
++  // if a subsequent contended root clears CurrentRoot.
++  FunctionData HeldOuter;
++  HeldOuter.getOrAllocateContextRoot();
++  FunctionData AutoInner;
++  AutoInner.getOrAllocateContextRoot();
++  int AutoInnerAddr = 0;
++  EXPECT_FALSE(
++      isScratch(__llvm_ctx_profile_start_context(&HeldOuter, 4, 10, 4)));
++  EXPECT_TRUE(isScratch(
++      __llvm_ctx_profile_get_context(&AutoInner, &AutoInnerAddr, 5, 4, 0)));
++  __llvm_ctx_profile_release_context(&AutoInner);
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_start_context(&Root, 1, 10, 4)));
++  __llvm_ctx_profile_release_context(&Root);
++
++  FunctionData UnderHeldOuter;
++  int Addr7 = 0;
++  EXPECT_TRUE(isScratch(
++      __llvm_ctx_profile_get_context(&UnderHeldOuter, &Addr7, 17, 2, 0)));
++  EXPECT_EQ(UnderHeldOuter.FlatCtx, nullptr);
++
++  __llvm_ctx_profile_release_context(&HeldOuter);
++  FunctionData AfterHeldOuterExit;
++  int Addr8 = 0;
++  EXPECT_TRUE(isScratch(
++      __llvm_ctx_profile_get_context(&AfterHeldOuterExit, &Addr8, 18, 2, 0)));
++  ASSERT_NE(AfterHeldOuterExit.FlatCtx, nullptr);
++  EXPECT_EQ(AfterHeldOuterExit.FlatCtx->entrycount(), 1U);
++
++  ReleaseHolders.Post(2);
++  Holder1.join();
++  Holder2.join();
++}
++
++TEST_F(ContextTest, FlatProfileUnderContendedRootDuringAutodetect) {
++  __llvm_ctx_profile_start_collection(/*AutodetectDuration=*/1);
++  __sanitizer::Semaphore RootLocked;
++  __sanitizer::Semaphore ReleaseHolder;
++
++  std::thread Holder([&]() {
++    EXPECT_FALSE(isScratch(__llvm_ctx_profile_start_context(&Root, 1, 10, 4)));
++    RootLocked.Post();
++    ReleaseHolder.Wait();
++    __llvm_ctx_profile_release_context(&Root);
++  });
++
++  RootLocked.Wait();
++
++  FunctionData PromotedRoot;
++  PromotedRoot.getOrAllocateContextRoot();
++  int PromotedAddr = 0;
++
++  // Enter contended outer root, then enter and exit an already-promoted root
++  // while RootAutoDetector is still active. UnderContextDepth must remain
++  // balanced so subsequent callees under the outer root do not flat-profile.
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_start_context(&Root, 1, 10, 4)));
++  EXPECT_TRUE(isScratch(
++      __llvm_ctx_profile_get_context(&PromotedRoot, &PromotedAddr, 2, 4, 0)));
++  EXPECT_EQ(PromotedRoot.FlatCtx, nullptr);
++  __llvm_ctx_profile_release_context(&PromotedRoot);
++
++  FunctionData UnderOuter;
++  int UnderOuterAddr = 0;
++  EXPECT_TRUE(isScratch(
++      __llvm_ctx_profile_get_context(&UnderOuter, &UnderOuterAddr, 3, 2, 0)));
++  EXPECT_EQ(UnderOuter.FlatCtx, nullptr);
++
++  __llvm_ctx_profile_release_context(&Root);
++
++  FunctionData AfterOuter;
++  int AfterOuterAddr = 0;
++  EXPECT_TRUE(isScratch(
++      __llvm_ctx_profile_get_context(&AfterOuter, &AfterOuterAddr, 4, 2, 0)));
++  ASSERT_NE(AfterOuter.FlatCtx, nullptr);
++  EXPECT_EQ(AfterOuter.FlatCtx->entrycount(), 1U);
++
++  ReleaseHolder.Post();
++  Holder.join();
++
++  // Join the auto-detector worker thread before local FunctionData objects go
++  // out of scope and before TearDown frees runtime state.
++  struct NoopWriter : ProfileWriter {
++    void startContextSection() override {}
++    void writeContextual(const ContextNode &, const ContextNode *,
++                         uint64_t) override {}
++    void endContextSection() override {}
++    void startFlatSection() override {}
++    void writeFlat(GUID, const uint64_t *, size_t) override {}
++    void endFlatSection() override {}
++  };
++  NoopWriter W;
++  EXPECT_TRUE(__llvm_ctx_profile_fetch(W));
++}

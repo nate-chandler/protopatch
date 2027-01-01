@@ -1,0 +1,174 @@
+From d7ba31d26f3c370c00e2dd867e66c733c3540501 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:11:13 -0800
+Subject: [PATCH 20/24] [CtxProf] Record contexts in a program optimized with
+ an IR profile
+
+With -profile-context-root, an instrumentation-based profile that's passed as
+well was ignored. Apply it, and add the contextual instrumentation to the
+annotated IR. The instrumented program is faster, because inlining and layout
+know the profile, and its contexts are ones of the IR that a program compiled
+with the same profile has.
+
+Don't specialize functions before instrumenting them: the pre-link phase of
+ThinLTO doesn't, so the recorded counters wouldn't fit the functions there.
+---
+ llvm/lib/Passes/PassBuilderPipelines.cpp      | 23 ++++--
+ .../ctx-instrumentation-with-profile-use.ll   | 82 +++++++++++++++++++
+ 2 files changed, 98 insertions(+), 7 deletions(-)
+ create mode 100644 llvm/test/Transforms/PGOProfile/ctx-instrumentation-with-profile-use.ll
+
+diff --git a/llvm/lib/Passes/PassBuilderPipelines.cpp b/llvm/lib/Passes/PassBuilderPipelines.cpp
+index 8b5201b9ad38..22e1fd52ea24 100644
+--- a/llvm/lib/Passes/PassBuilderPipelines.cpp
++++ b/llvm/lib/Passes/PassBuilderPipelines.cpp
+@@ -1227,8 +1227,12 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
+   // and prior to optimizing globals.
+   // FIXME: This position in the pipeline hasn't been carefully considered in
+   // years, it should be re-analyzed.
+-  MPM.addPass(
+-      IPSCCPPass(IPSCCPOptions(/*AllowFuncSpec=*/!isLTOPreLink(Phase))));
++  // A contextual profile is used after ThinLTO, whose pre-link phase doesn't
++  // specialize functions. Don't do it when profiling either.
++  MPM.addPass(IPSCCPPass(IPSCCPOptions(
++      /*AllowFuncSpec=*/!isLTOPreLink(Phase) &&
++      (isThinLTOPostLink(Phase) ||
++       !PGOCtxProfLoweringPass::isCtxIRPGOInstrEnabled()))));
+ 
+   // Attach metadata to indirect call sites indicating the set of functions
+   // they may target at run-time. This should follow IPSCCP.
+@@ -1254,7 +1258,11 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
+   // Enable contextual profiling instrumentation.
+   const bool IsCtxProfGen =
+       IsPreLink && PGOCtxProfLoweringPass::isCtxIRPGOInstrEnabled();
+-  const bool IsPGOPreLink = !IsCtxProfGen && PGOOpt && IsPreLink;
++  // The contextual instrumentation can be added to IR which is annotated with an
++  // instrumentation-based profile.
++  const bool IsPGOPreLink =
++      PGOOpt && IsPreLink &&
++      (!IsCtxProfGen || PGOOpt->Action == PGOOptions::IRUse);
+   const bool IsPGOInstrGen =
+       IsPGOPreLink && PGOOpt->Action == PGOOptions::IRInstr;
+   const bool IsPGOInstrUse =
+@@ -1265,7 +1273,8 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
+   assert(!(IsPGOInstrGen && PGOCtxProfLoweringPass::isCtxIRPGOInstrEnabled()) &&
+          "Enabling both instrumented PGO and contextual instrumentation is not "
+          "supported.");
+-  const bool IsCtxProfUse = !UseCtxProfile.empty() && isThinLTOPreLink(Phase);
++  const bool IsCtxProfUse = !UseCtxProfile.empty() &&
++                            isThinLTOPreLink(Phase) && !IsPGOInstrUse;
+ 
+   assert(
+       (InstrumentColdFuncOnlyPath.empty() || PGOInstrumentColdFunctionOnly) &&
+@@ -1280,12 +1289,12 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
+     addPreInlinerPasses(MPM, Level, Phase);
+ 
+   // Add all the requested passes for instrumentation PGO, if requested.
+-  if (IsPGOInstrGen || IsPGOInstrUse) {
++  if (IsPGOInstrGen || IsPGOInstrUse)
+     addPGOInstrPasses(MPM, Level,
+                       /*RunProfileGen=*/IsPGOInstrGen,
+                       /*IsCS=*/false, PGOOpt->AtomicCounterUpdate,
+                       PGOOpt->ProfileFile, PGOOpt->ProfileRemappingFile);
+-  } else if (IsCtxProfGen || IsCtxProfUse) {
++  if (IsCtxProfGen || IsCtxProfUse) {
+     MPM.addPass(PGOInstrumentationGen(PGOInstrumentationType::CTXPROF));
+     // In pre-link, we just want the instrumented IR. We use the contextual
+     // profile in the post-thinlink phase.
+@@ -1305,7 +1314,7 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
+     addPostPGOLoopRotation(MPM, Level);
+     MPM.addPass(AssignGUIDPass());
+     MPM.addPass(PGOCtxProfLoweringPass());
+-  } else if (IsColdFuncOnlyInstrGen) {
++  } else if (IsColdFuncOnlyInstrGen && !IsPGOInstrGen && !IsPGOInstrUse) {
+     addPGOInstrPasses(MPM, Level, /* RunProfileGen */ true, /* IsCS */ false,
+                       /* AtomicCounterUpdate */ false,
+                       InstrumentColdFuncOnlyPath,
+diff --git a/llvm/test/Transforms/PGOProfile/ctx-instrumentation-with-profile-use.ll b/llvm/test/Transforms/PGOProfile/ctx-instrumentation-with-profile-use.ll
+new file mode 100644
+index 000000000000..e1141d928169
+--- /dev/null
++++ b/llvm/test/Transforms/PGOProfile/ctx-instrumentation-with-profile-use.ll
+@@ -0,0 +1,82 @@
++; The contextual instrumentation can be added to a program that is optimized with
++; an instrumentation-based profile: that profile is applied first, to the same IR
++; as without contextual instrumentation.
++;
++; RUN: rm -rf %t && split-file %s %t
++; RUN: llvm-profdata merge %t/profile.proftext -o %t/profile.profdata
++; RUN: opt -passes='default<O2>' -pgo-kind=pgo-instr-use-pipeline -profile-file=%t/profile.profdata \
++; RUN:   -profile-context-root=root -S %t/test.ll | FileCheck %s
++; RUN: opt -passes='default<O2>' -pgo-kind=pgo-instr-use-pipeline -profile-file=%t/profile.profdata \
++; RUN:   -profile-context-root=root -print-pipeline-passes -disable-output %t/test.ll \
++; RUN:   | FileCheck %s --check-prefix=PASSES
++; RUN: opt -passes='default<O2>' -pgo-kind=pgo-instr-use-pipeline -profile-file=%t/profile.profdata \
++; RUN:   -print-pipeline-passes -disable-output %t/test.ll | FileCheck %s --check-prefix=PASSES-OFF
++;
++; CHECK: define void @root(i32 %n) {{.*}}!prof ![[ENTRY:[0-9]+]]
++; CHECK: call ptr @__llvm_ctx_profile_start_context(
++; CHECK: br i1 {{.*}}, !prof ![[WEIGHTS:[0-9]+]]
++; CHECK-DAG: ![[ENTRY]] = !{!"function_entry_count", i64 100}
++; CHECK-DAG: ![[WEIGHTS]] = !{!"branch_weights", i32 {{1|99}}, i32 {{99|1}}}
++; PASSES: pgo-instr-use
++; PASSES: ctx-instr-gen
++; PASSES: ctx-instr-lower
++;
++; PASSES-OFF: pgo-instr-use
++; PASSES-OFF-NOT: ctx-instr
++;
++; Functions aren't specialized before they're instrumented: they aren't when the
++; contextual profile is used, either.
++; RUN: opt -passes='default<O2>' -force-specialization -profile-context-root=callers -S %t/specialize.ll \
++; RUN:   | FileCheck %s --check-prefix=NOT-SPECIALIZED
++; RUN: opt -passes='default<O2>' -force-specialization -S %t/specialize.ll | FileCheck %s --check-prefix=SPECIALIZED
++; NOT-SPECIALIZED-NOT: @special.specialized
++; SPECIALIZED: @special.specialized
++
++;--- test.ll
++target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
++target triple = "x86_64-unknown-linux-gnu"
++
++declare void @likely()
++declare void @unlikely()
++
++define void @root(i32 %n) {
++  %c = icmp eq i32 %n, 0
++  br i1 %c, label %then, label %else
++
++then:
++  call void @unlikely()
++  ret void
++
++else:
++  call void @likely()
++  ret void
++}
++
++;--- profile.proftext
++:ir
++root
++146835647075900052
++2
++99
++1
++
++;--- specialize.ll
++declare void @a()
++declare void @b()
++define internal void @special(i32 %n, ptr %f) noinline {
++entry:
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
++  call void %f()
++  %i.next = add i32 %i, 1
++  %c = icmp eq i32 %i.next, %n
++  br i1 %c, label %exit, label %loop
++exit:
++  ret void
++}
++define void @callers(i32 %n) {
++  call void @special(i32 %n, ptr @a)
++  call void @special(i32 %n, ptr @b)
++  ret void
++}

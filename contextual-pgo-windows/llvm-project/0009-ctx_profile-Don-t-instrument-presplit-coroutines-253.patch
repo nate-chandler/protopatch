@@ -1,0 +1,232 @@
+From 7002355a2af40386ce187b690d1ee7e123e3d571 Mon Sep 17 00:00:00 2001
+From: Mircea Trofin <mtrofin@google.com>
+Date: Fri, 18 Dec 2026 22:03:01 -0800
+Subject: [PATCH 09/24] [ctx_profile] Don't instrument presplit coroutines
+ (#253432)
+
+Presplit coroutines are split later into a ramp and resume functions,
+and the latter may run on other threads after the ramp returned, so the
+context the ramp obtained wouldn't be valid there. For now, treat them
+like functions that don't return: drop their counters, and reject them
+as roots.
+
+The interesting impact is when resume is a root, because the ramp is
+most likely a leaf. Currently, for the former case, we'd need to mark
+whatever it calls as roots.
+
+Assisted-by: agy
+
+(cherry picked from commit f7cdc60e9f7df9f9983fbc74a7d4efc14863a46c)
+---
+ .../Instrumentation/PGOCtxProfFlattening.cpp  |  9 ++--
+ .../Instrumentation/PGOCtxProfLowering.cpp    | 17 ++++--
+ .../CtxProfAnalysis/flatten-and-annotate.ll   | 18 +++++++
+ .../ctx-instrumentation-invalid-roots.ll      |  6 +++
+ .../PGOProfile/ctx-instrumentation.ll         | 52 +++++++++++++++++--
+ 5 files changed, 89 insertions(+), 13 deletions(-)
+
+diff --git a/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp b/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
+index 42609f29df62..0a9d8dc4b53b 100644
+--- a/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
++++ b/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
+@@ -181,10 +181,13 @@ PreservedAnalyses PGOCtxProfFlatteningPass::run(Module &M,
+ 
+     auto It = FlattenedProfile.find(F.getGUID());
+     // If this function didn't appear in the contextual profile, it's cold.
+-    if (It == FlattenedProfile.end())
+-      clearColdFunctionProfile(F);
+-    else
++    // Presplit coroutines are not instrumented, so leave them unprofiled.
++    if (It == FlattenedProfile.end()) {
++      if (!F.isPresplitCoroutine())
++        clearColdFunctionProfile(F);
++    } else {
+       assignProfileData(F, It->second);
++    }
+   }
+   InstrProfSummaryBuilder PB(ProfileSummaryBuilder::DefaultCutoffs);
+   // use here the flat profiles just so the importer doesn't complain about
+diff --git a/llvm/lib/Transforms/Instrumentation/PGOCtxProfLowering.cpp b/llvm/lib/Transforms/Instrumentation/PGOCtxProfLowering.cpp
+index 92c5bec45e53..37076d6208cb 100644
+--- a/llvm/lib/Transforms/Instrumentation/PGOCtxProfLowering.cpp
++++ b/llvm/lib/Transforms/Instrumentation/PGOCtxProfLowering.cpp
+@@ -231,17 +231,24 @@ bool CtxInstrumentationLowerer::lowerFunction(Function &F) {
+   if (F.isDeclaration())
+     return false;
+ 
+-  // Probably pointless to try to do anything here, unlikely to be
+-  // performance-affecting.
+-  if (!llvm::canReturn(F)) {
++  auto DropInstrumentation = [&](StringRef UnsupportedRootReason) {
+     for (auto &BB : F)
+       for (auto &I : make_early_inc_range(BB))
+         if (isa<InstrProfCntrInstBase>(&I))
+           I.eraseFromParent();
+     if (ContextRootSet.contains(&F))
+-      emitUnsupportedRootError(F, "it does not return");
++      emitUnsupportedRootError(F, UnsupportedRootReason);
+     return true;
+-  }
++  };
++  // Presplit coroutines are split later into a ramp and resume functions, the
++  // latter possibly running on other threads after the ramp returned, so the
++  // context the ramp obtained wouldn't be valid there.
++  if (F.isPresplitCoroutine())
++    return DropInstrumentation("it is a coroutine");
++  // Functions that cannot return are unlikely to be performance-affecting, so
++  // it's probably pointless to instrument them.
++  if (!llvm::canReturn(F))
++    return DropInstrumentation("it does not return");
+ 
+   auto &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+   auto &ORE = FAM.getResult<OptimizationRemarkEmitterAnalysis>(F);
+diff --git a/llvm/test/Analysis/CtxProfAnalysis/flatten-and-annotate.ll b/llvm/test/Analysis/CtxProfAnalysis/flatten-and-annotate.ll
+index d91f44047e73..d23e982d01ba 100644
+--- a/llvm/test/Analysis/CtxProfAnalysis/flatten-and-annotate.ll
++++ b/llvm/test/Analysis/CtxProfAnalysis/flatten-and-annotate.ll
+@@ -45,6 +45,11 @@
+ ; POSTLINK-LABEL: @an_entrypoint
+ ; POSTLINK-SAME:    !prof ![[AN_ENTRYPOINT_EP:[0-9]+]]
+ ; POSTLINK:          br i1 %t, label %yes, label %common.ret, !prof ![[AN_ENTRYPOINT_BW:[0-9]+]]
++; POSTLINK-LABEL: @cold_fn
++; POSTLINK-SAME:    !prof ![[COLD_EP:[0-9]+]]
++; POSTLINK-LABEL: define void @presplit_coro()
++; POSTLINK-NOT:     !prof
++; POSTLINK-SAME:    {
+ 
+ ; The postlink summary is restricted to the stuff under the root - including the
+ ; "unhandled" data.
+@@ -68,6 +73,7 @@
+ ; POSTLINK:       ![[FOO_BW]] = !{!"branch_weights", i32 12500, i32 1500} 
+ ; POSTLINK:       ![[AN_ENTRYPOINT_EP]] = !{!"function_entry_count", i64 10000}
+ ; POSTLINK:       ![[AN_ENTRYPOINT_BW]] = !{!"branch_weights", i32 4000, i32 6000} 
++; POSTLINK:       ![[COLD_EP]] = !{!"function_entry_count", i64 0}
+ 
+ ;--- profile.yaml
+ Contexts:
+@@ -114,6 +120,18 @@ no:
+   ret void
+ }
+ 
++define void @cold_fn() !guid !2 {
++  call void @bar()
++  ret void
++}
++
++define void @presplit_coro() presplitcoroutine !guid !3 {
++  call void @bar()
++  ret void
++}
++
+ attributes #0 = { noinline }
+ !0 = !{ i64 11872291593386833696 }
+ !1 = !{i64 4909520559318251808}
++!2 = !{i64 1000}
++!3 = !{i64 2000}
+diff --git a/llvm/test/Transforms/PGOProfile/ctx-instrumentation-invalid-roots.ll b/llvm/test/Transforms/PGOProfile/ctx-instrumentation-invalid-roots.ll
+index b5ceb4602c60..dddb3734a0f5 100644
+--- a/llvm/test/Transforms/PGOProfile/ctx-instrumentation-invalid-roots.ll
++++ b/llvm/test/Transforms/PGOProfile/ctx-instrumentation-invalid-roots.ll
+@@ -2,6 +2,7 @@
+ ; RUN: not opt -passes=ctx-instr-gen,ctx-instr-lower -profile-context-root=the_func -S %t/musttail.ll -o - 2>&1 | FileCheck %s
+ ; RUN: not opt -passes=ctx-instr-gen,ctx-instr-lower -profile-context-root=the_func -S %t/unreachable.ll -o - 2>&1 | FileCheck %s
+ ; RUN: not opt -passes=ctx-instr-gen,ctx-instr-lower -profile-context-root=the_func -S %t/noreturn.ll -o - 2>&1 | FileCheck %s
++; RUN: not opt -passes=ctx-instr-gen,ctx-instr-lower -profile-context-root=the_func -S %t/presplit_coro.ll -o - 2>&1 | FileCheck %s --check-prefixes=CHECK,CORO
+ 
+ ;--- musttail.ll
+ declare void @foo()
+@@ -18,5 +19,10 @@ define void @the_func() {
+ define void @the_func() noreturn {
+   unreachable
+ }
++;--- presplit_coro.ll
++define void @the_func() presplitcoroutine {
++  ret void
++}
+ 
+ ; CHECK: error: [ctxprof] The function the_func was indicated as context root
++; CORO-SAME: it is a coroutine
+diff --git a/llvm/test/Transforms/PGOProfile/ctx-instrumentation.ll b/llvm/test/Transforms/PGOProfile/ctx-instrumentation.ll
+index 21f4d1ce32f7..eb9bda4f5906 100644
+--- a/llvm/test/Transforms/PGOProfile/ctx-instrumentation.ll
++++ b/llvm/test/Transforms/PGOProfile/ctx-instrumentation.ll
+@@ -340,6 +340,45 @@ define void @unreachable() {
+   unreachable
+ }
+ 
++define void @presplit_coro(i1 %cond) presplitcoroutine {
++; INSTRUMENT-LABEL: define void @presplit_coro(
++; INSTRUMENT-SAME: i1 [[COND:%.*]]) #[[ATTR1:[0-9]+]] {
++; INSTRUMENT-NEXT:  entry:
++; INSTRUMENT-NEXT:    call void @llvm.instrprof.increment(ptr @presplit_coro, i64 146835647075900052, i32 2, i32 0)
++; INSTRUMENT-NEXT:    br i1 [[COND]], label [[YES:%.*]], label [[NO:%.*]]
++; INSTRUMENT:       yes:
++; INSTRUMENT-NEXT:    call void @llvm.instrprof.callsite(ptr @presplit_coro, i64 146835647075900052, i32 1, i32 0, ptr @bar)
++; INSTRUMENT-NEXT:    call void @bar()
++; INSTRUMENT-NEXT:    br label [[EXIT:%.*]]
++; INSTRUMENT:       no:
++; INSTRUMENT-NEXT:    call void @llvm.instrprof.increment(ptr @presplit_coro, i64 146835647075900052, i32 2, i32 1)
++; INSTRUMENT-NEXT:    br label [[EXIT]]
++; INSTRUMENT:       exit:
++; INSTRUMENT-NEXT:    ret void
++;
++; LOWERING-LABEL: define void @presplit_coro(
++; LOWERING-SAME: i1 [[COND:%.*]]) #[[ATTR1:[0-9]+]] !guid [[META10:![0-9]+]] {
++; LOWERING-NEXT:  entry:
++; LOWERING-NEXT:    br i1 [[COND]], label [[YES:%.*]], label [[NO:%.*]]
++; LOWERING:       yes:
++; LOWERING-NEXT:    call void @bar()
++; LOWERING-NEXT:    br label [[EXIT:%.*]]
++; LOWERING:       no:
++; LOWERING-NEXT:    br label [[EXIT]]
++; LOWERING:       exit:
++; LOWERING-NEXT:    ret void
++;
++entry:
++  br i1 %cond, label %yes, label %no
++yes:
++  call void @bar()
++  br label %exit
++no:
++  br label %exit
++exit:
++  ret void
++}
++
+ @foo_alias = weak_odr unnamed_addr alias void (i32, ptr), ptr @foo
+ 
+ define void @call_alias(ptr %a) {
+@@ -352,7 +391,7 @@ define void @call_alias(ptr %a) {
+ ; INSTRUMENT-NEXT:    ret void
+ ;
+ ; LOWERING-LABEL: define void @call_alias(
+-; LOWERING-SAME: ptr [[A:%.*]]) !guid [[META10:![0-9]+]] {
++; LOWERING-SAME: ptr [[A:%.*]]) !guid [[META11:![0-9]+]] {
+ ; LOWERING-NEXT:  entry:
+ ; LOWERING-NEXT:    [[TMP0:%.*]] = call ptr @__llvm_ctx_profile_get_context(ptr @[[GLOB8]], ptr @call_alias, i64 2172368043968427688, i32 1, i32 1)
+ ; LOWERING-NEXT:    [[TMP1:%.*]] = ptrtoint ptr [[TMP0]] to i64
+@@ -376,11 +415,13 @@ entry:
+ }
+ ;.
+ ; LOWERING: attributes #[[ATTR0]] = { noreturn }
+-; LOWERING: attributes #[[ATTR1:[0-9]+]] = { nounwind }
+-; LOWERING: attributes #[[ATTR2:[0-9]+]] = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }
++; LOWERING: attributes #[[ATTR1]] = { presplitcoroutine }
++; LOWERING: attributes #[[ATTR2:[0-9]+]] = { nounwind }
++; LOWERING: attributes #[[ATTR3:[0-9]+]] = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }
+ ;.
+ ; INSTRUMENT: attributes #[[ATTR0]] = { noreturn }
+-; INSTRUMENT: attributes #[[ATTR1:[0-9]+]] = { nounwind }
++; INSTRUMENT: attributes #[[ATTR1]] = { presplitcoroutine }
++; INSTRUMENT: attributes #[[ATTR2:[0-9]+]] = { nounwind }
+ ;.
+ ; LOWERING: [[META0]] = !{i64 6699318081062747564}
+ ; LOWERING: [[META1]] = !{i64 4909520559318251808}
+@@ -392,5 +433,6 @@ entry:
+ ; LOWERING: [[META7]] = !{i64 -4680624981836544329}
+ ; LOWERING: [[META8]] = !{i64 5519225910966780583}
+ ; LOWERING: [[META9]] = !{i64 -565652589829076809}
+-; LOWERING: [[META10]] = !{i64 2172368043968427688}
++; LOWERING: [[META10]] = !{i64 -172550376271580673}
++; LOWERING: [[META11]] = !{i64 2172368043968427688}
+ ;.

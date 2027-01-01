@@ -1,0 +1,411 @@
+From ba8f4d6203c765ca8ccdb5b2b8ba22aabeb88f40 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:01:20 -0800
+Subject: [PATCH 17/24] [CtxProf] Cope with contexts and functions that don't
+ fit
+
+A profile may be from another state of the source, or some functions may not be
+instrumented (another compiler, a special attribute). Then inlining wrote past
+the end of a context's counters, or used the instrumentation of a call or a
+function that has none.
+
+- In a module with a context tree, leave out the contexts of functions that have
+  another number of counters or callsites now, with those below them, and warn.
+- Don't inline functions or calls without instrumentation while maintaining
+  contexts, and don't give them a profile.
+- Counts that can't be derived are 0.
+
+Functions whose control flow changed without changing these numbers aren't
+found: the profile has no hash.
+
+Two tests had placeholders for the number of counters.
+---
+ llvm/include/llvm/Analysis/CtxProfAnalysis.h  |  10 +-
+ llvm/lib/Analysis/CtxProfAnalysis.cpp         |  64 +++++++++-
+ .../Instrumentation/PGOCtxProfFlattening.cpp  |   3 +-
+ llvm/lib/Transforms/Utils/InlineFunction.cpp  |   3 +
+ .../CtxProfAnalysis/flatten-check-path.ll     |  22 ++--
+ .../CtxProfAnalysis/flatten-zero-path.ll      |   8 +-
+ .../test/Analysis/CtxProfAnalysis/mismatch.ll | 109 ++++++++++++++++++
+ 7 files changed, 200 insertions(+), 19 deletions(-)
+ create mode 100644 llvm/test/Analysis/CtxProfAnalysis/mismatch.ll
+
+diff --git a/llvm/include/llvm/Analysis/CtxProfAnalysis.h b/llvm/include/llvm/Analysis/CtxProfAnalysis.h
+index ae1f782467a5..624f965109c5 100644
+--- a/llvm/include/llvm/Analysis/CtxProfAnalysis.h
++++ b/llvm/include/llvm/Analysis/CtxProfAnalysis.h
+@@ -53,6 +53,10 @@ class PGOContextualProfile {
+ 
+   void initIndex();
+ 
++  // Remove the contexts of functions with another number of counters or
++  // callsites than in this module, and return how many there were.
++  size_t removeMismatches();
++
+ public:
+   PGOContextualProfile(const PGOContextualProfile &) = delete;
+   PGOContextualProfile(PGOContextualProfile &&) = default;
+@@ -65,7 +69,11 @@ public:
+ 
+   LLVM_ABI bool isInSpecializedModule() const;
+ 
+-  bool isFunctionKnown(const Function &F) const { return !F.isDeclaration(); }
++  /// Whether we have metadata about `F`. That's not the case if it wasn't
++  /// instrumented.
++  bool isFunctionKnown(const Function &F) const {
++    return !F.isDeclaration() && FuncInfo.count(F.getGUID());
++  }
+ 
+   StringRef getFunctionName(GlobalValue::GUID GUID) const {
+     auto It = FuncInfo.find(GUID);
+diff --git a/llvm/lib/Analysis/CtxProfAnalysis.cpp b/llvm/lib/Analysis/CtxProfAnalysis.cpp
+index da37050573f2..0cd6fba9e128 100644
+--- a/llvm/lib/Analysis/CtxProfAnalysis.cpp
++++ b/llvm/lib/Analysis/CtxProfAnalysis.cpp
+@@ -16,6 +16,7 @@
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/Analysis/CFG.h"
+ #include "llvm/IR/Analysis.h"
++#include "llvm/IR/DiagnosticInfo.h"
+ #include "llvm/IR/Dominators.h"
+ #include "llvm/IR/IntrinsicInst.h"
+ #include "llvm/IR/Module.h"
+@@ -165,7 +166,7 @@ class ProfileAnnotatorImpl final {
+ 
+     bool hasCount() const { return Count.has_value(); }
+ 
+-    uint64_t getCount() const { return *Count; }
++    uint64_t getCount() const { return Count.value_or(0U); }
+ 
+     bool trySetSingleUnknownInEdgeCount() {
+       if (UnknownCountInEdges == 1) {
+@@ -186,7 +187,7 @@ class ProfileAnnotatorImpl final {
+ 
+     uint64_t getEdgeCount(size_t Index) const {
+       if (auto *E = OutEdges[Index])
+-        return *E->Count;
++        return E->Count.value_or(0U);
+       return 0U;
+     }
+   };
+@@ -516,6 +517,15 @@ PGOContextualProfile CtxProfAnalysis::run(Module &M,
+   // If we made it this far, the Result is valid - which we mark by setting
+   // .Profiles.
+   Result.Profiles = std::move(*MaybeProfiles);
++  // Contexts are maintained while inlining, which relies on their size.
++  if (Result.isInSpecializedModule())
++    if (size_t NumMismatches = Result.removeMismatches())
++      M.getContext().diagnose(DiagnosticInfoPGOProfile(
++          M.getName().data(),
++          "left out " + Twine(NumMismatches) +
++              " contexts of functions that don't have the same control flow as "
++              "when they were profiled",
++          DS_Warning));
+   Result.initIndex();
+   return Result;
+ }
+@@ -634,6 +644,56 @@ void PGOContextualProfile::initIndex() {
+       });
+ }
+ 
++size_t PGOContextualProfile::removeMismatches() {
++  // Functions that aren't in this module must at least match themselves.
++  DenseMap<GlobalValue::GUID, size_t> NumCounters;
++  auto Matches = [&](GlobalValue::GUID GUID, size_t Size) {
++    auto It = FuncInfo.find(GUID);
++    if (It != FuncInfo.end())
++      return It->second.NextCounterIndex == Size;
++    return NumCounters.try_emplace(GUID, Size).first->second == Size;
++  };
++  std::function<bool(PGOCtxProfContext &)> ContextMatches;
++  size_t NumRemoved = 0;
++  auto RemoveFrom = [&](auto &Contexts) {
++    for (auto It = Contexts.begin(); It != Contexts.end();) {
++      if (ContextMatches(It->second)) {
++        ++It;
++      } else {
++        ++NumRemoved;
++        It = Contexts.erase(It);
++      }
++    }
++  };
++  ContextMatches = [&](PGOCtxProfContext &Ctx) {
++    if (!Matches(Ctx.guid(), Ctx.counters().size()))
++      return false;
++    auto It = FuncInfo.find(Ctx.guid());
++    if (It != FuncInfo.end() && !Ctx.callsites().empty() &&
++        Ctx.callsites().rbegin()->first >= It->second.NextCallsiteIndex)
++      return false;
++    for (auto &[_, Callees] : Ctx.callsites())
++      RemoveFrom(Callees);
++    return true;
++  };
++  auto RemoveFromFlat = [&](CtxProfFlatProfile &Flat) {
++    for (auto It = Flat.begin(); It != Flat.end();) {
++      if (Matches(It->first, It->second.size())) {
++        ++It;
++      } else {
++        ++NumRemoved;
++        It = Flat.erase(It);
++      }
++    }
++  };
++  RemoveFrom(Profiles.Contexts);
++  for (auto &[_, Root] : Profiles.Contexts)
++    if (Root.Unhandled)
++      RemoveFromFlat(*Root.Unhandled);
++  RemoveFromFlat(Profiles.FlatProfiles);
++  return NumRemoved;
++}
++
+ bool PGOContextualProfile::isInSpecializedModule() const {
+   return ForceIsInSpecializedModule.getNumOccurrences() > 0
+              ? ForceIsInSpecializedModule
+diff --git a/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp b/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
+index 0a9d8dc4b53b..d31dcfcc4027 100644
+--- a/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
++++ b/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
+@@ -185,7 +185,8 @@ PreservedAnalyses PGOCtxProfFlatteningPass::run(Module &M,
+     if (It == FlattenedProfile.end()) {
+       if (!F.isPresplitCoroutine())
+         clearColdFunctionProfile(F);
+-    } else {
++    } else if (CtxProf.isFunctionKnown(F)) {
++      // It may have been instrumented elsewhere, but not here.
+       assignProfileData(F, It->second);
+     }
+   }
+diff --git a/llvm/lib/Transforms/Utils/InlineFunction.cpp b/llvm/lib/Transforms/Utils/InlineFunction.cpp
+index 082279ad93c2..124bd8756474 100644
+--- a/llvm/lib/Transforms/Utils/InlineFunction.cpp
++++ b/llvm/lib/Transforms/Utils/InlineFunction.cpp
+@@ -2489,6 +2489,9 @@ llvm::InlineFunction(CallBase &CB, InlineFunctionInfo &IFI,
+   // get this data upfront and rely less on InlineFunction's behavior.
+   const auto CalleeGUID = Callee.getGUID();
+   auto *CallsiteIDIns = CtxProfAnalysis::getCallsiteInstrumentation(CB);
++  if (!CallsiteIDIns || !CtxProf.isFunctionKnown(Caller) ||
++      !CtxProf.isFunctionKnown(Callee))
++    return InlineResult::failure("no contextual instrumentation");
+   const auto CallsiteID =
+       static_cast<uint32_t>(CallsiteIDIns->getIndex()->getZExtValue());
+ 
+diff --git a/llvm/test/Analysis/CtxProfAnalysis/flatten-check-path.ll b/llvm/test/Analysis/CtxProfAnalysis/flatten-check-path.ll
+index d69768d29590..684111e0a09d 100644
+--- a/llvm/test/Analysis/CtxProfAnalysis/flatten-check-path.ll
++++ b/llvm/test/Analysis/CtxProfAnalysis/flatten-check-path.ll
+@@ -22,18 +22,18 @@
+ ;--- example_ok.ll
+ define void @foo(i32 %t) !guid !0 {
+ entry:
+-  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 42, i32 0)
++  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 4, i32 0)
+   br label %blk
+ blk:
+-  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 42, i32 1)
++  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 4, i32 1)
+   %x = icmp eq i32 %t, 0
+   br i1 %x, label %b1, label %exit
+ b1:
+-  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 42, i32 2)
++  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 4, i32 2)
+   %y = icmp eq i32 %t, 0
+   br i1 %y, label %blk, label %exit
+ exit:
+-  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 42, i32 3)
++  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 4, i32 3)
+   ret void
+ }
+ !0 = !{i64 1234}
+@@ -50,14 +50,14 @@ Contexts:
+ 
+ define void @foo(i32 %t) !guid !0 {
+ entry:
+-  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 42, i32 0)  
++  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 3, i32 0)
+   br label %blk
+ blk:
+-  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 42, i32 1)
++  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 3, i32 1)
+   %x = icmp eq i32 %t, 0
+   br i1 %x, label %blk, label %exit
+ exit:
+-  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 42, i32 2)
++  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 3, i32 2)
+   ret void
+ }
+ !0 = !{i64 1234}
+@@ -72,17 +72,17 @@ Contexts:
+ ; An unreachable block is reached, that's an error
+ define void @foo(i32 %t) !guid !0 {
+ entry:
+-  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 42, i32 0)
++  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 4, i32 0)
+   br label %blk
+ blk:
+-  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 42, i32 1)
++  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 4, i32 1)
+   %x = icmp eq i32 %t, 0
+   br i1 %x, label %b1, label %exit
+ b1:
+-  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 42, i32 2)
++  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 4, i32 2)
+   unreachable
+ exit:
+-  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 42, i32 3)
++  call void @llvm.instrprof.increment(ptr @foo, i64 42, i32 4, i32 3)
+   ret void
+ }
+ !0 = !{i64 1234}
+diff --git a/llvm/test/Analysis/CtxProfAnalysis/flatten-zero-path.ll b/llvm/test/Analysis/CtxProfAnalysis/flatten-zero-path.ll
+index 3d349119cfd0..f01d3b488a65 100644
+--- a/llvm/test/Analysis/CtxProfAnalysis/flatten-zero-path.ll
++++ b/llvm/test/Analysis/CtxProfAnalysis/flatten-zero-path.ll
+@@ -19,7 +19,7 @@
+ ;--- 1234.ll
+ define void @f1(i32 %cond) !guid !0 {
+ entry:
+-  call void @llvm.instrprof.increment(ptr @f1, i64 42, i32 42, i32 0)
++  call void @llvm.instrprof.increment(ptr @f1, i64 42, i32 4, i32 0)
+   %t = icmp eq i32 %cond, 1
+   br i1 %t, label %yes, label %no
+ 
+@@ -29,7 +29,7 @@ no:
+ no1:
+   unreachable
+ no2:
+-  call void @llvm.instrprof.increment(ptr @f1, i64 42, i32 42, i32 1)
++  call void @llvm.instrprof.increment(ptr @f1, i64 42, i32 4, i32 1)
+   unreachable
+ yes:
+   %t3 = icmp eq i32 %cond, 3
+@@ -37,13 +37,13 @@ yes:
+ yes1:
+   br label %exit
+ yes2:
+-  call void @llvm.instrprof.increment(ptr @f1, i64 42, i32 42, i32 2)
++  call void @llvm.instrprof.increment(ptr @f1, i64 42, i32 4, i32 2)
+   %t4 = icmp eq i32 %cond, 4
+   br i1 %t4, label %yes3, label %yes4
+ yes3:
+   br label %exit
+ yes4:
+-  call void @llvm.instrprof.increment(ptr @f1, i64 42, i32 42, i32 3)
++  call void @llvm.instrprof.increment(ptr @f1, i64 42, i32 4, i32 3)
+   unreachable
+ exit:
+   ret void
+diff --git a/llvm/test/Analysis/CtxProfAnalysis/mismatch.ll b/llvm/test/Analysis/CtxProfAnalysis/mismatch.ll
+new file mode 100644
+index 000000000000..f24cf2d421bd
+--- /dev/null
++++ b/llvm/test/Analysis/CtxProfAnalysis/mismatch.ll
+@@ -0,0 +1,109 @@
++; A contextual profile may be older than the program. Contexts whose function has
++; another number of counters or callsites by now are left out, along with those
++; below them; the others are used. Functions that aren't instrumented stay where
++; they are.
++;
++; RUN: rm -rf %t && split-file %s %t
++; RUN: llvm-ctxprof-util fromYAML --input %t/profile.yaml --output %t/profile.ctxprofdata
++; RUN: opt -passes='module-inline,ctx-prof-flatten' %t/1000.ll -S -o %t/out.ll \
++; RUN:   -use-ctx-profile=%t/profile.ctxprofdata 2>&1 | FileCheck %s --check-prefix=WARNING
++; RUN: FileCheck %s --input-file=%t/out.ll
++;
++; WARNING: warning: {{.*}}1000.ll: left out 2 contexts of functions that don't have the same control flow as when they were profiled
++;
++; CHECK-LABEL: define void @root(
++; CHECK-SAME:    !prof ![[ROOT:[0-9]+]]
++; From @same.
++; CHECK:         br i1 {{.*}}, !prof ![[SAME:[0-9]+]]
++; CHECK:         call void @sink(i32 1)
++; From @counters and @callsites, which weren't reached as far as the rest of
++; the profile knows.
++; CHECK:         br i1 {{.*}}, label
++; CHECK:         call void @sink(i32 2)
++; CHECK:         call void @sink(i32 3)
++; CHECK:         call void @plain()
++; CHECK-LABEL: define void @plain()
++; CHECK-NOT:     !prof
++; CHECK-SAME:    {
++;
++; CHECK-DAG: ![[ROOT]] = !{!"function_entry_count", i64 100}
++; CHECK-DAG: ![[SAME]] = !{!"branch_weights", i32 30, i32 70}
++
++;--- 1000.ll
++declare !guid !5 void @sink(i32)
++
++define void @root(i32 %n) !guid !0 {
++  call void @llvm.instrprof.increment(ptr @root, i64 0, i32 1, i32 0)
++  call void @llvm.instrprof.callsite(ptr @root, i64 0, i32 4, i32 0, ptr @same)
++  call void @same(i32 %n) alwaysinline
++  call void @llvm.instrprof.callsite(ptr @root, i64 0, i32 4, i32 1, ptr @counters)
++  call void @counters(i32 %n) alwaysinline
++  call void @llvm.instrprof.callsite(ptr @root, i64 0, i32 4, i32 2, ptr @callsites)
++  call void @callsites() alwaysinline
++  call void @llvm.instrprof.callsite(ptr @root, i64 0, i32 4, i32 3, ptr @plain)
++  call void @plain() alwaysinline
++  ret void
++}
++
++define void @same(i32 %n) !guid !1 {
++  call void @llvm.instrprof.increment(ptr @same, i64 0, i32 2, i32 0)
++  %c = icmp eq i32 %n, 0
++  br i1 %c, label %yes, label %no
++yes:
++  call void @llvm.instrprof.increment(ptr @same, i64 0, i32 2, i32 1)
++  call void @llvm.instrprof.callsite(ptr @same, i64 0, i32 1, i32 0, ptr @sink)
++  call void @sink(i32 1)
++  ret void
++no:
++  ret void
++}
++
++define void @counters(i32 %n) !guid !2 {
++  call void @llvm.instrprof.increment(ptr @counters, i64 0, i32 2, i32 0)
++  %c = icmp eq i32 %n, 1
++  br i1 %c, label %yes, label %no
++yes:
++  call void @llvm.instrprof.increment(ptr @counters, i64 0, i32 2, i32 1)
++  call void @llvm.instrprof.callsite(ptr @counters, i64 0, i32 1, i32 0, ptr @sink)
++  call void @sink(i32 2)
++  ret void
++no:
++  ret void
++}
++
++define void @callsites() !guid !3 {
++  call void @llvm.instrprof.increment(ptr @callsites, i64 0, i32 1, i32 0)
++  call void @llvm.instrprof.callsite(ptr @callsites, i64 0, i32 1, i32 0, ptr @sink)
++  call void @sink(i32 3)
++  ret void
++}
++
++define void @plain() !guid !4 {
++  ret void
++}
++
++!0 = !{i64 1000}
++!1 = !{i64 1001}
++!2 = !{i64 1002}
++!3 = !{i64 1003}
++!4 = !{i64 1004}
++!5 = !{i64 1005}
++
++;--- profile.yaml
++Contexts:
++  - Guid: 1000
++    TotalRootEntryCount: 1
++    Counters: [100]
++    Callsites:
++      - - Guid: 1001
++          Counters: [100, 30]
++      - - Guid: 1002
++          Counters: [100]
++      - - Guid: 1003
++          Counters: [100]
++          Callsites:
++            - []
++            - - Guid: 1005
++                Counters: [100]
++      - - Guid: 1004
++          Counters: [100]

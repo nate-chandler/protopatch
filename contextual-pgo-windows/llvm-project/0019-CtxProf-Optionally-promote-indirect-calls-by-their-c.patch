@@ -1,0 +1,290 @@
+From c6c133da24bb71b8a90c1e1b7d8acaf59b7ac3e6 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:10:07 -0800
+Subject: [PATCH 19/24] [CtxProf] Optionally promote indirect calls by their
+ counts
+
+With a contextual profile, the module inliner only promotes indirect calls to
+functions with the attribute alwaysinline (-ctx-prof-promote-alwaysinline).
+All others stay indirect: indirect call promotion has run before ThinLTO at
+the latest, if at all, and nothing below them can be inlined into the root.
+
+Add -ctx-prof-promote-indirect-calls: in the modules of the context trees,
+promote indirect calls to the targets that indirect call promotion would
+choose for the sums over all contexts, before inlining.
+
+Sort targets with equal counts by GUID for !prof, instead of leaving their
+order to the hash table.
+---
+ llvm/include/llvm/Analysis/CtxProfAnalysis.h  |  4 +
+ llvm/lib/Analysis/CtxProfAnalysis.cpp         | 20 +++++
+ llvm/lib/Transforms/IPO/ModuleInliner.cpp     | 47 ++++++++++
+ .../Instrumentation/PGOCtxProfFlattening.cpp  | 23 +----
+ .../CtxProfAnalysis/promote-indirect-calls.ll | 87 +++++++++++++++++++
+ 5 files changed, 161 insertions(+), 20 deletions(-)
+ create mode 100644 llvm/test/Analysis/CtxProfAnalysis/promote-indirect-calls.ll
+
+diff --git a/llvm/include/llvm/Analysis/CtxProfAnalysis.h b/llvm/include/llvm/Analysis/CtxProfAnalysis.h
+index 624f965109c5..811418a7f363 100644
+--- a/llvm/include/llvm/Analysis/CtxProfAnalysis.h
++++ b/llvm/include/llvm/Analysis/CtxProfAnalysis.h
+@@ -147,6 +147,10 @@ public:
+   LLVM_ABI static InstrProfIncrementInstStep *
+   getSelectInstrumentation(SelectInst &SI);
+ 
++  /// Set the !prof metadata of an indirect call.
++  LLVM_ABI static void annotateIndirectCall(CallBase &CB,
++                                            const FlatIndirectTargets &Targets);
++
+   // FIXME: refactor to an advisor model, and separate
+   LLVM_ABI static void collectIndirectCallPromotionList(
+       CallBase &IC, Result &Profile,
+diff --git a/llvm/lib/Analysis/CtxProfAnalysis.cpp b/llvm/lib/Analysis/CtxProfAnalysis.cpp
+index 0cd6fba9e128..191bc09e6d62 100644
+--- a/llvm/lib/Analysis/CtxProfAnalysis.cpp
++++ b/llvm/lib/Analysis/CtxProfAnalysis.cpp
+@@ -21,6 +21,7 @@
+ #include "llvm/IR/IntrinsicInst.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/IR/PassManager.h"
++#include "llvm/ProfileData/InstrProf.h"
+ #include "llvm/ProfileData/PGOCtxProfReader.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/MemoryBuffer.h"
+@@ -766,6 +767,25 @@ PGOContextualProfile::flattenVirtCalls() const {
+   return Ret;
+ }
+ 
++void CtxProfAnalysis::annotateIndirectCall(CallBase &CB,
++                                           const FlatIndirectTargets &Targets) {
++  SmallVector<InstrProfValueData, 2> Data;
++  uint64_t Sum = 0;
++  for (auto &[Guid, Count] : Targets) {
++    Data.push_back({/*.Value=*/Guid, /*.Count=*/Count});
++    Sum += Count;
++  }
++
++  llvm::sort(Data,
++             [](const InstrProfValueData &A, const InstrProfValueData &B) {
++               return std::tie(B.Count, A.Value) < std::tie(A.Count, B.Value);
++             });
++  annotateValueSite(*CB.getModule(), CB, Data, Sum,
++                    InstrProfValueKind::IPVK_IndirectCallTarget, Data.size());
++  LLVM_DEBUG(dbgs() << "[ctxprof] flat indirect call prof: " << CB
++                    << CB.getMetadata(LLVMContext::MD_prof) << "\n");
++}
++
+ void CtxProfAnalysis::collectIndirectCallPromotionList(
+     CallBase &IC, Result &Profile,
+     SetVector<std::pair<CallBase *, Function *>> &Candidates) {
+diff --git a/llvm/lib/Transforms/IPO/ModuleInliner.cpp b/llvm/lib/Transforms/IPO/ModuleInliner.cpp
+index bd244a9f4fd2..0df984e628ce 100644
+--- a/llvm/lib/Transforms/IPO/ModuleInliner.cpp
++++ b/llvm/lib/Transforms/IPO/ModuleInliner.cpp
+@@ -21,6 +21,7 @@
+ #include "llvm/Analysis/AssumptionCache.h"
+ #include "llvm/Analysis/BlockFrequencyInfo.h"
+ #include "llvm/Analysis/CtxProfAnalysis.h"
++#include "llvm/Analysis/IndirectCallPromotionAnalysis.h"
+ #include "llvm/Analysis/InlineAdvisor.h"
+ #include "llvm/Analysis/InlineCost.h"
+ #include "llvm/Analysis/InlineOrder.h"
+@@ -56,6 +57,50 @@ static cl::opt<bool> CtxProfPromoteAlwaysInline(
+              "promotion for that target. If multiple targets for an indirect "
+              "call site fit this description, they are all promoted."));
+ 
++static cl::opt<bool> CtxProfPromoteIndirectCalls(
++    "ctx-prof-promote-indirect-calls", cl::init(false), cl::Hidden,
++    cl::desc("If using a contextual profile in this module, promote indirect "
++             "calls to their most frequent targets, by the rules of indirect "
++             "call promotion and with the sums over all contexts. The contexts "
++             "of functions that aren't inlined make no difference."));
++
++/// Add the targets of indirect calls that are to be promoted.
++static void collectFrequentTargets(
++    Module &M, const PGOContextualProfile &CtxProf,
++    SetVector<std::pair<CallBase *, Function *>> &Candidates) {
++  const auto AllTargets = CtxProf.flattenVirtCalls();
++  ICallPromotionAnalysis ICallAnalysis;
++  for (Function &F : M) {
++    if (!CtxProf.isFunctionKnown(F))
++      continue;
++    auto FunctionIt = AllTargets.find(F.getGUID());
++    if (FunctionIt == AllTargets.end())
++      continue;
++    for (Instruction &I : instructions(F)) {
++      auto *CB = dyn_cast<CallBase>(&I);
++      if (!CB || !CB->isIndirectCall())
++        continue;
++      auto *Instr = CtxProfAnalysis::getCallsiteInstrumentation(*CB);
++      if (!Instr)
++        continue;
++      auto It = FunctionIt->second.find(Instr->getIndex()->getZExtValue());
++      if (It == FunctionIt->second.end())
++        continue;
++      CtxProfAnalysis::annotateIndirectCall(*CB, It->second);
++      uint64_t TotalCount;
++      uint32_t NumCandidates;
++      for (const auto &Target : ICallAnalysis
++                                    .getPromotionCandidatesForInstruction(
++                                        CB, TotalCount, NumCandidates)
++                                    .take_front(NumCandidates)) {
++        auto *Callee = M.getFunction(CtxProf.getFunctionName(Target.Value));
++        if (Callee && isLegalToPromote(*CB, Callee))
++          Candidates.insert({CB, Callee});
++      }
++    }
++  }
++}
++
+ InlineAdvisor &ModuleInlinerPass::getAdvisor(const ModuleAnalysisManager &MAM,
+                                              FunctionAnalysisManager &FAM,
+                                              Module &M) {
+@@ -166,6 +211,8 @@ PreservedAnalyses ModuleInlinerPass::run(Module &M,
+       }
+     }
+   }
++  if (CtxProfPromoteIndirectCalls && CtxProf.isInSpecializedModule())
++    collectFrequentTargets(M, CtxProf, ICPCandidates);
+   for (auto &[CB, Target] : ICPCandidates) {
+     if (auto *DirectCB = promoteCallWithIfThenElse(*CB, *Target, CtxProf))
+       Calls->push(DirectCB);
+diff --git a/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp b/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
+index d31dcfcc4027..cacfe5142fff 100644
+--- a/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
++++ b/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
+@@ -92,30 +92,13 @@ void removeInstrumentation(Function &F) {
+ }
+ 
+ void annotateIndirectCall(
+-    Module &M, CallBase &CB,
+-    const DenseMap<uint32_t, FlatIndirectTargets> &FlatProf,
++    CallBase &CB, const DenseMap<uint32_t, FlatIndirectTargets> &FlatProf,
+     const InstrProfCallsite &Ins) {
+   auto Idx = Ins.getIndex()->getZExtValue();
+   auto FIt = FlatProf.find(Idx);
+   if (FIt == FlatProf.end())
+     return;
+-  const auto &Targets = FIt->second;
+-  SmallVector<InstrProfValueData, 2> Data;
+-  uint64_t Sum = 0;
+-  for (auto &[Guid, Count] : Targets) {
+-    Data.push_back({/*.Value=*/Guid, /*.Count=*/Count});
+-    Sum += Count;
+-  }
+-
+-  llvm::sort(Data,
+-             [](const InstrProfValueData &A, const InstrProfValueData &B) {
+-               return A.Count > B.Count;
+-             });
+-  llvm::annotateValueSite(M, CB, Data, Sum,
+-                          InstrProfValueKind::IPVK_IndirectCallTarget,
+-                          Data.size());
+-  LLVM_DEBUG(dbgs() << "[ctxprof] flat indirect call prof: " << CB
+-                    << CB.getMetadata(LLVMContext::MD_prof) << "\n");
++  CtxProfAnalysis::annotateIndirectCall(CB, FIt->second);
+ }
+ 
+ // We normally return a "Changed" bool, but the calling pass' run assumes
+@@ -136,7 +119,7 @@ void annotateIndirectCalls(Module &M, const CtxProfAnalysis::Result &CtxProf) {
+         if (!CB || !CB->isIndirectCall())
+           continue;
+         if (auto *Ins = CtxProfAnalysis::getCallsiteInstrumentation(*CB))
+-          annotateIndirectCall(M, *CB, FlatProf, *Ins);
++          annotateIndirectCall(*CB, FlatProf, *Ins);
+       }
+     }
+   }
+diff --git a/llvm/test/Analysis/CtxProfAnalysis/promote-indirect-calls.ll b/llvm/test/Analysis/CtxProfAnalysis/promote-indirect-calls.ll
+new file mode 100644
+index 000000000000..dfe39d8ca6b2
+--- /dev/null
++++ b/llvm/test/Analysis/CtxProfAnalysis/promote-indirect-calls.ll
+@@ -0,0 +1,87 @@
++; Indirect calls are promoted by the rules of indirect call promotion, with the
++; sums over all contexts. After that, their contexts are ones of direct calls,
++; which can be inlined.
++;
++; RUN: rm -rf %t && split-file %s %t
++; RUN: llvm-ctxprof-util fromYAML --input %t/profile.yaml --output %t/profile.ctxprofdata
++; RUN: opt %t/test.ll -S -passes='require<ctx-prof-analysis>,module-inline,ctx-prof-flatten' \
++; RUN:   -ctx-profile-force-is-specialized -use-ctx-profile=%t/profile.ctxprofdata -ctx-prof-promote-indirect-calls | FileCheck %s
++; RUN: opt %t/test.ll -S -passes='require<ctx-prof-analysis>,module-inline,ctx-prof-flatten' \
++; RUN:   -ctx-profile-force-is-specialized -use-ctx-profile=%t/profile.ctxprofdata | FileCheck %s --check-prefix=OFF
++;
++; @often is the target of 97 of 100 calls: 57 in the first context of @caller, 40
++; in the second. @rarely is below the thresholds.
++;
++; CHECK-LABEL: define i32 @caller(ptr %c)
++; CHECK-NEXT:    [[IS_OFTEN:%.*]] = icmp eq ptr %c, @often
++; CHECK-NEXT:    br i1 [[IS_OFTEN]], label %[[DIRECT:.*]], label %[[INDIRECT:.*]], !prof ![[WEIGHTS:[0-9]+]]
++; CHECK:       [[DIRECT]]:
++; CHECK-NEXT:    call i32 @external(i32 1)
++; CHECK:       [[INDIRECT]]:
++; CHECK-NEXT:    call i32 %c()
++; CHECK-NOT:     @rarely
++; CHECK:       ret i32
++;
++; CHECK: ![[WEIGHTS]] = !{!"branch_weights", i32 97, i32 3}
++;
++; OFF-LABEL: define i32 @caller(ptr %c)
++; OFF-NEXT:    call i32 %c()
++; OFF-NEXT:    ret i32
++
++;--- test.ll
++declare i32 @external(i32 %x)
++
++define i32 @often() !guid !0 {
++  call void @llvm.instrprof.increment(ptr @often, i64 123, i32 1, i32 0)
++  call void @llvm.instrprof.callsite(ptr @often, i64 123, i32 1, i32 0, ptr @external)
++  %ret = call i32 @external(i32 1)
++  ret i32 %ret
++}
++
++define i32 @rarely() !guid !1 {
++  call void @llvm.instrprof.increment(ptr @rarely, i64 123, i32 1, i32 0)
++  call void @llvm.instrprof.callsite(ptr @rarely, i64 123, i32 1, i32 0, ptr @external)
++  %ret = call i32 @external(i32 2)
++  ret i32 %ret
++}
++
++define i32 @caller(ptr %c) noinline !guid !2 {
++  call void @llvm.instrprof.increment(ptr @caller, i64 567, i32 1, i32 0)
++  call void @llvm.instrprof.callsite(ptr @caller, i64 567, i32 1, i32 0, ptr %c)
++  %ret = call i32 %c()
++  ret i32 %ret
++}
++
++define i32 @root(ptr %c) !guid !3 {
++  call void @llvm.instrprof.increment(ptr @root, i64 432, i32 1, i32 0)
++  call void @llvm.instrprof.callsite(ptr @root, i64 432, i32 2, i32 0, ptr @caller)
++  %a = call i32 @caller(ptr %c)
++  call void @llvm.instrprof.callsite(ptr @root, i64 432, i32 2, i32 1, ptr @caller)
++  %b = call i32 @caller(ptr %c)
++  %ret = add i32 %a, %b
++  ret i32 %ret
++}
++
++!0 = !{i64 1000}
++!1 = !{i64 2000}
++!2 = !{i64 3000}
++!3 = !{i64 4000}
++
++;--- profile.yaml
++Contexts:
++  - Guid: 4000
++    TotalRootEntryCount: 1
++    Counters: [60]
++    Callsites:
++      - - Guid: 3000
++          Counters: [60]
++          Callsites:
++            - - Guid: 1000
++                Counters: [57]
++              - Guid: 2000
++                Counters: [3]
++      - - Guid: 3000
++          Counters: [40]
++          Callsites:
++            - - Guid: 1000
++                Counters: [40]

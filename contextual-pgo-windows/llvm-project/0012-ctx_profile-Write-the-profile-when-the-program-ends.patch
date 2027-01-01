@@ -1,0 +1,757 @@
+From c8fed4338bf3bfc0f7a297110bc363d9a47d00fe Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 07:53:44 -0800
+Subject: [PATCH 12/24] [ctx_profile] Write the profile when the program ends
+
+So far the runtime is made for servers: something in the program starts the
+collection, and asks for the profile later. A program that runs for a while and
+exits, like a compiler, has nobody to do that.
+
+If the environment variable LLVM_CTX_PROFILE_FILE is set, collection starts with
+the program, and its profile is written to a file of this name when it ends.
+
+- On Windows that's when the loader says so, which covers ExitProcess. The other
+  threads are gone then, wherever they were, so nothing waits for a lock.
+- A file only gets its name when it's complete. Its last record says so, too.
+- Names may contain the process ID, the time and the name of the program or
+  shared library, since each has a runtime of its own.
+
+The format is made to be written with little memory and merged quickly, not to be
+loaded by the compiler.
+---
+ compiler-rt/lib/ctx_profile/CMakeLists.txt    |   1 +
+ .../lib/ctx_profile/CtxInstrContextNode.h     |  24 ++
+ .../lib/ctx_profile/CtxInstrProfiling.cpp     |  57 ++++-
+ .../lib/ctx_profile/CtxInstrProfiling.h       |  29 +++
+ .../lib/ctx_profile/CtxInstrProfilingFile.cpp | 237 ++++++++++++++++++
+ .../ctx_profile/CtxInstrProfilingPlatform.cpp |  56 ++++-
+ .../ctx_profile/CtxInstrProfilingPlatform.h   |  16 ++
+ .../lib/ctx_profile/tests/CMakeLists.txt      |   1 +
+ .../tests/CtxInstrProfilingTest.cpp           |  76 ++++++
+ .../test/ctx_profile/TestCases/write-file.cpp |  23 ++
+ .../llvm/ProfileData/CtxInstrContextNode.h    |  24 ++
+ 11 files changed, 530 insertions(+), 14 deletions(-)
+ create mode 100644 compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp
+ create mode 100644 compiler-rt/test/ctx_profile/TestCases/write-file.cpp
+
+diff --git a/compiler-rt/lib/ctx_profile/CMakeLists.txt b/compiler-rt/lib/ctx_profile/CMakeLists.txt
+index caa546953200..32adbe880a9b 100644
+--- a/compiler-rt/lib/ctx_profile/CMakeLists.txt
++++ b/compiler-rt/lib/ctx_profile/CMakeLists.txt
+@@ -2,6 +2,7 @@ add_compiler_rt_component(ctx_profile)
+ 
+ set(CTX_PROFILE_SOURCES
+   CtxInstrProfiling.cpp
++  CtxInstrProfilingFile.cpp
+   CtxInstrProfilingPlatform.cpp
+   RootAutoDetector.cpp
+   )
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrContextNode.h b/compiler-rt/lib/ctx_profile/CtxInstrContextNode.h
+index e4e310b2e987..90eee9afb8c9 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrContextNode.h
++++ b/compiler-rt/lib/ctx_profile/CtxInstrContextNode.h
+@@ -113,6 +113,30 @@ public:
+   uint64_t entrycount() const { return counters()[0]; }
+ };
+ 
++/// The raw profile that the runtime writes when the program ends (see
++/// LLVM_CTX_PROFILE_FILE in CtxInstrProfiling.h), which `llvm-ctxprof-util
++/// merge` reads. It starts with the magic number. Then follow records: a byte
++/// that says which, and its fields. GUIDs have 8 bytes, little endian; all
++/// other numbers are ULEB128. "Counters" is their number and then their values.
++static constexpr unsigned char RawProfileMagic[8] = {0xff, 'l', 'c', 't',
++                                                     'x',  'r', 'a', 2};
++enum class RawProfileRecord : unsigned char {
++  /// Ends the list of subcontexts of the last root or context that isn't ended.
++  End = 0,
++  /// GUID, total entries, number of callsites, Counters. Followed by Unhandled
++  /// and Context records and an End.
++  Root = 1,
++  /// GUID, Counters.
++  Unhandled = 2,
++  /// Callsite index, GUID, number of callsites, Counters. Followed by Context
++  /// records and an End.
++  Context = 3,
++  /// GUID, Counters. A flat profile, outside of any root.
++  Flat = 5,
++  /// The last record: a file without it is incomplete.
++  Finish = 7,
++};
++
+ /// The internal structure of FunctionData. This makes sure that changes to
+ /// the fields of FunctionData either get automatically captured on the llvm
+ /// side, or force a manual corresponding update.
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+index 6a5da9d4390b..e32f66f9425c 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+@@ -524,6 +524,21 @@ void __llvm_ctx_profile_start_collection(unsigned AutodetectDuration) {
+   __sanitizer::atomic_store_relaxed(&ProfilingStarted, true);
+ }
+ 
++// Call `VisitFlat` for each flat profile.
++template <typename OnFlat> static void forEachFlatProfile(OnFlat VisitFlat) {
++  // The list progresses behind the head, so taking this snapshot allows the
++  // list to grow concurrently without causing a race condition with our
++  // traversing it.
++  const auto *Pos =
++      reinterpret_cast<const FunctionData *>(__sanitizer::atomic_load(
++          &AllFunctionsData, __sanitizer::memory_order_acquire));
++  for (; Pos; Pos = Pos->Next) {
++    const auto *CR = Pos->CtxRoot;
++    if (!CR || !canBeRoot(CR))
++      VisitFlat(*Pos->FlatCtx);
++  }
++}
++
+ bool __llvm_ctx_profile_fetch(ProfileWriter &Writer) {
+   __sanitizer::atomic_store_relaxed(&ProfilingStarted, false);
+   if (auto *RD = getRootDetector()) {
+@@ -550,18 +565,9 @@ bool __llvm_ctx_profile_fetch(ProfileWriter &Writer) {
+   }
+   Writer.endContextSection();
+   Writer.startFlatSection();
+-  // The list progresses behind the head, so taking this snapshot allows the
+-  // list to grow concurrently without causing a race condition with our
+-  // traversing it.
+-  const auto *Pos = reinterpret_cast<const FunctionData *>(
+-      __sanitizer::atomic_load_relaxed(&AllFunctionsData));
+-  for (; Pos; Pos = Pos->Next) {
+-    const auto *CR = Pos->CtxRoot;
+-    if (CR && canBeRoot(CR))
+-      continue;
+-    const auto *FP = Pos->FlatCtx;
+-    Writer.writeFlat(FP->guid(), FP->counters(), FP->counters_size());
+-  }
++  forEachFlatProfile([&](const ContextNode &FP) {
++    Writer.writeFlat(FP.guid(), FP.counters(), FP.counters_size());
++  });
+   Writer.endFlatSection();
+   if (auto LockMisses =
+           __sanitizer::atomic_load_relaxed(&FlatProfileLockMisses)) {
+@@ -573,6 +579,33 @@ bool __llvm_ctx_profile_fetch(ProfileWriter &Writer) {
+   return true;
+ }
+ 
++void __ctx_profile::visitProfile(const ProfileVisitor &V)
++    SANITIZER_NO_THREAD_SAFETY_ANALYSIS {
++  __sanitizer::atomic_store_relaxed(&ProfilingStarted, false);
++  // Nothing here is freed or moved but by __llvm_ctx_profile_free, except for
++  // the elements of AllContextRoots when it grows. So give a thread that's
++  // adding one time to finish.
++  bool Locked = false;
++  for (int I = 0; I < 1000 && !Locked; ++I) {
++    Locked = AllContextsMutex.TryLock();
++    if (!Locked)
++      __sanitizer::internal_sched_yield();
++  }
++  for (uint32_t I = 0, E = AllContextRoots.Size(); I < E; ++I)
++    V.Root(V.Arg, *AllContextRoots[I]);
++  if (Locked)
++    AllContextsMutex.Unlock();
++  forEachFlatProfile([&](const ContextNode &FP) { V.Flat(V.Arg, FP); });
++}
++
++// Referring to initializeProfileFile from here also makes sure that it's linked
++// in.
++[[maybe_unused]] static const bool Initialized = [] {
++  if (initializeProfileFile())
++    __sanitizer::atomic_store_relaxed(&ProfilingStarted, true);
++  return true;
++}();
++
+ void __llvm_ctx_profile_free() {
+   __sanitizer::atomic_store_relaxed(&ProfilingStarted, false);
+   __sanitizer::atomic_store_relaxed(&FlatProfileLockMisses, 0);
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
+index 8faea2e17524..97094b23490b 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
+@@ -177,6 +177,22 @@ inline bool canBeRoot(const ContextRoot *Ctx) {
+   return reinterpret_cast<uintptr_t>(Ctx) != 1U;
+ }
+ 
++/// Visit the collected profile when the program ends. Roots that are still
++/// active are visited as well, and nothing waits for a lock: the thread that
++/// holds it may not exist anymore. Unlike for __llvm_ctx_profile_fetch, there's
++/// no need for a C++ standard library.
++struct ProfileVisitor {
++  void (*Root)(void *Arg, const ContextRoot &Root);
++  void (*Flat)(void *Arg, const ContextNode &Node);
++  void *Arg;
++};
++void visitProfile(const ProfileVisitor &V);
++
++/// Called once, when the program (or shared library) is initialized. Reads the
++/// environment variables, see __llvm_ctx_profile_write_file. Returns true if
++/// the collection of flat profiles should start right away.
++bool initializeProfileFile();
++
+ } // namespace __ctx_profile
+ 
+ extern "C" {
+@@ -219,6 +235,19 @@ ContextNode *__llvm_ctx_profile_get_context(__ctx_profile::FunctionData *FData,
+ /// internal context tree structure.
+ void __llvm_ctx_profile_start_collection(unsigned AutodetectDuration = 0);
+ 
++/// Write the profile collected so far as a raw profile. The name may contain
++///   %p  the process ID
++///   %t  the current time in nanoseconds: some systems reuse process IDs soon
++///   %b  the file name of the program or shared library this runtime is linked
++///       into. Each has a runtime, and thus a profile, of its own.
++/// The profile gets this name when it's complete. If FileName is null, use the
++/// environment variable LLVM_CTX_PROFILE_FILE. Returns true on success.
++///
++/// If that variable is set, the runtime calls this when the program exits, and
++/// collects flat profiles from the start. These variables then matter, too:
++///   LLVM_CTX_PROFILE_FLAT=0            no flat profiles
++bool __llvm_ctx_profile_write_file(const char *FileName = nullptr);
++
+ /// Completely free allocated memory.
+ void __llvm_ctx_profile_free();
+ 
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp
+new file mode 100644
+index 000000000000..222a46f82870
+--- /dev/null
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp
+@@ -0,0 +1,237 @@
++//===- CtxInstrProfilingFile.cpp - write the contextual profile to a file -===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Profiling a whole process, and writing the result when it exits: for programs
++// that aren't servers, where nobody could ask for the profile. The profiles of
++// several processes are merged by `llvm-ctxprof-util merge`.
++//
++//===----------------------------------------------------------------------===//
++
++#include "CtxInstrProfiling.h"
++#include "CtxInstrProfilingPlatform.h"
++#include "sanitizer_common/sanitizer_common.h"
++#include "sanitizer_common/sanitizer_file.h"
++#include "sanitizer_common/sanitizer_libc.h"
++
++using namespace __ctx_profile;
++using namespace __sanitizer;
++
++// This runs when the process ends. On Windows all other threads are gone by
++// then, along with the locks they may have held: nothing here can use one, and
++// so there's no InternalAlloc.
++
++namespace {
++// Memory from the system. Get() is nullptr if there's none left.
++class Pages final {
++  void *const Memory;
++  const uptr Size;
++
++public:
++  explicit Pages(uptr Size)
++      : Memory(MmapOrDieOnFatalError(Size, "ctxprof")), Size(Size) {}
++  ~Pages() {
++    if (Memory)
++      UnmapOrDie(Memory, Size);
++  }
++  char *get() const { return static_cast<char *>(Memory); }
++};
++
++class RawProfileWriter final {
++  const fd_t File;
++  char *const Buffer;
++  const uptr BufferSize;
++  uptr Pos = 0;
++  bool Failed = false;
++
++  void flush() {
++    for (uptr Written = 0; Written < Pos && !Failed;) {
++      uptr N = 0;
++      Failed = !WriteToFile(File, Buffer + Written, Pos - Written, &N) || !N;
++      Written += N;
++    }
++    Pos = 0;
++  }
++
++  void writeByte(unsigned char B) {
++    if (Pos == BufferSize)
++      flush();
++    Buffer[Pos++] = static_cast<char>(B);
++  }
++
++  void writeNumber(uint64_t V) {
++    for (; V >= 0x80; V >>= 7)
++      writeByte(static_cast<unsigned char>(V | 0x80));
++    writeByte(static_cast<unsigned char>(V));
++  }
++
++  void writeGUID(GUID G) {
++    for (int I = 0; I < 8; ++I)
++      writeByte(static_cast<unsigned char>(G >> (8 * I)));
++  }
++
++  void writeRecord(RawProfileRecord R) {
++    writeByte(static_cast<unsigned char>(R));
++  }
++
++  void writeCounters(const ContextNode &Node) {
++    writeNumber(Node.counters_size());
++    for (uint32_t I = 0; I < Node.counters_size(); ++I)
++      writeNumber(Node.counters()[I]);
++  }
++
++  void writeSubcontexts(const ContextNode &Node) {
++    for (uint32_t I = 0; I < Node.callsites_size(); ++I)
++      for (const auto *Sub = Node.subContexts()[I]; Sub; Sub = Sub->next()) {
++        if (!Sub->entrycount())
++          continue;
++        writeRecord(RawProfileRecord::Context);
++        writeNumber(I);
++        writeGUID(Sub->guid());
++        writeNumber(Sub->callsites_size());
++        writeCounters(*Sub);
++        writeSubcontexts(*Sub);
++      }
++    writeRecord(RawProfileRecord::End);
++  }
++
++public:
++  RawProfileWriter(fd_t File, char *Buffer, uptr BufferSize)
++      : File(File), Buffer(Buffer), BufferSize(BufferSize) {
++    for (auto B : RawProfileMagic)
++      writeByte(B);
++  }
++
++  void writeRoot(const ContextRoot &Root) {
++    const auto &Node = *Root.FirstNode;
++    if (!Node.entrycount())
++      return;
++    writeRecord(RawProfileRecord::Root);
++    writeGUID(Node.guid());
++    writeNumber(atomic_load_relaxed(&Root.TotalEntries));
++    writeNumber(Node.callsites_size());
++    writeCounters(Node);
++    for (const auto *U = Root.FirstUnhandledCalleeNode; U; U = U->next())
++      writeFlat(RawProfileRecord::Unhandled, *U);
++    writeSubcontexts(Node);
++  }
++
++  void writeFlat(RawProfileRecord Kind, const ContextNode &Node) {
++    if (!Node.entrycount())
++      return;
++    writeRecord(Kind);
++    writeGUID(Node.guid());
++    writeCounters(Node);
++  }
++
++  bool finish() {
++    writeRecord(RawProfileRecord::Finish);
++    flush();
++    return !Failed;
++  }
++};
++
++// Replace the %-patterns in Pattern. `Part` is a buffer of the same size.
++bool expandFileName(const char *Pattern, char *Name, char *Part, uptr Size) {
++  uptr Pos = 0;
++  Name[0] = 0;
++  for (; *Pattern; ++Pattern) {
++    Part[0] = *Pattern;
++    Part[1] = 0;
++    const char *S = Part;
++    if (*Pattern == '%') {
++      switch (*++Pattern) {
++      case 'p':
++        internal_snprintf(Part, Size, "%zu", internal_getpid());
++        break;
++      case 't':
++        internal_snprintf(Part, Size, "%llu", NanoTime());
++        break;
++      case 'b':
++        if (!getImagePath(Part, Size))
++          return false;
++        S = StripModuleName(Part);
++        break;
++      case '%':
++        break;
++      default:
++        return false;
++      }
++    }
++    const uptr Length = internal_strlen(S);
++    if (Pos + Length >= Size)
++      return false;
++    internal_memcpy(Name + Pos, S, Length + 1);
++    Pos += Length;
++  }
++  return true;
++}
++
++bool writeProfile(fd_t File) {
++  const uptr BufferSize = 1 << 16;
++  Pages Buffer(BufferSize);
++  if (!Buffer.get())
++    return false;
++  RawProfileWriter Writer(File, Buffer.get(), BufferSize);
++  ProfileVisitor V;
++  V.Arg = &Writer;
++  V.Root = [](void *W, const ContextRoot &Root) {
++    static_cast<RawProfileWriter *>(W)->writeRoot(Root);
++  };
++  V.Flat = [](void *W, const ContextNode &Node) {
++    static_cast<RawProfileWriter *>(W)->writeFlat(RawProfileRecord::Flat, Node);
++  };
++  visitProfile(V);
++  return Writer.finish();
++}
++
++constexpr char FileNameVariable[] = "LLVM_CTX_PROFILE_FILE";
++} // namespace
++
++bool __llvm_ctx_profile_write_file(const char *FileName) {
++  const uptr Size = kMaxPathLength;
++  Pages Buffers(4 * Size);
++  if (!Buffers.get())
++    return false;
++  char *const Pattern = Buffers.get(), *const Name = Pattern + Size,
++              *const Temporary = Name + Size, *const Part = Temporary + Size;
++  if (!FileName) {
++    if (!getEnvironmentVariable(FileNameVariable, Pattern, Size))
++      return false;
++    FileName = Pattern;
++  }
++  if (!expandFileName(FileName, Name, Part, Size) ||
++      static_cast<uptr>(internal_snprintf(Temporary, Size, "%s.%zu.tmp", Name,
++                                          internal_getpid())) >= Size) {
++    Printf("[ctxprof] Can't expand the file name %s\n", FileName);
++    return false;
++  }
++  error_t Error = 0;
++  const fd_t File = OpenFile(Temporary, WrOnly, &Error);
++  if (File == kInvalidFd) {
++    Printf("[ctxprof] Can't open %s for writing (error %d)\n", Temporary,
++           static_cast<int>(Error));
++    return false;
++  }
++  bool OK = writeProfile(File);
++  CloseFile(File);
++  OK = OK && renameFile(Temporary, Name);
++  if (!OK)
++    Printf("[ctxprof] Failed to write %s\n", Name);
++  return OK;
++}
++
++bool __ctx_profile::initializeProfileFile() {
++  const uptr Size = kMaxPathLength;
++  Pages Buffer(Size);
++  char *const Value = Buffer.get();
++  if (!Value || !getEnvironmentVariable(FileNameVariable, Value, Size))
++    return false;
++  callAtExit([] { __llvm_ctx_profile_write_file(nullptr); });
++  return !getEnvironmentVariable("LLVM_CTX_PROFILE_FLAT", Value, Size) ||
++         internal_atoll(Value);
++}
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.cpp
+index 91481598a923..d9d48882b2ad 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.cpp
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.cpp
+@@ -7,30 +7,41 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "CtxInstrProfilingPlatform.h"
+-#include "sanitizer_common/sanitizer_platform.h"
++#include "sanitizer_common/sanitizer_common.h"
++#include "sanitizer_common/sanitizer_libc.h"
+ 
+ #if SANITIZER_WINDOWS
+ #define WIN32_LEAN_AND_MEAN
+ #define NOGDI
+ #include <windows.h>
+ #else
++#include <dlfcn.h>
+ #include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #endif
+ 
+ using namespace __ctx_profile;
++using namespace __sanitizer;
+ 
+ #if SANITIZER_WINDOWS
+ static void (*ThreadExitFunction)() = nullptr;
++static void (*ExitFunction)() = nullptr;
+ 
+ void __ctx_profile::callAtThreadExit(void (*F)()) { ThreadExitFunction = F; }
++void __ctx_profile::callAtExit(void (*F)()) { ExitFunction = F; }
+ 
+-// The loader calls this for each program and shared library.
++// The loader calls this for each program and shared library. atexit doesn't
++// suffice for the end of the process, because ExitProcess doesn't call the
++// functions registered with it.
+ // It's the last one of the callbacks (the linker sorts these sections by name,
+ // up to .CRT$XLZ): after the destructors of thread-local variables, which may
+ // be instrumented.
+ static void NTAPI onEvent(PVOID, DWORD Reason, PVOID) {
+   if (Reason == DLL_THREAD_DETACH && ThreadExitFunction)
+     ThreadExitFunction();
++  if (Reason == DLL_PROCESS_DETACH && ExitFunction)
++    ExitFunction();
+ }
+ 
+ #pragma section(".CRT$XLY", long, read)
+@@ -38,6 +49,29 @@ extern "C" __declspec(allocate(".CRT$XLY")) const PIMAGE_TLS_CALLBACK
+     __llvm_ctx_profile_tls_callback = onEvent;
+ #pragma comment(linker, "/include:_tls_used")
+ #pragma comment(linker, "/include:__llvm_ctx_profile_tls_callback")
++
++bool __ctx_profile::getImagePath(char *Path, uptr Size) {
++  HMODULE Module;
++  if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                          reinterpret_cast<LPCSTR>(&getImagePath), &Module))
++    return false;
++  const DWORD Length =
++      GetModuleFileNameA(Module, Path, static_cast<DWORD>(Size));
++  return Length && Length < Size;
++}
++
++bool __ctx_profile::getEnvironmentVariable(const char *Name, char *Value,
++                                           uptr Size) {
++  // sanitizer_common's GetEnv has room for a few variables only.
++  const DWORD Length =
++      GetEnvironmentVariableA(Name, Value, static_cast<DWORD>(Size));
++  return Length && Length < Size;
++}
++
++bool __ctx_profile::renameFile(const char *From, const char *To) {
++  return MoveFileExA(From, To, MOVEFILE_REPLACE_EXISTING);
++}
+ #else
+ void __ctx_profile::callAtThreadExit(void (*F)()) {
+   static pthread_once_t Once = PTHREAD_ONCE_INIT;
+@@ -48,4 +82,22 @@ void __ctx_profile::callAtThreadExit(void (*F)()) {
+   });
+   pthread_setspecific(Key, reinterpret_cast<void *>(F));
+ }
++
++void __ctx_profile::callAtExit(void (*F)()) { atexit(F); }
++
++bool __ctx_profile::getImagePath(char *Path, uptr Size) {
++  Dl_info Info;
++  return dladdr(reinterpret_cast<const void *>(&getImagePath), &Info) &&
++         Info.dli_fname && internal_strlcpy(Path, Info.dli_fname, Size) < Size;
++}
++
++bool __ctx_profile::getEnvironmentVariable(const char *Name, char *Value,
++                                           uptr Size) {
++  const char *V = GetEnv(Name);
++  return V && *V && internal_strlcpy(Value, V, Size) < Size;
++}
++
++bool __ctx_profile::renameFile(const char *From, const char *To) {
++  return !rename(From, To);
++}
+ #endif
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.h b/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.h
+index b265c071b1df..0f939bd2545e 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.h
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.h
+@@ -22,6 +22,22 @@ using ::__sanitizer::uptr;
+ 
+ /// Call `F` when the calling thread ends. `F` has to be the same each time.
+ void callAtThreadExit(void (*F)());
++
++/// Call `F` when the process ends, or when the shared library this runtime is
++/// linked into is unloaded. On Windows that's after all other threads have been
++/// stopped, wherever they were: whatever is locked then stays locked.
++void callAtExit(void (*F)());
++
++/// Get the path of the program or shared library this runtime is linked into.
++/// Returns false if it's too long.
++bool getImagePath(char *Path, uptr Size);
++
++/// Get the value of an environment variable. Returns false if it's empty, or
++/// too long.
++bool getEnvironmentVariable(const char *Name, char *Value, uptr Size);
++
++/// Returns true on success. Replaces `To` if it exists.
++bool renameFile(const char *From, const char *To);
+ } // namespace __ctx_profile
+ 
+ #endif // CTX_PROFILE_CTXINSTRPROFILINGPLATFORM_H_
+diff --git a/compiler-rt/lib/ctx_profile/tests/CMakeLists.txt b/compiler-rt/lib/ctx_profile/tests/CMakeLists.txt
+index c77dbaa10a54..0040707756ba 100644
+--- a/compiler-rt/lib/ctx_profile/tests/CMakeLists.txt
++++ b/compiler-rt/lib/ctx_profile/tests/CMakeLists.txt
+@@ -23,6 +23,7 @@ file(GLOB CTX_PROFILE_HEADERS ../*.h)
+ 
+ set(CTX_PROFILE_SOURCES
+   ../CtxInstrProfiling.cpp
++  ../CtxInstrProfilingFile.cpp
+   ../CtxInstrProfilingPlatform.cpp
+   ../RootAutoDetector.cpp)
+ 
+diff --git a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+index 3e7877bd3ab5..7982d84a3017 100644
+--- a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
++++ b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+@@ -1,6 +1,7 @@
+ #include "../CtxInstrProfiling.h"
+ #include "gtest/gtest.h"
+ #include <atomic>
++#include <string>
+ #include <thread>
+ #include <utility>
+ #include <vector>
+@@ -940,6 +941,20 @@ TEST_F(ContextTest, RecursiveHeldRootUnlocksOnlyOnOutermostExit) {
+   EXPECT_EQ(W.FlatsWritten, 1);
+ }
+ 
++// What happens when a function with the context `Caller` calls the one with
++// `Data`, at the callsite with this index.
++static ContextNode *call(ContextNode *Caller, uint32_t Index,
++                         FunctionData &Data, GUID Guid,
++                         uint32_t NumCounters = 1, uint32_t NumCallsites = 1) {
++  const bool Scratch = isScratch(Caller);
++  auto *Node = reinterpret_cast<ContextNode *>(
++      reinterpret_cast<uintptr_t>(Caller) & ~static_cast<uintptr_t>(1));
++  __llvm_ctx_profile_expected_callee[Scratch] = &Data;
++  __llvm_ctx_profile_callsite[Scratch] = &Node->subContexts()[Index];
++  return __llvm_ctx_profile_get_context(&Data, &Data, Guid, NumCounters,
++                                        NumCallsites);
++}
++
+ TEST_F(ContextTest, ConcurrentFirstEntry) {
+   // The thread that enters a root first sets it up, while others enter it.
+   constexpr int NumThreads = 4;
+@@ -978,3 +993,64 @@ TEST_F(ContextTest, ThreadsEnd) {
+           isScratch(__llvm_ctx_profile_get_context(&FData, &FData, 2, 3, 1)));
+     }).join();
+ }
++
++class FileTest : public ContextTest {
++protected:
++  const std::string Name = testing::TempDir() + "ctx_profile_test.ctxraw";
++  std::vector<unsigned char> read() {
++    std::vector<unsigned char> Ret;
++    if (FILE *F = fopen(Name.c_str(), "rb")) {
++      for (int C; (C = fgetc(F)) != EOF;)
++        Ret.push_back(static_cast<unsigned char>(C));
++      fclose(F);
++    }
++    remove(Name.c_str());
++    return Ret;
++  }
++};
++
++TEST_F(FileTest, Write) {
++  __llvm_ctx_profile_start_collection();
++  FunctionData A, B, Outside, Unexpected;
++  __llvm_ctx_profile_get_context(&Outside, &Outside, 0x0102030405060708, 2, 1);
++  auto *Ctx = __llvm_ctx_profile_start_context(&Root, 1, 2, 3);
++  auto *ACtx = call(Ctx, 2, A, 2);
++  call(ACtx, 0, B, 4);
++  Ctx->counters()[1] = 300;
++  __llvm_ctx_profile_get_context(&Unexpected, &Unexpected, 3, 1, 1);
++  // The root isn't left: that's how it may be at exit.
++  EXPECT_TRUE(__llvm_ctx_profile_write_file(Name.c_str()));
++  __llvm_ctx_profile_release_context(&Root);
++  const std::vector<unsigned char> Expected = {
++      0xff, 'l', 'c', 't', 'x', 'r', 'a', 2,
++      // Root: GUID, total entries, callsites, counters
++      1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 3, 2, 1, 0xac, 2,
++      // Unhandled: GUID, counters
++      2, 3, 0, 0, 0, 0, 0, 0, 0, 1, 1,
++      // Context: callsite, GUID, callsites, counters
++      3, 2, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1,
++      // Another below that, and the ends of both and the root
++      3, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0,
++      // Flat: GUID, counters
++      5, 8, 7, 6, 5, 4, 3, 2, 1, 2, 1, 0,
++      // Finish
++      7};
++  EXPECT_EQ(read(), Expected);
++}
++
++TEST_F(FileTest, Names) {
++  const std::string Dir = testing::TempDir();
++  EXPECT_FALSE(__llvm_ctx_profile_write_file((Dir + "%x").c_str()));
++  EXPECT_FALSE(__llvm_ctx_profile_write_file((Dir + "none/x").c_str()));
++  EXPECT_FALSE(
++      __llvm_ctx_profile_write_file((Dir + std::string(5000, 'x')).c_str()));
++  EXPECT_TRUE(
++      __llvm_ctx_profile_write_file((Dir + "%%ctx_profile_test").c_str()));
++  EXPECT_EQ(remove((Dir + "%ctx_profile_test").c_str()), 0);
++}
++
++TEST_F(FileTest, NotCollectedForRoot) {
++  // Nothing was collected: there's just the beginning and the end.
++  EXPECT_TRUE(__llvm_ctx_profile_write_file(Name.c_str()));
++  EXPECT_EQ(read().size(), 9U);
++}
+diff --git a/compiler-rt/test/ctx_profile/TestCases/write-file.cpp b/compiler-rt/test/ctx_profile/TestCases/write-file.cpp
+new file mode 100644
+index 000000000000..45efd38c3f0f
+--- /dev/null
++++ b/compiler-rt/test/ctx_profile/TestCases/write-file.cpp
+@@ -0,0 +1,23 @@
++// The profile is written when the process ends, if the environment says so.
++//
++// RUN: %clangxx %s %ctxprofilelib -O2 -o %t.bin -mllvm -profile-context-root=theRoot
++// RUN: rm -rf %t.dir && mkdir %t.dir
++//
++// Without the variable, there's no file.
++// RUN: %t.bin && ls %t.dir | count 0
++//
++// Each process has its file, with nothing left behind.
++// RUN: env LLVM_CTX_PROFILE_FILE=%t.dir/%%b.%%p.%%t.ctxraw %t.bin
++// RUN: env LLVM_CTX_PROFILE_FILE=%t.dir/%%b.%%p.%%t.ctxraw %t.bin
++// RUN: ls %t.dir | count 2
++// RUN: ls %t.dir | FileCheck %s
++// CHECK-COUNT-2: {{^}}write-file.cpp.tmp.bin.{{[0-9]+}}.{{[0-9]+}}.ctxraw{{$}}
++
++#include <stdio.h>
++
++extern "C" {
++__attribute__((noinline)) void callee() { printf("callee\n"); }
++__attribute__((noinline)) void theRoot() { callee(); }
++}
++
++int main() { theRoot(); }
+diff --git a/llvm/include/llvm/ProfileData/CtxInstrContextNode.h b/llvm/include/llvm/ProfileData/CtxInstrContextNode.h
+index e4e310b2e987..90eee9afb8c9 100644
+--- a/llvm/include/llvm/ProfileData/CtxInstrContextNode.h
++++ b/llvm/include/llvm/ProfileData/CtxInstrContextNode.h
+@@ -113,6 +113,30 @@ public:
+   uint64_t entrycount() const { return counters()[0]; }
+ };
+ 
++/// The raw profile that the runtime writes when the program ends (see
++/// LLVM_CTX_PROFILE_FILE in CtxInstrProfiling.h), which `llvm-ctxprof-util
++/// merge` reads. It starts with the magic number. Then follow records: a byte
++/// that says which, and its fields. GUIDs have 8 bytes, little endian; all
++/// other numbers are ULEB128. "Counters" is their number and then their values.
++static constexpr unsigned char RawProfileMagic[8] = {0xff, 'l', 'c', 't',
++                                                     'x',  'r', 'a', 2};
++enum class RawProfileRecord : unsigned char {
++  /// Ends the list of subcontexts of the last root or context that isn't ended.
++  End = 0,
++  /// GUID, total entries, number of callsites, Counters. Followed by Unhandled
++  /// and Context records and an End.
++  Root = 1,
++  /// GUID, Counters.
++  Unhandled = 2,
++  /// Callsite index, GUID, number of callsites, Counters. Followed by Context
++  /// records and an End.
++  Context = 3,
++  /// GUID, Counters. A flat profile, outside of any root.
++  Flat = 5,
++  /// The last record: a file without it is incomplete.
++  Finish = 7,
++};
++
+ /// The internal structure of FunctionData. This makes sure that changes to
+ /// the fields of FunctionData either get automatically captured on the llvm
+ /// side, or force a manual corresponding update.

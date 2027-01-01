@@ -1,0 +1,594 @@
+From edb5b4b8685f008de21b923f7a329bd4a81b03b0 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 07:54:09 -0800
+Subject: [PATCH 13/24] [ctx_profile] Bound the memory for contexts
+
+A context tree is as deep as the call stack ever was, and has as many nodes as
+there were different ones. In a recursive program that can be almost as many as
+there were calls.
+
+- __llvm_ctx_profile_set_fold_recursion, or LLVM_CTX_PROFILE_FOLD_RECURSION=1: a
+  function that's already active in a context, and called again, shares the
+  context it has. The callsite gets a link to it with the number of such calls.
+- __llvm_ctx_profile_set_memory_limit, or LLVM_CTX_PROFILE_MAX_MB: a limit for
+  all trees together. Contexts that exist go on when it's reached.
+
+A callee only gets the address of the callsite in the caller's context. To find
+the callers from there, each context is followed by its address and that of the
+calling context.
+---
+ .../lib/ctx_profile/CtxInstrContextNode.h     |  28 ++-
+ .../lib/ctx_profile/CtxInstrProfiling.cpp     | 164 +++++++++++++++---
+ .../lib/ctx_profile/CtxInstrProfiling.h       |  20 +++
+ .../lib/ctx_profile/CtxInstrProfilingFile.cpp |  16 ++
+ .../tests/CtxInstrProfilingTest.cpp           |  83 ++++++++-
+ .../llvm/ProfileData/CtxInstrContextNode.h    |  28 ++-
+ 6 files changed, 308 insertions(+), 31 deletions(-)
+
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrContextNode.h b/compiler-rt/lib/ctx_profile/CtxInstrContextNode.h
+index 90eee9afb8c9..1125572c0336 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrContextNode.h
++++ b/compiler-rt/lib/ctx_profile/CtxInstrContextNode.h
+@@ -111,6 +111,24 @@ public:
+   size_t size() const { return getAllocSize(NumCounters, NumCallsites); }
+ 
+   uint64_t entrycount() const { return counters()[0]; }
++
++  /// When the runtime folds recursion (see
++  /// __llvm_ctx_profile_set_fold_recursion), a callee that's already active in
++  /// this context isn't given a context of its own: it shares the one it has.
++  /// The callsite then gets a link, a node with the callee's Guid and one
++  /// counter, the number of such calls. Its only callsite holds the address of
++  /// the shared context with the LSB set, which that of a context never has.
++  /// Following it would not end. Returns nullptr if this isn't a link.
++  const ContextNode *recursionTarget() const {
++    if (NumCallsites != 1)
++      return nullptr;
++    const auto V = reinterpret_cast<uintptr_t>(subContexts()[0]);
++    return V & 1 ? reinterpret_cast<const ContextNode *>(V - 1) : nullptr;
++  }
++  ContextNode *recursionTarget() {
++    return const_cast<ContextNode *>(
++        static_cast<const ContextNode *>(this)->recursionTarget());
++  }
+ };
+ 
+ /// The raw profile that the runtime writes when the program ends (see
+@@ -123,16 +141,20 @@ static constexpr unsigned char RawProfileMagic[8] = {0xff, 'l', 'c', 't',
+ enum class RawProfileRecord : unsigned char {
+   /// Ends the list of subcontexts of the last root or context that isn't ended.
+   End = 0,
+-  /// GUID, total entries, number of callsites, Counters. Followed by Unhandled
+-  /// and Context records and an End.
++  /// GUID, total entries, number of callsites, Counters. Followed by Unhandled,
++  /// Context and Recursion records and an End.
+   Root = 1,
+   /// GUID, Counters.
+   Unhandled = 2,
+   /// Callsite index, GUID, number of callsites, Counters. Followed by Context
+-  /// records and an End.
++  /// and Recursion records and an End.
+   Context = 3,
++  /// Callsite index, GUID, number of calls: see ContextNode::recursionTarget.
++  Recursion = 4,
+   /// GUID, Counters. A flat profile, outside of any root.
+   Flat = 5,
++  /// The number of calls whose context wasn't collected for lack of memory.
++  Dropped = 6,
+   /// The last record: a file without it is incomplete.
+   Finish = 7,
+ };
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+index e32f66f9425c..8c547b47474d 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+@@ -54,6 +54,40 @@ THREADLOCAL uint32_t CurrentRootDepth = 0;
+ THREADLOCAL char *ScratchBuffer = nullptr;
+ 
+ __sanitizer::atomic_uint8_t ProfilingStarted = {};
++__sanitizer::atomic_uint8_t FoldRecursion = {};
++
++// The memory for trees and its limit, 0 if there's none; and how many calls had
++// no context because there was no memory for it.
++__sanitizer::atomic_uintptr_t ContextMemory = {};
++__sanitizer::atomic_uintptr_t ContextMemoryLimit = {};
++__sanitizer::atomic_uint64_t NumDroppedContexts = {};
++
++// Follows each context node in an arena, i.e. its vector of callsites. That's
++// how we get from the address of a callsite, which is all the callee gets to
++// know, to the calling context, and from there to its callers.
++struct ContextNodeTrailer {
++  // The address of the node, with the LSB set: the first odd value in or after
++  // the vector of callsites.
++  uintptr_t TaggedNode;
++  ContextNode *Caller;
++};
++
++size_t getAllocSizeWithTrailer(uint32_t NumCounters, uint32_t NumCallsites) {
++  return ContextNode::getAllocSize(NumCounters, NumCallsites) +
++         sizeof(ContextNodeTrailer);
++}
++
++ContextNodeTrailer *getTrailer(ContextNode *Node) {
++  return reinterpret_cast<ContextNodeTrailer *>(reinterpret_cast<char *>(Node) +
++                                                Node->size());
++}
++
++ContextNode *getNodeOfCallsite(ContextNode **Callsite) {
++  const auto *Pos = reinterpret_cast<const uintptr_t *>(Callsite);
++  while (!(*Pos & 1))
++    ++Pos;
++  return reinterpret_cast<ContextNode *>(*Pos & ~static_cast<uintptr_t>(1));
++}
+ 
+ __sanitizer::atomic_uintptr_t RootDetector = {};
+ RootAutoDetector *getRootDetector() {
+@@ -114,7 +148,7 @@ bool validate(const ContextRoot *Root) {
+       if (!ContextStartAddrs.insert({reinterpret_cast<uint64_t>(Ctx), true})
+                .second)
+         return false;
+-      Pos += Ctx->size();
++      Pos += Ctx->size() + sizeof(ContextNodeTrailer);
+     }
+   }
+ 
+@@ -124,12 +158,17 @@ bool validate(const ContextRoot *Root) {
+     const auto *Pos = Mem->start();
+     while (Pos < Mem->pos()) {
+       const auto *Ctx = reinterpret_cast<const ContextNode *>(Pos);
+-      for (uint32_t I = 0; I < Ctx->callsites_size(); ++I)
+-        for (auto *Sub = Ctx->subContexts()[I]; Sub; Sub = Sub->next())
+-          if (!ContextStartAddrs.find(reinterpret_cast<uint64_t>(Sub)))
+-            return false;
++      if (const auto *Target = Ctx->recursionTarget()) {
++        if (!ContextStartAddrs.find(reinterpret_cast<uint64_t>(Target)))
++          return false;
++      } else {
++        for (uint32_t I = 0; I < Ctx->callsites_size(); ++I)
++          for (auto *Sub = Ctx->subContexts()[I]; Sub; Sub = Sub->next())
++            if (!ContextStartAddrs.find(reinterpret_cast<uint64_t>(Sub)))
++              return false;
++      }
+ 
+-      Pos += Ctx->size();
++      Pos += Ctx->size() + sizeof(ContextNodeTrailer);
+     }
+   }
+   return true;
+@@ -143,11 +182,26 @@ inline ContextNode *allocContextNode(char *Place, GUID Guid,
+   return new (Place) ContextNode(Guid, NumCounters, NumCallsites, Next);
+ }
+ 
++// `Place` has room for getAllocSizeWithTrailer.
++ContextNode *allocContextNodeWithTrailer(char *Place, GUID Guid,
++                                         uint32_t NumCounters,
++                                         uint32_t NumCallsites,
++                                         ContextNode *Caller,
++                                         ContextNode *Next = nullptr) {
++  auto *Node = allocContextNode(Place, Guid, NumCounters, NumCallsites, Next);
++  auto *Trailer = getTrailer(Node);
++  Trailer->TaggedNode = reinterpret_cast<uintptr_t>(Node) | 1;
++  Trailer->Caller = Caller;
++  return Node;
++}
++
+ void resetContextNode(ContextNode &Node) {
+   // FIXME(mtrofin): this is std::memset, which we can probably use if we
+   // drop/reduce the dependency on sanitizer_common.
+   for (uint32_t I = 0; I < Node.counters_size(); ++I)
+     Node.counters()[I] = 0;
++  if (Node.recursionTarget())
++    return;
+   for (uint32_t I = 0; I < Node.callsites_size(); ++I)
+     for (auto *Next = Node.subContexts()[I]; Next; Next = Next->next())
+       resetContextNode(*Next);
+@@ -223,19 +277,60 @@ void Arena::freeArenaList(Arena *&A) {
+   A = nullptr;
+ }
+ 
++// Take `Size` bytes from what __llvm_ctx_profile_set_memory_limit allows.
++static bool reserveContextMemory(size_t Size) {
++  const auto Limit = __sanitizer::atomic_load_relaxed(&ContextMemoryLimit);
++  const auto Before = __sanitizer::atomic_fetch_add(
++      &ContextMemory, Size, __sanitizer::memory_order_relaxed);
++  if (!Limit || Before + Size <= Limit)
++    return true;
++  __sanitizer::atomic_fetch_sub(&ContextMemory, Size,
++                                __sanitizer::memory_order_relaxed);
++  return false;
++}
++
+ // If this is the first time we hit a callsite with this (Guid) particular
+-// callee, we need to allocate.
++// callee, we need to allocate. Returns nullptr if there's a limit, and it's
++// reached; not if `Always`.
+ ContextNode *getCallsiteSlow(GUID Guid, ContextNode **InsertionPoint,
+-                             uint32_t NumCounters, uint32_t NumCallsites) {
+-  auto AllocSize = ContextNode::getAllocSize(NumCounters, NumCallsites);
+-  char *AllocPlace = allocateFromArena(
+-      __llvm_ctx_profile_current_context_root->CurrentMem, AllocSize);
+-  auto *Ret = allocContextNode(AllocPlace, Guid, NumCounters, NumCallsites,
+-                               *InsertionPoint);
++                             uint32_t NumCounters, uint32_t NumCallsites,
++                             ContextNode *Caller, bool Always = false) {
++  auto AllocSize = getAllocSizeWithTrailer(NumCounters, NumCallsites);
++  auto *Root = __llvm_ctx_profile_current_context_root;
++  char *AllocPlace = Root->CurrentMem->tryBumpAllocate(AllocSize);
++  if (!AllocPlace) {
++    // There will be another arena.
++    if (!reserveContextMemory(getArenaAllocSize(AllocSize)) && !Always) {
++      __sanitizer::atomic_fetch_add(&NumDroppedContexts, 1,
++                                    __sanitizer::memory_order_relaxed);
++      return nullptr;
++    }
++    AllocPlace = allocateFromArena(Root->CurrentMem, AllocSize);
++  }
++  auto *Ret = allocContextNodeWithTrailer(
++      AllocPlace, Guid, NumCounters, NumCallsites, Caller, *InsertionPoint);
+   *InsertionPoint = Ret;
+   return Ret;
+ }
+ 
++// The first time we hit a callsite with this callee while folding recursion.
++// The new node may be a link to one of the callers.
++ContextNode *getCallsiteFolding(GUID Guid, ContextNode **InsertionPoint,
++                                uint32_t NumCounters, uint32_t NumCallsites) {
++  auto *Caller = getNodeOfCallsite(InsertionPoint);
++  for (auto *C = Caller; C; C = getTrailer(C)->Caller)
++    if (C->guid() == Guid) {
++      auto *Link = getCallsiteSlow(Guid, InsertionPoint, /*NumCounters=*/1,
++                                   /*NumCallsites=*/1, Caller);
++      if (Link)
++        Link->subContexts()[0] =
++            reinterpret_cast<ContextNode *>(reinterpret_cast<uintptr_t>(C) | 1);
++      return Link;
++    }
++  return getCallsiteSlow(Guid, InsertionPoint, NumCounters, NumCallsites,
++                         Caller);
++}
++
+ // Returns nullptr if the flat profile of this function doesn't exist yet and
+ // couldn't be allocated without waiting, see below.
+ ContextNode *getFlatProfile(FunctionData &Data, void *Callee, GUID Guid,
+@@ -294,11 +389,13 @@ void setupContext(ContextRoot *Root, GUID Guid, uint32_t NumCounters,
+       &AllContextsMutex);
+   assert(Root->FirstMemBlock == nullptr);
+   assert(Root->CurrentMem == nullptr);
+-  const auto Needed = ContextNode::getAllocSize(NumCounters, NumCallsites);
++  const auto Needed = getAllocSizeWithTrailer(NumCounters, NumCallsites);
+   char *AllocBuff = allocateFromArena(Root->CurrentMem, Needed);
++  // There's always memory for a root itself.
++  reserveContextMemory(Root->CurrentMem->size());
+   Root->FirstMemBlock = Root->CurrentMem;
+-  Root->FirstNode =
+-      allocContextNode(AllocBuff, Guid, NumCounters, NumCallsites);
++  Root->FirstNode = allocContextNodeWithTrailer(
++      AllocBuff, Guid, NumCounters, NumCallsites, /*Caller=*/nullptr);
+   AllContextRoots.PushBack(Root);
+ }
+ 
+@@ -392,7 +489,8 @@ ContextNode *getUnhandledContext(FunctionData &Data, void *Callee, GUID Guid,
+   auto [Iter, Ins] = CtxRoot->Unhandled.insert({Guid, nullptr});
+   if (Ins)
+     Iter->second = getCallsiteSlow(Guid, &CtxRoot->FirstUnhandledCalleeNode,
+-                                   NumCounters, 0);
++                                   NumCounters, 0, /*Caller=*/nullptr,
++                                   /*Always=*/true);
+   return markAsScratch(onContextEnter(*Iter->second));
+ }
+ 
+@@ -448,9 +546,21 @@ ContextNode *__llvm_ctx_profile_get_context(FunctionData *Data, void *Callee,
+   while (Callsite && Callsite->guid() != Guid) {
+     Callsite = Callsite->next();
+   }
+-  auto *Ret = Callsite ? Callsite
+-                       : getCallsiteSlow(Guid, CallsiteContext, NumCounters,
+-                                         NumCallsites);
++  auto *Ret = Callsite;
++  if (!Ret)
++    Ret =
++        __sanitizer::atomic_load_relaxed(&FoldRecursion)
++            ? getCallsiteFolding(Guid, CallsiteContext, NumCounters,
++                                 NumCallsites)
++            : getCallsiteSlow(Guid, CallsiteContext, NumCounters, NumCallsites,
++                              getNodeOfCallsite(CallsiteContext));
++  if (!Ret)
++    return getUnhandledContext(*Data, Callee, Guid, NumCounters, NumCallsites,
++                               CtxRoot);
++  if (auto *Target = Ret->recursionTarget()) {
++    onContextEnter(*Ret);
++    Ret = Target;
++  }
+   if (Ret->callsites_size() != NumCallsites ||
+       Ret->counters_size() != NumCounters)
+     __sanitizer::Printf(
+@@ -524,6 +634,14 @@ void __llvm_ctx_profile_start_collection(unsigned AutodetectDuration) {
+   __sanitizer::atomic_store_relaxed(&ProfilingStarted, true);
+ }
+ 
++void __llvm_ctx_profile_set_fold_recursion(bool Fold) {
++  __sanitizer::atomic_store_relaxed(&FoldRecursion, Fold);
++}
++
++void __llvm_ctx_profile_set_memory_limit(size_t Bytes) {
++  __sanitizer::atomic_store_relaxed(&ContextMemoryLimit, Bytes);
++}
++
+ // Call `VisitFlat` for each flat profile.
+ template <typename OnFlat> static void forEachFlatProfile(OnFlat VisitFlat) {
+   // The list progresses behind the head, so taking this snapshot allows the
+@@ -598,6 +716,10 @@ void __ctx_profile::visitProfile(const ProfileVisitor &V)
+   forEachFlatProfile([&](const ContextNode &FP) { V.Flat(V.Arg, FP); });
+ }
+ 
++uint64_t __ctx_profile::getNumDroppedContexts() {
++  return __sanitizer::atomic_load_relaxed(&NumDroppedContexts);
++}
++
+ // Referring to initializeProfileFile from here also makes sure that it's linked
+ // in.
+ [[maybe_unused]] static const bool Initialized = [] {
+@@ -624,6 +746,8 @@ void __llvm_ctx_profile_free() {
+         __sanitizer::InternalFree(C);
+       }
+     AllContextRoots.Reset();
++    __sanitizer::atomic_store_relaxed(&ContextMemory, 0);
++    __sanitizer::atomic_store_relaxed(&NumDroppedContexts, 0);
+   }
+   __sanitizer::atomic_store_relaxed(&AllFunctionsData, 0U);
+   {
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
+index 97094b23490b..ea5a949755b7 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
+@@ -188,6 +188,10 @@ struct ProfileVisitor {
+ };
+ void visitProfile(const ProfileVisitor &V);
+ 
++/// The number of calls whose context wasn't collected because of the limit set
++/// with __llvm_ctx_profile_set_memory_limit.
++uint64_t getNumDroppedContexts();
++
+ /// Called once, when the program (or shared library) is initialized. Reads the
+ /// environment variables, see __llvm_ctx_profile_write_file. Returns true if
+ /// the collection of flat profiles should start right away.
+@@ -235,6 +239,20 @@ ContextNode *__llvm_ctx_profile_get_context(__ctx_profile::FunctionData *FData,
+ /// internal context tree structure.
+ void __llvm_ctx_profile_start_collection(unsigned AutodetectDuration = 0);
+ 
++/// Choose what happens when a function calls itself, directly or through
++/// others, in a context that's being collected. By default each activation gets
++/// a context of its own, so the depth and size of the tree are those of the
++/// recursion. When folding, the activations below the first one share its
++/// context: the depth is limited by the number of functions. May be called at
++/// any time, preferably before entering a root.
++void __llvm_ctx_profile_set_fold_recursion(bool Fold);
++
++/// Limit the memory for the trees of all roots together. When it's used up, the
++/// counters of the contexts that exist go on, but there are no new ones: their
++/// functions get one profile for the whole root, as those which aren't
++/// associated with a callsite. 0, the default, is no limit.
++void __llvm_ctx_profile_set_memory_limit(size_t Bytes);
++
+ /// Write the profile collected so far as a raw profile. The name may contain
+ ///   %p  the process ID
+ ///   %t  the current time in nanoseconds: some systems reuse process IDs soon
+@@ -246,6 +264,8 @@ void __llvm_ctx_profile_start_collection(unsigned AutodetectDuration = 0);
+ /// If that variable is set, the runtime calls this when the program exits, and
+ /// collects flat profiles from the start. These variables then matter, too:
+ ///   LLVM_CTX_PROFILE_FLAT=0            no flat profiles
++///   LLVM_CTX_PROFILE_FOLD_RECURSION=1  see ..._set_fold_recursion
++///   LLVM_CTX_PROFILE_MAX_MB=<number>   see ..._set_memory_limit
+ bool __llvm_ctx_profile_write_file(const char *FileName = nullptr);
+ 
+ /// Completely free allocated memory.
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp
+index 222a46f82870..c94af0742250 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp
+@@ -89,6 +89,13 @@ class RawProfileWriter final {
+       for (const auto *Sub = Node.subContexts()[I]; Sub; Sub = Sub->next()) {
+         if (!Sub->entrycount())
+           continue;
++        if (Sub->recursionTarget()) {
++          writeRecord(RawProfileRecord::Recursion);
++          writeNumber(I);
++          writeGUID(Sub->guid());
++          writeNumber(Sub->entrycount());
++          continue;
++        }
+         writeRecord(RawProfileRecord::Context);
+         writeNumber(I);
+         writeGUID(Sub->guid());
+@@ -129,6 +136,10 @@ public:
+   }
+ 
+   bool finish() {
++    if (const uint64_t N = getNumDroppedContexts()) {
++      writeRecord(RawProfileRecord::Dropped);
++      writeNumber(N);
++    }
+     writeRecord(RawProfileRecord::Finish);
+     flush();
+     return !Failed;
+@@ -232,6 +243,11 @@ bool __ctx_profile::initializeProfileFile() {
+   if (!Value || !getEnvironmentVariable(FileNameVariable, Value, Size))
+     return false;
+   callAtExit([] { __llvm_ctx_profile_write_file(nullptr); });
++  if (getEnvironmentVariable("LLVM_CTX_PROFILE_FOLD_RECURSION", Value, Size))
++    __llvm_ctx_profile_set_fold_recursion(internal_atoll(Value));
++  if (getEnvironmentVariable("LLVM_CTX_PROFILE_MAX_MB", Value, Size))
++    __llvm_ctx_profile_set_memory_limit(
++        static_cast<size_t>(internal_atoll(Value)) << 20);
+   return !getEnvironmentVariable("LLVM_CTX_PROFILE_FLAT", Value, Size) ||
+          internal_atoll(Value);
+ }
+diff --git a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+index 7982d84a3017..2d3a4ef53c15 100644
+--- a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
++++ b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+@@ -994,6 +994,77 @@ TEST_F(ContextTest, ThreadsEnd) {
+     }).join();
+ }
+ 
++TEST_F(ContextTest, FoldRecursion) {
++  FunctionData A, B;
++  for (bool Fold : {false, true}) {
++    __llvm_ctx_profile_set_fold_recursion(Fold);
++    auto *Ctx = __llvm_ctx_profile_start_context(&Root, 1, 2, 2);
++    auto *A1 = call(Ctx, Fold, A, 2, /*NumCounters=*/3, /*NumCallsites=*/2);
++    auto *B1 = call(A1, 0, B, 3);
++    auto *A2 = call(B1, 0, A, 2, 3, 2);
++    auto *B2 = call(A2, 0, B, 3);
++    EXPECT_EQ(A1 == A2, Fold);
++    EXPECT_EQ(B1 == B2, Fold);
++    // The one below B doesn't share the context of the one below A.
++    EXPECT_NE(B2, call(A2, 1, B, 3));
++    EXPECT_EQ(A1->recursionTarget(), nullptr);
++    const auto *Link = B1->subContexts()[0];
++    ASSERT_NE(Link, nullptr);
++    EXPECT_EQ(Link->guid(), 2U);
++    EXPECT_EQ(Link->entrycount(), 1U);
++    EXPECT_EQ(Link->recursionTarget(), Fold ? A1 : nullptr);
++    if (Fold) {
++      EXPECT_EQ(A1->entrycount(), 2U);
++      EXPECT_EQ(call(B1, 0, A, 2, 3, 2), A1);
++      EXPECT_EQ(Link->entrycount(), 2U);
++      EXPECT_EQ(A1->entrycount(), 3U);
++    }
++    __llvm_ctx_profile_release_context(&Root);
++  }
++  __llvm_ctx_profile_set_fold_recursion(false);
++
++  // Links are no obstacle for these.
++  struct : ProfileWriter {
++    int Contexts = 0;
++    void startContextSection() override {}
++    void writeContextual(const ContextNode &, const ContextNode *,
++                         uint64_t) override {
++      ++Contexts;
++    }
++    void endContextSection() override {}
++    void startFlatSection() override {}
++    void writeFlat(GUID, const uint64_t *, size_t) override {}
++    void endFlatSection() override {}
++  } W;
++  EXPECT_TRUE(__llvm_ctx_profile_fetch(W));
++  EXPECT_EQ(W.Contexts, 1);
++  __llvm_ctx_profile_start_collection();
++  EXPECT_EQ(Root.CtxRoot->FirstNode->entrycount(), 0U);
++}
++
++TEST_F(ContextTest, MemoryLimit) {
++  __llvm_ctx_profile_set_memory_limit(1);
++  auto *Ctx = __llvm_ctx_profile_start_context(&Root, 1, 2, 2);
++  FunctionData Small, Large, Below;
++  // What was allocated for the root suffices for this one.
++  auto *SmallCtx = call(Ctx, 0, Small, 2);
++  EXPECT_FALSE(isScratch(SmallCtx));
++  EXPECT_EQ(getNumDroppedContexts(), 0U);
++  auto *LargeCtx = call(Ctx, 1, Large, 3, /*NumCounters=*/1 << 18);
++  EXPECT_TRUE(isScratch(LargeCtx));
++  EXPECT_EQ(Ctx->subContexts()[1], nullptr);
++  EXPECT_EQ(getNumDroppedContexts(), 1U);
++  // It has a profile, though.
++  ASSERT_NE(Root.CtxRoot->FirstUnhandledCalleeNode, nullptr);
++  EXPECT_EQ(Root.CtxRoot->FirstUnhandledCalleeNode->guid(), 3U);
++  EXPECT_EQ(Root.CtxRoot->FirstUnhandledCalleeNode->entrycount(), 1U);
++  // Those that exist go on.
++  EXPECT_EQ(call(Ctx, 0, Small, 2), SmallCtx);
++  EXPECT_EQ(SmallCtx->entrycount(), 2U);
++  __llvm_ctx_profile_release_context(&Root);
++  __llvm_ctx_profile_set_memory_limit(0);
++}
++
+ class FileTest : public ContextTest {
+ protected:
+   const std::string Name = testing::TempDir() + "ctx_profile_test.ctxraw";
+@@ -1011,16 +1082,18 @@ protected:
+ 
+ TEST_F(FileTest, Write) {
+   __llvm_ctx_profile_start_collection();
+-  FunctionData A, B, Outside, Unexpected;
++  __llvm_ctx_profile_set_fold_recursion(true);
++  FunctionData A, Outside, Unexpected;
+   __llvm_ctx_profile_get_context(&Outside, &Outside, 0x0102030405060708, 2, 1);
+   auto *Ctx = __llvm_ctx_profile_start_context(&Root, 1, 2, 3);
+   auto *ACtx = call(Ctx, 2, A, 2);
+-  call(ACtx, 0, B, 4);
++  call(ACtx, 0, A, 2);
+   Ctx->counters()[1] = 300;
+   __llvm_ctx_profile_get_context(&Unexpected, &Unexpected, 3, 1, 1);
+   // The root isn't left: that's how it may be at exit.
+   EXPECT_TRUE(__llvm_ctx_profile_write_file(Name.c_str()));
+   __llvm_ctx_profile_release_context(&Root);
++  __llvm_ctx_profile_set_fold_recursion(false);
+   const std::vector<unsigned char> Expected = {
+       0xff, 'l', 'c', 't', 'x', 'r', 'a', 2,
+       // Root: GUID, total entries, callsites, counters
+@@ -1028,9 +1101,9 @@ TEST_F(FileTest, Write) {
+       // Unhandled: GUID, counters
+       2, 3, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+       // Context: callsite, GUID, callsites, counters
+-      3, 2, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1,
+-      // Another below that, and the ends of both and the root
+-      3, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0,
++      3, 2, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2,
++      // Recursion: callsite, GUID, count; the ends of the context and the root
++      4, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+       // Flat: GUID, counters
+       5, 8, 7, 6, 5, 4, 3, 2, 1, 2, 1, 0,
+       // Finish
+diff --git a/llvm/include/llvm/ProfileData/CtxInstrContextNode.h b/llvm/include/llvm/ProfileData/CtxInstrContextNode.h
+index 90eee9afb8c9..1125572c0336 100644
+--- a/llvm/include/llvm/ProfileData/CtxInstrContextNode.h
++++ b/llvm/include/llvm/ProfileData/CtxInstrContextNode.h
+@@ -111,6 +111,24 @@ public:
+   size_t size() const { return getAllocSize(NumCounters, NumCallsites); }
+ 
+   uint64_t entrycount() const { return counters()[0]; }
++
++  /// When the runtime folds recursion (see
++  /// __llvm_ctx_profile_set_fold_recursion), a callee that's already active in
++  /// this context isn't given a context of its own: it shares the one it has.
++  /// The callsite then gets a link, a node with the callee's Guid and one
++  /// counter, the number of such calls. Its only callsite holds the address of
++  /// the shared context with the LSB set, which that of a context never has.
++  /// Following it would not end. Returns nullptr if this isn't a link.
++  const ContextNode *recursionTarget() const {
++    if (NumCallsites != 1)
++      return nullptr;
++    const auto V = reinterpret_cast<uintptr_t>(subContexts()[0]);
++    return V & 1 ? reinterpret_cast<const ContextNode *>(V - 1) : nullptr;
++  }
++  ContextNode *recursionTarget() {
++    return const_cast<ContextNode *>(
++        static_cast<const ContextNode *>(this)->recursionTarget());
++  }
+ };
+ 
+ /// The raw profile that the runtime writes when the program ends (see
+@@ -123,16 +141,20 @@ static constexpr unsigned char RawProfileMagic[8] = {0xff, 'l', 'c', 't',
+ enum class RawProfileRecord : unsigned char {
+   /// Ends the list of subcontexts of the last root or context that isn't ended.
+   End = 0,
+-  /// GUID, total entries, number of callsites, Counters. Followed by Unhandled
+-  /// and Context records and an End.
++  /// GUID, total entries, number of callsites, Counters. Followed by Unhandled,
++  /// Context and Recursion records and an End.
+   Root = 1,
+   /// GUID, Counters.
+   Unhandled = 2,
+   /// Callsite index, GUID, number of callsites, Counters. Followed by Context
+-  /// records and an End.
++  /// and Recursion records and an End.
+   Context = 3,
++  /// Callsite index, GUID, number of calls: see ContextNode::recursionTarget.
++  Recursion = 4,
+   /// GUID, Counters. A flat profile, outside of any root.
+   Flat = 5,
++  /// The number of calls whose context wasn't collected for lack of memory.
++  Dropped = 6,
+   /// The last record: a file without it is incomplete.
+   Finish = 7,
+ };

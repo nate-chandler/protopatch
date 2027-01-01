@@ -1,0 +1,181 @@
+From 9d98adc21ed5b7305cdbfb37c5fef6875028b4ed Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:14:12 -0800
+Subject: [PATCH 22/24] [CtxProf] Fix assumptions about the counters of selects
+
+- The counter counts how often the condition is true, and 0 is as good a value
+  as any other. ProfileAnnotator took it for a missing one, and failed an
+  assertion if the select's block was executed.
+- Inlining may remove a select also because both of its values have become the
+  same, not only because its condition is a constant. Its counter has to go
+  then, instead of failing an assertion or, without that, becoming the one of
+  the next select.
+- A select without a counter, i.e. one with a vector of conditions, got the
+  weights of the one before it.
+---
+ llvm/lib/Analysis/CtxProfAnalysis.cpp         | 28 ++-----
+ llvm/lib/Transforms/Utils/InlineFunction.cpp  | 11 ++-
+ llvm/test/Analysis/CtxProfAnalysis/selects.ll | 75 +++++++++++++++++++
+ 3 files changed, 85 insertions(+), 29 deletions(-)
+ create mode 100644 llvm/test/Analysis/CtxProfAnalysis/selects.ll
+
+diff --git a/llvm/lib/Analysis/CtxProfAnalysis.cpp b/llvm/lib/Analysis/CtxProfAnalysis.cpp
+index ba6338ff73b4..c111742048bf 100644
+--- a/llvm/lib/Analysis/CtxProfAnalysis.cpp
++++ b/llvm/lib/Analysis/CtxProfAnalysis.cpp
+@@ -273,25 +273,6 @@ class ProfileAnnotatorImpl final {
+     return HitExit;
+   }
+ 
+-  bool allNonColdSelectsHaveProfile() const {
+-    for (const auto &BB : F) {
+-      if (getBBInfo(BB).getCount() > 0) {
+-        for (const auto &I : BB) {
+-          if (const auto *SI = dyn_cast<SelectInst>(&I)) {
+-            if (const auto *Inst = CtxProfAnalysis::getSelectInstrumentation(
+-                    *const_cast<SelectInst *>(SI))) {
+-              auto Index = Inst->getIndex()->getZExtValue();
+-              assert(Index < Counters.size());
+-              if (Counters[Index] == 0)
+-                return false;
+-            }
+-          }
+-        }
+-      }
+-    }
+-    return true;
+-  }
+-
+   // This is an adaptation of PGOUseFunc::populateCounters.
+   // FIXME(mtrofin): look into factoring the code to share one implementation.
+   void propagateCounterValues() {
+@@ -316,9 +297,6 @@ class ProfileAnnotatorImpl final {
+            "all outgoing edges have a 0 count. This occurs in non-exiting "
+            "functions (message pumps, usually) which are not supported in the "
+            "contextual profiling case");
+-    assert(allNonColdSelectsHaveProfile() &&
+-           "[ctx-prof] All non-cold select instructions were expected to have "
+-           "a profile.");
+   }
+ 
+ public:
+@@ -615,9 +593,13 @@ bool CtxProfAnalysis::isInstrumentation(const Instruction &I) {
+ InstrProfIncrementInstStep *
+ CtxProfAnalysis::getSelectInstrumentation(SelectInst &SI) {
+   Instruction *Prev = &SI;
+-  while ((Prev = Prev->getPrevNode()))
++  while ((Prev = Prev->getPrevNode())) {
+     if (auto *Step = dyn_cast<InstrProfIncrementInstStep>(Prev))
+       return Step;
++    // Not all selects are instrumented: what's before this one isn't for SI.
++    if (isa<SelectInst>(Prev))
++      break;
++  }
+   return nullptr;
+ }
+ 
+diff --git a/llvm/lib/Transforms/Utils/InlineFunction.cpp b/llvm/lib/Transforms/Utils/InlineFunction.cpp
+index 124bd8756474..961824acdc38 100644
+--- a/llvm/lib/Transforms/Utils/InlineFunction.cpp
++++ b/llvm/lib/Transforms/Utils/InlineFunction.cpp
+@@ -2418,14 +2418,13 @@ remapIndices(Function &Caller, BasicBlock *StartBB,
+           // being resolved, case in which function cloning resolves the value
+           // of the select, and elides the select instruction. If that is the
+           // case, the step parameter of the instrumentation will reflect that.
+-          // We can delete the instrumentation in that case.
+-          if (isa<Constant>(Inc->getStep())) {
+-            assert(!Inc->getNextNode() || !isa<SelectInst>(Inc->getNextNode()));
++          // The select may also be gone because both of its values are the same
++          // now. We can delete the instrumentation in these cases.
++          if (isa<Constant>(Inc->getStep()) ||
++              !isa_and_nonnull<SelectInst>(Inc->getNextNode()))
+             Inc->eraseFromParent();
+-          } else {
+-            assert(isa_and_nonnull<SelectInst>(Inc->getNextNode()));
++          else
+             RewriteInstrIfNeeded(*Inc);
+-          }
+         } else if (Inc != BBID) {
+           // If we're here it means that the BB had more than 1 IDs, presumably
+           // some coming from the callee. We "made up our mind" to keep the
+diff --git a/llvm/test/Analysis/CtxProfAnalysis/selects.ll b/llvm/test/Analysis/CtxProfAnalysis/selects.ll
+new file mode 100644
+index 000000000000..ad8a307f8021
+--- /dev/null
++++ b/llvm/test/Analysis/CtxProfAnalysis/selects.ll
+@@ -0,0 +1,75 @@
++; Selects have a counter for how often their condition is true.
++;
++; RUN: rm -rf %t && split-file %s %t
++; RUN: llvm-ctxprof-util fromYAML --input=%t/profile.yaml --output=%t/profile.ctxprofdata
++; RUN: opt -passes=ctx-instr-gen,module-inline,ctx-prof-flatten %t/test.ll -ctx-profile-force-is-specialized \
++; RUN:   -use-ctx-profile=%t/profile.ctxprofdata -S -o - | FileCheck %s
++;
++; That may be never, however often the select is executed.
++; CHECK-LABEL: define i32 @never_true(
++; CHECK: select i1 %test, i32 %a, i32 %b, !prof ![[NEVER:[0-9]+]]
++;
++; Vectors of conditions aren't instrumented. The counter before the select is
++; another one's.
++; CHECK-LABEL: define <2 x i32> @vector(
++; CHECK: %res = select i1 %test, i32 %a, i32 7, !prof ![[VECTOR:[0-9]+]]
++; CHECK: %vres = select <2 x i1> %vtest, <2 x i32> %v, <2 x i32> zeroinitializer{{$}}
++;
++; When @callee is inlined, both values of the first select are the same. Only
++; its counter goes with it.
++; CHECK-LABEL: define i32 @caller(
++; CHECK-NOT: call i32 @callee
++; CHECK: select i1 %test2.i, i32 %b, i32 1, !prof ![[INLINED:[0-9]+]]
++;
++; CHECK-DAG: ![[NEVER]] = !{!"branch_weights", i32 0, i32 10}
++; CHECK-DAG: ![[VECTOR]] = !{!"branch_weights", i32 4, i32 6}
++; CHECK-DAG: ![[INLINED]] = !{!"branch_weights", i32 3, i32 7}
++
++;--- test.ll
++define i32 @never_true(i32 %a, i32 %b) !guid !0 {
++  %test = icmp eq i32 %a, 0
++  %res = select i1 %test, i32 %a, i32 %b
++  ret i32 %res
++}
++
++define <2 x i32> @vector(i32 %a, <2 x i32> %v) !guid !1 {
++  %test = icmp eq i32 %a, 0
++  %res = select i1 %test, i32 %a, i32 7
++  %vtest = icmp eq <2 x i32> %v, <i32 1, i32 2>
++  %vres = select <2 x i1> %vtest, <2 x i32> %v, <2 x i32> zeroinitializer
++  %out = insertelement <2 x i32> %vres, i32 %res, i32 0
++  ret <2 x i32> %out
++}
++
++define i32 @caller(i32 %a, i32 %b) !guid !2 {
++  %res = call i32 @callee(i32 %a, i32 %b, i32 1)
++  ret i32 %res
++}
++
++define i32 @callee(i32 %a, i32 %b, i32 %c) alwaysinline !guid !3 {
++  %test1 = icmp eq i32 %a, 0
++  %res1 = select i1 %test1, i32 %c, i32 1
++  %test2 = icmp eq i32 %b, 0
++  %res2 = select i1 %test2, i32 %b, i32 %res1
++  ret i32 %res2
++}
++
++!0 = !{i64 1000}
++!1 = !{i64 2000}
++!2 = !{i64 3000}
++!3 = !{i64 4000}
++
++;--- profile.yaml
++Contexts:
++  - Guid: 1000
++    TotalRootEntryCount: 1
++    Counters: [10, 0]
++  - Guid: 2000
++    TotalRootEntryCount: 1
++    Counters: [10, 4]
++  - Guid: 3000
++    TotalRootEntryCount: 1
++    Counters: [10]
++    Callsites:
++      - - Guid: 4000
++          Counters: [10, 5, 3]

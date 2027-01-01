@@ -1,0 +1,164 @@
+From f3b9a6e63e6a096d7704eeda256d6b706809fc2a Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:00:09 -0800
+Subject: [PATCH 16/24] [CtxProf] Don't count the instrumentation as code
+
+When a contextual profile is used, the instrumentation stays in the IR until the
+contexts have been flattened, after ThinLTO, and is removed then. Until that
+happens it made functions larger: each counter and each call cost the inliner 5,
+and counted as an instruction for the import limits of ThinLTO.
+---
+ llvm/include/llvm/Analysis/CtxProfAnalysis.h  |  4 ++
+ llvm/lib/Analysis/CtxProfAnalysis.cpp         |  7 +++
+ llvm/lib/Analysis/InlineCost.cpp              |  6 +-
+ llvm/lib/Analysis/ModuleSummaryAnalysis.cpp   |  5 ++
+ .../CtxProfAnalysis/instrumentation-cost.ll   | 60 +++++++++++++++++++
+ 5 files changed, 80 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/Analysis/CtxProfAnalysis/instrumentation-cost.ll
+
+diff --git a/llvm/include/llvm/Analysis/CtxProfAnalysis.h b/llvm/include/llvm/Analysis/CtxProfAnalysis.h
+index d2a1c07bd58e..ae1f782467a5 100644
+--- a/llvm/include/llvm/Analysis/CtxProfAnalysis.h
++++ b/llvm/include/llvm/Analysis/CtxProfAnalysis.h
+@@ -131,6 +131,10 @@ public:
+   /// Get the instruction instrumenting a BB, or nullptr if not present.
+   LLVM_ABI static InstrProfIncrementInst *getBBInstrumentation(BasicBlock &BB);
+ 
++  /// Whether this belongs to the contextual instrumentation, which is removed
++  /// before code is generated when a contextual profile is used.
++  LLVM_ABI static bool isInstrumentation(const Instruction &I);
++
+   /// Get the step instrumentation associated with a `select`
+   LLVM_ABI static InstrProfIncrementInstStep *
+   getSelectInstrumentation(SelectInst &SI);
+diff --git a/llvm/lib/Analysis/CtxProfAnalysis.cpp b/llvm/lib/Analysis/CtxProfAnalysis.cpp
+index 9df6ab048d38..da37050573f2 100644
+--- a/llvm/lib/Analysis/CtxProfAnalysis.cpp
++++ b/llvm/lib/Analysis/CtxProfAnalysis.cpp
+@@ -578,6 +578,13 @@ InstrProfIncrementInst *CtxProfAnalysis::getBBInstrumentation(BasicBlock &BB) {
+   return nullptr;
+ }
+ 
++bool CtxProfAnalysis::isInstrumentation(const Instruction &I) {
++  // Other kinds of instrumentation refer to a variable with the function's
++  // name.
++  const auto *Instr = dyn_cast<InstrProfCntrInstBase>(&I);
++  return Instr && isa<Function>(Instr->getNameValue());
++}
++
+ InstrProfIncrementInstStep *
+ CtxProfAnalysis::getSelectInstrumentation(SelectInst &SI) {
+   Instruction *Prev = &SI;
+diff --git a/llvm/lib/Analysis/InlineCost.cpp b/llvm/lib/Analysis/InlineCost.cpp
+index 2ecb80683ed8..e3768056e54c 100644
+--- a/llvm/lib/Analysis/InlineCost.cpp
++++ b/llvm/lib/Analysis/InlineCost.cpp
+@@ -20,6 +20,7 @@
+ #include "llvm/Analysis/BlockFrequencyInfo.h"
+ #include "llvm/Analysis/CodeMetrics.h"
+ #include "llvm/Analysis/ConstantFolding.h"
++#include "llvm/Analysis/CtxProfAnalysis.h"
+ #include "llvm/Analysis/DomConditionCache.h"
+ #include "llvm/Analysis/EphemeralValuesCache.h"
+ #include "llvm/Analysis/InstructionSimplify.h"
+@@ -2753,8 +2754,9 @@ CallAnalyzer::analyzeBlock(BasicBlock *BB,
+     // inlining due to debug symbols. Eventually, the number of unsimplified
+     // instructions shouldn't factor into the cost computation, but until then,
+     // hack around it here.
+-    // Similarly, skip pseudo-probes.
+-    if (I.isDebugOrPseudoInst())
++    // Similarly, skip pseudo-probes, and the instrumentation that's only there
++    // to keep a contextual profile up to date while inlining.
++    if (I.isDebugOrPseudoInst() || CtxProfAnalysis::isInstrumentation(I))
+       continue;
+ 
+     // Skip ephemeral values.
+diff --git a/llvm/lib/Analysis/ModuleSummaryAnalysis.cpp b/llvm/lib/Analysis/ModuleSummaryAnalysis.cpp
+index 33caa268b1c6..62ec23a0fefe 100644
+--- a/llvm/lib/Analysis/ModuleSummaryAnalysis.cpp
++++ b/llvm/lib/Analysis/ModuleSummaryAnalysis.cpp
+@@ -23,6 +23,7 @@
+ #include "llvm/Analysis/BlockFrequencyInfo.h"
+ #include "llvm/Analysis/BranchProbabilityInfo.h"
+ #include "llvm/Analysis/ConstantFolding.h"
++#include "llvm/Analysis/CtxProfAnalysis.h"
+ #include "llvm/Analysis/IndirectCallPromotionAnalysis.h"
+ #include "llvm/Analysis/LoopInfo.h"
+ #include "llvm/Analysis/MemoryProfileInfo.h"
+@@ -400,6 +401,10 @@ static void computeFunctionSummary(
+     for (const Instruction &I : BB) {
+       if (I.isDebugOrPseudoInst())
+         continue;
++      // This will be removed after importing. All it refers to are this function
++      // and those it calls.
++      if (CtxProfAnalysis::isInstrumentation(I))
++        continue;
+       ++NumInsts;
+ 
+       // Regular LTO module doesn't participate in ThinLTO import,
+diff --git a/llvm/test/Analysis/CtxProfAnalysis/instrumentation-cost.ll b/llvm/test/Analysis/CtxProfAnalysis/instrumentation-cost.ll
+new file mode 100644
+index 000000000000..c38f83d64535
+--- /dev/null
++++ b/llvm/test/Analysis/CtxProfAnalysis/instrumentation-cost.ll
+@@ -0,0 +1,60 @@
++; The instrumentation for contextual profiles is removed before code is
++; generated: it doesn't make a function larger, neither for the inliner nor for
++; ThinLTO.
++;
++; RUN: rm -rf %t && split-file %s %t
++; RUN: opt -disable-output -passes='print<inline-cost>' %t/plain.ll 2>&1 | FileCheck %s --check-prefix=COST
++; RUN: opt -passes=ctx-instr-gen -profile-context-root=caller %t/plain.ll -S -o %t/instrumented.ll
++; RUN: FileCheck %s --input-file=%t/instrumented.ll --check-prefix=INSTRUMENTED
++; RUN: opt -disable-output -passes='print<inline-cost>' %t/instrumented.ll 2>&1 | FileCheck %s --check-prefix=COST
++;
++; INSTRUMENTED: define void @callee(
++; INSTRUMENTED: call void @llvm.instrprof.increment(ptr @callee,
++; INSTRUMENTED: call void @llvm.instrprof.increment(ptr @callee,
++; INSTRUMENTED: call void @llvm.instrprof.callsite(ptr @callee,
++;
++; COST: Analyzing call of callee...
++; COST: NumInstructions: 5
++; COST: Cost: 10
++;
++; RUN: opt -module-summary %t/plain.ll -o - | llvm-dis | FileCheck %s --check-prefix=SUMMARY
++; RUN: opt -module-summary %t/instrumented.ll -o - | llvm-dis | FileCheck %s --check-prefix=SUMMARY
++; SUMMARY: gv: (name: "callee", {{.*}} insts: 5, calls: ((callee: ^[[#]]))
++;
++; Other instrumentation stays, and costs something.
++; RUN: opt -disable-output -passes='print<inline-cost>' %t/other.ll 2>&1 | FileCheck %s --check-prefix=OTHER
++; OTHER: Analyzing call of callee...
++; OTHER: NumInstructions: 2
++
++;--- plain.ll
++declare void @sink()
++
++define void @callee(i32 %n) {
++  %c = icmp eq i32 %n, 0
++  br i1 %c, label %yes, label %no
++
++yes:
++  call void @sink()
++  ret void
++
++no:
++  ret void
++}
++
++define void @caller(i32 %n) {
++  call void @callee(i32 %n)
++  ret void
++}
++
++;--- other.ll
++@__profn_callee = private constant [6 x i8] c"callee"
++
++define void @callee() {
++  call void @llvm.instrprof.increment(ptr @__profn_callee, i64 0, i32 1, i32 0)
++  ret void
++}
++
++define void @caller() {
++  call void @callee()
++  ret void
++}

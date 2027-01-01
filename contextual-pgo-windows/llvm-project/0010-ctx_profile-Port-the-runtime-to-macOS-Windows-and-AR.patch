@@ -1,0 +1,602 @@
+From b960498fa1a190a30dcaccbed2926fe35dba1c06 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 07:17:10 -0800
+Subject: [PATCH 10/24] [ctx_profile] Port the runtime to macOS, Windows and
+ ARM64
+
+The runtime for contextual profiles was built for x86_64 Linux only. Nothing in
+it is specific to that, apart from:
+
+- Thread-local variables: use sanitizer_common's THREADLOCAL.
+- The buffer for scratch contexts, 1 MB in TLS. On Windows the initial contents
+  of thread-local variables are part of each program and shared library, zeros
+  included, and are copied when a thread starts. Allocate it when a thread first
+  needs it.
+- The detection of roots, which needs pthreads, an unwinder and dladdr. It works
+  on macOS, with the frame pointer based unwinder. On Windows it's left out for
+  now: roots have to be named.
+
+On Windows, compile it like sanitizer_common: in particular, without naming a C
+runtime to link with.
+
+The tests run on macOS as well.
+---
+ .../cmake/Modules/AllSupportedArchDefs.cmake  |  2 +-
+ compiler-rt/cmake/config-ix.cmake             |  3 +-
+ compiler-rt/lib/ctx_profile/CMakeLists.txt    | 15 +++++
+ .../lib/ctx_profile/CtxInstrProfiling.cpp     | 55 +++++++++++++------
+ .../lib/ctx_profile/CtxInstrProfiling.h       |  6 +-
+ .../ctx_profile/CtxInstrProfilingPlatform.cpp | 51 +++++++++++++++++
+ .../ctx_profile/CtxInstrProfilingPlatform.h   | 27 +++++++++
+ .../lib/ctx_profile/RootAutoDetector.cpp      | 22 ++++++++
+ .../lib/ctx_profile/RootAutoDetector.h        | 10 +++-
+ .../lib/ctx_profile/tests/CMakeLists.txt      | 24 ++++++--
+ .../tests/CtxInstrProfilingTest.cpp           | 10 ++++
+ compiler-rt/test/ctx_profile/CMakeLists.txt   | 11 +++-
+ .../TestCases/autodetect-roots.cpp            |  2 +-
+ .../test/ctx_profile/Unit/lit.site.cfg.py.in  |  2 +-
+ compiler-rt/test/ctx_profile/lit.cfg.py       | 16 +++++-
+ 15 files changed, 218 insertions(+), 38 deletions(-)
+ create mode 100644 compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.cpp
+ create mode 100644 compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.h
+
+diff --git a/compiler-rt/cmake/Modules/AllSupportedArchDefs.cmake b/compiler-rt/cmake/Modules/AllSupportedArchDefs.cmake
+index 9c03892dffe5..9c2917de2145 100644
+--- a/compiler-rt/cmake/Modules/AllSupportedArchDefs.cmake
++++ b/compiler-rt/cmake/Modules/AllSupportedArchDefs.cmake
+@@ -97,7 +97,7 @@ set(ALL_MEMPROF_SUPPORTED_ARCH ${X86_64})
+ set(ALL_PROFILE_SUPPORTED_ARCH ${X86} ${X86_64} ${ARM32} ${ARM64} ${PPC32} ${PPC64}
+     ${MIPS32} ${MIPS64} ${S390X} ${SPARC} ${SPARCV9} ${HEXAGON} ${AMDGPU} ${NVPTX}
+     ${RISCV32} ${RISCV64} ${LOONGARCH64} ${WASM32})
+-set(ALL_CTX_PROFILE_SUPPORTED_ARCH ${X86_64})
++set(ALL_CTX_PROFILE_SUPPORTED_ARCH ${X86_64} ${ARM64})
+ if (OS_NAME MATCHES "FreeBSD")
+   set(ALL_TSAN_SUPPORTED_ARCH ${X86_64} ${MIPS64} ${ARM64})
+ else()
+diff --git a/compiler-rt/cmake/config-ix.cmake b/compiler-rt/cmake/config-ix.cmake
+index 083f1c98d0f1..9aef4ab30ef8 100644
+--- a/compiler-rt/cmake/config-ix.cmake
++++ b/compiler-rt/cmake/config-ix.cmake
+@@ -475,6 +475,7 @@ if(APPLE)
+ 
+   set(SANITIZER_COMMON_SUPPORTED_OS osx)
+   set(PROFILE_SUPPORTED_OS osx)
++  set(CTX_PROFILE_SUPPORTED_OS osx)
+   set(TSAN_SUPPORTED_OS osx)
+   set(TYSAN_SUPPORTED_OS osx)
+   set(XRAY_SUPPORTED_OS osx)
+@@ -854,7 +855,7 @@ else()
+ endif()
+ 
+ if (COMPILER_RT_HAS_SANITIZER_COMMON AND CTX_PROFILE_SUPPORTED_ARCH AND
+-    OS_NAME MATCHES "Linux")
++    OS_NAME MATCHES "Darwin|Linux|Windows")
+   set(COMPILER_RT_HAS_CTX_PROFILE TRUE)
+ else()
+   set(COMPILER_RT_HAS_CTX_PROFILE FALSE)
+diff --git a/compiler-rt/lib/ctx_profile/CMakeLists.txt b/compiler-rt/lib/ctx_profile/CMakeLists.txt
+index 525421e2a093..caa546953200 100644
+--- a/compiler-rt/lib/ctx_profile/CMakeLists.txt
++++ b/compiler-rt/lib/ctx_profile/CMakeLists.txt
+@@ -2,12 +2,14 @@ add_compiler_rt_component(ctx_profile)
+ 
+ set(CTX_PROFILE_SOURCES
+   CtxInstrProfiling.cpp
++  CtxInstrProfilingPlatform.cpp
+   RootAutoDetector.cpp
+   )
+ 
+ set(CTX_PROFILE_HEADERS
+   CtxInstrContextNode.h
+   CtxInstrProfiling.h
++  CtxInstrProfilingPlatform.h
+   RootAutoDetector.h
+   )
+ 
+@@ -23,12 +25,25 @@ append_list_if(COMPILER_RT_HAS_WGNU_ANONYMOUS_STRUCT_FLAG -Wno-gnu-anonymous-str
+ # Check the locking annotations, like sanitizer_common does.
+ list(APPEND EXTRA_FLAGS ${THREAD_SAFETY_FLAGS})
+ 
++if(MSVC)
++  # As for sanitizer_common, which this gets linked with. /Zl: it's the program
++  # that chooses the C runtime.
++  set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
++  list(APPEND EXTRA_FLAGS ${SANITIZER_COMMON_CFLAGS} /Zl)
++  append_rtti_flag(OFF EXTRA_FLAGS)
++endif()
++
+ if(COMPILER_RT_INCLUDE_TESTS)
+   add_subdirectory(tests)
+ endif()
+ 
++if(APPLE)
++  set(OS_OPTION OS ${CTX_PROFILE_SUPPORTED_OS})
++endif()
++
+ add_compiler_rt_runtime(clang_rt.ctx_profile
+   STATIC
++  ${OS_OPTION}
+   ARCHS ${CTX_PROFILE_SUPPORTED_ARCH}
+   OBJECT_LIBS RTSanitizerCommon RTSanitizerCommonLibc RTSanitizerCommonSymbolizer
+   CFLAGS ${EXTRA_FLAGS}
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+index a4ca265c3ed7..804ffb57339c 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+@@ -7,6 +7,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "CtxInstrProfiling.h"
++#include "CtxInstrProfilingPlatform.h"
+ #include "RootAutoDetector.h"
+ #include "sanitizer_common/sanitizer_allocator_internal.h"
+ #include "sanitizer_common/sanitizer_atomic.h"
+@@ -44,10 +45,14 @@ __sanitizer::atomic_uint64_t FlatProfileLockMisses = {};
+ 
+ // Depth of active root entries on this thread, regardless of whether this
+ // thread collects a contextual profile for those roots.
+-__thread uint32_t UnderContextDepth = 0;
++THREADLOCAL uint32_t UnderContextDepth = 0;
+ // Depth of active entries into __llvm_ctx_profile_current_context_root on this
+ // thread, so Taken is unlocked only when the outermost entry exits.
+-__thread uint32_t CurrentRootDepth = 0;
++THREADLOCAL uint32_t CurrentRootDepth = 0;
++
++// See getScratchContext.
++THREADLOCAL char *ScratchBuffer = nullptr;
++
+ __sanitizer::atomic_uint8_t ProfilingStarted = {};
+ 
+ __sanitizer::atomic_uintptr_t RootDetector = {};
+@@ -166,17 +171,30 @@ __sanitizer::SpinMutex FlatCtxArenaMutex;
+ // Eventually this can be replaced with per-function buffers, a'la the typical
+ // (flat) instrumented FDO buffers. The clobbering aspect won't apply there, but
+ // the part about determining the nature of the subcontexts does.
+-__thread char __Buffer[kBuffSize] = {0};
++// This isn't an array in TLS because on Windows the initial contents of that,
++// zeros included, are part of each program and shared library, and are copied
++// for each thread.
++static void freeScratchBuffer() {
++  if (ScratchBuffer)
++    __sanitizer::UnmapOrDie(ScratchBuffer, kBuffSize);
++  ScratchBuffer = nullptr;
++}
+ 
+-#define TheScratchContext                                                      \
+-  markAsScratch(reinterpret_cast<ContextNode *>(__Buffer))
++static ContextNode *getScratchContext() {
++  if (!ScratchBuffer) {
++    callAtThreadExit(freeScratchBuffer);
++    ScratchBuffer = static_cast<char *>(
++        __sanitizer::MmapOrDie(kBuffSize, "ctxprof scratch context"));
++  }
++  return markAsScratch(reinterpret_cast<ContextNode *>(ScratchBuffer));
++}
+ 
+ // init the TLSes
+-__thread void *volatile __llvm_ctx_profile_expected_callee[2] = {nullptr,
+-                                                                 nullptr};
+-__thread ContextNode **volatile __llvm_ctx_profile_callsite[2] = {0, 0};
++THREADLOCAL void *volatile __llvm_ctx_profile_expected_callee[2] = {nullptr,
++                                                                    nullptr};
++THREADLOCAL ContextNode **volatile __llvm_ctx_profile_callsite[2] = {0, 0};
+ 
+-__thread ContextRoot *volatile __llvm_ctx_profile_current_context_root =
++THREADLOCAL ContextRoot *volatile __llvm_ctx_profile_current_context_root =
+     nullptr;
+ 
+ Arena::Arena(uint32_t Size) : Size(Size) {
+@@ -317,7 +335,7 @@ ContextNode *tryStartContextGivenRoot(ContextRoot *Root, GUID Guid,
+       assert(CurrentRootDepth < UINT32_MAX);
+       ++CurrentRootDepth;
+     }
+-    return TheScratchContext;
++    return getScratchContext();
+   }
+   if (Root->Taken.TryLock()) {
+     __llvm_ctx_profile_current_context_root = Root;
+@@ -326,7 +344,7 @@ ContextNode *tryStartContextGivenRoot(ContextRoot *Root, GUID Guid,
+     return Root->FirstNode;
+   }
+   // If this thread couldn't take the lock, return scratch context.
+-  return TheScratchContext;
++  return getScratchContext();
+ }
+ 
+ ContextNode *getUnhandledContext(FunctionData &Data, void *Callee, GUID Guid,
+@@ -365,10 +383,10 @@ ContextNode *getUnhandledContext(FunctionData &Data, void *Callee, GUID Guid,
+     }
+     if (UnderContextDepth > 0 ||
+         !__sanitizer::atomic_load_relaxed(&ProfilingStarted))
+-      return TheScratchContext;
++      return getScratchContext();
+     auto *Flat = getFlatProfile(Data, Callee, Guid, NumCounters);
+     if (!Flat)
+-      return TheScratchContext;
++      return getScratchContext();
+     return markAsScratch(onContextEnter(*Flat));
+   }
+   auto [Iter, Ins] = CtxRoot->Unhandled.insert({Guid, nullptr});
+@@ -435,11 +453,12 @@ ContextNode *__llvm_ctx_profile_get_context(FunctionData *Data, void *Callee,
+                                          NumCallsites);
+   if (Ret->callsites_size() != NumCallsites ||
+       Ret->counters_size() != NumCounters)
+-    __sanitizer::Printf("[ctxprof] Returned ctx differs from what's asked: "
+-                        "Context: %p, Asked: %lu %u %u, Got: %lu %u %u \n",
+-                        reinterpret_cast<void *>(Ret), Guid, NumCallsites,
+-                        NumCounters, Ret->guid(), Ret->callsites_size(),
+-                        Ret->counters_size());
++    __sanitizer::Printf(
++        "[ctxprof] Returned ctx differs from what's asked: "
++        "Context: %p, Asked: %llu %u %u, Got: %llu %u %u \n",
++        reinterpret_cast<void *>(Ret), static_cast<unsigned long long>(Guid),
++        NumCallsites, NumCounters, static_cast<unsigned long long>(Ret->guid()),
++        Ret->callsites_size(), Ret->counters_size());
+   onContextEnter(*Ret);
+   return Ret;
+ }
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
+index 4f5a855e20a3..8faea2e17524 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
+@@ -188,14 +188,14 @@ extern "C" {
+ //
+ /// TLS where LLVM stores the pointer of the called value, as part of lowering a
+ /// llvm.instrprof.callsite
+-extern __thread void *volatile __llvm_ctx_profile_expected_callee[2];
++extern THREADLOCAL void *volatile __llvm_ctx_profile_expected_callee[2];
+ /// TLS where LLVM stores the pointer inside a caller's subcontexts vector that
+ /// corresponds to the callsite being lowered.
+-extern __thread ContextNode **volatile __llvm_ctx_profile_callsite[2];
++extern THREADLOCAL ContextNode **volatile __llvm_ctx_profile_callsite[2];
+ 
+ // __llvm_ctx_profile_current_context_root is exposed for unit testing,
+ // othwerise it's only used internally by compiler-rt/ctx_profile.
+-extern __thread __ctx_profile::ContextRoot
++extern THREADLOCAL __ctx_profile::ContextRoot
+     *volatile __llvm_ctx_profile_current_context_root;
+ 
+ /// called by LLVM in the entry BB of a "entry point" function. The returned
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.cpp
+new file mode 100644
+index 000000000000..91481598a923
+--- /dev/null
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.cpp
+@@ -0,0 +1,51 @@
++//===- CtxInstrProfilingPlatform.cpp - operating system functions ---------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "CtxInstrProfilingPlatform.h"
++#include "sanitizer_common/sanitizer_platform.h"
++
++#if SANITIZER_WINDOWS
++#define WIN32_LEAN_AND_MEAN
++#define NOGDI
++#include <windows.h>
++#else
++#include <pthread.h>
++#endif
++
++using namespace __ctx_profile;
++
++#if SANITIZER_WINDOWS
++static void (*ThreadExitFunction)() = nullptr;
++
++void __ctx_profile::callAtThreadExit(void (*F)()) { ThreadExitFunction = F; }
++
++// The loader calls this for each program and shared library.
++// It's the last one of the callbacks (the linker sorts these sections by name,
++// up to .CRT$XLZ): after the destructors of thread-local variables, which may
++// be instrumented.
++static void NTAPI onEvent(PVOID, DWORD Reason, PVOID) {
++  if (Reason == DLL_THREAD_DETACH && ThreadExitFunction)
++    ThreadExitFunction();
++}
++
++#pragma section(".CRT$XLY", long, read)
++extern "C" __declspec(allocate(".CRT$XLY")) const PIMAGE_TLS_CALLBACK
++    __llvm_ctx_profile_tls_callback = onEvent;
++#pragma comment(linker, "/include:_tls_used")
++#pragma comment(linker, "/include:__llvm_ctx_profile_tls_callback")
++#else
++void __ctx_profile::callAtThreadExit(void (*F)()) {
++  static pthread_once_t Once = PTHREAD_ONCE_INIT;
++  static pthread_key_t Key;
++  pthread_once(&Once, [] {
++    pthread_key_create(&Key,
++                       [](void *F) { reinterpret_cast<void (*)()>(F)(); });
++  });
++  pthread_setspecific(Key, reinterpret_cast<void *>(F));
++}
++#endif
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.h b/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.h
+new file mode 100644
+index 000000000000..b265c071b1df
+--- /dev/null
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfilingPlatform.h
+@@ -0,0 +1,27 @@
++//===- CtxInstrProfilingPlatform.h - operating system functions -*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// What the contextual profiling runtime needs from the operating system and
++// sanitizer_common doesn't have. These functions are apart from the rest
++// because windows.h has a GUID of its own.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef CTX_PROFILE_CTXINSTRPROFILINGPLATFORM_H_
++#define CTX_PROFILE_CTXINSTRPROFILINGPLATFORM_H_
++
++#include "sanitizer_common/sanitizer_internal_defs.h"
++
++namespace __ctx_profile {
++using ::__sanitizer::uptr;
++
++/// Call `F` when the calling thread ends. `F` has to be the same each time.
++void callAtThreadExit(void (*F)());
++} // namespace __ctx_profile
++
++#endif // CTX_PROFILE_CTXINSTRPROFILINGPLATFORM_H_
+diff --git a/compiler-rt/lib/ctx_profile/RootAutoDetector.cpp b/compiler-rt/lib/ctx_profile/RootAutoDetector.cpp
+index 7527f0bda2a7..fddf23f679a1 100644
+--- a/compiler-rt/lib/ctx_profile/RootAutoDetector.cpp
++++ b/compiler-rt/lib/ctx_profile/RootAutoDetector.cpp
+@@ -12,21 +12,42 @@
+ #include "sanitizer_common/sanitizer_common.h"
+ #include "sanitizer_common/sanitizer_placement_new.h" // IWYU pragma: keep (DenseMap)
+ #include <assert.h>
++#if !SANITIZER_WINDOWS
+ #include <dlfcn.h>
+ #include <pthread.h>
++#endif
+ 
+ using namespace __ctx_profile;
++
++#if SANITIZER_WINDOWS
++// FIXME: this needs a thread, and a way to get from the address of a call to
++// the start of the function (e.g. RtlLookupFunctionEntry).
++void RootAutoDetector::start() {
++  Printf("[ctxprof] Detecting roots isn't supported on Windows: name them with "
++         "-profile-context-root or __llvm_ctx_profile_set_roots\n");
++}
++void RootAutoDetector::join() {}
++void RootAutoDetector::sample() {}
++#else
+ template <typename T> using Set = DenseMap<T, bool>;
+ 
+ namespace __sanitizer {
+ void BufferedStackTrace::UnwindImpl(uptr pc, uptr bp, void *context,
+                                     bool request_fast, u32 max_depth) {
++#if SANITIZER_APPLE
++  // There's only the fast variant.
++  uptr top = 0;
++  uptr bottom = 0;
++  GetThreadStackTopAndBottom(false, &top, &bottom);
++  UnwindFast(pc, bp, top, bottom, max_depth);
++#else
+   // We can't implement the fast variant. The fast variant ends up invoking an
+   // external allocator, because of pthread_attr_getstack. If this happens
+   // during an allocation of the program being instrumented, a non-reentrant
+   // lock may be taken (this was observed). The allocator called by
+   // pthread_attr_getstack will also try to take that lock.
+   UnwindSlow(pc, max_depth);
++#endif
+ }
+ } // namespace __sanitizer
+ 
+@@ -191,3 +212,4 @@ DenseMap<uptr, uint64_t> PerThreadCallsiteTrie::determineRoots() const {
+   }
+   return Result;
+ }
++#endif // SANITIZER_WINDOWS
+diff --git a/compiler-rt/lib/ctx_profile/RootAutoDetector.h b/compiler-rt/lib/ctx_profile/RootAutoDetector.h
+index 2e0307ca03c7..b855c4f2a212 100644
+--- a/compiler-rt/lib/ctx_profile/RootAutoDetector.h
++++ b/compiler-rt/lib/ctx_profile/RootAutoDetector.h
+@@ -13,7 +13,9 @@
+ #include "sanitizer_common/sanitizer_internal_defs.h"
+ #include "sanitizer_common/sanitizer_stacktrace.h"
+ #include "sanitizer_common/sanitizer_vector.h"
++#if !SANITIZER_WINDOWS
+ #include <pthread.h>
++#endif
+ #include <sanitizer/common_interface_defs.h>
+ 
+ using namespace __asan;
+@@ -58,8 +60,10 @@ public:
+ class RootAutoDetector final {
+   // A prime number. We may want to make this configurable at collection start.
+   static const uint64_t SampleRate = 6113;
+-  const unsigned WaitSeconds;
++  [[maybe_unused]] const unsigned WaitSeconds;
++#if !SANITIZER_WINDOWS
+   pthread_t WorkerThread;
++#endif
+ 
+   struct PerThreadSamples {
+     PerThreadSamples(RootAutoDetector &Parent);
+@@ -70,8 +74,8 @@ class RootAutoDetector final {
+   SpinMutex AllSamplesMutex;
+   SANITIZER_GUARDED_BY(AllSamplesMutex)
+   Vector<PerThreadSamples *> AllSamples;
+-  atomic_uintptr_t &FunctionDataListHead;
+-  atomic_uintptr_t &Self;
++  [[maybe_unused]] atomic_uintptr_t &FunctionDataListHead;
++  [[maybe_unused]] atomic_uintptr_t &Self;
+   void collectStack();
+ 
+ public:
+diff --git a/compiler-rt/lib/ctx_profile/tests/CMakeLists.txt b/compiler-rt/lib/ctx_profile/tests/CMakeLists.txt
+index 0954d5cd3448..c77dbaa10a54 100644
+--- a/compiler-rt/lib/ctx_profile/tests/CMakeLists.txt
++++ b/compiler-rt/lib/ctx_profile/tests/CMakeLists.txt
+@@ -23,6 +23,7 @@ file(GLOB CTX_PROFILE_HEADERS ../*.h)
+ 
+ set(CTX_PROFILE_SOURCES
+   ../CtxInstrProfiling.cpp
++  ../CtxInstrProfilingPlatform.cpp
+   ../RootAutoDetector.cpp)
+ 
+ set(CTX_PROFILE_UNITTESTS
+@@ -40,6 +41,11 @@ set(CTX_PROFILE_UNITTEST_LINK_FLAGS
+ 
+ list(APPEND CTX_PROFILE_UNITTEST_LINK_FLAGS -pthread)
+ 
++if(APPLE)
++  list(APPEND CTX_PROFILE_UNITTEST_CFLAGS ${DARWIN_osx_CFLAGS})
++  list(APPEND CTX_PROFILE_UNITTEST_LINK_FLAGS ${DARWIN_osx_LINK_FLAGS})
++endif()
++
+ set(CTX_PROFILE_UNITTEST_DEPS)
+ if (TARGET cxx-headers OR HAVE_LIBCXX)
+   list(APPEND CTX_PROFILE_UNITTEST_DEPS cxx-headers)
+@@ -51,13 +57,21 @@ set(CTX_PROFILE_UNITTEST_LINK_LIBRARIES
+ append_list_if(COMPILER_RT_HAS_LIBDL -ldl CTX_PROFILE_UNITTEST_LINK_LIBRARIES)
+ 
+ macro (add_ctx_profile_tests_for_arch arch)
++  if(APPLE)
++    set(CTX_PROFILE_OBJECTS_SUFFIX osx)
++  else()
++    set(CTX_PROFILE_OBJECTS_SUFFIX ${arch})
++  endif()
+   set(CTX_PROFILE_TEST_RUNTIME_OBJECTS
+-    $<TARGET_OBJECTS:RTSanitizerCommon.${arch}>
+-    $<TARGET_OBJECTS:RTSanitizerCommonCoverage.${arch}>
+-    $<TARGET_OBJECTS:RTSanitizerCommonLibc.${arch}>
+-    $<TARGET_OBJECTS:RTSanitizerCommonSymbolizer.${arch}>
+-    $<TARGET_OBJECTS:RTSanitizerCommonSymbolizerInternal.${arch}>
++    $<TARGET_OBJECTS:RTSanitizerCommon.${CTX_PROFILE_OBJECTS_SUFFIX}>
++    $<TARGET_OBJECTS:RTSanitizerCommonCoverage.${CTX_PROFILE_OBJECTS_SUFFIX}>
++    $<TARGET_OBJECTS:RTSanitizerCommonLibc.${CTX_PROFILE_OBJECTS_SUFFIX}>
++    $<TARGET_OBJECTS:RTSanitizerCommonSymbolizer.${CTX_PROFILE_OBJECTS_SUFFIX}>
+   )
++  if(TARGET RTSanitizerCommonSymbolizerInternal.${CTX_PROFILE_OBJECTS_SUFFIX})
++    list(APPEND CTX_PROFILE_TEST_RUNTIME_OBJECTS
++      $<TARGET_OBJECTS:RTSanitizerCommonSymbolizerInternal.${CTX_PROFILE_OBJECTS_SUFFIX}>)
++  endif()
+   set(CTX_PROFILE_TEST_RUNTIME RTCtxProfileTest.${arch})
+   add_library(${CTX_PROFILE_TEST_RUNTIME} STATIC ${CTX_PROFILE_TEST_RUNTIME_OBJECTS})
+   set_target_properties(${CTX_PROFILE_TEST_RUNTIME} PROPERTIES
+diff --git a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+index 5fb048512bf3..e74b2c8d41d2 100644
+--- a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
++++ b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+@@ -938,3 +938,13 @@ TEST_F(ContextTest, RecursiveHeldRootUnlocksOnlyOnOutermostExit) {
+   EXPECT_TRUE(__llvm_ctx_profile_fetch(W));
+   EXPECT_EQ(W.FlatsWritten, 1);
+ }
++
++TEST_F(ContextTest, ThreadsEnd) {
++  // Each allocates memory for its scratch context.
++  FunctionData FData;
++  for (int I = 0; I < 100; ++I)
++    std::thread([&] {
++      EXPECT_TRUE(
++          isScratch(__llvm_ctx_profile_get_context(&FData, &FData, 2, 3, 1)));
++    }).join();
++}
+diff --git a/compiler-rt/test/ctx_profile/CMakeLists.txt b/compiler-rt/test/ctx_profile/CMakeLists.txt
+index fc3b3f3ec431..667edb1655a4 100644
+--- a/compiler-rt/test/ctx_profile/CMakeLists.txt
++++ b/compiler-rt/test/ctx_profile/CMakeLists.txt
+@@ -3,7 +3,7 @@ set(CTX_PROFILE_LIT_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+ set(CTX_PROFILE_TESTSUITES)
+ 
+ macro(get_bits_for_arch arch bits)
+-  if (${arch} MATCHES "x86_64")
++  if (${arch} MATCHES "x86_64|arm64|aarch64")
+     set(${bits} 64)
+   else()
+     message(FATAL_ERROR "Unexpected target architecture: ${arch}")
+@@ -12,7 +12,12 @@ endmacro()
+ 
+ set(CTX_PROFILE_TEST_DEPS ${SANITIZER_COMMON_LIT_TEST_DEPS} ctx_profile)
+ 
+-foreach(arch ${CTX_PROFILE_SUPPORTED_ARCH})
++set(CTX_PROFILE_TEST_ARCH ${CTX_PROFILE_SUPPORTED_ARCH})
++if(APPLE)
++  darwin_filter_host_archs(CTX_PROFILE_SUPPORTED_ARCH CTX_PROFILE_TEST_ARCH)
++endif()
++
++foreach(arch ${CTX_PROFILE_TEST_ARCH})
+   set(CTX_PROFILE_TEST_TARGET_ARCH ${arch})
+   string(TOLOWER "-${arch}-${OS_NAME}" CTX_PROFILE_TEST_CONFIG_SUFFIX)
+   string(TOUPPER ${arch} ARCH_UPPER_CASE)
+@@ -25,7 +30,7 @@ foreach(arch ${CTX_PROFILE_SUPPORTED_ARCH})
+ endforeach()
+ 
+ # Add unit tests.
+-foreach(arch ${CTX_PROFILE_SUPPORTED_ARCH})
++foreach(arch ${CTX_PROFILE_TEST_ARCH})
+   string(TOUPPER ${arch} ARCH_UPPER_CASE)
+   set(CONFIG_NAME ${ARCH_UPPER_CASE}${OS_NAME}Config)
+   configure_lit_site_cfg(
+diff --git a/compiler-rt/test/ctx_profile/TestCases/autodetect-roots.cpp b/compiler-rt/test/ctx_profile/TestCases/autodetect-roots.cpp
+index a6e0d920cbc8..b9584a7dfb87 100644
+--- a/compiler-rt/test/ctx_profile/TestCases/autodetect-roots.cpp
++++ b/compiler-rt/test/ctx_profile/TestCases/autodetect-roots.cpp
+@@ -10,7 +10,7 @@
+ // for here.
+ //
+ // RUN: %clangxx %s %ctxprofilelib -I%t_include -O2 -o %t.bin \
+-// RUN:   -mllvm -profile-context-root="<autodetect>" -g -Wl,-export-dynamic
++// RUN:   -mllvm -profile-context-root="<autodetect>" -g %exportdynamic
+ //
+ // Run the binary, and observe the profile fetch handler's output.
+ // RUN %t.bin | FileCheck %s
+diff --git a/compiler-rt/test/ctx_profile/Unit/lit.site.cfg.py.in b/compiler-rt/test/ctx_profile/Unit/lit.site.cfg.py.in
+index 3fa9a7a2780e..b61eb19a1daa 100644
+--- a/compiler-rt/test/ctx_profile/Unit/lit.site.cfg.py.in
++++ b/compiler-rt/test/ctx_profile/Unit/lit.site.cfg.py.in
+@@ -11,7 +11,7 @@ lit_config.load_config(config, "@COMPILER_RT_BINARY_DIR@/unittests/lit.common.un
+ # Setup config name.
+ config.name = 'CtxProfile-Unit'
+ config.target_arch = "@arch@"
+-assert config.target_arch == 'x86_64'
++assert config.target_arch in ('x86_64', 'arm64', 'aarch64')
+ 
+ config.test_exec_root = os.path.join("@COMPILER_RT_BINARY_DIR@",
+                                      "lib", "ctx_profile", "tests")
+diff --git a/compiler-rt/test/ctx_profile/lit.cfg.py b/compiler-rt/test/ctx_profile/lit.cfg.py
+index 75367d95a47b..6b2d85ad2834 100644
+--- a/compiler-rt/test/ctx_profile/lit.cfg.py
++++ b/compiler-rt/test/ctx_profile/lit.cfg.py
+@@ -7,7 +7,7 @@ import re
+ import lit.formats
+ 
+ # Only run the tests on supported OSs.
+-if config.target_os not in ["Linux"]:
++if config.target_os not in ["Darwin", "Linux"]:
+     config.unsupported = True
+ 
+ 
+@@ -37,6 +37,18 @@ config.substitutions.append(
+ config.substitutions.append(
+     (
+         "%ctxprofilelib",
+-        "-L%s -lclang_rt.ctx_profile%s" % (config.compiler_rt_libdir, config.target_suffix)
++        "%s/libclang_rt.ctx_profile_osx.a" % config.compiler_rt_libdir
++        if config.target_os == "Darwin"
++        else "-L%s -lclang_rt.ctx_profile%s"
++        % (config.compiler_rt_libdir, config.target_suffix),
++    )
++)
++
++config.substitutions.append(
++    (
++        "%exportdynamic",
++        "-Wl,-export_dynamic"
++        if config.target_os == "Darwin"
++        else "-Wl,-export-dynamic",
+     )
+ )

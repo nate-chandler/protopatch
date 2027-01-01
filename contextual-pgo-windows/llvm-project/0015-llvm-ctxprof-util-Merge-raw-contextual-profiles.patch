@@ -1,0 +1,1255 @@
+From 4697c78bda9af8a9654c7198214d8c75f3ca7d2c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 07:44:33 -0800
+Subject: [PATCH 15/24] [llvm-ctxprof-util] Merge raw contextual profiles
+
+A program that writes its contextual profile when it exits leaves one file for
+each process. "llvm-ctxprof-util merge" adds up any number of them, or whole
+directories, and writes the profile that the compiler loads.
+
+- The counters are scaled to the number of times that the root was entered, if
+  contexts weren't collected each time.
+- --split-at-indirect-calls makes roots of functions that are called indirectly
+  from callsites where indirect call promotion wouldn't promote them. The
+  compiler can only use contexts by inlining, so there's nothing to gain from
+  knowing what's above. This finds the roots of a program that dispatches its
+  work through virtual functions, like a pass manager.
+- --min-share, --max-roots and --min-root-share limit what the compiler has to
+  deal with, --roots-file lists the roots that are left.
+- --raw writes a raw profile, to merge in steps.
+
+Contexts whose number of counters or callsites isn't the same everywhere are
+left out, and so are files that are incomplete.
+---
+ .../llvm-ctxprof-util/Inputs/make-raw.py      |  45 ++
+ .../tools/llvm-ctxprof-util/merge-split.test  |  69 ++
+ llvm/test/tools/llvm-ctxprof-util/merge.test  |  92 +++
+ llvm/tools/llvm-ctxprof-util/CMakeLists.txt   |   3 +-
+ llvm/tools/llvm-ctxprof-util/RawProfile.cpp   | 652 ++++++++++++++++++
+ llvm/tools/llvm-ctxprof-util/RawProfile.h     | 122 ++++
+ .../llvm-ctxprof-util/llvm-ctxprof-util.cpp   | 154 ++++-
+ 7 files changed, 1135 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/tools/llvm-ctxprof-util/Inputs/make-raw.py
+ create mode 100644 llvm/test/tools/llvm-ctxprof-util/merge-split.test
+ create mode 100644 llvm/test/tools/llvm-ctxprof-util/merge.test
+ create mode 100644 llvm/tools/llvm-ctxprof-util/RawProfile.cpp
+ create mode 100644 llvm/tools/llvm-ctxprof-util/RawProfile.h
+
+diff --git a/llvm/test/tools/llvm-ctxprof-util/Inputs/make-raw.py b/llvm/test/tools/llvm-ctxprof-util/Inputs/make-raw.py
+new file mode 100644
+index 000000000000..7112e53d1fe6
+--- /dev/null
++++ b/llvm/test/tools/llvm-ctxprof-util/Inputs/make-raw.py
+@@ -0,0 +1,45 @@
++"""Writes a raw contextual profile, as the runtime does. Each argument is a record:
++root:GUID:total:callsites:counters  unhandled:GUID:counters  context:callsite:GUID:callsites:counters
++recursion:callsite:GUID:count  end  flat:GUID:counters  dropped:count  finish
++Counters are separated by commas."""
++
++import struct
++import sys
++
++KINDS = {
++    "end": (0, ""),
++    "root": (1, "gnnc"),
++    "unhandled": (2, "gc"),
++    "context": (3, "ngnc"),
++    "recursion": (4, "ngn"),
++    "flat": (5, "gc"),
++    "dropped": (6, "n"),
++    "finish": (7, ""),
++}
++
++
++def number(value):
++    result = bytearray()
++    while value >= 0x80:
++        result.append(value & 0x7F | 0x80)
++        value >>= 7
++    result.append(value)
++    return bytes(result)
++
++
++out = bytearray(b"\xfflctxra\x02")
++for record in sys.argv[2:]:
++    kind, *fields = record.split(":")
++    code, format = KINDS[kind]
++    assert len(fields) == len(format), record
++    out.append(code)
++    for field, how in zip(fields, format):
++        if how == "g":
++            out += struct.pack("<Q", int(field))
++        elif how == "n":
++            out += number(int(field))
++        else:
++            values = field.split(",")
++            out += number(len(values)) + b"".join(number(int(v)) for v in values)
++with open(sys.argv[1], "wb") as f:
++    f.write(out)
+diff --git a/llvm/test/tools/llvm-ctxprof-util/merge-split.test b/llvm/test/tools/llvm-ctxprof-util/merge-split.test
+new file mode 100644
+index 000000000000..e327c75b9698
+--- /dev/null
++++ b/llvm/test/tools/llvm-ctxprof-util/merge-split.test
+@@ -0,0 +1,69 @@
++; Make roots of what's called indirectly, unless it will be promoted.
++; RUN: rm -rf %t && mkdir %t
++
++; The callsite 0 of 1 has three targets: 10 with 92 % of the calls is promoted,
++; 11 and 12 aren't. Each calls 20, whose callsite has one target, a direct call.
++; 11 is also called directly by 1 (callsite 1). 12 calls 1 again.
++; RUN: %python %S/Inputs/make-raw.py %t/raw root:1:100:2:100 \
++; RUN:   context:0:10:1:920 context:0:20:0:901 end end \
++; RUN:   context:0:11:1:40 context:0:20:0:51 end end \
++; RUN:   context:0:12:2:40 context:0:20:0:52 end recursion:1:1:40 end \
++; RUN:   context:1:11:1:7 context:0:20:0:8 end end end finish
++; RUN: llvm-ctxprof-util merge %t/raw --split-at-indirect-calls --output %t/split --roots-file %t/roots 2>&1 | FileCheck %s --check-prefix=SUMMARY
++; RUN: llvm-ctxprof-util toYAML --input %t/split | FileCheck %s
++; RUN: FileCheck %s --check-prefix=ROOTS < %t/roots
++
++; SUMMARY: 1 profiles, 0 left out; 9 contexts under 1 roots
++; SUMMARY-DAG: 5 4 1{{$}}
++; SUMMARY-DAG: 2 2 11{{$}}
++; SUMMARY-DAG: 2 2 12{{$}}
++; ROOTS:      {{^}}1{{$}}
++; ROOTS-NEXT: {{^}}12{{$}}
++; ROOTS-NEXT: {{^}}11{{$}}
++
++; CHECK:      - Guid: 1
++; CHECK-NEXT:   TotalRootEntryCount: 1
++; CHECK-NEXT:   Counters: [ 100 ]
++; CHECK-NEXT:   Callsites:
++; CHECK-NEXT:     - - Guid: 10
++; CHECK-NEXT:         Counters: [ 920 ]
++; CHECK-NEXT:         Callsites:
++; CHECK-NEXT:           - - Guid: 20
++; CHECK-NEXT:               Counters: [ 901 ]
++; CHECK-NEXT:     - - Guid: 11
++; CHECK-NEXT:         Counters: [ 7 ]
++; CHECK-NEXT:         Callsites:
++; CHECK-NEXT:           - - Guid: 20
++; CHECK-NEXT:               Counters: [ 8 ]
++; CHECK-NEXT: - Guid: 11
++; CHECK-NEXT:   TotalRootEntryCount: 1
++; CHECK-NEXT:   Counters: [ 40 ]
++; CHECK-NEXT:   Callsites:
++; CHECK-NEXT:     - - Guid: 20
++; CHECK-NEXT:         Counters: [ 51 ]
++; CHECK-NEXT: - Guid: 12
++; CHECK-NEXT:   TotalRootEntryCount: 1
++; CHECK-NEXT:   Counters: [ 40 ]
++; CHECK-NEXT:   Callsites:
++; CHECK-NEXT:     - - Guid: 20
++; CHECK-NEXT:         Counters: [ 52 ]
++
++; Limits: 1 has 1936 of the 2119 counts, 12 has 92 and 11 has 91.
++; RUN: llvm-ctxprof-util merge %t/raw --split-at-indirect-calls --max-roots 2 --output %t/max 2>&1 | FileCheck %s --check-prefix=MAX
++; RUN: llvm-ctxprof-util toYAML --input %t/max | FileCheck %s --check-prefix=MAX-ROOTS
++; MAX: 91.36% 91.36% 5 4 1
++; MAX-NEXT: 4.34% 95.71% 2 2 12
++; MAX-NEXT: 1 roots left out
++; MAX-ROOTS: {{^ *- Guid: 1$}}
++; MAX-ROOTS-NOT: {{^ *- Guid: 11$}}
++; MAX-ROOTS: {{^ *- Guid: 12$}}
++; RUN: llvm-ctxprof-util merge %t/raw --split-at-indirect-calls --min-root-share 5 --output /dev/null 2>&1 | FileCheck %s --check-prefix=SHARE
++; SHARE: 91.36% 5 4 1
++; SHARE-NEXT: 2 roots left out
++
++; Without splitting: 20 below 10 has 901 counts, all others are below 5 %.
++; RUN: llvm-ctxprof-util merge %t/raw --min-share 5 --output - | llvm-ctxprof-util toYAML | FileCheck %s --check-prefix=PRUNED
++; PRUNED: Guid: 1
++; PRUNED: Guid: 10
++; PRUNED: Guid: 20
++; PRUNED-NOT: Guid
+diff --git a/llvm/test/tools/llvm-ctxprof-util/merge.test b/llvm/test/tools/llvm-ctxprof-util/merge.test
+new file mode 100644
+index 000000000000..df0ce9a2c20e
+--- /dev/null
++++ b/llvm/test/tools/llvm-ctxprof-util/merge.test
+@@ -0,0 +1,92 @@
++; Add up raw profiles.
++; RUN: rm -rf %t && mkdir -p %t/dir
++
++; Two runs: 1 calls 2 and, indirectly, 3. Then 2 calls itself through 4.
++; RUN: %python %S/Inputs/make-raw.py %t/dir/a root:1:2:2:2,300 unhandled:9:1 \
++; RUN:   context:0:2:1:6,1 context:0:4:1:4 recursion:0:2:4 end end \
++; RUN:   context:1:3:0:5 end end flat:8:7,1 finish
++; RUN: %python %S/Inputs/make-raw.py %t/dir/b root:1:1:2:1,10 unhandled:9:2 \
++; RUN:   context:0:2:1:2,1 context:0:5:0:3 end end end flat:8:1,1 flat:7:4 finish
++; A file that isn't complete doesn't have its name yet.
++; RUN: echo garbage > %t/dir/c.tmp
++
++; RUN: llvm-ctxprof-util merge %t/dir/a %t/dir/b --output %t/ab 2>&1 | FileCheck %s --check-prefix=SUMMARY
++; RUN: llvm-ctxprof-util toYAML --input %t/ab | FileCheck %s --check-prefix=SUM
++; SUMMARY: 2 profiles, 0 left out; 5 contexts under 1 roots; 2 functions outside
++; SUMMARY: 100.00% 100.00% 5 5 1
++
++; The recursive calls are no contexts of their own: they are part of 2's.
++; SUM:      Contexts:
++; SUM-NEXT:   - Guid: 1
++; SUM-NEXT:     TotalRootEntryCount: 1
++; SUM-NEXT:     Counters: [ 3, 310 ]
++; SUM-NEXT:     Unhandled:
++; SUM-NEXT:       - Guid: 9
++; SUM-NEXT:         Counters: [ 3 ]
++; SUM-NEXT:     Callsites:
++; SUM-NEXT:       - - Guid: 2
++; SUM-NEXT:           Counters: [ 8, 2 ]
++; SUM-NEXT:           Callsites:
++; SUM-NEXT:             - - Guid: 4
++; SUM-NEXT:                 Counters: [ 4 ]
++; SUM-NEXT:               - Guid: 5
++; SUM-NEXT:                 Counters: [ 3 ]
++; SUM-NEXT:       - - Guid: 3
++; SUM-NEXT:           Counters: [ 5 ]
++; SUM-NEXT: FlatProfiles:
++; SUM-NEXT:   - Guid: 7
++; SUM-NEXT:     Counters: [ 4 ]
++; SUM-NEXT:   - Guid: 8
++; SUM-NEXT:     Counters: [ 8, 2 ]
++
++; A directory; and in steps, with the same result.
++; RUN: llvm-ctxprof-util merge %t/dir --output %t/dir-ab
++; RUN: cmp %t/dir-ab %t/ab
++; RUN: llvm-ctxprof-util merge --raw %t/dir/a --output %t/step1
++; RUN: llvm-ctxprof-util merge --raw %t/step1 %t/dir/b --output %t/step2
++; RUN: llvm-ctxprof-util merge --raw %t/dir/b %t/dir/a --output %t/raw-ba
++; RUN: cmp %t/step2 %t/raw-ba
++; RUN: llvm-ctxprof-util merge %t/step2 --output %t/steps
++; RUN: cmp %t/steps %t/ab
++
++; RUN: llvm-ctxprof-util merge %t/dir --no-flat --output - | llvm-ctxprof-util toYAML | FileCheck %s --check-prefix=NOFLAT
++; NOFLAT: Contexts:
++; NOFLAT-NOT: FlatProfiles
++
++; The root was entered 4 times, once while its contexts were collected.
++; RUN: %python %S/Inputs/make-raw.py %t/part root:1:4:1:1,0,3 unhandled:9:5 \
++; RUN:   context:0:2:0:7 end end dropped:12 finish
++; RUN: llvm-ctxprof-util merge %t/part --output %t/scaled 2>&1 | FileCheck %s --check-prefix=DROPPED
++; RUN: llvm-ctxprof-util toYAML --input %t/scaled | FileCheck %s --check-prefix=SCALED
++; DROPPED: in 1 of them there was no memory for more contexts, for 12 calls
++; SCALED: Counters: [ 4, 0, 12 ]
++; SCALED: Counters: [ 20 ]
++; SCALED: Counters: [ 28 ]
++
++; The function had another number of counters: its context is left out, the
++; caller's isn't.
++; RUN: %python %S/Inputs/make-raw.py %t/other root:1:1:2:1,1 context:0:2:1:1,1,1 end end finish
++; RUN: llvm-ctxprof-util merge %t/dir/a %t/other --output %t/mismatch 2>&1 | FileCheck %s --check-prefix=MISMATCH
++; RUN: llvm-ctxprof-util toYAML --input %t/mismatch | FileCheck %s --check-prefix=MISMATCH-SUM
++; MISMATCH: 1 contexts or functions were left out
++; MISMATCH-SUM: Counters: [ 3, 301 ]
++; MISMATCH-SUM: Guid: 2
++; MISMATCH-SUM-NEXT: Counters: [ 6, 1 ]
++
++; Files that can't be used don't stop it, unless there's no other.
++; RUN: %python %S/Inputs/make-raw.py %t/incomplete root:1:1:2:1,1 end
++; RUN: %python %S/Inputs/make-raw.py %t/range root:1:1:2:1,1 context:2:2:0:1 end end finish
++; RUN: %python %S/Inputs/make-raw.py %t/twice root:1:1:2:1,1 context:1:2:0:1 end context:1:2:0:1 end end finish
++; RUN: %python %S/Inputs/make-raw.py %t/order end finish
++; RUN: %python %S/Inputs/make-raw.py %t/longer finish finish
++; RUN: llvm-ctxprof-util merge %t/dir/a %t/incomplete %t/range %t/twice %t/order %t/longer %S/Inputs/valid.yaml %t/none --output /dev/null 2>&1 | FileCheck %s --check-prefix=BAD
++; BAD: left out {{.*}}incomplete': it's incomplete
++; BAD: left out {{.*}}range': a callsite is out of range
++; BAD: left out {{.*}}twice': a context appears twice
++; BAD: left out {{.*}}order': a record isn't where it should be
++; BAD: left out {{.*}}longer': there's something behind its end
++; BAD: left out {{.*}}valid.yaml': it isn't a raw contextual profile
++; BAD: left out {{.*}}none'
++; BAD: 1 profiles, 7 left out
++; RUN: not llvm-ctxprof-util merge %t/incomplete --output /dev/null 2>&1 | FileCheck %s --check-prefix=NONE
++; NONE: there's no usable profile
+diff --git a/llvm/tools/llvm-ctxprof-util/CMakeLists.txt b/llvm/tools/llvm-ctxprof-util/CMakeLists.txt
+index 4814c9941da5..02afab56ded4 100644
+--- a/llvm/tools/llvm-ctxprof-util/CMakeLists.txt
++++ b/llvm/tools/llvm-ctxprof-util/CMakeLists.txt
+@@ -6,7 +6,8 @@ set(LLVM_LINK_COMPONENTS
+   )
+ 
+ add_llvm_tool(llvm-ctxprof-util
+-llvm-ctxprof-util.cpp
++  llvm-ctxprof-util.cpp
++  RawProfile.cpp
+ 
+   DEPENDS
+   intrinsics_gen
+diff --git a/llvm/tools/llvm-ctxprof-util/RawProfile.cpp b/llvm/tools/llvm-ctxprof-util/RawProfile.cpp
+new file mode 100644
+index 000000000000..20fe4554ef65
+--- /dev/null
++++ b/llvm/tools/llvm-ctxprof-util/RawProfile.cpp
+@@ -0,0 +1,652 @@
++//===--- RawProfile.cpp - merge raw contextual profiles -------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "RawProfile.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/DenseSet.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/ProfileData/CtxInstrContextNode.h"
++#include "llvm/ProfileData/PGOCtxProfWriter.h"
++#include "llvm/Support/Endian.h"
++#include "llvm/Support/EndianStream.h"
++#include "llvm/Support/LEB128.h"
++#include "llvm/Support/MathExtras.h"
++#include "llvm/Support/raw_ostream.h"
++#include <tuple>
++
++using namespace llvm;
++using ctx_profile::ContextNode;
++using ctx_profile::RawProfileMagic;
++using ctx_profile::RawProfileRecord;
++
++using Node = RawCtxProfile::Node;
++
++// Most functions here are recursive. That's fine for profiles with recursion
++// folded, where the number of functions limits the depth.
++static constexpr size_t MaxDepth = 10000;
++
++static auto getKey(const Node &N) {
++  return std::make_tuple(N.Callsite, N.GUID, N.IsLink);
++}
++
++static void addCounters(MutableArrayRef<uint64_t> Into,
++                        ArrayRef<uint64_t> From) {
++  for (auto [A, B] : zip_equal(Into, From))
++    A = SaturatingAdd(A, B);
++}
++
++static uint64_t sum(ArrayRef<uint64_t> Counters) {
++  uint64_t Ret = 0;
++  for (uint64_t C : Counters)
++    Ret = SaturatingAdd(Ret, C);
++  return Ret;
++}
++
++// The sum of the counters of `N` and what's below it, without those of links:
++// they are part of another context's.
++static uint64_t getCounts(const Node &N) {
++  uint64_t Ret = N.IsLink ? 0 : sum(N.Counters);
++  for (const Node *C = N.FirstCallee; C; C = C->Next)
++    Ret = SaturatingAdd(Ret, getCounts(*C));
++  return Ret;
++}
++
++//===----------------------------------------------------------------------===//
++// Reading
++//===----------------------------------------------------------------------===//
++
++namespace {
++class Reader {
++  using Record = RawProfileRecord;
++  const uint8_t *Pos;
++  const uint8_t *const End;
++  const char *Problem = nullptr;
++
++  // A context whose End hasn't been read yet.
++  struct Open {
++    Node *N;
++    SmallVector<Node *, 8> Callees;
++  };
++  SmallVector<Open, 32> Stack;
++
++  bool fail(const char *Msg) {
++    if (!Problem)
++      Problem = Msg;
++    // That's what ends all loops.
++    Pos = End;
++    return false;
++  }
++
++  uint8_t readByte() {
++    if (Pos == End) {
++      fail("it's incomplete");
++      return 0;
++    }
++    return *Pos++;
++  }
++
++  uint64_t readNumber() {
++    unsigned Size = 0;
++    const char *Error = nullptr;
++    const uint64_t Ret = decodeULEB128(Pos, &Size, End, &Error);
++    if (Error)
++      fail("it's incomplete, or has an invalid number");
++    else
++      Pos += Size;
++    return Ret;
++  }
++
++  uint32_t readNumber32() {
++    const uint64_t Ret = readNumber();
++    if (!isUInt<32>(Ret))
++      fail("a number is too large");
++    return static_cast<uint32_t>(Ret);
++  }
++
++  GlobalValue::GUID readGUID() {
++    if (End - Pos < 8) {
++      fail("it's incomplete");
++      return 0;
++    }
++    Pos += 8;
++    return support::endian::read64le(Pos - 8);
++  }
++
++  // Appends to `Into`, or returns false.
++  template <typename T> bool readCounters(T &Into) {
++    const uint64_t Size = readNumber();
++    // Each has a byte at least.
++    if (Size > static_cast<uint64_t>(End - Pos))
++      return fail("it's incomplete");
++    if (!Size)
++      return fail("a function has no counters");
++    for (uint64_t I = 0; I < Size && !Problem; ++I)
++      Into.push_back(readNumber());
++    return !Problem;
++  }
++
++  Node *createNode() { return new (Allocator.Allocate<Node>()) Node(); }
++
++  void readNodeCounters(Node &N) {
++    SmallVector<uint64_t, 32> Counters;
++    if (readCounters(Counters))
++      N.Counters = ArrayRef<uint64_t>(Counters).copy(Allocator);
++  }
++
++  void readFlat(RawCtxProfile::FlatProfiles &Into) {
++    const auto GUID = readGUID();
++    RawCtxProfile::FlatProfiles::mapped_type Counters;
++    if (readCounters(Counters) &&
++        !Into.try_emplace(GUID, std::move(Counters)).second)
++      fail("a function appears twice");
++  }
++
++  void open(Node *N) {
++    if (Stack.size() == MaxDepth)
++      fail("contexts are too deep: was recursion folded?");
++    else
++      Stack.push_back({N, {}});
++  }
++
++  void close() {
++    auto &Callees = Stack.back().Callees;
++    llvm::sort(Callees,
++               [](Node *A, Node *B) { return getKey(*A) < getKey(*B); });
++    Node *Next = nullptr;
++    for (Node *C : reverse(Callees)) {
++      if (Next && getKey(*Next) == getKey(*C))
++        fail("a context appears twice");
++      C->Next = Next;
++      Next = C;
++    }
++    Stack.back().N->FirstCallee = Next;
++    Stack.pop_back();
++  }
++
++  void readTree(RawCtxProfile::Root &R) {
++    R.Tree = createNode();
++    R.Tree->GUID = readGUID();
++    R.TotalEntries = readNumber();
++    R.Tree->NumCallsites = readNumber32();
++    readNodeCounters(*R.Tree);
++    open(R.Tree);
++    while (!Stack.empty() && !Problem) {
++      const auto Kind = static_cast<Record>(readByte());
++      switch (Kind) {
++      case Record::End:
++        close();
++        break;
++      case Record::Unhandled:
++        if (Stack.size() != 1)
++          fail("a record isn't where it should be");
++        else
++          readFlat(R.Unhandled);
++        break;
++      case Record::Context:
++      case Record::Recursion: {
++        Node *N = createNode();
++        N->Callsite = readNumber32();
++        N->GUID = readGUID();
++        N->IsLink = Kind == Record::Recursion;
++        Stack.back().Callees.push_back(N);
++        if (N->Callsite >= Stack.back().N->NumCallsites) {
++          fail("a callsite is out of range");
++        } else if (N->IsLink) {
++          const uint64_t Count[] = {readNumber()};
++          N->Counters = ArrayRef<uint64_t>(Count).copy(Allocator);
++        } else {
++          N->NumCallsites = readNumber32();
++          readNodeCounters(*N);
++          open(N);
++        }
++        break;
++      }
++      default:
++        fail("a record isn't where it should be");
++      }
++    }
++  }
++
++public:
++  BumpPtrAllocator Allocator;
++  std::map<GlobalValue::GUID, RawCtxProfile::Root> Roots;
++  RawCtxProfile::FlatProfiles Flat;
++  uint64_t NumDropped = 0;
++
++  explicit Reader(StringRef Buffer)
++      : Pos(Buffer.bytes_begin()), End(Buffer.bytes_end()) {}
++
++  Error read() {
++    if (End - Pos < static_cast<ptrdiff_t>(sizeof(RawProfileMagic)) ||
++        memcmp(Pos, RawProfileMagic, sizeof(RawProfileMagic)))
++      return createStringError("it isn't a raw contextual profile, or has "
++                               "another version");
++    Pos += sizeof(RawProfileMagic);
++    for (bool Finished = false; !Finished && !Problem;) {
++      switch (static_cast<Record>(readByte())) {
++      case Record::Root: {
++        RawCtxProfile::Root R;
++        readTree(R);
++        if (!Problem && !Roots.try_emplace(R.Tree->GUID, std::move(R)).second)
++          fail("a root appears twice");
++        break;
++      }
++      case Record::Flat:
++        readFlat(Flat);
++        break;
++      case Record::Dropped:
++        NumDropped = readNumber();
++        break;
++      case Record::Finish:
++        Finished = true;
++        break;
++      default:
++        fail("a record isn't where it should be");
++      }
++    }
++    if (!Problem && Pos != End)
++      fail("there's something behind its end");
++    return Problem ? createStringError(Problem) : Error::success();
++  }
++};
++} // namespace
++
++//===----------------------------------------------------------------------===//
++// Merging
++//===----------------------------------------------------------------------===//
++
++Node *RawCtxProfile::copy(const Node &From) {
++  Node *Ret = new (Allocator.Allocate<Node>()) Node(From);
++  Ret->Counters = ArrayRef<uint64_t>(From.Counters).copy(Allocator);
++  Ret->Next = nullptr;
++  Node **Last = &Ret->FirstCallee;
++  for (const Node *C = From.FirstCallee; C; C = C->Next) {
++    *Last = copy(*C);
++    Last = &(*Last)->Next;
++  }
++  return Ret;
++}
++
++// Add `From` to `Into`, which may be null, and return the result. If `Copy`,
++// `From` has another allocator.
++Node *RawCtxProfile::merge(Node *Into, Node *From, bool Copy) {
++  if (!Into)
++    return Copy ? copy(*From) : From;
++  if (Into->Counters.size() != From->Counters.size() ||
++      Into->NumCallsites != From->NumCallsites) {
++    ++NumMismatches;
++    return Into;
++  }
++  addCounters(Into->Counters, From->Counters);
++  Into->FirstCallee = mergeCallees(Into->FirstCallee, From->FirstCallee, Copy);
++  return Into;
++}
++
++Node *RawCtxProfile::mergeCallees(Node *Into, Node *From, bool Copy) {
++  Node *First = nullptr;
++  Node **Last = &First;
++  while (Into || From) {
++    Node *Next;
++    if (!From || (Into && getKey(*Into) < getKey(*From))) {
++      Next = Into;
++      Into = Into->Next;
++    } else {
++      Node *F = From;
++      From = From->Next;
++      Node *I = nullptr;
++      if (Into && getKey(*Into) == getKey(*F)) {
++        I = Into;
++        Into = Into->Next;
++      }
++      Next = merge(I, F, Copy);
++    }
++    *Last = Next;
++    Last = &Next->Next;
++  }
++  *Last = nullptr;
++  return First;
++}
++
++static void mergeFlat(RawCtxProfile::FlatProfiles &Into,
++                      RawCtxProfile::FlatProfiles &From,
++                      uint64_t &NumMismatches) {
++  for (auto &[GUID, Counters] : From) {
++    auto [It, Inserted] = Into.try_emplace(GUID, Counters);
++    if (Inserted)
++      continue;
++    if (It->second.size() == Counters.size())
++      addCounters(It->second, Counters);
++    else
++      ++NumMismatches;
++  }
++}
++
++Error RawCtxProfile::add(StringRef Buffer) {
++  Reader R(Buffer);
++  if (Error E = R.read())
++    return E;
++  for (auto &[GUID, From] : R.Roots) {
++    Root &Into = Roots[GUID];
++    Into.Tree = merge(Into.Tree, From.Tree, /*Copy=*/true);
++    Into.TotalEntries = SaturatingAdd(Into.TotalEntries, From.TotalEntries);
++    mergeFlat(Into.Unhandled, From.Unhandled, NumMismatches);
++  }
++  mergeFlat(Flat, R.Flat, NumMismatches);
++  ++NumFiles;
++  NumFilesWithDrops += R.NumDropped != 0;
++  NumDropped += R.NumDropped;
++  return Error::success();
++}
++
++//===----------------------------------------------------------------------===//
++// Transformations
++//===----------------------------------------------------------------------===//
++
++static void scale(MutableArrayRef<uint64_t> Counters, uint64_t Num,
++                  uint64_t Denom) {
++  for (uint64_t &C : Counters)
++    // Don't let anything that was executed look as if it wasn't.
++    if (C)
++      C = std::max<uint64_t>(1, static_cast<uint64_t>(double(C) * Num / Denom));
++}
++
++static void scale(Node &N, uint64_t Num, uint64_t Denom) {
++  scale(N.Counters, Num, Denom);
++  for (Node *C = N.FirstCallee; C; C = C->Next)
++    scale(*C, Num, Denom);
++}
++
++void RawCtxProfile::scaleToTotalEntries() {
++  for (auto &[_, R] : Roots) {
++    const uint64_t Collected = R.Tree->Counters[0];
++    if (!Collected || Collected >= R.TotalEntries)
++      continue;
++    scale(*R.Tree, R.TotalEntries, Collected);
++    for (auto &[_, Counters] : R.Unhandled)
++      scale(Counters, R.TotalEntries, Collected);
++  }
++}
++
++namespace {
++// Functions are optimized before their contexts are told apart, so what counts
++// is the sum over all contexts.
++class IndirectCalls {
++  using Callsite = std::pair<GlobalValue::GUID, uint32_t>;
++  using Targets = SmallVector<std::pair<GlobalValue::GUID, uint64_t>, 1>;
++  DenseMap<Callsite, Targets> Callsites;
++
++public:
++  void add(const Node &N) {
++    for (const Node *C = N.FirstCallee; C; C = C->Next) {
++      auto &T = Callsites[{N.GUID, C->Callsite}];
++      auto It = find_if(T, [&](auto &X) { return X.first == C->GUID; });
++      if (It == T.end())
++        T.push_back({C->GUID, C->Counters[0]});
++      else
++        It->second = SaturatingAdd(It->second, C->Counters[0]);
++      add(*C);
++    }
++  }
++
++  // Keep the targets that will be promoted. All targets of calls that have just
++  // one are kept: it's direct, or will be.
++  void applyLimits(const RawCtxProfile::PromotionLimits &Limits) {
++    for (auto &[_, T] : Callsites) {
++      if (T.size() == 1)
++        continue;
++      llvm::sort(T, [](auto &A, auto &B) {
++        return std::tie(B.second, A.first) < std::tie(A.second, B.first);
++      });
++      double Total = 0;
++      for (auto &[_, Count] : T)
++        Total += double(Count);
++      double Remaining = Total;
++      size_t Kept = 0;
++      for (; Kept < T.size() && Kept < Limits.MaxTargets; ++Kept) {
++        const double Count = double(T[Kept].second);
++        if (Count * 100 < Remaining * Limits.PercentOfRemaining ||
++            Count * 100 < Total * Limits.PercentOfTotal)
++          break;
++        Remaining -= Count;
++      }
++      T.truncate(Kept);
++    }
++  }
++
++  bool isDirect(const Node &Caller, const Node &Callee) const {
++    const auto &T = Callsites.find({Caller.GUID, Callee.Callsite})->second;
++    return any_of(T, [&](auto &X) { return X.first == Callee.GUID; });
++  }
++};
++} // namespace
++
++// Remove the callees of `N`, and those of its callees and so on, that aren't
++// called directly. Links are just removed, others added to `Removed`.
++static void detachCallees(Node &N, const IndirectCalls &Calls,
++                          SmallVectorImpl<Node *> &Removed) {
++  Node **Last = &N.FirstCallee;
++  for (Node *C = N.FirstCallee; C;) {
++    Node *Next = C->Next;
++    detachCallees(*C, Calls, Removed);
++    if (Calls.isDirect(N, *C)) {
++      *Last = C;
++      Last = &C->Next;
++    } else if (!C->IsLink) {
++      C->Next = nullptr;
++      Removed.push_back(C);
++    }
++    C = Next;
++  }
++  *Last = nullptr;
++}
++
++void RawCtxProfile::splitAtIndirectCalls(const PromotionLimits &Limits) {
++  IndirectCalls Calls;
++  for (const auto &[_, R] : Roots)
++    Calls.add(*R.Tree);
++  Calls.applyLimits(Limits);
++  SmallVector<Node *> Removed;
++  for (const auto &[_, R] : Roots)
++    detachCallees(*R.Tree, Calls, Removed);
++  for (Node *N : Removed) {
++    Root &R = Roots[N->GUID];
++    N->Callsite = 0;
++    R.TotalEntries = SaturatingAdd(R.TotalEntries, N->Counters[0]);
++    R.Tree = merge(R.Tree, N, /*Copy=*/false);
++  }
++}
++
++// Remove callees with less than MinCounts. Returns the counts of `N` before.
++static uint64_t prune(Node &N, double MinCounts) {
++  uint64_t Counts = N.IsLink ? 0 : sum(N.Counters);
++  Node **Last = &N.FirstCallee;
++  for (Node *C = N.FirstCallee; C; C = C->Next) {
++    const uint64_t CalleeCounts = prune(*C, MinCounts);
++    Counts = SaturatingAdd(Counts, CalleeCounts);
++    if (double(CalleeCounts) >= MinCounts || C->IsLink) {
++      *Last = C;
++      Last = &C->Next;
++    }
++  }
++  *Last = nullptr;
++  return Counts;
++}
++
++void RawCtxProfile::prune(double MinShare) {
++  uint64_t Total = 0;
++  for (const auto &[_, R] : Roots)
++    Total = SaturatingAdd(Total, getCounts(*R.Tree));
++  const double MinCounts = double(Total) * MinShare;
++  for (auto &[_, R] : Roots) {
++    ::prune(*R.Tree, MinCounts);
++    for (auto It = R.Unhandled.begin(); It != R.Unhandled.end();)
++      It = double(sum(It->second)) < MinCounts ? R.Unhandled.erase(It)
++                                               : std::next(It);
++  }
++}
++
++//===----------------------------------------------------------------------===//
++// Output
++//===----------------------------------------------------------------------===//
++
++template <typename Fn> static void forEachContext(const Node &N, Fn Visit) {
++  if (N.IsLink)
++    return;
++  Visit(N);
++  for (const Node *C = N.FirstCallee; C; C = C->Next)
++    forEachContext(*C, Visit);
++}
++
++size_t RawCtxProfile::countContexts() const {
++  size_t Ret = 0;
++  for (const auto &[_, R] : Roots)
++    forEachContext(*R.Tree, [&](const Node &) { ++Ret; });
++  return Ret;
++}
++
++std::vector<RawCtxProfile::RootStatistics>
++RawCtxProfile::getRootStatistics() const {
++  std::vector<RootStatistics> Ret;
++  for (const auto &[GUID, R] : Roots) {
++    DenseSet<GlobalValue::GUID> Functions;
++    size_t Contexts = 0;
++    forEachContext(*R.Tree, [&](const Node &N) {
++      ++Contexts;
++      Functions.insert(N.GUID);
++    });
++    Ret.push_back({GUID, getCounts(*R.Tree), Contexts, Functions.size()});
++  }
++  llvm::stable_sort(
++      Ret, [](const auto &A, const auto &B) { return A.Counts > B.Counts; });
++  return Ret;
++}
++
++void RawCtxProfile::limitRoots(size_t MaxRoots, double MinShare) {
++  const auto Statistics = getRootStatistics();
++  double Total = 0;
++  for (const auto &S : Statistics)
++    Total += double(S.Counts);
++  for (auto [I, S] : enumerate(Statistics))
++    if (I >= MaxRoots || double(S.Counts) < Total * MinShare)
++      Roots.erase(S.GUID);
++}
++
++namespace {
++class RawWriter {
++  using Record = RawProfileRecord;
++  raw_ostream &OS;
++
++  void writeRecord(Record R) { OS << static_cast<char>(R); }
++  void writeNumber(uint64_t V) { encodeULEB128(V, OS); }
++  void writeGUID(GlobalValue::GUID G) {
++    support::endian::write(OS, G, endianness::little);
++  }
++  void writeCounters(ArrayRef<uint64_t> Counters) {
++    writeNumber(Counters.size());
++    for (uint64_t C : Counters)
++      writeNumber(C);
++  }
++  void writeFlat(Record Kind, const RawCtxProfile::FlatProfiles &Profiles) {
++    for (const auto &[GUID, Counters] : Profiles) {
++      writeRecord(Kind);
++      writeGUID(GUID);
++      writeCounters(Counters);
++    }
++  }
++  void writeCallees(const Node &N) {
++    for (const Node *C = N.FirstCallee; C; C = C->Next) {
++      writeRecord(C->IsLink ? Record::Recursion : Record::Context);
++      writeNumber(C->Callsite);
++      writeGUID(C->GUID);
++      if (C->IsLink) {
++        writeNumber(C->Counters[0]);
++        continue;
++      }
++      writeNumber(C->NumCallsites);
++      writeCounters(C->Counters);
++      writeCallees(*C);
++    }
++    writeRecord(Record::End);
++  }
++
++public:
++  explicit RawWriter(raw_ostream &OS) : OS(OS) {}
++
++  void write(const RawCtxProfile &P) {
++    OS.write(reinterpret_cast<const char *>(RawProfileMagic),
++             sizeof(RawProfileMagic));
++    for (const auto &[GUID, R] : P.Roots) {
++      writeRecord(Record::Root);
++      writeGUID(GUID);
++      writeNumber(R.TotalEntries);
++      writeNumber(R.Tree->NumCallsites);
++      writeCounters(R.Tree->Counters);
++      writeFlat(Record::Unhandled, R.Unhandled);
++      writeCallees(*R.Tree);
++    }
++    writeFlat(Record::Flat, P.Flat);
++    if (P.NumDropped) {
++      writeRecord(Record::Dropped);
++      writeNumber(P.NumDropped);
++    }
++    writeRecord(Record::Finish);
++  }
++};
++} // namespace
++
++void RawCtxProfile::writeRaw(raw_ostream &OS) const {
++  RawWriter(OS).write(*this);
++}
++
++static ContextNode *createContext(GlobalValue::GUID GUID,
++                                  ArrayRef<uint64_t> Counters,
++                                  uint32_t NumCallsites, ContextNode *Next,
++                                  BumpPtrAllocator &A) {
++  const size_t Size = ContextNode::getAllocSize(Counters.size(), NumCallsites);
++  void *Mem = A.Allocate(Size, Align::Of<ContextNode>());
++  memset(Mem, 0, Size);
++  auto *Ret = new (Mem) ContextNode(GUID, Counters.size(), NumCallsites, Next);
++  llvm::copy(Counters, Ret->counters());
++  return Ret;
++}
++
++// Links are left out: the number of calls is known from the caller's counters.
++static ContextNode *createContext(const Node &N, ContextNode *Next,
++                                  BumpPtrAllocator &A) {
++  auto *Ret = createContext(N.GUID, N.Counters, N.NumCallsites, Next, A);
++  for (const Node *C = N.FirstCallee; C; C = C->Next)
++    if (!C->IsLink) {
++      auto *&First = Ret->subContexts()[C->Callsite];
++      First = createContext(*C, First, A);
++    }
++  return Ret;
++}
++
++void RawCtxProfile::write(raw_ostream &OS) const {
++  PGOCtxProfileWriter Writer(OS);
++  if (!Roots.empty()) {
++    Writer.startContextSection();
++    for (const auto &[_, R] : Roots) {
++      BumpPtrAllocator A;
++      ContextNode *Unhandled = nullptr;
++      for (const auto &[GUID, Counters] : R.Unhandled)
++        Unhandled = createContext(GUID, Counters, 0, Unhandled, A);
++      // The compiler multiplies the counters with the number of entries: that's
++      // for profiles whose trees were collected once, see scaleToTotalEntries.
++      Writer.writeContextual(*createContext(*R.Tree, nullptr, A), Unhandled,
++                             /*TotalRootEntryCount=*/1);
++    }
++    Writer.endContextSection();
++  }
++  if (!Flat.empty()) {
++    Writer.startFlatSection();
++    for (const auto &[GUID, Counters] : Flat)
++      Writer.writeFlat(GUID, Counters.data(), Counters.size());
++    Writer.endFlatSection();
++  }
++}
+diff --git a/llvm/tools/llvm-ctxprof-util/RawProfile.h b/llvm/tools/llvm-ctxprof-util/RawProfile.h
+new file mode 100644
+index 000000000000..7a46c9e60d11
+--- /dev/null
++++ b/llvm/tools/llvm-ctxprof-util/RawProfile.h
+@@ -0,0 +1,122 @@
++//===--- RawProfile.h - merge raw contextual profiles -----------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++///
++/// \file
++///
++/// Raw contextual profiles are what the runtime writes when a program ends, see
++/// RawProfileRecord. This is the sum of many of them.
++///
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_TOOLS_LLVM_CTXPROF_UTIL_RAWPROFILE_H
++#define LLVM_TOOLS_LLVM_CTXPROF_UTIL_RAWPROFILE_H
++
++#include "llvm/ADT/ArrayRef.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/IR/GlobalValue.h"
++#include "llvm/Support/Allocator.h"
++#include "llvm/Support/Error.h"
++#include <map>
++#include <vector>
++
++namespace llvm {
++class raw_ostream;
++
++class RawCtxProfile {
++public:
++  /// A function's context, or a link: a recursive call, whose counters are part
++  /// of those of the caller that it returned to.
++  struct Node {
++    GlobalValue::GUID GUID = 0;
++    /// The callsite in the caller.
++    uint32_t Callsite = 0;
++    uint32_t NumCallsites = 0;
++    bool IsLink = false;
++    /// A link has one, the number of calls.
++    MutableArrayRef<uint64_t> Counters;
++    /// The callees are a list, ordered by callsite, GUID and IsLink.
++    Node *FirstCallee = nullptr;
++    Node *Next = nullptr;
++  };
++
++  using FlatProfiles = std::map<GlobalValue::GUID, SmallVector<uint64_t, 4>>;
++
++  struct Root {
++    Node *Tree = nullptr;
++    /// Collected or not.
++    uint64_t TotalEntries = 0;
++    FlatProfiles Unhandled;
++  };
++
++  std::map<GlobalValue::GUID, Root> Roots;
++  FlatProfiles Flat;
++
++  uint64_t NumFiles = 0;
++  /// Files where the runtime ran out of memory, and calls that have no context
++  /// because of that.
++  uint64_t NumFilesWithDrops = 0;
++  uint64_t NumDropped = 0;
++  /// Profiles that weren't added because the function has other numbers of
++  /// counters or callsites elsewhere.
++  uint64_t NumMismatches = 0;
++
++  /// Add a raw profile. If this fails, nothing has been added.
++  Error add(StringRef Buffer);
++
++  /// Write the sum as a raw profile, which can be added to others.
++  void writeRaw(raw_ostream &OS) const;
++
++  /// The number of nodes in all trees.
++  size_t countContexts() const;
++
++  /// Account for the times a root was entered while another thread was
++  /// collecting its contexts.
++  void scaleToTotalEntries();
++
++  /// The thresholds of indirect call promotion.
++  struct PromotionLimits {
++    unsigned PercentOfRemaining = 30;
++    unsigned PercentOfTotal = 5;
++    unsigned MaxTargets = 3;
++  };
++
++  /// Make roots of the targets of indirect calls that promotion doesn't turn
++  /// into direct calls. Contexts below an indirect call are of no use to the
++  /// optimizer, because it can't inline there; what's under each target is.
++  void splitAtIndirectCalls(const PromotionLimits &Limits);
++
++  /// Remove contexts that have less than this share of the counts of all trees,
++  /// what's below them included; and the unhandled profiles, on the same terms.
++  void prune(double MinShare);
++
++  struct RootStatistics {
++    GlobalValue::GUID GUID;
++    uint64_t Counts;
++    size_t Contexts;
++    size_t Functions;
++  };
++  /// The roots, those with the most counts first.
++  std::vector<RootStatistics> getRootStatistics() const;
++
++  /// Remove all roots but the given number of those with the most counts, and
++  /// those with less than this share of the counts of all trees.
++  void limitRoots(size_t MaxRoots, double MinShare);
++
++  /// Write what the compiler reads.
++  void write(raw_ostream &OS) const;
++
++private:
++  BumpPtrAllocator Allocator;
++
++  Node *merge(Node *Into, Node *From, bool Copy);
++  Node *mergeCallees(Node *Into, Node *From, bool Copy);
++  Node *copy(const Node &From);
++};
++} // namespace llvm
++
++#endif // LLVM_TOOLS_LLVM_CTXPROF_UTIL_RAWPROFILE_H
+diff --git a/llvm/tools/llvm-ctxprof-util/llvm-ctxprof-util.cpp b/llvm/tools/llvm-ctxprof-util/llvm-ctxprof-util.cpp
+index 5903919f96db..7c71a5bdca21 100644
+--- a/llvm/tools/llvm-ctxprof-util/llvm-ctxprof-util.cpp
++++ b/llvm/tools/llvm-ctxprof-util/llvm-ctxprof-util.cpp
+@@ -12,19 +12,25 @@
+ ///
+ //===----------------------------------------------------------------------===//
+ 
++#include "RawProfile.h"
+ #include "llvm/IR/GlobalValue.h"
+ #include "llvm/ProfileData/PGOCtxProfReader.h"
+ #include "llvm/ProfileData/PGOCtxProfWriter.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/Error.h"
+ #include "llvm/Support/ErrorHandling.h"
++#include "llvm/Support/FileSystem.h"
++#include "llvm/Support/Format.h"
+ #include "llvm/Support/MemoryBuffer.h"
++#include "llvm/Support/Path.h"
++#include "llvm/Support/WithColor.h"
+ #include "llvm/Support/raw_ostream.h"
+ 
+ using namespace llvm;
+ 
+ static cl::SubCommand FromYAML("fromYAML", "Convert from yaml");
+ static cl::SubCommand ToYAML("toYAML", "Convert to yaml");
++static cl::SubCommand Merge("merge", "Add up raw profiles");
+ 
+ static cl::opt<std::string> InputFilename(
+     "input", cl::value_desc("input"), cl::init("-"),
+@@ -42,9 +48,152 @@ static cl::opt<std::string> InputFilename(
+ static cl::opt<std::string> OutputFilename("output", cl::value_desc("output"),
+                                            cl::init("-"),
+                                            cl::desc("Output file"),
+-                                           cl::sub(FromYAML), cl::sub(ToYAML));
++                                           cl::sub(FromYAML), cl::sub(ToYAML),
++                                           cl::sub(Merge));
++
++static cl::list<std::string> MergeInputs(
++    cl::Positional, cl::OneOrMore, cl::sub(Merge),
++    cl::desc("<raw profiles, or directories with nothing but raw profiles>"));
++
++static cl::opt<bool>
++    MergeRaw("raw", cl::sub(Merge),
++             cl::desc("Write a raw profile, to be merged with others later. "
++                      "None of the options below applies"));
++
++static cl::opt<bool> MergeSplit(
++    "split-at-indirect-calls", cl::sub(Merge),
++    cl::desc("Make roots of the targets of indirect calls that indirect call "
++             "promotion leaves alone: the compiler can only use the contexts "
++             "of functions it can inline into the root"));
++
++static cl::opt<double> MergeMinShare(
++    "min-share", cl::sub(Merge), cl::init(0), cl::value_desc("percent"),
++    cl::desc("Leave out contexts with less than this share of all counts"));
++
++static cl::opt<unsigned>
++    MergeMaxRoots("max-roots", cl::sub(Merge), cl::init(~0U),
++                  cl::desc("Keep this many roots, those with the most counts"));
++
++static cl::opt<double>
++    MergeMinRootShare("min-root-share", cl::sub(Merge), cl::init(0),
++                      cl::value_desc("percent"),
++                      cl::desc("Leave out roots with less than this share of "
++                               "all counts"));
++
++static cl::opt<bool> MergeNoFlat(
++    "no-flat", cl::sub(Merge),
++    cl::desc("Leave out the flat profiles of functions outside of any root"));
++
++static cl::opt<std::string>
++    MergeRootsFile("roots-file", cl::sub(Merge), cl::value_desc("file"),
++                   cl::desc("Write the GUIDs of the roots to this file, those "
++                            "with the most counts first"));
+ 
+ namespace {
++Error addRawProfile(RawCtxProfile &Profile, StringRef Name) {
++  auto BufOrError = MemoryBuffer::getFile(Name, /*IsText=*/false,
++                                          /*RequiresNullTerminator=*/false);
++  if (!BufOrError)
++    return createFileError(Name, BufOrError.getError());
++  if (Error E = Profile.add((*BufOrError)->getBuffer()))
++    return createFileError(Name, std::move(E));
++  return Error::success();
++}
++
++Error merge() {
++  std::vector<std::string> Files;
++  for (const auto &Input : MergeInputs) {
++    if (!sys::fs::is_directory(Input)) {
++      Files.push_back(Input);
++      continue;
++    }
++    std::error_code EC;
++    std::vector<std::string> InDirectory;
++    for (sys::fs::directory_iterator I(Input, EC), E; I != E && !EC;
++         I.increment(EC))
++      // The runtime gives a file its name when it's complete.
++      if (sys::path::extension(I->path()) != ".tmp")
++        InDirectory.push_back(I->path());
++    if (EC)
++      return createFileError(Input, EC);
++    // Independent of the file system.
++    llvm::sort(InDirectory);
++    llvm::append_range(Files, InDirectory);
++  }
++
++  RawCtxProfile Profile;
++  size_t NumBad = 0;
++  for (const auto &File : Files)
++    if (Error E = addRawProfile(Profile, File)) {
++      ++NumBad;
++      logAllUnhandledErrors(std::move(E), WithColor::warning(), "left out ");
++    }
++  if (!Profile.NumFiles)
++    return createStringError("there's no usable profile");
++  errs() << Profile.NumFiles << " profiles, " << NumBad << " left out; "
++         << Profile.countContexts() << " contexts under "
++         << Profile.Roots.size() << " roots; " << Profile.Flat.size()
++         << " functions outside\n";
++  if (Profile.NumDropped)
++    errs() << "in " << Profile.NumFilesWithDrops
++           << " of them there was no memory for more contexts, for "
++           << Profile.NumDropped << " calls\n";
++  if (Profile.NumMismatches)
++    errs() << Profile.NumMismatches
++           << " contexts or functions were left out, because their numbers of "
++              "counters or callsites aren't the same everywhere\n";
++
++  if (!MergeRaw) {
++    Profile.scaleToTotalEntries();
++    if (MergeSplit)
++      Profile.splitAtIndirectCalls({});
++    Profile.prune(MergeMinShare / 100);
++    const auto AllRoots = Profile.getRootStatistics();
++    Profile.limitRoots(MergeMaxRoots, MergeMinRootShare / 100);
++    if (MergeNoFlat)
++      Profile.Flat.clear();
++
++    double Total = 0, Sum = 0;
++    for (const auto &S : AllRoots)
++      Total += double(S.Counts);
++    errs() << "  share    sum      contexts functions  root\n";
++    for (const auto &S : ArrayRef(AllRoots).take_front(Profile.Roots.size())) {
++      Sum += double(S.Counts);
++      errs() << format("%6.2f%% %6.2f%% %10zu %9zu  %llu\n",
++                       100 * double(S.Counts) / Total, 100 * Sum / Total,
++                       S.Contexts, S.Functions,
++                       static_cast<unsigned long long>(S.GUID));
++    }
++    if (AllRoots.size() > Profile.Roots.size())
++      errs() << AllRoots.size() - Profile.Roots.size() << " roots left out\n";
++  }
++
++  if (!MergeRootsFile.empty()) {
++    std::error_code EC;
++    raw_fd_ostream OS(MergeRootsFile, EC, sys::fs::OF_Text);
++    if (EC)
++      return createFileError(MergeRootsFile, EC);
++    for (const auto &S : Profile.getRootStatistics())
++      OS << S.GUID << "\n";
++  }
++
++  std::error_code EC;
++  raw_fd_ostream OS(OutputFilename, EC);
++  if (EC)
++    return createFileError(OutputFilename, EC);
++  if (MergeRaw)
++    Profile.writeRaw(OS);
++  else
++    Profile.write(OS);
++  OS.flush();
++  if (OS.has_error()) {
++    EC = OS.error();
++    OS.clear_error();
++    return createFileError(OutputFilename, EC);
++  }
++  return Error::success();
++}
++
+ // Save the bitstream profile from the JSON representation.
+ Error convertFromYaml() {
+   auto BufOrError =
+@@ -103,6 +252,9 @@ int main(int argc, const char **argv) {
+   if (ToYAML)
+     return HandleErr(convertToYaml());
+ 
++  if (Merge)
++    return HandleErr(merge());
++
+   cl::PrintHelpMessage();
+   return 1;
+ }

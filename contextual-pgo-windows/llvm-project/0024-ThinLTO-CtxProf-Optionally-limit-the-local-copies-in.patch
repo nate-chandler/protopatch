@@ -1,0 +1,157 @@
+From 4d9eb84c04489c93d1d93421330eec5992ed03ca Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:36:33 -0800
+Subject: [PATCH 24/24] [ThinLTO][CtxProf] Optionally limit the local copies in
+ modules with roots
+
+In a module with a context tree, all imported functions become local copies,
+which are optimized for the contexts of this tree. A program with many roots
+that share most of their code gets as many copies of it: with 60 roots in a
+code generator, its code grows by half.
+
+Add -ctx-prof-local-copies-cutoff: only functions with blocks among those that
+make up this share of the tree's profile get copies, and all others are called
+where they are defined.
+---
+ llvm/lib/Transforms/IPO/ElimAvailExtern.cpp   | 31 ++++++++--
+ .../ctx-prof-local-copies.ll                  | 60 +++++++++++++++++++
+ 2 files changed, 87 insertions(+), 4 deletions(-)
+ create mode 100644 llvm/test/Transforms/EliminateAvailableExternally/ctx-prof-local-copies.ll
+
+diff --git a/llvm/lib/Transforms/IPO/ElimAvailExtern.cpp b/llvm/lib/Transforms/IPO/ElimAvailExtern.cpp
+index 538755e66f9c..ebaf35bafd43 100644
+--- a/llvm/lib/Transforms/IPO/ElimAvailExtern.cpp
++++ b/llvm/lib/Transforms/IPO/ElimAvailExtern.cpp
+@@ -14,7 +14,9 @@
+ #include "llvm/Transforms/IPO/ElimAvailExtern.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/Statistic.h"
++#include "llvm/Analysis/BlockFrequencyInfo.h"
+ #include "llvm/Analysis/CtxProfAnalysis.h"
++#include "llvm/Analysis/ProfileSummaryInfo.h"
+ #include "llvm/IR/Constant.h"
+ #include "llvm/IR/DebugInfoMetadata.h"
+ #include "llvm/IR/Function.h"
+@@ -45,6 +47,14 @@ static cl::opt<unsigned> ConvertGlobalVariableInAddrSpace(
+         "Convert available_externally global variables into locals if they are "
+         "in specificed addrspace, renaming them to avoid link-time clashes."));
+ 
++static cl::opt<unsigned> CtxProfLocalCopiesCutoff(
++    "ctx-prof-local-copies-cutoff", cl::Hidden, cl::init(0),
++    cl::desc("If using a contextual profile in this module, only make local "
++             "copies of the imported functions with blocks among those that "
++             "make up this share of the profile, in millionths (as in "
++             "-profile-summary-cutoff-hot). Calls of all others go to the "
++             "original. 0: make copies of all."));
++
+ STATISTIC(NumRemovals, "Number of functions removed");
+ STATISTIC(NumFunctionsConverted, "Number of functions converted");
+ STATISTIC(NumGlobalVariablesConverted, "Number of global variables converted");
+@@ -112,7 +122,9 @@ static void convertToLocalCopy(Module &M, GlobalVariable &GV) {
+   ++NumGlobalVariablesConverted;
+ }
+ 
+-static bool eliminateAvailableExternally(Module &M, bool Convert) {
++static bool
++eliminateAvailableExternally(Module &M,
++                             function_ref<bool(Function &)> ShouldConvert) {
+   bool Changed = false;
+ 
+   // If a global variable is available externally and in the specified address
+@@ -144,7 +156,7 @@ static bool eliminateAvailableExternally(Module &M, bool Convert) {
+     if (F.isDeclaration() || !F.hasAvailableExternallyLinkage())
+       continue;
+ 
+-    if (Convert || ConvertToLocal)
++    if (ConvertToLocal || ShouldConvert(F))
+       convertToLocalCopy(M, F);
+     else
+       deleteFunction(F);
+@@ -165,8 +177,19 @@ EliminateAvailableExternallyPass::run(Module &M, ModuleAnalysisManager &MAM) {
+   // that's imported, its optimizations will, thus, differ, and be specialized
+   // for this contextual information. Eliding it in favor of the original would
+   // undo these optimizations.
+-  if (!eliminateAvailableExternally(
+-          M, /*Convert=*/(CtxProf && CtxProf->isInSpecializedModule())))
++  // That's only worth the size of a copy if it runs often enough, see
++  // CtxProfLocalCopiesCutoff.
++  const bool Convert = CtxProf && CtxProf->isInSpecializedModule();
++  auto ConvertToLocal = [&](Function &F) {
++    if (!Convert || !CtxProfLocalCopiesCutoff)
++      return Convert;
++    auto &PSI = MAM.getResult<ProfileSummaryAnalysis>(M);
++    auto &FAM =
++        MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
++    return PSI.isFunctionHotInCallGraphNthPercentile(
++        CtxProfLocalCopiesCutoff, &F, FAM.getResult<BlockFrequencyAnalysis>(F));
++  };
++  if (!eliminateAvailableExternally(M, ConvertToLocal))
+     return PreservedAnalyses::all();
+   return PreservedAnalyses::none();
+ }
+diff --git a/llvm/test/Transforms/EliminateAvailableExternally/ctx-prof-local-copies.ll b/llvm/test/Transforms/EliminateAvailableExternally/ctx-prof-local-copies.ll
+new file mode 100644
+index 000000000000..3f6013a9641d
+--- /dev/null
++++ b/llvm/test/Transforms/EliminateAvailableExternally/ctx-prof-local-copies.ll
+@@ -0,0 +1,60 @@
++; With a contextual profile, imported functions become local copies, which are
++; optimized for the contexts of this module. With -ctx-prof-local-copies-cutoff,
++; only those that run often enough do.
++;
++; RUN: rm -rf %t && split-file %s %t
++; RUN: llvm-ctxprof-util fromYAML --input=%t/profile.yaml --output=%t/profile
++; RUN: opt -passes='ctx-instr-gen,ctx-prof-flatten,elim-avail-extern' -ctx-profile-force-is-specialized \
++; RUN:   -use-ctx-profile=%t/profile -S %t/test.ll | FileCheck %s --check-prefix=ALL
++; RUN: opt -passes='ctx-instr-gen,ctx-prof-flatten,elim-avail-extern' -ctx-profile-force-is-specialized \
++; RUN:   -use-ctx-profile=%t/profile -ctx-prof-local-copies-cutoff=990000 -S %t/test.ll | FileCheck %s --check-prefix=HOT
++;
++; ALL:      call void @often.__uniq
++; ALL-NEXT: call void @rarely.__uniq
++; ALL-NEXT: call void @never.__uniq
++; ALL:      define internal void @often.__uniq
++; ALL:      define internal void @rarely.__uniq
++; ALL:      define internal void @never.__uniq
++;
++; HOT:      call void @often.__uniq
++; HOT-NEXT: call void @rarely()
++; HOT-NEXT: call void @never()
++; HOT:      define internal void @often.__uniq
++; HOT:      declare void @rarely()
++; HOT:      declare void @never()
++
++;--- test.ll
++define void @root() !guid !0 {
++  call void @often()
++  call void @rarely()
++  call void @never()
++  ret void
++}
++
++define available_externally void @often() !guid !1 {
++  ret void
++}
++
++define available_externally void @rarely() !guid !2 {
++  ret void
++}
++
++define available_externally void @never() !guid !3 {
++  ret void
++}
++
++!0 = !{i64 1000}
++!1 = !{i64 1001}
++!2 = !{i64 1002}
++!3 = !{i64 1003}
++
++;--- profile.yaml
++Contexts:
++  - Guid: 1000
++    TotalRootEntryCount: 1
++    Counters: [1000]
++    Callsites:
++      - - Guid: 1001
++          Counters: [100000]
++      - - Guid: 1002
++          Counters: [10]

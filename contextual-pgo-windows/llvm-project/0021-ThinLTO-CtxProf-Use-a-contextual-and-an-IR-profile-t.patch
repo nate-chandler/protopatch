@@ -1,0 +1,639 @@
+From 7a20e3094e1b88557a232043931040f13d925b10 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:11:35 -0800
+Subject: [PATCH 21/24] [ThinLTO][CtxProf] Use a contextual and an IR profile
+ together
+
+A contextual profile replaces an instrumentation-based one: everything outside
+of its context trees is compiled without a profile, or with the flat profile of
+the contextual one, which has no hashes, no value profiles for memory
+intrinsics and no profile summary of the whole program. With a few roots which
+make up a fraction of the program's run time, that costs more than contexts
+gain.
+
+Add -ctx-prof-with-instr-profile, for both phases of ThinLTO. Before linking,
+apply the instrumentation-based profile (-fprofile-use), add the contextual
+instrumentation, and stop. These object files don't depend on the contextual
+profile. When linking, each module with a context tree uses that, as before.
+Every other module drops the instrumentation and goes through the ordinary
+ThinLTO pipeline with the profile that it has.
+
+The modules with the trees also go through that pipeline, after the module
+inliner has used the contexts, instead of one that's only used for contextual
+profiles. So the option without a contextual profile gives a program to
+compare with which differs in the contexts only.
+---
+ .../Instrumentation/PGOCtxProfFlattening.h    |  12 ++
+ llvm/lib/Analysis/CtxProfAnalysis.cpp         |  42 ++--
+ llvm/lib/Passes/PassBuilderPipelines.cpp      |  52 ++++-
+ .../Instrumentation/PGOCtxProfFlattening.cpp  | 101 ++++++++-
+ .../ThinLTO/X86/ctxprof-with-instr-profile.ll | 195 ++++++++++++++++++
+ 5 files changed, 370 insertions(+), 32 deletions(-)
+ create mode 100644 llvm/test/ThinLTO/X86/ctxprof-with-instr-profile.ll
+
+diff --git a/llvm/include/llvm/Transforms/Instrumentation/PGOCtxProfFlattening.h b/llvm/include/llvm/Transforms/Instrumentation/PGOCtxProfFlattening.h
+index f7d016eae36b..8a472123bc48 100644
+--- a/llvm/include/llvm/Transforms/Instrumentation/PGOCtxProfFlattening.h
++++ b/llvm/include/llvm/Transforms/Instrumentation/PGOCtxProfFlattening.h
+@@ -24,5 +24,17 @@ public:
+       : IsPreThinlink(IsPreThinlink) {}
+   LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM);
+ };
++
++/// Runs passes only in the modules containing context trees, after ThinLTO. In
++/// all others, it just removes the contextual instrumentation.
++class PGOCtxProfTreesPassManager
++    : public RequiredPassInfoMixin<PGOCtxProfTreesPassManager> {
++  ModulePassManager InnerMPM;
++
++public:
++  explicit PGOCtxProfTreesPassManager(ModulePassManager InnerMPM)
++      : InnerMPM(std::move(InnerMPM)) {}
++  LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM);
++};
+ } // namespace llvm
+ #endif
+diff --git a/llvm/lib/Analysis/CtxProfAnalysis.cpp b/llvm/lib/Analysis/CtxProfAnalysis.cpp
+index 191bc09e6d62..ba6338ff73b4 100644
+--- a/llvm/lib/Analysis/CtxProfAnalysis.cpp
++++ b/llvm/lib/Analysis/CtxProfAnalysis.cpp
+@@ -39,6 +39,17 @@ cl::opt<std::string>
+     UseCtxProfile("use-ctx-profile", cl::init(""), cl::Hidden,
+                   cl::desc("Use the specified contextual profile file"));
+ 
++cl::opt<bool> CtxProfWithInstrProfile(
++    "ctx-prof-with-instr-profile", cl::init(false), cl::Hidden,
++    cl::desc(
++        "Use an instrumentation-based profile and a contextual one together. "
++        "Pass this when compiling for ThinLTO: that adds the contextual "
++        "instrumentation to IR that is already annotated with the former, and "
++        "stops there. And pass it when linking, with or without "
++        "-use-ctx-profile: that uses the contextual profile in the modules "
++        "containing its context trees, and the instrumentation-based one in "
++        "all others."));
++
+ static cl::opt<CtxProfAnalysisPrinterPass::PrintMode> PrintLevel(
+     "ctx-profile-printer-level",
+     cl::init(CtxProfAnalysisPrinterPass::PrintMode::YAML), cl::Hidden,
+@@ -435,19 +446,6 @@ PGOContextualProfile CtxProfAnalysis::run(Module &M,
+                                           ModuleAnalysisManager &MAM) {
+   if (!Profile)
+     return {};
+-  ErrorOr<std::unique_ptr<MemoryBuffer>> MB = MemoryBuffer::getFile(*Profile);
+-  if (auto EC = MB.getError()) {
+-    M.getContext().emitError("could not open contextual profile file: " +
+-                             EC.message());
+-    return {};
+-  }
+-  PGOCtxProfileReader Reader(MB.get()->getBuffer());
+-  auto MaybeProfiles = Reader.loadProfiles();
+-  if (!MaybeProfiles) {
+-    M.getContext().emitError("contextual profile file is invalid: " +
+-                             toString(MaybeProfiles.takeError()));
+-    return {};
+-  }
+ 
+   // FIXME: We should drive this from ThinLTO, but for the time being, use the
+   // module name as indicator.
+@@ -468,6 +466,24 @@ PGOContextualProfile CtxProfAnalysis::run(Module &M,
+     return ProfileRootsInModule;
+   };
+   const auto ProfileRootsInModule = DetermineRootsInModule();
++  // Other modules have another profile. Don't spend time on this one.
++  if (CtxProfWithInstrProfile && ProfileRootsInModule.empty() &&
++      !ForceIsInSpecializedModule)
++    return {};
++
++  ErrorOr<std::unique_ptr<MemoryBuffer>> MB = MemoryBuffer::getFile(*Profile);
++  if (auto EC = MB.getError()) {
++    M.getContext().emitError("could not open contextual profile file: " +
++                             EC.message());
++    return {};
++  }
++  PGOCtxProfileReader Reader(MB.get()->getBuffer());
++  auto MaybeProfiles = Reader.loadProfiles();
++  if (!MaybeProfiles) {
++    M.getContext().emitError("contextual profile file is invalid: " +
++                             toString(MaybeProfiles.takeError()));
++    return {};
++  }
+   PGOContextualProfile Result;
+ 
+   // the logic from here on allows for modules that contain - by design - more
+diff --git a/llvm/lib/Passes/PassBuilderPipelines.cpp b/llvm/lib/Passes/PassBuilderPipelines.cpp
+index 22e1fd52ea24..eef10fa5ce32 100644
+--- a/llvm/lib/Passes/PassBuilderPipelines.cpp
++++ b/llvm/lib/Passes/PassBuilderPipelines.cpp
+@@ -334,6 +334,7 @@ static cl::opt<bool> EnableDevirtualizeSpeculatively(
+     cl::init(false));
+ 
+ extern cl::opt<std::string> UseCtxProfile;
++extern cl::opt<bool> CtxProfWithInstrProfile;
+ extern cl::opt<bool> PGOInstrumentColdFunctionOnly;
+ 
+ extern cl::opt<bool> EnableMemProfContextDisambiguation;
+@@ -682,7 +683,8 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
+ 
+   // For PGO use pipeline, try to optimize memory intrinsics such as memcpy
+   // using the size value profile. Don't perform this when optimizing for size.
+-  if (PGOOpt && PGOOpt->Action == PGOOptions::IRUse)
++  if ((PGOOpt && PGOOpt->Action == PGOOptions::IRUse) ||
++      (CtxProfWithInstrProfile && isThinLTOPostLink(Phase)))
+     FPM.addPass(PGOMemOPSizeOpt());
+ 
+   FPM.addPass(TailCallElimPass(/*UpdateFunctionEntryCount=*/
+@@ -1101,7 +1103,8 @@ PassBuilder::buildModuleInlinerPipeline(OptimizationLevel Level,
+   IP.EnableDeferral = false;
+ 
+   MPM.addPass(ModuleInlinerPass(IP, UseInlineAdvisor, Phase));
+-  if (!UseCtxProfile.empty() && Phase == ThinOrFullLTOPhase::ThinLTOPostLink) {
++  if (!UseCtxProfile.empty() && !CtxProfWithInstrProfile &&
++      Phase == ThinOrFullLTOPhase::ThinLTOPostLink) {
+     MPM.addPass(GlobalOptPass());
+     MPM.addPass(GlobalDCEPass());
+     MPM.addPass(AssignGUIDPass());
+@@ -1258,8 +1261,10 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
+   // Enable contextual profiling instrumentation.
+   const bool IsCtxProfGen =
+       IsPreLink && PGOCtxProfLoweringPass::isCtxIRPGOInstrEnabled();
+-  // The contextual instrumentation can be added to IR which is annotated with an
+-  // instrumentation-based profile.
++  // An instrumentation-based profile and the contextual instrumentation go
++  // together: the latter is added to IR that is already annotated, both when
++  // profiling and, see CtxProfWithInstrProfile, when the contextual profile will
++  // be used. It must be the same IR.
+   const bool IsPGOPreLink =
+       PGOOpt && IsPreLink &&
+       (!IsCtxProfGen || PGOOpt->Action == PGOOptions::IRUse);
+@@ -1273,8 +1278,10 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
+   assert(!(IsPGOInstrGen && PGOCtxProfLoweringPass::isCtxIRPGOInstrEnabled()) &&
+          "Enabling both instrumented PGO and contextual instrumentation is not "
+          "supported.");
+-  const bool IsCtxProfUse = !UseCtxProfile.empty() &&
+-                            isThinLTOPreLink(Phase) && !IsPGOInstrUse;
++  const bool IsCtxProfOnInstrProfile =
++      CtxProfWithInstrProfile && isThinLTOPreLink(Phase);
++  const bool IsCtxProfUse = !UseCtxProfile.empty() && isThinLTOPreLink(Phase) &&
++                            !IsPGOInstrUse && !IsCtxProfOnInstrProfile;
+ 
+   assert(
+       (InstrumentColdFuncOnlyPath.empty() || PGOInstrumentColdFunctionOnly) &&
+@@ -1285,7 +1292,7 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
+                                       !InstrumentColdFuncOnlyPath.empty();
+ 
+   if (IsPGOInstrGen || IsPGOInstrUse || IsMemprofUse || IsCtxProfGen ||
+-      IsCtxProfUse || IsColdFuncOnlyInstrGen)
++      IsCtxProfUse || IsCtxProfOnInstrProfile || IsColdFuncOnlyInstrGen)
+     addPreInlinerPasses(MPM, Level, Phase);
+ 
+   // Add all the requested passes for instrumentation PGO, if requested.
+@@ -1294,6 +1301,14 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
+                       /*RunProfileGen=*/IsPGOInstrGen,
+                       /*IsCS=*/false, PGOOpt->AtomicCounterUpdate,
+                       PGOOpt->ProfileFile, PGOOpt->ProfileRemappingFile);
++  if (IsCtxProfOnInstrProfile) {
++    MPM.addPass(PGOInstrumentationGen(PGOInstrumentationType::CTXPROF));
++    MPM.addPass(AssignGUIDPass());
++    if (IsPGOInstrUse)
++      MPM.addPass(PGOForceFunctionAttrsPass(PGOOpt->ColdOptType));
++    // All else waits until the contexts are known.
++    return MPM;
++  }
+   if (IsCtxProfGen || IsCtxProfUse) {
+     MPM.addPass(PGOInstrumentationGen(PGOInstrumentationType::CTXPROF));
+     // In pre-link, we just want the instrumented IR. We use the contextual
+@@ -1919,7 +1934,7 @@ PassBuilder::buildThinLTOPreLinkDefaultPipeline(OptimizationLevel Level) {
+   // In pre-link, for ctx prof use, we stop here with an instrumented IR. We let
+   // thinlto use the contextual info to perform imports; then use the contextual
+   // profile in the post-thinlink phase.
+-  if (!UseCtxProfile.empty()) {
++  if (!UseCtxProfile.empty() || CtxProfWithInstrProfile) {
+     addRequiredLTOPreLinkPasses(MPM);
+     return MPM;
+   }
+@@ -2002,6 +2017,23 @@ ModulePassManager PassBuilder::buildThinLTODefaultPipeline(
+     MPM.addPass(LowerTypeTestsPass(nullptr, ImportSummary));
+   }
+ 
++  if (CtxProfWithInstrProfile) {
++    // Inline with the contexts first, where there are any. What follows is the
++    // same for all modules, but with a profile that knows the contexts.
++    ModulePassManager TreesMPM;
++    if (Level != OptimizationLevel::O0) {
++      InlineParams IP = ::getInlineParamsFromOptLevel(Level);
++      IP.EnableDeferral = false;
++      TreesMPM.addPass(ModuleInlinerPass(IP, UseInlineAdvisor,
++                                         ThinOrFullLTOPhase::ThinLTOPostLink));
++      TreesMPM.addPass(GlobalOptPass());
++      TreesMPM.addPass(GlobalDCEPass());
++      TreesMPM.addPass(AssignGUIDPass());
++    }
++    TreesMPM.addPass(PGOCtxProfFlatteningPass(/*IsPreThinlink=*/false));
++    MPM.addPass(PGOCtxProfTreesPassManager(std::move(TreesMPM)));
++  }
++
+   if (Level == OptimizationLevel::O0) {
+     // Run a second time to clean up any type tests left behind by WPD for use
+     // in ICP.
+@@ -2019,7 +2051,7 @@ ModulePassManager PassBuilder::buildThinLTODefaultPipeline(
+     MPM.addPass(GlobalDCEPass());
+     return MPM;
+   }
+-  if (!UseCtxProfile.empty()) {
++  if (!UseCtxProfile.empty() && !CtxProfWithInstrProfile) {
+     MPM.addPass(
+         buildModuleInlinerPipeline(Level, ThinOrFullLTOPhase::ThinLTOPostLink));
+   } else {
+@@ -2614,5 +2646,5 @@ AAManager PassBuilder::buildDefaultAAPipeline() {
+ 
+ bool PassBuilder::isInstrumentedPGOUse() const {
+   return (PGOOpt && PGOOpt->Action == PGOOptions::IRUse) ||
+-         !UseCtxProfile.empty();
++         !UseCtxProfile.empty() || CtxProfWithInstrProfile;
+ }
+diff --git a/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp b/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
+index cacfe5142fff..984eaae42e9d 100644
+--- a/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
++++ b/llvm/lib/Transforms/Instrumentation/PGOCtxProfFlattening.cpp
+@@ -19,6 +19,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "llvm/Transforms/Instrumentation/PGOCtxProfFlattening.h"
++#include "llvm/ADT/APInt.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/ScopeExit.h"
+ #include "llvm/Analysis/CFG.h"
+@@ -27,12 +28,15 @@
+ #include "llvm/IR/Analysis.h"
+ #include "llvm/IR/CFG.h"
+ #include "llvm/IR/Dominators.h"
++#include "llvm/IR/InstIterator.h"
+ #include "llvm/IR/Instructions.h"
+ #include "llvm/IR/IntrinsicInst.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/IR/PassManager.h"
+ #include "llvm/IR/ProfileSummary.h"
+ #include "llvm/ProfileData/ProfileCommon.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/MathExtras.h"
+ #include "llvm/Transforms/Instrumentation/PGOInstrumentation.h"
+ #include "llvm/Transforms/Scalar/DCE.h"
+ #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+@@ -41,15 +45,60 @@ using namespace llvm;
+ 
+ #define DEBUG_TYPE "ctx_prof_flatten"
+ 
++namespace llvm {
++extern cl::opt<bool> CtxProfWithInstrProfile;
++} // namespace llvm
++
+ namespace {
+ 
++/// Converts the counts of a contextual profile to those of the profile that the
++/// rest of the program uses. The two were recorded in different runs, so one
++/// can be larger than the other. How often the roots were entered shows by how
++/// much.
++class CountScale {
++  uint64_t From = 1;
++  uint64_t To = 1;
++
++public:
++  CountScale() = default;
++
++  CountScale(const Module &M, const PGOContextualProfile &CtxProf) {
++    uint64_t Contextual = 0;
++    uint64_t Other = 0;
++    for (const auto &F : M) {
++      if (F.isDeclaration())
++        continue;
++      auto It = CtxProf.contexts().find(F.getGUID());
++      if (It == CtxProf.contexts().end())
++        continue;
++      if (std::optional<uint64_t> EntryCount = F.getEntryCount()) {
++        Contextual = SaturatingAdd(Contextual, It->second.getEntrycount());
++        Other = SaturatingAdd(Other, *EntryCount);
++      }
++    }
++    if (!Contextual || !Other)
++      return;
++    From = Contextual;
++    To = Other;
++  }
++
++  // What has run isn't cold because it has run rarely.
++  uint64_t operator()(uint64_t Count) const {
++    if (!Count || From == To)
++      return Count;
++    APInt Product = APInt(128, Count) * APInt(128, To);
++    return std::max<uint64_t>(Product.udiv(From).getLimitedValue(), 1);
++  }
++};
++
+ /// Assign branch weights and function entry count. Also update the PSI
+ /// builder.
+-void assignProfileData(Function &F, ArrayRef<uint64_t> RawCounters) {
++void assignProfileData(Function &F, ArrayRef<uint64_t> RawCounters,
++                       const CountScale &Scale) {
+   assert(!RawCounters.empty());
+   ProfileAnnotator PA(F, RawCounters);
+ 
+-  F.setEntryCount(RawCounters[0]);
++  F.setEntryCount(Scale(RawCounters[0]));
+   SmallVector<uint64_t, 2> ProfileHolder;
+ 
+   for (auto &BB : F) {
+@@ -93,18 +142,30 @@ void removeInstrumentation(Function &F) {
+ 
+ void annotateIndirectCall(
+     CallBase &CB, const DenseMap<uint32_t, FlatIndirectTargets> &FlatProf,
+-    const InstrProfCallsite &Ins) {
++    const InstrProfCallsite &Ins, const CountScale &Scale) {
+   auto Idx = Ins.getIndex()->getZExtValue();
+   auto FIt = FlatProf.find(Idx);
+   if (FIt == FlatProf.end())
+     return;
+-  CtxProfAnalysis::annotateIndirectCall(CB, FIt->second);
++  FlatIndirectTargets Targets = FIt->second;
++  for (auto &[Guid, Count] : Targets)
++    Count = Scale(Count);
++  CtxProfAnalysis::annotateIndirectCall(CB, Targets);
++}
++
++// Remove the value profiles of indirect calls: they are from another profile.
++void clearIndirectCallProfiles(Module &M) {
++  for (auto &F : M)
++    for (auto &I : instructions(F))
++      if (auto *CB = dyn_cast<CallBase>(&I); CB && CB->isIndirectCall())
++        CB->setMetadata(LLVMContext::MD_prof, nullptr);
+ }
+ 
+ // We normally return a "Changed" bool, but the calling pass' run assumes
+ // something will change - some profile will be added - so this won't add much
+ // by returning false when applicable.
+-void annotateIndirectCalls(Module &M, const CtxProfAnalysis::Result &CtxProf) {
++void annotateIndirectCalls(Module &M, const CtxProfAnalysis::Result &CtxProf,
++                           const CountScale &Scale) {
+   const auto FlatIndCalls = CtxProf.flattenVirtCalls();
+   for (auto &F : M) {
+     if (F.isDeclaration())
+@@ -119,7 +180,7 @@ void annotateIndirectCalls(Module &M, const CtxProfAnalysis::Result &CtxProf) {
+         if (!CB || !CB->isIndirectCall())
+           continue;
+         if (auto *Ins = CtxProfAnalysis::getCallsiteInstrumentation(*CB))
+-          annotateIndirectCall(*CB, FlatProf, *Ins);
++          annotateIndirectCall(*CB, FlatProf, *Ins, Scale);
+       }
+     }
+   }
+@@ -127,6 +188,15 @@ void annotateIndirectCalls(Module &M, const CtxProfAnalysis::Result &CtxProf) {
+ 
+ } // namespace
+ 
++PreservedAnalyses PGOCtxProfTreesPassManager::run(Module &M,
++                                                  ModuleAnalysisManager &MAM) {
++  if (MAM.getResult<CtxProfAnalysis>(M).isInSpecializedModule())
++    return InnerMPM.run(M, MAM);
++  for (auto &F : M)
++    removeInstrumentation(F);
++  return PreservedAnalyses::none();
++}
++
+ PreservedAnalyses PGOCtxProfFlatteningPass::run(Module &M,
+                                                 ModuleAnalysisManager &MAM) {
+   // Ensure in all cases the instrumentation is removed: if this module had no
+@@ -148,8 +218,15 @@ PreservedAnalyses PGOCtxProfFlatteningPass::run(Module &M,
+   if (!IsPreThinlink && !CtxProf.isInSpecializedModule())
+     return PreservedAnalyses::none();
+ 
+-  if (IsPreThinlink)
+-    annotateIndirectCalls(M, CtxProf);
++  // If there's another profile, indirect calls have its values. And indirect
++  // call promotion, which would be the only user, is still ahead.
++  CountScale Scale;
++  if (CtxProfWithInstrProfile) {
++    clearIndirectCallProfiles(M);
++    Scale = CountScale(M, CtxProf);
++  }
++  if (IsPreThinlink || CtxProfWithInstrProfile)
++    annotateIndirectCalls(M, CtxProf, Scale);
+   const auto FlattenedProfile = CtxProf.flatten();
+ 
+   for (auto &F : M) {
+@@ -170,9 +247,15 @@ PreservedAnalyses PGOCtxProfFlatteningPass::run(Module &M,
+         clearColdFunctionProfile(F);
+     } else if (CtxProf.isFunctionKnown(F)) {
+       // It may have been instrumented elsewhere, but not here.
+-      assignProfileData(F, It->second);
++      assignProfileData(F, It->second, Scale);
+     }
+   }
++  // The other profile's summary is that of the whole program. It decides what
++  // is hot here, too: if each tree had its own, the most frequent code of one
++  // that hardly runs would be optimized like that of the program.
++  if (CtxProfWithInstrProfile && M.getProfileSummary(/*IsCS=*/false))
++    return PreservedAnalyses::none();
++
+   InstrProfSummaryBuilder PB(ProfileSummaryBuilder::DefaultCutoffs);
+   // use here the flat profiles just so the importer doesn't complain about
+   // how different the PSIs are between the module with the roots and the
+diff --git a/llvm/test/ThinLTO/X86/ctxprof-with-instr-profile.ll b/llvm/test/ThinLTO/X86/ctxprof-with-instr-profile.ll
+new file mode 100644
+index 000000000000..26328e8b9728
+--- /dev/null
++++ b/llvm/test/ThinLTO/X86/ctxprof-with-instr-profile.ll
+@@ -0,0 +1,195 @@
++; Use a contextual profile for the trees below its roots, and the profile that
++; the IR already has everywhere else.
++;
++; @root is only called through a pointer, and local to its module. In its tree,
++; @shared takes the branch to @rare, and the callback is @callback. In the
++; profile of all calls, neither is the case. That profile was recorded in twice
++; as many runs.
++;
++; RUN: rm -rf %t && split-file %s %t
++; RUN: opt -module-summary -passes='thinlto-pre-link<O2>' -ctx-prof-with-instr-profile %t/a.ll -o %t/a.bc
++; RUN: opt -module-summary -passes='thinlto-pre-link<O2>' -ctx-prof-with-instr-profile %t/b.ll -o %t/b.bc
++; RUN: opt -module-summary -passes='thinlto-pre-link<O2>' -ctx-prof-with-instr-profile %t/empty.ll -o %t/1001.bc
++; RUN: llvm-ctxprof-util fromYAML --input %t/profile.yaml --output %t/profile
++;
++; Before linking, there's the instrumentation and the other profile, and nothing
++; has been inlined.
++; RUN: llvm-dis %t/a.bc -o - | FileCheck %s --check-prefix=PRELINK-A
++; RUN: llvm-dis %t/b.bc -o - | FileCheck %s --check-prefix=PRELINK-B
++; PRELINK-A: define internal void @root(
++; PRELINK-A-NEXT: call void @llvm.instrprof.increment(ptr @root,
++; PRELINK-A-NEXT: load ptr, ptr @pointer
++; PRELINK-A-NEXT: call void @llvm.instrprof.callsite(ptr @root, i64 {{.*}}, i32 1, i32 0, ptr @shared)
++; PRELINK-A-NEXT: call void @shared(
++; PRELINK-B: define void @shared({{.*}} !prof [[ENTRY:![0-9]+]] !guid
++; PRELINK-B: br i1 {{.*}} !prof [[BRANCH:![0-9]+]]
++; PRELINK-B: call void %callback({{.*}} !prof [[TARGETS:![0-9]+]]
++; PRELINK-B-DAG: [[ENTRY]] = !{!"function_entry_count", i64 1000000}
++; PRELINK-B-DAG: [[BRANCH]] = !{!"branch_weights", i32 1, i32 999999}
++; PRELINK-B-DAG: [[TARGETS]] = !{!"VP", i32 0, i64 999999, i64 -4384195521179629869, i64 999999}
++; The instrumentation doesn't count for the decision what to import.
++; PRELINK-B: name: "shared", {{.*}} insts: 7, {{.*}} guid = 1002
++;
++; With the contextual profile.
++; RUN: llvm-lto2 run -O2 %t/a.bc %t/b.bc %t/1001.bc -o %t/ctx.o -save-temps \
++; RUN:   -ctx-prof-with-instr-profile -use-ctx-profile=%t/profile -ctx-prof-promote-indirect-calls \
++; RUN:   -thinlto-move-ctxprof-trees -thinlto-move-ctxprof-roots \
++; RUN:   -r %t/a.bc,main,plx -r %t/a.bc,shared, -r %t/a.bc,table,plx -r %t/a.bc,pointer,plx \
++; RUN:   -r %t/b.bc,shared,plx -r %t/b.bc,rare,plx -r %t/b.bc,frequent,plx \
++; RUN:   -r %t/b.bc,callback,plx -r %t/b.bc,other_callback,plx \
++; RUN:   -r %t/a.bc,callback, -r %t/a.bc,other_callback, -r %t/b.bc,sink,x
++; RUN: llvm-dis %t/ctx.o.3.4.opt.bc -o - | FileCheck %s --check-prefix=TREE
++; RUN: llvm-dis %t/ctx.o.1.4.opt.bc -o - | FileCheck %s --check-prefix=REST-A
++; RUN: llvm-dis %t/ctx.o.2.4.opt.bc -o - | FileCheck %s --check-prefix=REST-B
++;
++; The root is in its own module, with the weights of its contexts, and with the
++; callback that they show. The counts are converted to those of the other
++; profile, whose summary decides what is hot.
++; TREE-NOT: @llvm.instrprof
++; TREE: define hidden void @root.llvm.{{[0-9]+}}({{.*}} !prof [[ENTRY:![0-9]+]]
++; TREE: br i1 {{.*}} !prof [[BRANCH:![0-9]+]]
++; TREE: icmp eq ptr %{{.*}}, @callback
++; TREE: call void @sink(i32 4)
++; TREE-NOT: call {{.*}} @shared
++; TREE-NOT: @llvm.instrprof
++; TREE-DAG: [[ENTRY]] = !{!"function_entry_count", i64 20000}
++; TREE-DAG: [[BRANCH]] = !{!"branch_weights", i32 9900, i32 100}
++; TREE-DAG: !{!"TotalCount", i64 4000000}
++; TREE-DAG: !{!"MaxCount", i64 1000000}
++;
++; REST-A-NOT: @llvm.instrprof
++; REST-A: @table = {{.*}} [ptr @root.llvm.[[HASH:[0-9]+]]]
++; REST-A: declare {{.*}}void @root.llvm.[[HASH]](
++;
++; Everywhere else it's as before.
++; REST-B-NOT: @llvm.instrprof
++; REST-B: define {{.*}}void @shared({{.*}} !prof [[ENTRY:![0-9]+]]
++; REST-B: br i1 {{.*}} !prof [[BRANCH:![0-9]+]]
++; REST-B: icmp eq ptr %callback, @other_callback
++; REST-B-NOT: @llvm.instrprof
++; REST-B-DAG: [[ENTRY]] = !{!"function_entry_count", i64 1000000}
++; REST-B-DAG: [[BRANCH]] = !{!"branch_weights", i32 1, i32 999999}
++;
++; Without it, all modules are like that.
++; RUN: llvm-lto2 run -O2 %t/a.bc %t/b.bc %t/1001.bc -o %t/ref.o -save-temps \
++; RUN:   -ctx-prof-with-instr-profile \
++; RUN:   -r %t/a.bc,main,plx -r %t/a.bc,shared, -r %t/a.bc,table,plx -r %t/a.bc,pointer,plx \
++; RUN:   -r %t/b.bc,shared,plx -r %t/b.bc,rare,plx -r %t/b.bc,frequent,plx \
++; RUN:   -r %t/b.bc,callback,plx -r %t/b.bc,other_callback,plx \
++; RUN:   -r %t/a.bc,callback, -r %t/a.bc,other_callback, -r %t/b.bc,sink,x
++; RUN: llvm-dis %t/ref.o.2.4.opt.bc -o - | FileCheck %s --check-prefix=REST-B
++; RUN: llvm-dis %t/ref.o.1.4.opt.bc -o - | FileCheck %s --check-prefix=REF-A
++; REF-A-NOT: @llvm.instrprof
++; REF-A: define internal {{.*}}void @root(
++; REF-A-NOT: @llvm.instrprof
++
++;--- a.ll
++target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
++target triple = "x86_64-pc-linux-gnu"
++source_filename = "a.cpp"
++
++@table = global [1 x ptr] [ptr @root]
++@pointer = global ptr @callback
++
++declare void @shared(i32, ptr)
++declare void @callback(i32)
++declare void @other_callback(i32)
++
++define internal void @root(i32 %n) noinline !guid !1 !prof !10 {
++  %f = load ptr, ptr @pointer
++  call void @shared(i32 %n, ptr %f)
++  ret void
++}
++
++define void @main(i32 %n) !guid !2 !prof !11 {
++  %f = load ptr, ptr @table
++  call void %f(i32 %n)
++  call void @shared(i32 %n, ptr @other_callback)
++  ret void
++}
++
++!1 = !{i64 1001}
++!2 = !{i64 1006}
++!10 = !{!"function_entry_count", i64 20000}
++!11 = !{!"function_entry_count", i64 1}
++
++;--- b.ll
++target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
++target triple = "x86_64-pc-linux-gnu"
++source_filename = "b.cpp"
++
++declare void @sink(i32)
++
++define void @shared(i32 %n, ptr %callback) !guid !2 !prof !10 {
++  %c = icmp eq i32 %n, 0
++  br i1 %c, label %then, label %else, !prof !11
++
++then:
++  call void @rare(i32 %n)
++  ret void
++
++else:
++  call void %callback(i32 %n), !prof !12
++  ret void
++}
++
++define void @rare(i32 %n) noinline !guid !3 !prof !13 {
++  call void @sink(i32 1)
++  ret void
++}
++
++define void @frequent(i32 %n) noinline !guid !4 !prof !10 {
++  call void @sink(i32 2)
++  ret void
++}
++
++define void @other_callback(i32 %n) !prof !10 {
++  call void @sink(i32 3)
++  ret void
++}
++
++define void @callback(i32 %n) !guid !6 !prof !13 {
++  call void @sink(i32 4)
++  ret void
++}
++
++!llvm.module.flags = !{!20}
++!2 = !{i64 1002}
++!3 = !{i64 1003}
++!4 = !{i64 1004}
++!6 = !{i64 1007}
++!10 = !{!"function_entry_count", i64 1000000}
++!11 = !{!"branch_weights", i32 1, i32 999999}
++!12 = !{!"VP", i32 0, i64 999999, i64 14062548552529921747, i64 999999}
++!13 = !{!"function_entry_count", i64 1}
++!20 = !{i32 1, !"ProfileSummary", !21}
++!21 = !{!22, !23, !24, !25, !26, !27, !28, !29}
++!22 = !{!"ProfileFormat", !"InstrProf"}
++!23 = !{!"TotalCount", i64 4000000}
++!24 = !{!"MaxCount", i64 1000000}
++!25 = !{!"MaxInternalCount", i64 999999}
++!26 = !{!"MaxFunctionCount", i64 1000000}
++!27 = !{!"NumCounts", i64 10}
++!28 = !{!"NumFunctions", i64 7}
++!29 = !{!"DetailedSummary", !30}
++!30 = !{!31, !32}
++!31 = !{i32 10000, i64 1000000, i32 1}
++!32 = !{i32 999999, i64 1, i32 10}
++
++;--- empty.ll
++target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
++target triple = "x86_64-pc-linux-gnu"
++
++;--- profile.yaml
++Contexts:
++  - Guid: 1001
++    TotalRootEntryCount: 1
++    Counters: [10000]
++    Callsites:
++      - - Guid: 1002
++          Counters: [10000, 9900]
++          Callsites:
++            - - Guid: 1003
++                Counters: [9900]
++            - - Guid: 1007
++                Counters: [100]

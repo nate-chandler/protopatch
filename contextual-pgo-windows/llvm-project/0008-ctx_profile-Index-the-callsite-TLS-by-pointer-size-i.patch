@@ -1,0 +1,97 @@
+From 0fad77892995ae363d29289baef5b6b663791449 Mon Sep 17 00:00:00 2001
+From: Mircea Trofin <mtrofin@google.com>
+Date: Thu, 17 Dec 2026 15:01:03 -0800
+Subject: [PATCH 08/24] [ctx_profile] Index the callsite TLS by pointer size in
+ lowering (#253429)
+
+__llvm_ctx_profile_callsite holds pointers, but the lowering indexed it
+with i32 as the element type, so under a scratch context (i.e. index
+"1"), the callsite slot address was written 4 bytes into the first
+element instead of into the second one. Use the pointer type, as for
+__llvm_ctx_profile_expected_callee.
+
+(cherry picked from commit 5dbb99d2fb726cde8b2e01fae29aa6ffd1792b22)
+
+Conflicts:
+	llvm/test/Transforms/PGOProfile/ctx-instrumentation.ll: without #250998,
+	the element type of the address is printed as ptr, not as [8 x i8].
+---
+ .../Transforms/Instrumentation/PGOCtxProfLowering.cpp  |  6 +++---
+ llvm/test/Transforms/PGOProfile/ctx-instrumentation.ll | 10 +++++-----
+ 2 files changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/llvm/lib/Transforms/Instrumentation/PGOCtxProfLowering.cpp b/llvm/lib/Transforms/Instrumentation/PGOCtxProfLowering.cpp
+index 6a9d10ef5cca..92c5bec45e53 100644
+--- a/llvm/lib/Transforms/Instrumentation/PGOCtxProfLowering.cpp
++++ b/llvm/lib/Transforms/Instrumentation/PGOCtxProfLowering.cpp
+@@ -325,10 +325,10 @@ bool CtxInstrumentationLowerer::lowerFunction(Function &F) {
+         auto *Index = Builder.CreateAnd(CtxAsInt, Builder.getInt64(1));
+         // The GEPs corresponding to that index, in the respective TLS.
+         ExpectedCalleeTLSAddr = Builder.CreateGEP(
+-            PointerType::getUnqual(F.getContext()),
++            Builder.getPtrTy(),
+             Builder.CreateThreadLocalAddress(ExpectedCalleeTLS), {Index});
+         CallsiteInfoTLSAddr = Builder.CreateGEP(
+-            Builder.getInt32Ty(),
++            Builder.getPtrTy(),
+             Builder.CreateThreadLocalAddress(CallsiteInfoTLS), {Index});
+       }
+       // Because the context pointer may have LSB set (to indicate scratch),
+@@ -338,7 +338,7 @@ bool CtxInstrumentationLowerer::lowerFunction(Function &F) {
+       // with counters) stays the same.
+       RealContext = Builder.CreateIntToPtr(
+           Builder.CreateAnd(CtxAsInt, Builder.getInt64(-2)),
+-          PointerType::getUnqual(F.getContext()));
++          Builder.getPtrTy());
+       I.eraseFromParent();
+       break;
+     }
+diff --git a/llvm/test/Transforms/PGOProfile/ctx-instrumentation.ll b/llvm/test/Transforms/PGOProfile/ctx-instrumentation.ll
+index a2f3d52d713d..21f4d1ce32f7 100644
+--- a/llvm/test/Transforms/PGOProfile/ctx-instrumentation.ll
++++ b/llvm/test/Transforms/PGOProfile/ctx-instrumentation.ll
+@@ -50,7 +50,7 @@ define void @foo(i32 %a, ptr %fct) {
+ ; LOWERING-NEXT:    [[TMP4:%.*]] = call ptr @llvm.threadlocal.address.p0(ptr @__llvm_ctx_profile_expected_callee)
+ ; LOWERING-NEXT:    [[TMP5:%.*]] = getelementptr ptr, ptr [[TMP4]], i64 [[TMP3]]
+ ; LOWERING-NEXT:    [[TMP6:%.*]] = call ptr @llvm.threadlocal.address.p0(ptr @__llvm_ctx_profile_callsite)
+-; LOWERING-NEXT:    [[TMP7:%.*]] = getelementptr i32, ptr [[TMP6]], i64 [[TMP3]]
++; LOWERING-NEXT:    [[TMP7:%.*]] = getelementptr ptr, ptr [[TMP6]], i64 [[TMP3]]
+ ; LOWERING-NEXT:    [[TMP8:%.*]] = and i64 [[TMP2]], -2
+ ; LOWERING-NEXT:    [[TMP9:%.*]] = inttoptr i64 [[TMP8]] to ptr
+ ; LOWERING-NEXT:    [[T:%.*]] = icmp eq i32 [[A]], 0
+@@ -109,7 +109,7 @@ define void @an_entrypoint(i32 %a) {
+ ; LOWERING-NEXT:    [[TMP4:%.*]] = call ptr @llvm.threadlocal.address.p0(ptr @__llvm_ctx_profile_expected_callee)
+ ; LOWERING-NEXT:    [[TMP5:%.*]] = getelementptr ptr, ptr [[TMP4]], i64 [[TMP3]]
+ ; LOWERING-NEXT:    [[TMP6:%.*]] = call ptr @llvm.threadlocal.address.p0(ptr @__llvm_ctx_profile_callsite)
+-; LOWERING-NEXT:    [[TMP7:%.*]] = getelementptr i32, ptr [[TMP6]], i64 [[TMP3]]
++; LOWERING-NEXT:    [[TMP7:%.*]] = getelementptr ptr, ptr [[TMP6]], i64 [[TMP3]]
+ ; LOWERING-NEXT:    [[TMP8:%.*]] = and i64 [[TMP2]], -2
+ ; LOWERING-NEXT:    [[TMP9:%.*]] = inttoptr i64 [[TMP8]] to ptr
+ ; LOWERING-NEXT:    [[T:%.*]] = icmp eq i32 [[A]], 0
+@@ -252,7 +252,7 @@ define void @no_counters() {
+ ; LOWERING-NEXT:    [[TMP4:%.*]] = call ptr @llvm.threadlocal.address.p0(ptr @__llvm_ctx_profile_expected_callee)
+ ; LOWERING-NEXT:    [[TMP5:%.*]] = getelementptr ptr, ptr [[TMP4]], i64 [[TMP3]]
+ ; LOWERING-NEXT:    [[TMP6:%.*]] = call ptr @llvm.threadlocal.address.p0(ptr @__llvm_ctx_profile_callsite)
+-; LOWERING-NEXT:    [[TMP7:%.*]] = getelementptr i32, ptr [[TMP6]], i64 [[TMP3]]
++; LOWERING-NEXT:    [[TMP7:%.*]] = getelementptr ptr, ptr [[TMP6]], i64 [[TMP3]]
+ ; LOWERING-NEXT:    [[TMP8:%.*]] = and i64 [[TMP2]], -2
+ ; LOWERING-NEXT:    [[TMP9:%.*]] = inttoptr i64 [[TMP8]] to ptr
+ ; LOWERING-NEXT:    store volatile ptr @bar, ptr [[TMP5]], align 8
+@@ -302,7 +302,7 @@ define void @has_musttail_calls() {
+ ; LOWERING-NEXT:    [[TMP4:%.*]] = call ptr @llvm.threadlocal.address.p0(ptr @__llvm_ctx_profile_expected_callee)
+ ; LOWERING-NEXT:    [[TMP5:%.*]] = getelementptr ptr, ptr [[TMP4]], i64 [[TMP3]]
+ ; LOWERING-NEXT:    [[TMP6:%.*]] = call ptr @llvm.threadlocal.address.p0(ptr @__llvm_ctx_profile_callsite)
+-; LOWERING-NEXT:    [[TMP7:%.*]] = getelementptr i32, ptr [[TMP6]], i64 [[TMP3]]
++; LOWERING-NEXT:    [[TMP7:%.*]] = getelementptr ptr, ptr [[TMP6]], i64 [[TMP3]]
+ ; LOWERING-NEXT:    [[TMP8:%.*]] = and i64 [[TMP2]], -2
+ ; LOWERING-NEXT:    [[TMP9:%.*]] = inttoptr i64 [[TMP8]] to ptr
+ ; LOWERING-NEXT:    store volatile ptr @bar, ptr [[TMP5]], align 8
+@@ -360,7 +360,7 @@ define void @call_alias(ptr %a) {
+ ; LOWERING-NEXT:    [[TMP3:%.*]] = call ptr @llvm.threadlocal.address.p0(ptr @__llvm_ctx_profile_expected_callee)
+ ; LOWERING-NEXT:    [[TMP4:%.*]] = getelementptr ptr, ptr [[TMP3]], i64 [[TMP2]]
+ ; LOWERING-NEXT:    [[TMP5:%.*]] = call ptr @llvm.threadlocal.address.p0(ptr @__llvm_ctx_profile_callsite)
+-; LOWERING-NEXT:    [[TMP6:%.*]] = getelementptr i32, ptr [[TMP5]], i64 [[TMP2]]
++; LOWERING-NEXT:    [[TMP6:%.*]] = getelementptr ptr, ptr [[TMP5]], i64 [[TMP2]]
+ ; LOWERING-NEXT:    [[TMP7:%.*]] = and i64 [[TMP1]], -2
+ ; LOWERING-NEXT:    [[TMP8:%.*]] = inttoptr i64 [[TMP7]] to ptr
+ ; LOWERING-NEXT:    store volatile ptr @foo_alias, ptr [[TMP4]], align 8

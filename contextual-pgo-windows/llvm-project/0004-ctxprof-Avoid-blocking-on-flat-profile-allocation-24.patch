@@ -1,0 +1,379 @@
+From 74e6d8317fcd0d3e0862761602278498ac890815 Mon Sep 17 00:00:00 2001
+From: Mircea Trofin <mtrofin@google.com>
+Date: Mon, 7 Dec 2026 08:01:45 -0800
+Subject: [PATCH 04/24] [ctxprof] Avoid blocking on flat profile allocation
+ (#244043)
+
+Flat profile allocation previously blocked on the function and flat
+arena mutexes, which can stall or deadlock flat-profile allocation if a
+thread holds a lock while another spins here, or if a signal handler
+interrupts a thread holding one of those mutexes. Switch those
+acquisitions in getFlatProfile to TryLock and fall back to the scratch
+context when contended, and log the missed activation count on profile
+fetch when nonzero.
+
+Assisted-by: agy
+
+(cherry picked from commit e6371092448dd78f3a5d45b3ffdd301d36c5d3a1)
+---
+ .../lib/ctx_profile/CtxInstrProfiling.cpp     | 109 ++++++++-----
+ .../lib/ctx_profile/CtxInstrProfiling.h       |   3 +
+ .../tests/CtxInstrProfilingTest.cpp           | 153 ++++++++++++++++++
+ 3 files changed, 225 insertions(+), 40 deletions(-)
+
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+index 9faca480705a..0f8301041848 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+@@ -33,12 +33,15 @@ __sanitizer::Vector<ContextRoot *> AllContextRoots;
+ __sanitizer::atomic_uintptr_t AllFunctionsData = {};
+ 
+ // Keep all the functions for which we collect a flat profile in a linked list.
+-__sanitizer::SpinMutex FlatCtxArenaMutex;
+ SANITIZER_GUARDED_BY(FlatCtxArenaMutex)
+ Arena *FlatCtxArenaHead = nullptr;
+ SANITIZER_GUARDED_BY(FlatCtxArenaMutex)
+ Arena *FlatCtxArena = nullptr;
+ 
++// Function activations that got no flat profile because its allocation would
++// have waited for a lock. See getFlatProfile.
++__sanitizer::atomic_uint64_t FlatProfileLockMisses = {};
++
+ // Depth of active root entries on this thread, regardless of whether this
+ // thread collects a contextual profile for those roots.
+ __thread uint32_t UnderContextDepth = 0;
+@@ -139,6 +142,10 @@ ContextNode *onContextEnter(ContextNode &Node) {
+ 
+ } // namespace
+ 
++namespace __ctx_profile {
++__sanitizer::SpinMutex FlatCtxArenaMutex;
++} // namespace __ctx_profile
++
+ // the scratch buffer - what we give when we can't produce a real context (the
+ // scratch isn't "real" in that it's expected to be clobbered carelessly - we
+ // don't read it). The other important thing is that the callees from a scratch
+@@ -208,48 +215,60 @@ ContextNode *getCallsiteSlow(GUID Guid, ContextNode **InsertionPoint,
+   return Ret;
+ }
+ 
++// Returns nullptr if the flat profile of this function doesn't exist yet and
++// couldn't be allocated without waiting, see below.
+ ContextNode *getFlatProfile(FunctionData &Data, void *Callee, GUID Guid,
+                             uint32_t NumCounters) {
+   if (ContextNode *Existing = Data.FlatCtx)
+     return Existing;
+-  {
+-    // We could instead try to take the lock and, if that fails, return
+-    // TheScratchContext. But that could leave message pump loops more sparsely
+-    // profiled than everything else. Maybe that doesn't matter, and we can
+-    // optimize this later.
+-    __sanitizer::GenericScopedLock<__sanitizer::StaticSpinMutex> L(&Data.Mutex);
+-    if (ContextNode *Existing = Data.FlatCtx)
+-      return Existing;
+-
+-    auto NeededSize = ContextNode::getAllocSize(NumCounters, 0);
+-    char *AllocBuff = nullptr;
+-    {
+-      __sanitizer::GenericScopedLock<__sanitizer::SpinMutex> FL(
+-          &FlatCtxArenaMutex);
+-      if (FlatCtxArena)
+-        AllocBuff = FlatCtxArena->tryBumpAllocate(NeededSize);
+-      if (!AllocBuff) {
+-        FlatCtxArena = Arena::allocateNewArena(getArenaAllocSize(NeededSize),
+-                                               FlatCtxArena);
+-        AllocBuff = FlatCtxArena->tryBumpAllocate(NeededSize);
+-      }
+-      if (!FlatCtxArenaHead)
+-        FlatCtxArenaHead = FlatCtxArena;
+-    }
+-    auto *Ret = allocContextNode(AllocBuff, Guid, NumCounters, 0);
+-    Data.FlatCtx = Ret;
+-
+-    Data.EntryAddress = Callee;
+-    Data.Next = reinterpret_cast<FunctionData *>(
+-        __sanitizer::atomic_load_relaxed(&AllFunctionsData));
+-    while (!__sanitizer::atomic_compare_exchange_strong(
+-        &AllFunctionsData, reinterpret_cast<uintptr_t *>(&Data.Next),
+-        reinterpret_cast<uintptr_t>(&Data),
+-        __sanitizer::memory_order_release)) {
+-    }
++  // Don't wait for the locks: when threads are scheduled in user space (e.g.
++  // fibers), a thread spinning on a lock can keep the thread holding it from
++  // running, and a signal handler may interrupt the thread holding it.
++  // Trade-off: if a lock is contended on first allocation, this activation
++  // falls back to the scratch context and goes uncounted; for a long-lived
++  // single activation (e.g. a worker loop or message pump), the whole
++  // activation runs on scratch while FlatProfileLockMisses increments only
++  // once.
++  if (!Data.Mutex.TryLock()) {
++    __sanitizer::atomic_fetch_add(&FlatProfileLockMisses, 1,
++                                  __sanitizer::memory_order_relaxed);
++    return nullptr;
++  }
++  if (ContextNode *Existing = Data.FlatCtx) {
++    Data.Mutex.Unlock();
++    return Existing;
++  }
++  if (!FlatCtxArenaMutex.TryLock()) {
++    Data.Mutex.Unlock();
++    __sanitizer::atomic_fetch_add(&FlatProfileLockMisses, 1,
++                                  __sanitizer::memory_order_relaxed);
++    return nullptr;
++  }
++  auto NeededSize = ContextNode::getAllocSize(NumCounters, 0);
++  char *AllocBuff = nullptr;
++  if (FlatCtxArena)
++    AllocBuff = FlatCtxArena->tryBumpAllocate(NeededSize);
++  if (!AllocBuff) {
++    FlatCtxArena =
++        Arena::allocateNewArena(getArenaAllocSize(NeededSize), FlatCtxArena);
++    AllocBuff = FlatCtxArena->tryBumpAllocate(NeededSize);
+   }
++  if (!FlatCtxArenaHead)
++    FlatCtxArenaHead = FlatCtxArena;
++  FlatCtxArenaMutex.Unlock();
+ 
+-  return Data.FlatCtx;
++  auto *Ret = allocContextNode(AllocBuff, Guid, NumCounters, 0);
++  Data.FlatCtx = Ret;
++
++  Data.EntryAddress = Callee;
++  Data.Next = reinterpret_cast<FunctionData *>(
++      __sanitizer::atomic_load_relaxed(&AllFunctionsData));
++  while (!__sanitizer::atomic_compare_exchange_strong(
++      &AllFunctionsData, reinterpret_cast<uintptr_t *>(&Data.Next),
++      reinterpret_cast<uintptr_t>(&Data), __sanitizer::memory_order_release)) {
++  }
++  Data.Mutex.Unlock();
++  return Ret;
+ }
+ 
+ // This should be called once for a Root. Allocate the first arena, set up the
+@@ -344,9 +363,10 @@ ContextNode *getUnhandledContext(FunctionData &Data, void *Callee, GUID Guid,
+     if (UnderContextDepth > 0 ||
+         !__sanitizer::atomic_load_relaxed(&ProfilingStarted))
+       return TheScratchContext;
+-    else
+-      return markAsScratch(
+-          onContextEnter(*getFlatProfile(Data, Callee, Guid, NumCounters)));
++    auto *Flat = getFlatProfile(Data, Callee, Guid, NumCounters);
++    if (!Flat)
++      return TheScratchContext;
++    return markAsScratch(onContextEnter(*Flat));
+   }
+   auto [Iter, Ins] = CtxRoot->Unhandled.insert({Guid, nullptr});
+   if (Ins)
+@@ -469,6 +489,7 @@ void __llvm_ctx_profile_start_collection(unsigned AutodetectDuration) {
+   } else {
+     __sanitizer::Printf("[ctxprof] Initial NumMemUnits: %zu \n", NumMemUnits);
+   }
++  __sanitizer::atomic_store_relaxed(&FlatProfileLockMisses, 0);
+   __sanitizer::atomic_store_relaxed(&ProfilingStarted, true);
+ }
+ 
+@@ -511,11 +532,19 @@ bool __llvm_ctx_profile_fetch(ProfileWriter &Writer) {
+     Writer.writeFlat(FP->guid(), FP->counters(), FP->counters_size());
+   }
+   Writer.endFlatSection();
++  if (auto LockMisses =
++          __sanitizer::atomic_load_relaxed(&FlatProfileLockMisses)) {
++    __sanitizer::Printf(
++        "[ctxprof] Activations without a flat profile, because its allocation "
++        "would have waited for a lock: %llu\n",
++        LockMisses);
++  }
+   return true;
+ }
+ 
+ void __llvm_ctx_profile_free() {
+   __sanitizer::atomic_store_relaxed(&ProfilingStarted, false);
++  __sanitizer::atomic_store_relaxed(&FlatProfileLockMisses, 0);
+   // Reset TLS state for the calling thread (other threads are expected to have
+   // exited their active contexts before freeing).
+   __llvm_ctx_profile_current_context_root = nullptr;
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
+index 9ca6e769e216..4f5a855e20a3 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
+@@ -163,6 +163,9 @@ struct FunctionData {
+   static_assert(sizeof(Mutex) == 1);
+ };
+ 
++// Exposed for unit testing.
++extern ::__sanitizer::SpinMutex FlatCtxArenaMutex;
++
+ /// This API is exposed for testing. See the APIs below about the contract with
+ /// LLVM.
+ inline bool isScratch(const void *Ctx) {
+diff --git a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+index efe4635ff181..fb736c5078ff 100644
+--- a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
++++ b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+@@ -1,9 +1,32 @@
+ #include "../CtxInstrProfiling.h"
+ #include "gtest/gtest.h"
+ #include <thread>
++#include <utility>
++#include <vector>
+ 
+ using namespace __ctx_profile;
+ 
++namespace {
++class FlatCounterWriter : public ProfileWriter {
++public:
++  int FlatsWritten = 0;
++  std::vector<std::pair<GUID, std::vector<uint64_t>>> FlatProfiles;
++
++  void startContextSection() override {}
++  void writeContextual(const ContextNode &, const ContextNode *,
++                       uint64_t) override {}
++  void endContextSection() override {}
++  void startFlatSection() override {}
++  void writeFlat(GUID Guid, const uint64_t *Buffer,
++                 size_t BufferSize) override {
++    ++FlatsWritten;
++    FlatProfiles.emplace_back(
++        Guid, std::vector<uint64_t>(Buffer, Buffer + BufferSize));
++  }
++  void endFlatSection() override {}
++};
++} // namespace
++
+ class ContextTest : public ::testing::Test {
+   void SetUp() override { Root.getOrAllocateContextRoot(); }
+   void TearDown() override { __llvm_ctx_profile_free(); }
+@@ -625,3 +648,133 @@ TEST_F(ContextTest, FlatProfileUnderContendedRootDuringAutodetect) {
+   NoopWriter W;
+   EXPECT_TRUE(__llvm_ctx_profile_fetch(W));
+ }
++
++TEST_F(ContextTest, FlatProfileSkipsWhenMutexLocked) {
++  __llvm_ctx_profile_start_collection();
++  FunctionData FData;
++  int FakeCalleeAddress = 0;
++  {
++    __sanitizer::GenericScopedLock<__sanitizer::StaticSpinMutex> Lock(
++        &FData.Mutex);
++    auto *Ctx =
++        __llvm_ctx_profile_get_context(&FData, &FakeCalleeAddress, 2, 3, 1);
++    EXPECT_TRUE(isScratch(Ctx));
++    EXPECT_EQ(FData.FlatCtx, nullptr);
++  }
++
++  FlatCounterWriter W1;
++  testing::internal::CaptureStderr();
++  EXPECT_TRUE(__llvm_ctx_profile_fetch(W1));
++  std::string FetchErr1 = testing::internal::GetCapturedStderr();
++  EXPECT_EQ(W1.FlatsWritten, 0);
++  EXPECT_NE(FetchErr1.find("would have waited for a lock: 1\n"),
++            std::string::npos);
++
++  __llvm_ctx_profile_start_collection();
++  auto *Ctx =
++      __llvm_ctx_profile_get_context(&FData, &FakeCalleeAddress, 2, 3, 1);
++  EXPECT_TRUE(isScratch(Ctx));
++  ASSERT_NE(FData.FlatCtx, nullptr);
++  EXPECT_EQ(FData.FlatCtx->entrycount(), 1U);
++
++  // Once FlatCtx is allocated, callers read it without locking FData.Mutex.
++  {
++    __sanitizer::GenericScopedLock<__sanitizer::StaticSpinMutex> Lock(
++        &FData.Mutex);
++    Ctx = __llvm_ctx_profile_get_context(&FData, &FakeCalleeAddress, 2, 3, 1);
++    EXPECT_TRUE(isScratch(Ctx));
++    EXPECT_EQ(FData.FlatCtx->entrycount(), 2U);
++  }
++
++  FlatCounterWriter W2;
++  testing::internal::CaptureStderr();
++  EXPECT_TRUE(__llvm_ctx_profile_fetch(W2));
++  std::string FetchErr2 = testing::internal::GetCapturedStderr();
++  EXPECT_EQ(W2.FlatsWritten, 1);
++  EXPECT_EQ(FetchErr2.find("would have waited for a lock"), std::string::npos);
++}
++
++TEST_F(ContextTest, FlatProfileSkipsWhenArenaMutexLocked) {
++  __llvm_ctx_profile_start_collection();
++  FunctionData FData;
++  int FakeCalleeAddress = 0;
++  {
++    __sanitizer::GenericScopedLock<__sanitizer::SpinMutex> Lock(
++        &FlatCtxArenaMutex);
++    auto *Ctx =
++        __llvm_ctx_profile_get_context(&FData, &FakeCalleeAddress, 2, 3, 1);
++    EXPECT_TRUE(isScratch(Ctx));
++    EXPECT_EQ(FData.FlatCtx, nullptr);
++    // Failing to lock FlatCtxArenaMutex must release FData.Mutex.
++    if (FData.Mutex.TryLock())
++      FData.Mutex.Unlock();
++    else
++      ADD_FAILURE() << "FData.Mutex remained locked";
++  }
++
++  FlatCounterWriter W1;
++  testing::internal::CaptureStderr();
++  EXPECT_TRUE(__llvm_ctx_profile_fetch(W1));
++  std::string FetchErr1 = testing::internal::GetCapturedStderr();
++  EXPECT_EQ(W1.FlatsWritten, 0);
++  EXPECT_NE(FetchErr1.find("would have waited for a lock: 1\n"),
++            std::string::npos);
++
++  __llvm_ctx_profile_start_collection();
++  auto *Ctx =
++      __llvm_ctx_profile_get_context(&FData, &FakeCalleeAddress, 2, 3, 1);
++  EXPECT_TRUE(isScratch(Ctx));
++  ASSERT_NE(FData.FlatCtx, nullptr);
++  EXPECT_EQ(FData.FlatCtx->entrycount(), 1U);
++
++  FlatCounterWriter W2;
++  testing::internal::CaptureStderr();
++  EXPECT_TRUE(__llvm_ctx_profile_fetch(W2));
++  std::string FetchErr2 = testing::internal::GetCapturedStderr();
++  EXPECT_EQ(W2.FlatsWritten, 1);
++  EXPECT_EQ(FetchErr2.find("would have waited for a lock"), std::string::npos);
++}
++
++TEST_F(ContextTest, FlatProfileConcurrentAllocation) {
++  __llvm_ctx_profile_start_collection();
++  constexpr int NumThreads = 4;
++  constexpr int NumFuncs = 16;
++  FunctionData SharedFuncs[NumFuncs];
++  int FakeAddrs[NumFuncs] = {};
++
++  std::thread Threads[NumThreads];
++  for (int T = 0; T < NumThreads; ++T) {
++    Threads[T] = std::thread([&]() {
++      for (int Iter = 0; Iter < 8; ++Iter) {
++        for (int F = 0; F < NumFuncs; ++F) {
++          auto *Ctx = __llvm_ctx_profile_get_context(
++              &SharedFuncs[F], &FakeAddrs[F], 100 + F, 2, 0);
++          EXPECT_TRUE(isScratch(Ctx));
++        }
++      }
++    });
++  }
++  for (auto &T : Threads)
++    T.join();
++
++  // Verify no function mutex was left locked after concurrent misses, and
++  // allocate any function whose initial attempts were skipped under contention.
++  for (int F = 0; F < NumFuncs; ++F) {
++    if (SharedFuncs[F].Mutex.TryLock())
++      SharedFuncs[F].Mutex.Unlock();
++    else
++      ADD_FAILURE() << "SharedFuncs[" << F << "].Mutex remained locked";
++    auto *Ctx = __llvm_ctx_profile_get_context(&SharedFuncs[F], &FakeAddrs[F],
++                                               100 + F, 2, 0);
++    EXPECT_TRUE(isScratch(Ctx));
++    ASSERT_NE(SharedFuncs[F].FlatCtx, nullptr);
++  }
++
++  FlatCounterWriter W;
++  EXPECT_TRUE(__llvm_ctx_profile_fetch(W));
++  EXPECT_EQ(W.FlatsWritten, NumFuncs);
++  for (const auto &Entry : W.FlatProfiles) {
++    EXPECT_EQ(Entry.second.size(), 2U);
++    EXPECT_GE(Entry.second[0], 1U);
++  }
++}

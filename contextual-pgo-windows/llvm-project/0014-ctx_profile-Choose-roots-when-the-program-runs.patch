@@ -1,0 +1,155 @@
+From 1195fe4cdf08e9cf35b6234a7c1b8e213311744b Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 07:54:18 -0800
+Subject: [PATCH 14/24] [ctx_profile] Choose roots when the program runs
+
+__llvm_ctx_profile_set_roots, or LLVM_CTX_PROFILE_ROOTS, make roots of the
+functions with the given GUIDs. This works for functions that the compiler didn't
+mark, because it instruments their returns, too: to try other roots, the program
+doesn't have to be compiled again.
+---
+ .../lib/ctx_profile/CtxInstrProfiling.cpp     | 19 ++++++++++++++++
+ .../lib/ctx_profile/CtxInstrProfiling.h       |  7 ++++++
+ .../lib/ctx_profile/CtxInstrProfilingFile.cpp | 22 +++++++++++++++++++
+ .../tests/CtxInstrProfilingTest.cpp           | 19 ++++++++++++++++
+ 4 files changed, 67 insertions(+)
+
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+index 8c547b47474d..1efc0bbf5025 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+@@ -62,6 +62,10 @@ __sanitizer::atomic_uintptr_t ContextMemory = {};
+ __sanitizer::atomic_uintptr_t ContextMemoryLimit = {};
+ __sanitizer::atomic_uint64_t NumDroppedContexts = {};
+ 
++// Functions to treat as roots, by GUID, if there are any. Set before they are
++// entered, only read after that.
++__sanitizer::DenseMap<GUID, bool> *NamedRoots = nullptr;
++
+ // Follows each context node in an arena, i.e. its vector of callsites. That's
+ // how we get from the address of a callsite, which is all the callee gets to
+ // know, to the calling context, and from there to its callers.
+@@ -497,6 +501,12 @@ ContextNode *getUnhandledContext(FunctionData &Data, void *Callee, GUID Guid,
+ ContextNode *__llvm_ctx_profile_get_context(FunctionData *Data, void *Callee,
+                                             GUID Guid, uint32_t NumCounters,
+                                             uint32_t NumCallsites) {
++  if (NamedRoots && !Data->EntryAddress) {
++    // This is the first time the function is entered.
++    Data->EntryAddress = Callee;
++    if (NamedRoots->contains(Guid))
++      Data->getOrAllocateContextRoot();
++  }
+   auto *CtxRoot = __llvm_ctx_profile_current_context_root;
+   // fast "out" if we're not even doing contextual collection.
+   if (!CtxRoot)
+@@ -642,6 +652,15 @@ void __llvm_ctx_profile_set_memory_limit(size_t Bytes) {
+   __sanitizer::atomic_store_relaxed(&ContextMemoryLimit, Bytes);
+ }
+ 
++void __llvm_ctx_profile_set_roots(const GUID *Roots, size_t NumRoots) {
++  using RootSet = __sanitizer::DenseMap<GUID, bool>;
++  // This isn't freed: other threads may read what was there before.
++  auto *Set = new (__sanitizer::InternalAlloc(sizeof(RootSet))) RootSet();
++  for (size_t I = 0; I < NumRoots; ++I)
++    Set->insert({Roots[I], true});
++  NamedRoots = Set;
++}
++
+ // Call `VisitFlat` for each flat profile.
+ template <typename OnFlat> static void forEachFlatProfile(OnFlat VisitFlat) {
+   // The list progresses behind the head, so taking this snapshot allows the
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
+index ea5a949755b7..34bc6916ef90 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.h
+@@ -253,6 +253,12 @@ void __llvm_ctx_profile_set_fold_recursion(bool Fold);
+ /// associated with a callsite. 0, the default, is no limit.
+ void __llvm_ctx_profile_set_memory_limit(size_t Bytes);
+ 
++/// Treat the functions with these GUIDs as roots, in addition to those that
++/// were compiled as such. To be called before they are entered. Functions that
++/// the compiler was told are roots never belong to the tree of another one;
++/// these do, when they are called there.
++void __llvm_ctx_profile_set_roots(const GUID *Roots, size_t NumRoots);
++
+ /// Write the profile collected so far as a raw profile. The name may contain
+ ///   %p  the process ID
+ ///   %t  the current time in nanoseconds: some systems reuse process IDs soon
+@@ -266,6 +272,7 @@ void __llvm_ctx_profile_set_memory_limit(size_t Bytes);
+ ///   LLVM_CTX_PROFILE_FLAT=0            no flat profiles
+ ///   LLVM_CTX_PROFILE_FOLD_RECURSION=1  see ..._set_fold_recursion
+ ///   LLVM_CTX_PROFILE_MAX_MB=<number>   see ..._set_memory_limit
++///   LLVM_CTX_PROFILE_ROOTS=<guid>,...  see ..._set_roots; decimal numbers
+ bool __llvm_ctx_profile_write_file(const char *FileName = nullptr);
+ 
+ /// Completely free allocated memory.
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp
+index c94af0742250..00738730f8d7 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfilingFile.cpp
+@@ -236,6 +236,26 @@ bool __llvm_ctx_profile_write_file(const char *FileName) {
+   return OK;
+ }
+ 
++// Parse the decimal numbers in List, separated by commas, and treat them as
++// roots.
++static void setRoots(const char *List) {
++  InternalMmapVector<GUID> Roots;
++  while (*List) {
++    const char *End = List;
++    // The functions for this are for signed numbers.
++    GUID G = 0;
++    for (; *End >= '0' && *End <= '9'; ++End)
++      G = G * 10 + static_cast<GUID>(*End - '0');
++    if (End == List || (*End && *End != ',')) {
++      Printf("[ctxprof] LLVM_CTX_PROFILE_ROOTS isn't a list of GUIDs\n");
++      return;
++    }
++    Roots.push_back(G);
++    List = *End ? End + 1 : End;
++  }
++  __llvm_ctx_profile_set_roots(Roots.data(), Roots.size());
++}
++
+ bool __ctx_profile::initializeProfileFile() {
+   const uptr Size = kMaxPathLength;
+   Pages Buffer(Size);
+@@ -248,6 +268,8 @@ bool __ctx_profile::initializeProfileFile() {
+   if (getEnvironmentVariable("LLVM_CTX_PROFILE_MAX_MB", Value, Size))
+     __llvm_ctx_profile_set_memory_limit(
+         static_cast<size_t>(internal_atoll(Value)) << 20);
++  if (getEnvironmentVariable("LLVM_CTX_PROFILE_ROOTS", Value, Size))
++    setRoots(Value);
+   return !getEnvironmentVariable("LLVM_CTX_PROFILE_FLAT", Value, Size) ||
+          internal_atoll(Value);
+ }
+diff --git a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+index 2d3a4ef53c15..2416ed728ba9 100644
+--- a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
++++ b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+@@ -1065,6 +1065,25 @@ TEST_F(ContextTest, MemoryLimit) {
+   __llvm_ctx_profile_set_memory_limit(0);
+ }
+ 
++TEST_F(ContextTest, RootsAtRunTime) {
++  const GUID Roots[] = {7, 5};
++  __llvm_ctx_profile_set_roots(Roots, 2);
++  FunctionData A, B, NotRoot, Below;
++  NotRoot.CtxRoot = reinterpret_cast<ContextRoot *>(1U);
++  auto *Ctx = call(__llvm_ctx_profile_get_context(&A, &A, 4, 1, 1), 0, B, 5);
++  EXPECT_EQ(A.CtxRoot, nullptr);
++  ASSERT_NE(B.CtxRoot, nullptr);
++  EXPECT_FALSE(isScratch(Ctx));
++  EXPECT_EQ(__llvm_ctx_profile_current_context_root, B.CtxRoot);
++  EXPECT_EQ(Ctx->subContexts()[0], nullptr);
++  EXPECT_EQ(call(Ctx, 0, Below, 6), Ctx->subContexts()[0]);
++  __llvm_ctx_profile_release_context(&B);
++  EXPECT_EQ(__llvm_ctx_profile_current_context_root, nullptr);
++  // That's what the compiler said.
++  EXPECT_TRUE(isScratch(__llvm_ctx_profile_get_context(&NotRoot, &A, 7, 1, 1)));
++  __llvm_ctx_profile_set_roots(nullptr, 0);
++}
++
+ class FileTest : public ContextTest {
+ protected:
+   const std::string Name = testing::TempDir() + "ctx_profile_test.ctxraw";

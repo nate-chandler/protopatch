@@ -1,0 +1,93 @@
+From 02d26c8f3edf7e8216bf9c1cf7b2ea76ba3ad6f3 Mon Sep 17 00:00:00 2001
+From: Mircea Trofin <mtrofin@google.com>
+Date: Thu, 3 Dec 2026 15:26:38 -0800
+Subject: [PATCH 02/24] [ctxprof] Write flat profiles for non-rootable
+ functions (#248229)
+
+Functions that cannot become roots, such as those containing musttail
+calls, have their CtxRoot field initialized to the non-rootable
+sentinel. When serializing flat profiles, check whether a function is an
+active root rather than requiring CtxRoot to be null and rootable, so
+flat profiles collected for non-rootable functions are not dropped.
+
+(cherry picked from commit b61a55c207a3f5cbbd3947e67c98a06272467c06)
+---
+ .../lib/ctx_profile/CtxInstrProfiling.cpp     |  8 ++--
+ .../tests/CtxInstrProfilingTest.cpp           | 48 +++++++++++++++++++
+ 2 files changed, 52 insertions(+), 4 deletions(-)
+
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+index 2d173f0fcb19..2b61fc62fa30 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+@@ -488,10 +488,10 @@ bool __llvm_ctx_profile_fetch(ProfileWriter &Writer) {
+       __sanitizer::atomic_load_relaxed(&AllFunctionsData));
+   for (; Pos; Pos = Pos->Next) {
+     const auto *CR = Pos->CtxRoot;
+-    if (!CR && canBeRoot(CR)) {
+-      const auto *FP = Pos->FlatCtx;
+-      Writer.writeFlat(FP->guid(), FP->counters(), FP->counters_size());
+-    }
++    if (CR && canBeRoot(CR))
++      continue;
++    const auto *FP = Pos->FlatCtx;
++    Writer.writeFlat(FP->guid(), FP->counters(), FP->counters_size());
+   }
+   Writer.endFlatSection();
+   return true;
+diff --git a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+index 80a9a96f2a16..3791a34ae4a4 100644
+--- a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
++++ b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+@@ -311,3 +311,51 @@ TEST_F(ContextTest, MustNotBeRoot) {
+       __llvm_ctx_profile_get_context(&FData, &FakeCalleeAddress, 2, 3, 1);
+   EXPECT_TRUE(isScratch(Subctx));
+ }
++
++TEST_F(ContextTest, FlatProfileWrittenForNonRootableFunction) {
++  __llvm_ctx_profile_start_collection();
++  FunctionData NonRootable;
++  NonRootable.CtxRoot = reinterpret_cast<ContextRoot *>(1U);
++  ASSERT_FALSE(canBeRoot(NonRootable.CtxRoot));
++  int FakeCalleeAddr = 0;
++
++  auto *Ctx = __llvm_ctx_profile_get_context(&NonRootable, &FakeCalleeAddr,
++                                             /*Guid=*/42, /*NumCounters=*/3,
++                                             /*NumCallsites=*/0);
++  EXPECT_TRUE(isScratch(Ctx));
++  ASSERT_NE(NonRootable.FlatCtx, nullptr);
++  EXPECT_EQ(NonRootable.FlatCtx->entrycount(), 1U);
++
++  // Also register a real root that collected a flat profile before becoming a
++  // root; fetch should still omit active roots from the flat section.
++  FunctionData RealRoot;
++  int FakeRootAddr = 0;
++  EXPECT_TRUE(isScratch(
++      __llvm_ctx_profile_get_context(&RealRoot, &FakeRootAddr, 43, 2, 0)));
++  ASSERT_NE(RealRoot.FlatCtx, nullptr);
++  ASSERT_NE(RealRoot.getOrAllocateContextRoot(), nullptr);
++
++  struct FlatOnlyProfileWriter : public ProfileWriter {
++    int FlatsWritten = 0;
++    std::vector<std::pair<GUID, std::vector<uint64_t>>> FlatProfiles;
++
++    void startContextSection() override {}
++    void writeContextual(const ContextNode &, const ContextNode *,
++                         uint64_t) override {}
++    void endContextSection() override {}
++    void startFlatSection() override {}
++    void writeFlat(GUID Guid, const uint64_t *Buffer,
++                   size_t BufferSize) override {
++      ++FlatsWritten;
++      FlatProfiles.emplace_back(
++          Guid, std::vector<uint64_t>(Buffer, Buffer + BufferSize));
++    }
++    void endFlatSection() override {}
++  };
++
++  FlatOnlyProfileWriter W;
++  EXPECT_TRUE(__llvm_ctx_profile_fetch(W));
++  ASSERT_EQ(W.FlatsWritten, 1);
++  EXPECT_EQ(W.FlatProfiles[0].first, 42U);
++  EXPECT_EQ(W.FlatProfiles[0].second, (std::vector<uint64_t>{1, 0, 0}));
++}

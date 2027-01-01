@@ -1,0 +1,29 @@
+From a5e4a21319776f3608dfb96012becf4e19397b96 Mon Sep 17 00:00:00 2001
+From: Mircea Trofin <mtrofin@google.com>
+Date: Tue, 8 Dec 2026 22:45:42 -0800
+Subject: [PATCH 06/24] [ctxprof] Hold the samples lock while the root
+ auto-detector reads them (#244045)
+
+The root auto-detector means to lock each thread's samples while it
+reads them, but the lock guard was an unnamed temporary, so the lock was
+released at the end of the same statement and the samples were read
+unlocked. Name the guard so the lock is held while the samples are read.
+
+(cherry picked from commit 92bd89f0319954c6c273b03706c64dde09927a29)
+---
+ compiler-rt/lib/ctx_profile/RootAutoDetector.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/compiler-rt/lib/ctx_profile/RootAutoDetector.cpp b/compiler-rt/lib/ctx_profile/RootAutoDetector.cpp
+index 7bb3bbc63bd6..7527f0bda2a7 100644
+--- a/compiler-rt/lib/ctx_profile/RootAutoDetector.cpp
++++ b/compiler-rt/lib/ctx_profile/RootAutoDetector.cpp
+@@ -53,7 +53,7 @@ void RootAutoDetector::start() {
+         }
+         DenseMap<uptr, uint64_t> AllRoots;
+         for (uptr I = 0; I < SamplesSnapshot.Size(); ++I) {
+-          GenericScopedLock<SpinMutex>(&SamplesSnapshot[I]->M);
++          GenericScopedLock<SpinMutex> L(&SamplesSnapshot[I]->M);
+           SamplesSnapshot[I]->TrieRoot.determineRoots().forEach([&](auto &KVP) {
+             auto [FAddr, Count] = KVP;
+             AllRoots[FAddr] += Count;

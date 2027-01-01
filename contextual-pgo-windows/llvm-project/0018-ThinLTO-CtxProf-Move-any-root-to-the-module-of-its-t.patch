@@ -1,0 +1,316 @@
+From faaf964c8a1373ec7afeaf7417851b13c6c6b1d1 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 08:04:13 -0800
+Subject: [PATCH 18/24] [ThinLTO][CtxProf] Move any root to the module of its
+ tree
+
+With -thinlto-move-ctxprof-trees, each context tree of a contextual profile
+is imported into a module of its own, but the root itself only moves there if
+its GUID is also passed to -thinlto-move-symbols, and that only works for
+external functions with one definition.
+
+Add -thinlto-move-ctxprof-roots, which moves the roots of the profile, also
+
+- internal functions. They're promoted, as they are when something else
+  imports them.
+- inline functions, which many modules define. All of these definitions go,
+  and the one in the root's module takes their place, in its COMDAT section
+  and exported if they were.
+- roots that are part of another root's tree. The copy there is
+  available_externally.
+
+A root that can't be moved, e.g. because it may be replaced at link time,
+stays where it is, without its contexts, and there's a warning.
+---
+ llvm/lib/Transforms/IPO/FunctionImport.cpp    |  77 ++++++++++--
+ .../Transforms/Utils/FunctionImportUtils.cpp  |   6 +-
+ llvm/test/ThinLTO/X86/ctxprof-move-roots.ll   | 113 ++++++++++++++++++
+ 3 files changed, 187 insertions(+), 9 deletions(-)
+ create mode 100644 llvm/test/ThinLTO/X86/ctxprof-move-roots.ll
+
+diff --git a/llvm/lib/Transforms/IPO/FunctionImport.cpp b/llvm/lib/Transforms/IPO/FunctionImport.cpp
+index 3be25e4b75dd..c74103f17888 100644
+--- a/llvm/lib/Transforms/IPO/FunctionImport.cpp
++++ b/llvm/lib/Transforms/IPO/FunctionImport.cpp
+@@ -43,6 +43,7 @@
+ #include "llvm/Support/Path.h"
+ #include "llvm/Support/SourceMgr.h"
+ #include "llvm/Support/TimeProfiler.h"
++#include "llvm/Support/WithColor.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include "llvm/Transforms/IPO/Internalize.h"
+ #include "llvm/Transforms/Utils/Cloning.h"
+@@ -189,11 +190,27 @@ static cl::opt<bool> CtxprofMoveRootsToOwnModule(
+              "their own module."),
+     cl::Hidden, cl::init(false));
+ 
++static cl::opt<bool> CtxprofMoveRoots(
++    "thinlto-move-ctxprof-roots",
++    cl::desc("With -thinlto-move-ctxprof-trees, move the definitions of the "
++             "roots, too, as if they were passed to -thinlto-move-symbols. "
++             "Roots that can't be moved stay where they are, without their "
++             "contexts."),
++    cl::Hidden, cl::init(false));
++
+ extern cl::list<GlobalValue::GUID> MoveSymbolGUID;
+ 
+ extern cl::opt<bool> EnableMemProfContextDisambiguation;
+ } // end namespace llvm
+ 
++/// The module for the context tree of a root has its GUID as file name. See
++/// -thinlto-move-ctxprof-trees.
++static StringRef getNameOfCtxprofTree(StringRef ModName) {
++  StringRef Filename = sys::path::filename(ModName);
++  // Drop the file extension.
++  return Filename.substr(0, Filename.find_last_of('.'));
++}
++
+ // Load lazily a module from \p FileName in \p Context.
+ static std::unique_ptr<Module> loadFile(const std::string &FileName,
+                                         LLVMContext &Context) {
+@@ -574,11 +591,8 @@ class WorkloadImportsManager : public ModuleImportsManager {
+                          StringRef ModName,
+                          FunctionImporter::ImportMapTy &ImportList) override {
+     StringRef Filename = ModName;
+-    if (CtxprofMoveRootsToOwnModule) {
+-      Filename = sys::path::filename(ModName);
+-      // Drop the file extension.
+-      Filename = Filename.substr(0, Filename.find_last_of('.'));
+-    }
++    if (CtxprofMoveRootsToOwnModule)
++      Filename = getNameOfCtxprofTree(ModName);
+     auto SetIter = Workloads.find(Filename);
+ 
+     if (SetIter == Workloads.end()) {
+@@ -590,6 +604,10 @@ class WorkloadImportsManager : public ModuleImportsManager {
+     LLVM_DEBUG(dbgs() << "[Workload] " << ModName
+                       << " contains the root(s) of context(s).\n");
+ 
++    if (CtxprofMoveRootsToOwnModule && CtxprofMoveRoots &&
++        !moveRoot(Filename, ModName))
++      return;
++
+     GlobalsImporter GVI(Index, DefinedGVSummaries, IsPrevailing, ImportList,
+                         ExportLists);
+     auto &ValueInfos = SetIter->second;
+@@ -684,6 +702,26 @@ class WorkloadImportsManager : public ModuleImportsManager {
+     LLVM_DEBUG(dbgs() << "[Workload] Done\n");
+   }
+ 
++  // Arrange for the root `Name` to be defined by `ModName`. Returns false if
++  // that's not possible.
++  bool moveRoot(StringRef Name, StringRef ModName) {
++    GlobalValue::GUID GUID;
++    if (Name.getAsInteger(10, GUID))
++      return false;
++    for (const auto &[Reason, Summary] : qualifyCalleeCandidates(
++             Index, Index.getValueInfo(GUID).getSummaryList(), ModName)) {
++      if (Reason == FunctionImporter::ImportFailureReason::None) {
++        if (!is_contained(MoveSymbolGUID, GUID))
++          MoveSymbolGUID.push_back(GUID);
++        return true;
++      }
++      WithColor::warning() << "the contextual profile for the root " << GUID
++                           << " isn't used, because it can't be moved: "
++                           << getFailureName(Reason) << "\n";
++    }
++    return false;
++  }
++
+   void loadFromJson() {
+     // Since the workload def uses names, we need a quick lookup
+     // name->ValueInfo.
+@@ -785,7 +823,15 @@ class WorkloadImportsManager : public ModuleImportsManager {
+                           << " not found in this linkage unit.\n");
+         continue;
+       }
+-      if (RootVI.getSummaryList().size() != 1) {
++      // The copies of an inline function are equivalent. When it's moved, they
++      // all go.
++      const bool MayHaveCopies =
++          CtxprofMoveRootsToOwnModule && CtxprofMoveRoots &&
++          all_of(RootVI.getSummaryList(), [](const auto &Summary) {
++            return GlobalValue::isLinkOnceODRLinkage(Summary->linkage()) ||
++                   GlobalValue::isWeakODRLinkage(Summary->linkage());
++          });
++      if (RootVI.getSummaryList().size() != 1 && !MayHaveCopies) {
+         LLVM_DEBUG(dbgs() << "[Workload] Root " << RootGuid
+                           << " should have exactly one summary, but has "
+                           << RootVI.getSummaryList().size() << ". Skipping.\n");
+@@ -1955,8 +2001,14 @@ Expected<bool> FunctionImporter::importFunctions(
+   DenseSet<GlobalValue::GUID> MoveSymbolGUIDSet;
+   MoveSymbolGUIDSet.insert_range(MoveSymbolGUID);
+   for (auto &F : DestModule)
+-    if (!F.isDeclaration() && MoveSymbolGUIDSet.contains(F.getGUIDOrFallback()))
++    if (!F.isDeclaration() &&
++        MoveSymbolGUIDSet.contains(F.getGUIDOrFallback())) {
+       F.deleteBody();
++      // These are for definitions.
++      F.setComdat(nullptr);
++      if (F.hasDLLExportStorageClass())
++        F.setDLLStorageClass(GlobalValue::DefaultStorageClass);
++    }
+ 
+   IRMover Mover(DestModule);
+ 
+@@ -2115,6 +2167,17 @@ Expected<bool> FunctionImporter::importFunctions(
+     // Link in the specified functions.
+     renameModuleForThinLTO(*SrcModule, Index, ClearDSOLocalOnDeclarations,
+                            &GlobalsToImport);
++    // A root may also be part of another root's tree. It's defined by its own
++    // module only.
++    if (CtxprofMoveRootsToOwnModule)
++      for (auto *GV : GlobalsToImport)
++        if (auto *F = dyn_cast<Function>(GV);
++            F && MoveSymbolGUIDSet.contains(F->getGUIDOrFallback()) &&
++            getNameOfCtxprofTree(DestModule.getModuleIdentifier()) !=
++                std::to_string(F->getGUIDOrFallback())) {
++          F->setLinkage(GlobalValue::AvailableExternallyLinkage);
++          F->setComdat(nullptr);
++        }
+ 
+     if (PrintImports) {
+       for (const auto *GV : GlobalsToImport)
+diff --git a/llvm/lib/Transforms/Utils/FunctionImportUtils.cpp b/llvm/lib/Transforms/Utils/FunctionImportUtils.cpp
+index 4f71239cda78..8fd7b6408870 100644
+--- a/llvm/lib/Transforms/Utils/FunctionImportUtils.cpp
++++ b/llvm/lib/Transforms/Utils/FunctionImportUtils.cpp
+@@ -215,7 +215,8 @@ FunctionImportGlobalProcessing::getLinkage(const GlobalValue *SGV,
+     // equivalent, so the issue described above for weak_any does not exist,
+     // and the definition can be imported. It can be treated similarly
+     // to an imported externally visible global value.
+-    if (doImportAsDefinition(SGV) && !isa<GlobalAlias>(SGV))
++    if (doImportAsDefinition(SGV) && !isa<GlobalAlias>(SGV) &&
++        !SymbolsToMove.contains(SGV->getGUIDOrFallback()))
+       return GlobalValue::AvailableExternallyLinkage;
+     else
+       return GlobalValue::ExternalLinkage;
+@@ -233,7 +234,8 @@ FunctionImportGlobalProcessing::getLinkage(const GlobalValue *SGV,
+     // If we are promoting the local to global scope, it is handled
+     // similarly to a normal externally visible global.
+     if (DoPromote) {
+-      if (doImportAsDefinition(SGV) && !isa<GlobalAlias>(SGV))
++      if (doImportAsDefinition(SGV) && !isa<GlobalAlias>(SGV) &&
++          !SymbolsToMove.contains(SGV->getGUIDOrFallback()))
+         return GlobalValue::AvailableExternallyLinkage;
+       else
+         return GlobalValue::ExternalLinkage;
+diff --git a/llvm/test/ThinLTO/X86/ctxprof-move-roots.ll b/llvm/test/ThinLTO/X86/ctxprof-move-roots.ll
+new file mode 100644
+index 000000000000..e39585a82777
+--- /dev/null
++++ b/llvm/test/ThinLTO/X86/ctxprof-move-roots.ll
+@@ -0,0 +1,113 @@
++; Move the roots of context trees to the modules of their trees, whatever their
++; linkage. With -thinlto-move-symbols, that's only possible for external ones.
++;
++; @local_root is internal. @odr_root may be defined in many modules, in a COMDAT
++; section, and is exported from the DLL. It's also part of the tree of
++; @local_root.
++;
++; RUN: rm -rf %t && split-file %s %t
++; RUN: opt -module-summary -passes=assign-guid,ctx-instr-gen %t/a.ll -o %t/a.bc
++; RUN: opt -module-summary -passes=assign-guid,ctx-instr-gen %t/b.ll -o %t/b.bc
++; RUN: opt -module-summary -passes=assign-guid,ctx-instr-gen %t/empty.ll -o %t/2001.bc
++; RUN: opt -module-summary -passes=assign-guid,ctx-instr-gen %t/empty.ll -o %t/2002.bc
++; RUN: opt -module-summary -passes=assign-guid,ctx-instr-gen %t/empty.ll -o %t/2003.bc
++; RUN: llvm-ctxprof-util fromYAML --input %t/profile.yaml --output %t/profile
++; RUN: llvm-lto2 run %t/a.bc %t/b.bc %t/2001.bc %t/2002.bc %t/2003.bc -o %t/out.o -save-temps \
++; RUN:   -use-ctx-profile=%t/profile -thinlto-move-ctxprof-trees -thinlto-move-ctxprof-roots \
++; RUN:   -r %t/a.bc,table,plx -r %t/a.bc,odr_root,plx -r %t/a.bc,weak_root,plx -r %t/a.bc,sink,x \
++; RUN:   -r %t/b.bc,b,plx -r %t/b.bc,odr_root, -r %t/b.bc,sink,x 2>&1 | FileCheck %s --check-prefix=WARNING
++;
++; @weak_root may be replaced by another definition.
++; WARNING: warning: the contextual profile for the root 2003 isn't used, because it can't be moved: InterposableLinkage
++; WARNING-NOT: warning
++;
++; RUN: llvm-dis %t/out.o.1.3.import.bc -o - | FileCheck %s --check-prefix=A
++; RUN: llvm-dis %t/out.o.2.3.import.bc -o - | FileCheck %s --check-prefix=B
++; RUN: llvm-dis %t/out.o.3.3.import.bc -o - | FileCheck %s --check-prefix=LOCAL
++; RUN: llvm-dis %t/out.o.4.3.import.bc -o - | FileCheck %s --check-prefix=ODR
++; RUN: llvm-dis %t/out.o.5.3.import.bc -o - | FileCheck %s --check-prefix=WEAK
++;
++; A-NOT: comdat
++; A: @table = {{.*}} [ptr @local_root.llvm.[[HASH:[0-9]+]], ptr @odr_root, ptr @weak_root]
++; A: declare hidden void @local_root.llvm.[[HASH]]()
++; A: declare void @odr_root()
++; A: define weak {{.*}}void @weak_root()
++;
++; B-NOT: comdat
++; B: declare void @odr_root()
++;
++; LOCAL: define hidden void @local_root.llvm.{{[0-9]+}}()
++; LOCAL: define available_externally dllexport void @odr_root() !guid
++;
++; ODR: define dllexport void @odr_root() comdat !guid
++;
++; WEAK-NOT: @weak_root
++
++;--- a.ll
++target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
++target triple = "x86_64-pc-windows-msvc"
++
++$odr_root = comdat any
++
++@table = global [3 x ptr] [ptr @local_root, ptr @odr_root, ptr @weak_root]
++
++declare void @sink(i32)
++
++define internal void @local_root() !guid !1 {
++  call void @odr_root()
++  call void @sink(i32 1)
++  ret void
++}
++
++define weak_odr dllexport void @odr_root() comdat !guid !2 {
++  call void @sink(i32 2)
++  ret void
++}
++
++define weak void @weak_root() !guid !3 {
++  call void @sink(i32 3)
++  ret void
++}
++
++!1 = !{i64 2001}
++!2 = !{i64 2002}
++!3 = !{i64 2003}
++
++;--- b.ll
++target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
++target triple = "x86_64-pc-windows-msvc"
++
++$odr_root = comdat any
++
++declare void @sink(i32)
++
++define void @b() {
++  call void @odr_root()
++  ret void
++}
++
++define weak_odr dllexport void @odr_root() comdat !guid !2 {
++  call void @sink(i32 2)
++  ret void
++}
++
++!2 = !{i64 2002}
++
++;--- empty.ll
++target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
++target triple = "x86_64-pc-windows-msvc"
++
++;--- profile.yaml
++Contexts:
++  - Guid: 2001
++    TotalRootEntryCount: 1
++    Counters: [1]
++    Callsites:
++      - - Guid: 2002
++          Counters: [1]
++  - Guid: 2002
++    TotalRootEntryCount: 1
++    Counters: [1]
++  - Guid: 2003
++    TotalRootEntryCount: 1
++    Counters: [1]

@@ -1,0 +1,111 @@
+From 2fcc859a9caf5262476dcaa00b718951120fd008 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 07:52:28 -0800
+Subject: [PATCH 11/24] [ctx_profile] Set up a root while holding it
+
+setupContext stores a root's first arena before its first context. A thread that
+enters the root in between sees that the root is set up, takes it, and uses a
+null context. On ARM64 it may even see the stores in the other order.
+
+Take the root first, then set it up. Other threads find it taken, and releasing
+it makes everything visible.
+
+This was found by reading, not observed. The window is a few instructions wide:
+the test is what would hit it, but it rarely does.
+---
+ .../lib/ctx_profile/CtxInstrProfiling.cpp     | 16 +++++-----
+ .../tests/CtxInstrProfilingTest.cpp           | 30 +++++++++++++++++++
+ 2 files changed, 38 insertions(+), 8 deletions(-)
+
+diff --git a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+index 804ffb57339c..6a5da9d4390b 100644
+--- a/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
++++ b/compiler-rt/lib/ctx_profile/CtxInstrProfiling.cpp
+@@ -285,15 +285,14 @@ ContextNode *getFlatProfile(FunctionData &Data, void *Callee, GUID Guid,
+   return Ret;
+ }
+ 
+-// This should be called once for a Root. Allocate the first arena, set up the
+-// first context.
++// This should be called once for a Root, by the thread that has taken it: other
++// threads must not see a root that's only half set up. Allocate the first
++// arena, set up the first context.
+ void setupContext(ContextRoot *Root, GUID Guid, uint32_t NumCounters,
+                   uint32_t NumCallsites) {
+   __sanitizer::GenericScopedLock<__sanitizer::SpinMutex> Lock(
+       &AllContextsMutex);
+-  // Re-check - we got here without having had taken a lock.
+-  if (Root->FirstMemBlock)
+-    return;
++  assert(Root->FirstMemBlock == nullptr);
+   assert(Root->CurrentMem == nullptr);
+   const auto Needed = ContextNode::getAllocSize(NumCounters, NumCallsites);
+   char *AllocBuff = allocateFromArena(Root->CurrentMem, Needed);
+@@ -327,9 +326,6 @@ ContextNode *tryStartContextGivenRoot(ContextRoot *Root, GUID Guid,
+   ++UnderContextDepth;
+   __sanitizer::atomic_fetch_add(&Root->TotalEntries, 1,
+                                 __sanitizer::memory_order_relaxed);
+-  if (!Root->FirstMemBlock) {
+-    setupContext(Root, Guid, Counters, Callsites);
+-  }
+   if (auto *CurrentRoot = __llvm_ctx_profile_current_context_root) {
+     if (CurrentRoot == Root) {
+       assert(CurrentRootDepth < UINT32_MAX);
+@@ -338,6 +334,10 @@ ContextNode *tryStartContextGivenRoot(ContextRoot *Root, GUID Guid,
+     return getScratchContext();
+   }
+   if (Root->Taken.TryLock()) {
++    // __llvm_ctx_profile_start_collection and _fetch take the locks in the
++    // other order, but don't know this root yet.
++    if (!Root->FirstMemBlock)
++      setupContext(Root, Guid, Counters, Callsites);
+     __llvm_ctx_profile_current_context_root = Root;
+     CurrentRootDepth = 1;
+     onContextEnter(*Root->FirstNode);
+diff --git a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+index e74b2c8d41d2..3e7877bd3ab5 100644
+--- a/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
++++ b/compiler-rt/lib/ctx_profile/tests/CtxInstrProfilingTest.cpp
+@@ -1,5 +1,6 @@
+ #include "../CtxInstrProfiling.h"
+ #include "gtest/gtest.h"
++#include <atomic>
+ #include <thread>
+ #include <utility>
+ #include <vector>
+@@ -939,6 +940,35 @@ TEST_F(ContextTest, RecursiveHeldRootUnlocksOnlyOnOutermostExit) {
+   EXPECT_EQ(W.FlatsWritten, 1);
+ }
+ 
++TEST_F(ContextTest, ConcurrentFirstEntry) {
++  // The thread that enters a root first sets it up, while others enter it.
++  constexpr int NumThreads = 4;
++  constexpr int NumRoots = 200;
++  std::vector<FunctionData> Roots(NumRoots);
++  std::atomic<int> Ready = 0;
++  std::atomic<int> Collected = 0;
++  std::vector<std::thread> Threads;
++  for (int T = 0; T < NumThreads; ++T)
++    Threads.emplace_back([&] {
++      ++Ready;
++      while (Ready < NumThreads) {
++      }
++      for (auto &R : Roots) {
++        Collected += !isScratch(__llvm_ctx_profile_start_context(&R, 1, 2, 2));
++        __llvm_ctx_profile_release_context(&R);
++      }
++    });
++  for (auto &T : Threads)
++    T.join();
++  uint64_t Entries = 0;
++  for (auto &R : Roots) {
++    ASSERT_NE(R.CtxRoot->FirstNode, nullptr);
++    EXPECT_GT(R.CtxRoot->FirstNode->entrycount(), 0U);
++    Entries += R.CtxRoot->FirstNode->entrycount();
++  }
++  EXPECT_EQ(Entries, static_cast<uint64_t>(Collected));
++}
++
+ TEST_F(ContextTest, ThreadsEnd) {
+   // Each allocates memory for its scratch context.
+   FunctionData FData;
