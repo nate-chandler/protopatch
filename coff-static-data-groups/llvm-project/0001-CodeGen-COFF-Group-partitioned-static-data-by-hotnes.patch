@@ -1,0 +1,598 @@
+From 046450e02c8e89af3d5981c7d95ac689896cd1be Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 03:54:44 -0800
+Subject: [PATCH 1/5] [CodeGen][COFF] Group partitioned static data by hotness
+
+-partition-static-data-sections ended in a fatal error for COFF as soon as
+a function had a constant pool, and the section prefixes that the static
+data splitter gives to variables had no effect. Put jump tables, constants
+and variables into groups of their sections instead, such as .rdata$hot and
+.rdata$unlikely. The linker sorts the input sections of an output section by
+what follows the "$", so that the groups are contiguous without a linker
+script or an option. Constants in COMDATs (__real@...) keep their COMDATs.
+
+Without the option only variables whose section prefix is in the IR already
+move, as for ELF.
+---
+ .../CodeGen/TargetLoweringObjectFileImpl.h    |  10 +
+ .../CodeGen/TargetLoweringObjectFileImpl.cpp  |  74 ++++++-
+ .../AArch64/coff-static-data-partition.ll     | 192 ++++++++++++++++++
+ .../CodeGen/X86/coff-static-data-partition.ll | 191 +++++++++++++++++
+ llvm/test/CodeGen/X86/data-section-prefix.ll  |   4 +-
+ 5 files changed, 459 insertions(+), 12 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/coff-static-data-partition.ll
+ create mode 100644 llvm/test/CodeGen/X86/coff-static-data-partition.ll
+
+diff --git a/llvm/include/llvm/CodeGen/TargetLoweringObjectFileImpl.h b/llvm/include/llvm/CodeGen/TargetLoweringObjectFileImpl.h
+index 78954a8bb212..6f8f5da8ec94 100644
+--- a/llvm/include/llvm/CodeGen/TargetLoweringObjectFileImpl.h
++++ b/llvm/include/llvm/CodeGen/TargetLoweringObjectFileImpl.h
+@@ -200,6 +200,9 @@ public:
+ 
+   MCSection *getSectionForJumpTable(const Function &F,
+                                     const TargetMachine &TM) const override;
++  MCSection *
++  getSectionForJumpTable(const Function &F, const TargetMachine &TM,
++                         const MachineJumpTableEntry *JTE) const override;
+ 
+   bool shouldPutJumpTableInFunctionSection(bool UsesLabelDifference,
+                                            const Function &F) const override;
+@@ -224,6 +227,13 @@ public:
+   MCSection *getSectionForConstant(const DataLayout &DL, SectionKind Kind,
+                                    const Constant *C, Align &Alignment,
+                                    const Function *F) const override;
++
++  /// Similar to the function above, but append "$" and \p SectionSuffix to the
++  /// section name if the suffix isn't empty.
++  MCSection *getSectionForConstant(const DataLayout &DL, SectionKind Kind,
++                                   const Constant *C, Align &Alignment,
++                                   const Function *F,
++                                   StringRef SectionSuffix) const override;
+ };
+ 
+ class LLVM_ABI TargetLoweringObjectFileWasm : public TargetLoweringObjectFile {
+diff --git a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+index 73ea18cedb61..bfc0d89c96bf 100644
+--- a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
++++ b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+@@ -1801,6 +1801,18 @@ static StringRef getCOFFSectionNameForUniqueGlobal(SectionKind Kind) {
+   return ".data";
+ }
+ 
++/// Return the group of sections that the variable \p GO belongs to by its
++/// hotness, as "hot" or "unlikely", or an empty string. The linker sorts the
++/// input sections of an output section by what follows the "$" in their names,
++/// so that ".rdata$hot" keeps hot data together without an option.
++static StringRef getCOFFDataSectionGroup(const GlobalObject *GO,
++                                         SectionKind Kind) {
++  // The names of thread-local sections have a "$" and a meaning already.
++  if (!isa<GlobalVariable>(GO) || Kind.isThreadLocal())
++    return "";
++  return GO->getSectionPrefix().value_or("");
++}
++
+ MCSection *TargetLoweringObjectFileCOFF::SelectSectionForGlobal(
+     const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
+   // If we have -ffunction-sections then we should emit the global value to a
+@@ -1830,6 +1842,9 @@ MCSection *TargetLoweringObjectFileCOFF::SelectSectionForGlobal(
+     if (EmitUniquedSection)
+       UniqueID = NextUniqueID++;
+ 
++    if (StringRef Group = getCOFFDataSectionGroup(GO, Kind); !Group.empty())
++      raw_svector_ostream(Name) << '$' << Group;
++
+     if (!ComdatGV->hasPrivateLinkage()) {
+       MCSymbol *Sym = TM.getSymbol(ComdatGV);
+       StringRef COMDATSymName = Sym->getName();
+@@ -1860,6 +1875,12 @@ MCSection *TargetLoweringObjectFileCOFF::SelectSectionForGlobal(
+   if (Kind.isThreadLocal())
+     return TLSDataSection;
+ 
++  if (StringRef Group = getCOFFDataSectionGroup(GO, Kind);
++      !Group.empty() && !Kind.isCommon())
++    return getContext().getCOFFSection(
++        (getCOFFSectionNameForUniqueGlobal(Kind) + "$" + Group).str(),
++        getCOFFSectionFlags(Kind, TM));
++
+   if (Kind.isReadOnly() || Kind.isReadOnlyWithRel())
+     return ReadOnlySection;
+ 
+@@ -1886,23 +1907,39 @@ void TargetLoweringObjectFileCOFF::getNameWithPrefix(
+ 
+ MCSection *TargetLoweringObjectFileCOFF::getSectionForJumpTable(
+     const Function &F, const TargetMachine &TM) const {
++  return getSectionForJumpTable(F, TM, /*JTE=*/nullptr);
++}
++
++MCSection *TargetLoweringObjectFileCOFF::getSectionForJumpTable(
++    const Function &F, const TargetMachine &TM,
++    const MachineJumpTableEntry *JTE) const {
++  SectionKind Kind = SectionKind::getReadOnly();
++  SmallString<32> SecName = getCOFFSectionNameForUniqueGlobal(Kind);
++  unsigned Characteristics = getCOFFSectionFlags(Kind, TM);
++
++  // The hotness of the jump table takes precedence over the one of the
++  // function, which is used if the former is unknown. Callers give a table only
++  // if static data is partitioned.
++  if (JTE) {
++    if (JTE->Hotness == MachineFunctionDataHotness::Hot)
++      SecName += "$hot";
++    else if (JTE->Hotness == MachineFunctionDataHotness::Cold)
++      SecName += "$unlikely";
++    else if (std::optional<StringRef> Prefix = F.getSectionPrefix())
++      (SecName += '$') += *Prefix;
++  }
++
+   // If the function can be removed, produce a unique section so that
+   // the table doesn't prevent the removal.
+   const Comdat *C = F.getComdat();
+   bool EmitUniqueSection = TM.getFunctionSections() || C;
+-  if (!EmitUniqueSection)
+-    return ReadOnlySection;
+-
+-  // FIXME: we should produce a symbol for F instead.
+-  if (F.hasPrivateLinkage())
+-    return ReadOnlySection;
++  // FIXME: we should produce a symbol for F instead if it is private.
++  if (!EmitUniqueSection || F.hasPrivateLinkage())
++    return getContext().getCOFFSection(SecName, Characteristics);
+ 
+   MCSymbol *Sym = TM.getSymbol(&F);
+   StringRef COMDATSymName = Sym->getName();
+ 
+-  SectionKind Kind = SectionKind::getReadOnly();
+-  StringRef SecName = getCOFFSectionNameForUniqueGlobal(Kind);
+-  unsigned Characteristics = getCOFFSectionFlags(Kind, TM);
+   Characteristics |= COFF::IMAGE_SCN_LNK_COMDAT;
+   unsigned UniqueID = NextUniqueID++;
+ 
+@@ -2186,6 +2223,16 @@ static std::string scalarConstantToHexString(const Constant *C) {
+ MCSection *TargetLoweringObjectFileCOFF::getSectionForConstant(
+     const DataLayout &DL, SectionKind Kind, const Constant *C, Align &Alignment,
+     const Function *F) const {
++  return getSectionForConstant(DL, Kind, C, Alignment, F, /*SectionSuffix=*/"");
++}
++
++MCSection *TargetLoweringObjectFileCOFF::getSectionForConstant(
++    const DataLayout &DL, SectionKind Kind, const Constant *C, Align &Alignment,
++    const Function *F, StringRef SectionSuffix) const {
++  auto WithSuffix = [&](StringRef Name) {
++    return SectionSuffix.empty() ? Name.str()
++                                 : (Name + "$" + SectionSuffix).str();
++  };
+   if (Kind.isMergeableConst() && C &&
+       getContext().getAsmInfo().hasCOFFComdatConstants()) {
+     // This creates comdat sections with the given symbol name, but unless
+@@ -2220,11 +2267,18 @@ MCSection *TargetLoweringObjectFileCOFF::getSectionForConstant(
+     }
+ 
+     if (!COMDATSymName.empty())
+-      return getContext().getCOFFSection(".rdata", Characteristics,
++      return getContext().getCOFFSection(WithSuffix(".rdata"), Characteristics,
+                                          COMDATSymName,
+                                          COFF::IMAGE_COMDAT_SELECT_ANY);
+   }
+ 
++  if (!SectionSuffix.empty()) {
++    const auto *Default = static_cast<const MCSectionCOFF *>(
++        TargetLoweringObjectFile::getSectionForConstant(DL, Kind, C, Alignment,
++                                                        F));
++    return getContext().getCOFFSection(WithSuffix(Default->getName()),
++                                       Default->getCharacteristics());
++  }
+   return TargetLoweringObjectFile::getSectionForConstant(DL, Kind, C, Alignment,
+                                                          F);
+ }
+diff --git a/llvm/test/CodeGen/AArch64/coff-static-data-partition.ll b/llvm/test/CodeGen/AArch64/coff-static-data-partition.ll
+new file mode 100644
+index 000000000000..02e6ab946029
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/coff-static-data-partition.ll
+@@ -0,0 +1,192 @@
++; Static data grouped by hotness on COFF: the groups are named like .rdata$hot,
++; and the linker sorts by what follows the "$". Compare with
++; {constant-pool,global-variable,jump-table}-partition.ll for ELF.
++
++; RUN: llc < %s -aarch64-min-jump-table-entries=2 -partition-static-data-sections \
++; RUN:     -function-sections -data-sections | FileCheck %s --check-prefixes=CHECK,UNIQ
++; RUN: llc < %s -aarch64-min-jump-table-entries=2 -partition-static-data-sections \
++; RUN:     | FileCheck %s --check-prefixes=CHECK,AGG
++; RUN: llc < %s -aarch64-min-jump-table-entries=2 | FileCheck %s --check-prefix=OFF
++
++; OFF-NOT: {{(rdata|data|bss)[$]}}
++
++; A constant that both a hot and a cold function use is hot.
++; CHECK:      .section .rdata$hot,"dr",discard,"__real@4028b0a3d70a3d71"
++; CHECK:      "__real@4028b0a3d70a3d71":
++; CHECK:      .section .rdata$unlikely,"dr",discard,"__real@404b2916872b020c"
++; CHECK:      "__real@404b2916872b020c":
++; CHECK:      {{^}}cold_func:
++; UNIQ:       .section .rdata$unlikely,"dr",associative,cold_func
++; AGG:        .section .rdata$unlikely,"dr"{{$}}
++; CHECK:      {{^}}.LJTI0_0:
++
++; The jump table of a function without a profile.
++; CHECK:      {{^}}unprofiled_func:
++; UNIQ:       .section .rdata,"dr",associative,unprofiled_func
++; AGG:        .section .rdata,"dr"{{$}}
++; CHECK:      {{^}}.LJTI1_0:
++
++; CHECK:      {{^}}hot_func:
++; UNIQ:       .section .rdata$hot,"dr",associative,hot_func
++; AGG:        .section .rdata$hot,"dr"{{$}}
++; CHECK:      {{^}}.LJTI2_0:
++
++; UNIQ:       .section .rdata$hot,"dr",one_only,hot_const
++; CHECK:      {{^}}hot_const:
++; UNIQ:       .section .rdata$unlikely,"dr",one_only,cold_const
++; AGG:        .section .rdata$unlikely,"dr"{{$}}
++; CHECK:      {{^}}cold_const:
++; UNIQ:       .section .data$hot,"dw",one_only,hot_data
++; AGG:        .section .data$hot,"dw"{{$}}
++; CHECK:      {{^}}hot_data:
++; UNIQ:       .section .data$unlikely,"dw",one_only,cold_data
++; AGG:        .section .data$unlikely,"dw"{{$}}
++; CHECK:      {{^}}cold_data:
++; UNIQ:       .section .bss$hot,"bw",one_only,hot_bss
++; AGG:        .section .bss$hot,"bw"{{$}}
++; CHECK:      {{^}}hot_bss:
++; UNIQ:       .section .bss$unlikely,"bw",one_only,cold_bss
++; AGG:        .section .bss$unlikely,"bw"{{$}}
++; CHECK:      {{^}}cold_bss:
++
++; Neither thread-local variables nor explicit sections are changed.
++; CHECK:      .section .tls$,"dw"
++; CHECK:      {{^}}cold_tls:
++; CHECK:      .section .foo,"dw"{{$}}
++; CHECK:      {{^}}cold_explicit:
++; UNIQ:       .section .data,"dw",one_only,unknown_data
++; AGG:        .data{{$}}
++; CHECK:      {{^}}unknown_data:
++; UNIQ:       .section .data,"dw",one_only,external_data
++; CHECK:      {{^}}external_data:
++
++target triple = "aarch64-pc-windows-msvc"
++
++@hot_const = internal unnamed_addr constant [4 x i32] [i32 1, i32 2, i32 3, i32 4]
++@cold_const = internal unnamed_addr constant [4 x i32] [i32 5, i32 6, i32 7, i32 8]
++@hot_data = internal global i32 5
++@cold_data = internal global i32 4
++@hot_bss = internal global i32 0
++@cold_bss = internal global i32 0
++@cold_tls = internal thread_local global i32 6
++@cold_explicit = internal global i32 7, section ".foo"
++; Seen by functions without a profile only.
++@unknown_data = internal global i32 9
++; Not local: other modules may use it.
++@external_data = global i32 10
++
++define void @cold_func(i32 %x, i64 %i) !prof !15 {
++  %c = getelementptr [4 x i32], ptr @cold_const, i64 0, i64 %i
++  %v = load i32, ptr %c
++  store volatile i32 %v, ptr @cold_data
++  store volatile i32 %x, ptr @cold_bss
++  store volatile i32 %x, ptr @cold_tls
++  store volatile i32 %x, ptr @cold_explicit
++  store volatile i32 %x, ptr @external_data
++  %d = load volatile i32, ptr @hot_data
++  %f = sitofp i32 %d to double
++  %m = fmul double %f, 1.234500e+01
++  %a = fadd double %m, 5.432100e+01
++  call void @use(double %a)
++  switch i32 %x, label %default [
++    i32 0, label %l0
++    i32 1, label %l1
++    i32 2, label %l2
++    i32 3, label %l3
++  ], !prof !17
++l0:
++  call void @f0()
++  ret void
++l1:
++  call void @f1()
++  ret void
++l2:
++  call void @f2()
++  ret void
++l3:
++  call void @f3()
++  ret void
++default:
++  ret void
++}
++
++define void @unprofiled_func(i32 %x) {
++  store volatile i32 %x, ptr @unknown_data
++  store volatile i32 %x, ptr @hot_bss
++  switch i32 %x, label %default [
++    i32 0, label %l0
++    i32 1, label %l1
++    i32 2, label %l2
++    i32 3, label %l3
++  ]
++l0:
++  call void @f0()
++  ret void
++l1:
++  call void @f1()
++  ret void
++l2:
++  call void @f2()
++  ret void
++l3:
++  call void @f3()
++  ret void
++default:
++  ret void
++}
++
++define void @hot_func(i32 %x, i64 %i) !prof !14 {
++  %c = getelementptr [4 x i32], ptr @hot_const, i64 0, i64 %i
++  %v = load i32, ptr %c
++  store volatile i32 %v, ptr @hot_data
++  store volatile i32 %x, ptr @hot_bss
++  %f = sitofp i32 %x to double
++  %m = fmul double %f, 1.234500e+01
++  call void @use(double %m)
++  switch i32 %x, label %default [
++    i32 0, label %l0
++    i32 1, label %l1
++    i32 2, label %l2
++    i32 3, label %l3
++  ], !prof !16
++l0:
++  call void @f0()
++  ret void
++l1:
++  call void @f1()
++  ret void
++l2:
++  call void @f2()
++  ret void
++l3:
++  call void @f3()
++  ret void
++default:
++  ret void
++}
++
++declare void @use(double)
++declare void @f0()
++declare void @f1()
++declare void @f2()
++declare void @f3()
++
++!llvm.module.flags = !{!1}
++
++!1 = !{i32 1, !"ProfileSummary", !2}
++!2 = !{!3, !4, !5, !6, !7, !8, !9, !10}
++!3 = !{!"ProfileFormat", !"InstrProf"}
++!4 = !{!"TotalCount", i64 1460183}
++!5 = !{!"MaxCount", i64 849024}
++!6 = !{!"MaxInternalCount", i64 32769}
++!7 = !{!"MaxFunctionCount", i64 849024}
++!8 = !{!"NumCounts", i64 23627}
++!9 = !{!"NumFunctions", i64 3271}
++!10 = !{!"DetailedSummary", !11}
++!11 = !{!12, !13}
++!12 = !{i32 990000, i64 166, i32 73}
++!13 = !{i32 999999, i64 1, i32 1443}
++!14 = !{!"function_entry_count", i64 100000}
++!15 = !{!"function_entry_count", i64 0}
++!16 = !{!"branch_weights", i32 50000, i32 10000, i32 10000, i32 10000, i32 20000}
++!17 = !{!"branch_weights", i32 1, i32 1, i32 1, i32 1, i32 1}
+diff --git a/llvm/test/CodeGen/X86/coff-static-data-partition.ll b/llvm/test/CodeGen/X86/coff-static-data-partition.ll
+new file mode 100644
+index 000000000000..3f05419feef4
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/coff-static-data-partition.ll
+@@ -0,0 +1,191 @@
++; Static data grouped by hotness on COFF: the groups are named like .rdata$hot,
++; and the linker sorts by what follows the "$". Compare with
++; {constant-pool,global-variable,jump-table}-partition.ll for ELF.
++
++; RUN: llc < %s -partition-static-data-sections -function-sections -data-sections \
++; RUN:     | FileCheck %s --check-prefixes=CHECK,UNIQ
++; RUN: llc < %s -partition-static-data-sections | FileCheck %s --check-prefixes=CHECK,AGG
++; RUN: llc < %s | FileCheck %s --check-prefix=OFF
++
++; OFF-NOT: {{(rdata|data|bss)[$]}}
++
++; A constant that both a hot and a cold function use is hot.
++; CHECK:      .section .rdata$hot,"dr",discard,__real@4028b0a3d70a3d71
++; CHECK:      __real@4028b0a3d70a3d71:
++; CHECK:      .section .rdata$unlikely,"dr",discard,__real@404b2916872b020c
++; CHECK:      __real@404b2916872b020c:
++; CHECK:      {{^}}cold_func:
++; UNIQ:       .section .rdata$unlikely,"dr",associative,cold_func
++; AGG:        .section .rdata$unlikely,"dr"{{$}}
++; CHECK:      {{^}}.LJTI0_0:
++
++; The jump table of a function without a profile.
++; CHECK:      {{^}}unprofiled_func:
++; UNIQ:       .section .rdata,"dr",associative,unprofiled_func
++; AGG:        .section .rdata,"dr"{{$}}
++; CHECK:      {{^}}.LJTI1_0:
++
++; CHECK:      {{^}}hot_func:
++; UNIQ:       .section .rdata$hot,"dr",associative,hot_func
++; AGG:        .section .rdata$hot,"dr"{{$}}
++; CHECK:      {{^}}.LJTI2_0:
++
++; UNIQ:       .section .rdata$hot,"dr",one_only,hot_const
++; CHECK:      {{^}}hot_const:
++; UNIQ:       .section .rdata$unlikely,"dr",one_only,cold_const
++; AGG:        .section .rdata$unlikely,"dr"{{$}}
++; CHECK:      {{^}}cold_const:
++; UNIQ:       .section .data$hot,"dw",one_only,hot_data
++; AGG:        .section .data$hot,"dw"{{$}}
++; CHECK:      {{^}}hot_data:
++; UNIQ:       .section .data$unlikely,"dw",one_only,cold_data
++; AGG:        .section .data$unlikely,"dw"{{$}}
++; CHECK:      {{^}}cold_data:
++; UNIQ:       .section .bss$hot,"bw",one_only,hot_bss
++; AGG:        .section .bss$hot,"bw"{{$}}
++; CHECK:      {{^}}hot_bss:
++; UNIQ:       .section .bss$unlikely,"bw",one_only,cold_bss
++; AGG:        .section .bss$unlikely,"bw"{{$}}
++; CHECK:      {{^}}cold_bss:
++
++; Neither thread-local variables nor explicit sections are changed.
++; CHECK:      .section .tls$,"dw"
++; CHECK:      {{^}}cold_tls:
++; CHECK:      .section .foo,"dw"{{$}}
++; CHECK:      {{^}}cold_explicit:
++; UNIQ:       .section .data,"dw",one_only,unknown_data
++; AGG:        .data{{$}}
++; CHECK:      {{^}}unknown_data:
++; UNIQ:       .section .data,"dw",one_only,external_data
++; CHECK:      {{^}}external_data:
++
++target triple = "x86_64-pc-windows-msvc"
++
++@hot_const = internal unnamed_addr constant [4 x i32] [i32 1, i32 2, i32 3, i32 4]
++@cold_const = internal unnamed_addr constant [4 x i32] [i32 5, i32 6, i32 7, i32 8]
++@hot_data = internal global i32 5
++@cold_data = internal global i32 4
++@hot_bss = internal global i32 0
++@cold_bss = internal global i32 0
++@cold_tls = internal thread_local global i32 6
++@cold_explicit = internal global i32 7, section ".foo"
++; Seen by functions without a profile only.
++@unknown_data = internal global i32 9
++; Not local: other modules may use it.
++@external_data = global i32 10
++
++define void @cold_func(i32 %x, i64 %i) !prof !15 {
++  %c = getelementptr [4 x i32], ptr @cold_const, i64 0, i64 %i
++  %v = load i32, ptr %c
++  store volatile i32 %v, ptr @cold_data
++  store volatile i32 %x, ptr @cold_bss
++  store volatile i32 %x, ptr @cold_tls
++  store volatile i32 %x, ptr @cold_explicit
++  store volatile i32 %x, ptr @external_data
++  %d = load volatile i32, ptr @hot_data
++  %f = sitofp i32 %d to double
++  %m = fmul double %f, 1.234500e+01
++  %a = fadd double %m, 5.432100e+01
++  call void @use(double %a)
++  switch i32 %x, label %default [
++    i32 0, label %l0
++    i32 1, label %l1
++    i32 2, label %l2
++    i32 3, label %l3
++  ], !prof !17
++l0:
++  call void @f0()
++  ret void
++l1:
++  call void @f1()
++  ret void
++l2:
++  call void @f2()
++  ret void
++l3:
++  call void @f3()
++  ret void
++default:
++  ret void
++}
++
++define void @unprofiled_func(i32 %x) {
++  store volatile i32 %x, ptr @unknown_data
++  store volatile i32 %x, ptr @hot_bss
++  switch i32 %x, label %default [
++    i32 0, label %l0
++    i32 1, label %l1
++    i32 2, label %l2
++    i32 3, label %l3
++  ]
++l0:
++  call void @f0()
++  ret void
++l1:
++  call void @f1()
++  ret void
++l2:
++  call void @f2()
++  ret void
++l3:
++  call void @f3()
++  ret void
++default:
++  ret void
++}
++
++define void @hot_func(i32 %x, i64 %i) !prof !14 {
++  %c = getelementptr [4 x i32], ptr @hot_const, i64 0, i64 %i
++  %v = load i32, ptr %c
++  store volatile i32 %v, ptr @hot_data
++  store volatile i32 %x, ptr @hot_bss
++  %f = sitofp i32 %x to double
++  %m = fmul double %f, 1.234500e+01
++  call void @use(double %m)
++  switch i32 %x, label %default [
++    i32 0, label %l0
++    i32 1, label %l1
++    i32 2, label %l2
++    i32 3, label %l3
++  ], !prof !16
++l0:
++  call void @f0()
++  ret void
++l1:
++  call void @f1()
++  ret void
++l2:
++  call void @f2()
++  ret void
++l3:
++  call void @f3()
++  ret void
++default:
++  ret void
++}
++
++declare void @use(double)
++declare void @f0()
++declare void @f1()
++declare void @f2()
++declare void @f3()
++
++!llvm.module.flags = !{!1}
++
++!1 = !{i32 1, !"ProfileSummary", !2}
++!2 = !{!3, !4, !5, !6, !7, !8, !9, !10}
++!3 = !{!"ProfileFormat", !"InstrProf"}
++!4 = !{!"TotalCount", i64 1460183}
++!5 = !{!"MaxCount", i64 849024}
++!6 = !{!"MaxInternalCount", i64 32769}
++!7 = !{!"MaxFunctionCount", i64 849024}
++!8 = !{!"NumCounts", i64 23627}
++!9 = !{!"NumFunctions", i64 3271}
++!10 = !{!"DetailedSummary", !11}
++!11 = !{!12, !13}
++!12 = !{i32 990000, i64 166, i32 73}
++!13 = !{i32 999999, i64 1, i32 1443}
++!14 = !{!"function_entry_count", i64 100000}
++!15 = !{!"function_entry_count", i64 0}
++!16 = !{!"branch_weights", i32 50000, i32 10000, i32 10000, i32 10000, i32 20000}
++!17 = !{!"branch_weights", i32 1, i32 1, i32 1, i32 1, i32 1}
+diff --git a/llvm/test/CodeGen/X86/data-section-prefix.ll b/llvm/test/CodeGen/X86/data-section-prefix.ll
+index 36e0527eb3c0..3878f73818e4 100644
+--- a/llvm/test/CodeGen/X86/data-section-prefix.ll
++++ b/llvm/test/CodeGen/X86/data-section-prefix.ll
+@@ -13,9 +13,9 @@
+ ; ELF-NOUNIQ: .section    .bss.unlikely.,"aw",@nobits,unique,3
+ ; ELF-NOUNIQ: .section    .bss,"aw",@nobits,unique,4
+ 
+-; COFF-MSVC: .section .data,"dw",one_only,foo,unique,0
++; COFF-MSVC: .section .data$hot,"dw",one_only,foo,unique,0
+ ; COFF-MSVC: .section .data,"dw",one_only,bar,unique,1
+-; COFF-MSVC: .section .bss,"bw",one_only,baz,unique,2
++; COFF-MSVC: .section .bss$unlikely,"bw",one_only,baz,unique,2
+ ; COFF-MSVC: .section .bss,"bw",one_only,quz,unique,3
+ 
+ @foo = global i32 1, !section_prefix !0
+
+base-commit: 8827b53b453233b7a3ba735654585ec6cd704b81

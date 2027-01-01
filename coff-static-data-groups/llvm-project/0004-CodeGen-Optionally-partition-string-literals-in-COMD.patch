@@ -1,0 +1,324 @@
+From ad3360392377df686e3e87204b71793937ae7d3c Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 03:54:46 -0800
+Subject: [PATCH 4/5] [CodeGen] Optionally partition string literals in COMDATs
+
+The static data splitter only looks at variables with local linkage, since
+other modules may use the others. In the MSVC ABI string literals are
+linkonce_odr with a name made from their contents (??_C@...), so that they
+all stay in .rdata, although no use is missed: a module that uses a literal
+has a copy of its own. Let the splitter handle them too with
+-split-static-data-comdat-strings, which is off by default.
+
+If modules disagree about a literal, the linker keeps the copy that it sees
+first.
+---
+ llvm/lib/CodeGen/StaticDataSplitter.cpp       | 43 +++++++-
+ .../coff-static-data-partition-strings.ll     | 98 +++++++++++++++++++
+ .../X86/coff-static-data-partition-strings.ll | 98 +++++++++++++++++++
+ 3 files changed, 238 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/AArch64/coff-static-data-partition-strings.ll
+ create mode 100644 llvm/test/CodeGen/X86/coff-static-data-partition-strings.ll
+
+diff --git a/llvm/lib/CodeGen/StaticDataSplitter.cpp b/llvm/lib/CodeGen/StaticDataSplitter.cpp
+index 4b4c26939a65..13b92cba0308 100644
+--- a/llvm/lib/CodeGen/StaticDataSplitter.cpp
++++ b/llvm/lib/CodeGen/StaticDataSplitter.cpp
+@@ -10,6 +10,7 @@
+ // for the following types of static data:
+ // - Jump tables
+ // - Module-internal global variables
++// - String literals in COMDATs (COFF, -split-static-data-comdat-strings)
+ // - Constant pools
+ //
+ // For the original RFC of this pass please see
+@@ -31,10 +32,13 @@
+ #include "llvm/CodeGen/MachinePassManager.h"
+ #include "llvm/CodeGen/Passes.h"
+ #include "llvm/IR/Analysis.h"
++#include "llvm/IR/Constants.h"
+ #include "llvm/IR/GlobalVariable.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Pass.h"
++#include "llvm/Support/CommandLine.h"
+ #include "llvm/Target/TargetLoweringObjectFile.h"
++#include "llvm/Target/TargetMachine.h"
+ 
+ using namespace llvm;
+ 
+@@ -46,6 +50,11 @@ STATISTIC(NumUnknownJumpTables,
+           "Number of jump tables with unknown hotness. They are from functions "
+           "without profile information.");
+ 
++static cl::opt<bool> SplitComdatStrings(
++    "split-static-data-comdat-strings", cl::Hidden, cl::init(false),
++    cl::desc("Let the static data splitter assign section prefixes to the "
++             "string literals in COMDATs that the MSVC ABI has"));
++
+ class StaticDataSplitterImpl {
+   const MachineBlockFrequencyInfo *MBFI = nullptr;
+   const ProfileSummaryInfo *PSI = nullptr;
+@@ -55,6 +64,11 @@ class StaticDataSplitterImpl {
+   // Otherwise, return nullptr.
+   const GlobalVariable *getLocalLinkageGlobalVariable(const GlobalValue *GV);
+ 
++  // If the global value is a string literal in a COMDAT, return it if such
++  // literals are partitioned. Otherwise, return nullptr.
++  const GlobalVariable *getComdatString(const GlobalValue *GV,
++                                        const TargetMachine &TM);
++
+   // Returns true if the global variable is in one of {.rodata, .bss, .data,
+   // .data.rel.ro} sections.
+   bool inStaticDataSection(const GlobalVariable &GV, const TargetMachine &TM);
+@@ -131,8 +145,10 @@ StaticDataSplitterImpl::getConstant(const MachineOperand &Op,
+     return nullptr;
+ 
+   if (Op.isGlobal()) {
+-    // Find global variables with local linkage.
++    // Find global variables with local linkage, and string literals.
+     const GlobalVariable *GV = getLocalLinkageGlobalVariable(Op.getGlobal());
++    if (!GV)
++      GV = getComdatString(Op.getGlobal(), TM);
+     // Skip those not eligible for annotation or not in static data sections.
+     if (!GV || !llvm::memprof::IsAnnotationOK(*GV) ||
+         !inStaticDataSection(*GV, TM))
+@@ -214,6 +230,31 @@ StaticDataSplitterImpl::getLocalLinkageGlobalVariable(const GlobalValue *GV) {
+   return (GV && GV->hasLocalLinkage()) ? dyn_cast<GlobalVariable>(GV) : nullptr;
+ }
+ 
++const GlobalVariable *
++StaticDataSplitterImpl::getComdatString(const GlobalValue *GV,
++                                        const TargetMachine &TM) {
++  if (!SplitComdatStrings || !TM.getTargetTriple().isOSBinFormatCOFF())
++    return nullptr;
++  // The MSVC ABI gives string literals names made from their contents, so that
++  // the linker keeps one for all modules, where other ABIs have private ones.
++  // Each module that uses a literal has a copy of its own, hence no use is
++  // missed here. If modules disagree on the hotness, the linker keeps the copy
++  // of the first one, which costs locality, but is correct.
++  const auto *Var = dyn_cast_or_null<GlobalVariable>(GV);
++  if (!Var || !Var->hasLinkOnceODRLinkage() || !Var->hasComdat() ||
++      !Var->isConstant() || !Var->hasGlobalUnnamedAddr() ||
++      !Var->hasInitializer())
++    return nullptr;
++  // Not other constants that are merged by name. In particular the uses of a
++  // vtable aren't seen here except for those in constructors.
++  auto *Ty = dyn_cast<ArrayType>(Var->getValueType());
++  if (!Ty || !Ty->getElementType()->isIntegerTy() ||
++      !isa<ConstantDataSequential, ConstantAggregateZero>(
++          Var->getInitializer()))
++    return nullptr;
++  return Var;
++}
++
+ bool StaticDataSplitterImpl::inStaticDataSection(const GlobalVariable &GV,
+                                                  const TargetMachine &TM) {
+ 
+diff --git a/llvm/test/CodeGen/AArch64/coff-static-data-partition-strings.ll b/llvm/test/CodeGen/AArch64/coff-static-data-partition-strings.ll
+new file mode 100644
+index 000000000000..f225c2d27b26
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/coff-static-data-partition-strings.ll
+@@ -0,0 +1,98 @@
++; String literals in COMDATs, as the MSVC ABI has them, are partitioned by
++; hotness with -split-static-data-comdat-strings.
++
++; RUN: llc < %s -split-static-data -split-static-data-comdat-strings \
++; RUN:     | FileCheck %s --check-prefixes=CHECK,SPLIT
++; RUN: llc < %s -split-static-data -split-static-data-comdat-strings \
++; RUN:     -function-sections -data-sections | FileCheck %s --check-prefixes=CHECK,SPLIT
++; RUN: llc < %s -split-static-data | FileCheck %s --check-prefixes=CHECK,OFF
++; RUN: llc < %s | FileCheck %s --check-prefixes=CHECK,OFF
++
++; SPLIT:      .section .rdata$hot,"dr",discard,"??_C@_03HOT@"
++; OFF:        .section .rdata,"dr",discard,"??_C@_03HOT@"
++; CHECK:      "??_C@_03HOT@":
++; SPLIT:      .section .rdata$unlikely,"dr",discard,"??_C@_04COLD@"
++; OFF:        .section .rdata,"dr",discard,"??_C@_04COLD@"
++; CHECK:      "??_C@_04COLD@":
++
++; Used by both functions.
++; SPLIT:      .section .rdata$hot,"dr",discard,"??_C@_04BOTH@"
++; OFF:        .section .rdata,"dr",discard,"??_C@_04BOTH@"
++; CHECK:      "??_C@_04BOTH@":
++
++; Of 16-bit characters.
++; SPLIT:      .section .rdata$unlikely,"dr",discard,"??_C@_15WIDE@"
++; OFF:        .section .rdata,"dr",discard,"??_C@_15WIDE@"
++; CHECK:      "??_C@_15WIDE@":
++
++; The empty string.
++; SPLIT:      .section .rdata$unlikely,"dr",discard,"??_C@_00EMPTY@"
++; OFF:        .section .rdata,"dr",discard,"??_C@_00EMPTY@"
++; CHECK:      "??_C@_00EMPTY@":
++
++; Used by data only.
++; CHECK:      .section .rdata,"dr",discard,"??_C@_04DATA@"
++; CHECK:      "??_C@_04DATA@":
++
++; Other constants that are merged by name have uses that aren't seen.
++; CHECK:      .section .rdata,"dr",discard,"??_7S@@6B@"
++; CHECK:      "??_7S@@6B@":
++; CHECK:      .section .rdata,"dr",discard,"?table@@3QBHB"
++; CHECK:      "?table@@3QBHB":
++
++target triple = "aarch64-pc-windows-msvc"
++
++$"??_C@_03HOT@" = comdat any
++$"??_C@_04COLD@" = comdat any
++$"??_C@_04BOTH@" = comdat any
++$"??_C@_15WIDE@" = comdat any
++$"??_C@_00EMPTY@" = comdat any
++$"??_C@_04DATA@" = comdat any
++$"??_7S@@6B@" = comdat any
++$"?table@@3QBHB" = comdat any
++
++@"??_C@_03HOT@" = linkonce_odr dso_local unnamed_addr constant [4 x i8] c"hot\00", comdat
++@"??_C@_04COLD@" = linkonce_odr dso_local unnamed_addr constant [5 x i8] c"cold\00", comdat
++@"??_C@_04BOTH@" = linkonce_odr dso_local unnamed_addr constant [5 x i8] c"both\00", comdat
++@"??_C@_15WIDE@" = linkonce_odr dso_local unnamed_addr constant [3 x i16] [i16 97, i16 98, i16 0], comdat
++@"??_C@_00EMPTY@" = linkonce_odr dso_local unnamed_addr constant [1 x i8] zeroinitializer, comdat
++@"??_C@_04DATA@" = linkonce_odr dso_local unnamed_addr constant [5 x i8] c"data\00", comdat
++@"??_7S@@6B@" = linkonce_odr dso_local unnamed_addr constant { [1 x ptr] } { [1 x ptr] [ptr @use] }, comdat
++@"?table@@3QBHB" = linkonce_odr dso_local constant [2 x i32] [i32 1, i32 2], comdat
++@pointer = dso_local global ptr @"??_C@_04DATA@"
++
++define dso_local void @cold_func() !prof !15 {
++  call void @use(ptr @"??_C@_04COLD@")
++  call void @use(ptr @"??_C@_04BOTH@")
++  call void @use(ptr @"??_C@_15WIDE@")
++  call void @use(ptr @"??_C@_00EMPTY@")
++  call void @use(ptr @"??_7S@@6B@")
++  call void @use(ptr @"?table@@3QBHB")
++  ret void
++}
++
++define dso_local void @hot_func() !prof !14 {
++  call void @use(ptr @"??_C@_03HOT@")
++  call void @use(ptr @"??_C@_04BOTH@")
++  ret void
++}
++
++declare dso_local void @use(ptr)
++
++!llvm.module.flags = !{!1}
++
++!1 = !{i32 1, !"ProfileSummary", !2}
++!2 = !{!3, !4, !5, !6, !7, !8, !9, !10}
++!3 = !{!"ProfileFormat", !"InstrProf"}
++!4 = !{!"TotalCount", i64 1460183}
++!5 = !{!"MaxCount", i64 849024}
++!6 = !{!"MaxInternalCount", i64 32769}
++!7 = !{!"MaxFunctionCount", i64 849024}
++!8 = !{!"NumCounts", i64 23627}
++!9 = !{!"NumFunctions", i64 3271}
++!10 = !{!"DetailedSummary", !11}
++!11 = !{!12, !13}
++!12 = !{i32 990000, i64 166, i32 73}
++!13 = !{i32 999999, i64 1, i32 1443}
++!14 = !{!"function_entry_count", i64 100000}
++!15 = !{!"function_entry_count", i64 0}
+diff --git a/llvm/test/CodeGen/X86/coff-static-data-partition-strings.ll b/llvm/test/CodeGen/X86/coff-static-data-partition-strings.ll
+new file mode 100644
+index 000000000000..74a42c37b975
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/coff-static-data-partition-strings.ll
+@@ -0,0 +1,98 @@
++; String literals in COMDATs, as the MSVC ABI has them, are partitioned by
++; hotness with -split-static-data-comdat-strings.
++
++; RUN: llc < %s -split-static-data -split-static-data-comdat-strings \
++; RUN:     | FileCheck %s --check-prefixes=CHECK,SPLIT
++; RUN: llc < %s -split-static-data -split-static-data-comdat-strings \
++; RUN:     -function-sections -data-sections | FileCheck %s --check-prefixes=CHECK,SPLIT
++; RUN: llc < %s -split-static-data | FileCheck %s --check-prefixes=CHECK,OFF
++; RUN: llc < %s | FileCheck %s --check-prefixes=CHECK,OFF
++
++; SPLIT:      .section .rdata$hot,"dr",discard,"??_C@_03HOT@"
++; OFF:        .section .rdata,"dr",discard,"??_C@_03HOT@"
++; CHECK:      "??_C@_03HOT@":
++; SPLIT:      .section .rdata$unlikely,"dr",discard,"??_C@_04COLD@"
++; OFF:        .section .rdata,"dr",discard,"??_C@_04COLD@"
++; CHECK:      "??_C@_04COLD@":
++
++; Used by both functions.
++; SPLIT:      .section .rdata$hot,"dr",discard,"??_C@_04BOTH@"
++; OFF:        .section .rdata,"dr",discard,"??_C@_04BOTH@"
++; CHECK:      "??_C@_04BOTH@":
++
++; Of 16-bit characters.
++; SPLIT:      .section .rdata$unlikely,"dr",discard,"??_C@_15WIDE@"
++; OFF:        .section .rdata,"dr",discard,"??_C@_15WIDE@"
++; CHECK:      "??_C@_15WIDE@":
++
++; The empty string.
++; SPLIT:      .section .rdata$unlikely,"dr",discard,"??_C@_00EMPTY@"
++; OFF:        .section .rdata,"dr",discard,"??_C@_00EMPTY@"
++; CHECK:      "??_C@_00EMPTY@":
++
++; Used by data only.
++; CHECK:      .section .rdata,"dr",discard,"??_C@_04DATA@"
++; CHECK:      "??_C@_04DATA@":
++
++; Other constants that are merged by name have uses that aren't seen.
++; CHECK:      .section .rdata,"dr",discard,"??_7S@@6B@"
++; CHECK:      "??_7S@@6B@":
++; CHECK:      .section .rdata,"dr",discard,"?table@@3QBHB"
++; CHECK:      "?table@@3QBHB":
++
++target triple = "x86_64-pc-windows-msvc"
++
++$"??_C@_03HOT@" = comdat any
++$"??_C@_04COLD@" = comdat any
++$"??_C@_04BOTH@" = comdat any
++$"??_C@_15WIDE@" = comdat any
++$"??_C@_00EMPTY@" = comdat any
++$"??_C@_04DATA@" = comdat any
++$"??_7S@@6B@" = comdat any
++$"?table@@3QBHB" = comdat any
++
++@"??_C@_03HOT@" = linkonce_odr dso_local unnamed_addr constant [4 x i8] c"hot\00", comdat
++@"??_C@_04COLD@" = linkonce_odr dso_local unnamed_addr constant [5 x i8] c"cold\00", comdat
++@"??_C@_04BOTH@" = linkonce_odr dso_local unnamed_addr constant [5 x i8] c"both\00", comdat
++@"??_C@_15WIDE@" = linkonce_odr dso_local unnamed_addr constant [3 x i16] [i16 97, i16 98, i16 0], comdat
++@"??_C@_00EMPTY@" = linkonce_odr dso_local unnamed_addr constant [1 x i8] zeroinitializer, comdat
++@"??_C@_04DATA@" = linkonce_odr dso_local unnamed_addr constant [5 x i8] c"data\00", comdat
++@"??_7S@@6B@" = linkonce_odr dso_local unnamed_addr constant { [1 x ptr] } { [1 x ptr] [ptr @use] }, comdat
++@"?table@@3QBHB" = linkonce_odr dso_local constant [2 x i32] [i32 1, i32 2], comdat
++@pointer = dso_local global ptr @"??_C@_04DATA@"
++
++define dso_local void @cold_func() !prof !15 {
++  call void @use(ptr @"??_C@_04COLD@")
++  call void @use(ptr @"??_C@_04BOTH@")
++  call void @use(ptr @"??_C@_15WIDE@")
++  call void @use(ptr @"??_C@_00EMPTY@")
++  call void @use(ptr @"??_7S@@6B@")
++  call void @use(ptr @"?table@@3QBHB")
++  ret void
++}
++
++define dso_local void @hot_func() !prof !14 {
++  call void @use(ptr @"??_C@_03HOT@")
++  call void @use(ptr @"??_C@_04BOTH@")
++  ret void
++}
++
++declare dso_local void @use(ptr)
++
++!llvm.module.flags = !{!1}
++
++!1 = !{i32 1, !"ProfileSummary", !2}
++!2 = !{!3, !4, !5, !6, !7, !8, !9, !10}
++!3 = !{!"ProfileFormat", !"InstrProf"}
++!4 = !{!"TotalCount", i64 1460183}
++!5 = !{!"MaxCount", i64 849024}
++!6 = !{!"MaxInternalCount", i64 32769}
++!7 = !{!"MaxFunctionCount", i64 849024}
++!8 = !{!"NumCounts", i64 23627}
++!9 = !{!"NumFunctions", i64 3271}
++!10 = !{!"DetailedSummary", !11}
++!11 = !{!12, !13}
++!12 = !{i32 990000, i64 166, i32 73}
++!13 = !{i32 999999, i64 1, i32 1443}
++!14 = !{!"function_entry_count", i64 100000}
++!15 = !{!"function_entry_count", i64 0}

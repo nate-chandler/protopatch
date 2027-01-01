@@ -1,0 +1,59 @@
+From b559093fe2039f4d518e47b9b961119b891d6789 Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 03:54:45 -0800
+Subject: [PATCH 3/5] [clang][Driver] Accept -fpartition-static-data-sections
+ for COFF
+
+The code generator supports it for x86 and AArch64 now.
+---
+ clang/include/clang/Options/Options.td              | 2 +-
+ clang/lib/Driver/ToolChains/Clang.cpp               | 6 ++++--
+ clang/test/Driver/fpartition-static-data-sections.c | 4 ++++
+ 3 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/clang/include/clang/Options/Options.td b/clang/include/clang/Options/Options.td
+index 1141e69f3772..45c69aebff03 100644
+--- a/clang/include/clang/Options/Options.td
++++ b/clang/include/clang/Options/Options.td
+@@ -5268,7 +5268,7 @@ defm partition_static_data_sections: BoolFOption<"partition-static-data-sections
+   CodeGenOpts<"PartitionStaticDataSections">, DefaultFalse,
+   PosFlag<SetTrue, [], [ClangOption, CC1Option], "Enable">,
+   NegFlag<SetFalse, [], [ClangOption], "Disable">,
+-  BothFlags<[], [ClangOption], " partition static data sections using PGO profile information and MemProf (x86 and aarch64 ELF). See LLVM MemProf doc for usage.">>;
++  BothFlags<[], [ClangOption], " partition static data sections using PGO profile information and MemProf (x86 and aarch64 ELF and COFF). See LLVM MemProf doc for usage.">>;
+ 
+ defm strict_return : BoolFOption<"strict-return",
+   CodeGenOpts<"StrictReturn">, DefaultTrue,
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index 002dea8ff3af..c90e3084b59a 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -6763,8 +6763,10 @@ void Clang::ConstructJob(Compilation &C, const JobAction &Job,
+                           options::OPT_fno_partition_static_data_sections)) {
+     if (!A->getOption().matches(
+             options::OPT_fno_partition_static_data_sections)) {
+-      // This codegen pass is only available on x86 and AArch64 ELF targets.
+-      if ((Triple.isX86() || Triple.isAArch64()) && Triple.isOSBinFormatELF()) {
++      // This codegen pass is only available on x86 and AArch64 ELF and COFF
++      // targets.
++      if ((Triple.isX86() || Triple.isAArch64()) &&
++          (Triple.isOSBinFormatELF() || Triple.isOSBinFormatCOFF())) {
+         A->render(Args, CmdArgs);
+         CmdArgs.push_back("-mllvm");
+         CmdArgs.push_back("-memprof-annotate-static-data-prefix");
+diff --git a/clang/test/Driver/fpartition-static-data-sections.c b/clang/test/Driver/fpartition-static-data-sections.c
+index b200d673bb7f..b66cc545d440 100644
+--- a/clang/test/Driver/fpartition-static-data-sections.c
++++ b/clang/test/Driver/fpartition-static-data-sections.c
+@@ -1,7 +1,11 @@
+ // RUN: %clang -### --target=x86_64 -fpartition-static-data-sections %s 2>&1 | FileCheck %s --check-prefixes=OPT
+ // RUN: %clang -### --target=aarch64 -fpartition-static-data-sections %s 2>&1 | FileCheck %s --check-prefixes=OPT
++// RUN: %clang -### --target=x86_64-pc-windows-msvc -fpartition-static-data-sections %s 2>&1 | FileCheck %s --check-prefixes=OPT
++// RUN: %clang -### --target=aarch64-pc-windows-msvc -fpartition-static-data-sections %s 2>&1 | FileCheck %s --check-prefixes=OPT
+ 
+ // RUN: not %clang -### --target=arm -fpartition-static-data-sections %s 2>&1 | FileCheck %s --check-prefixes=ERR
++// RUN: not %clang -### --target=x86_64-apple-macos -fpartition-static-data-sections %s 2>&1 | FileCheck %s --check-prefixes=ERR
++// RUN: not %clang -### --target=thumbv7-pc-windows-msvc -fpartition-static-data-sections %s 2>&1 | FileCheck %s --check-prefixes=ERR
+ 
+ // RUN: %clang -### --target=x86_64 -fpartition-static-data-sections -fno-partition-static-data-sections %s 2>&1 | FileCheck %s --implicit-check-not="-fpartition-static-data-sections"
+ 

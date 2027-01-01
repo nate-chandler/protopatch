@@ -1,0 +1,247 @@
+From 43214f83a20ddf778bebef88de727445367ad3ca Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 03:54:46 -0800
+Subject: [PATCH 5/5] [LLD][COFF] Tail merge strings within groups of .rdata
+
+String literals were only tail merged if their section is named .rdata.
+Literals that the compiler has put into a group by their hotness, such as
+.rdata$hot, are now merged with those of the same group and stay in it.
+The output for literals in .rdata doesn't change.
+---
+ lld/COFF/COFFLinkerContext.h             |  4 +-
+ lld/COFF/Chunks.cpp                      |  9 ++--
+ lld/COFF/Chunks.h                        |  5 ++-
+ lld/COFF/ICF.cpp                         |  7 ++--
+ lld/COFF/InputFiles.cpp                  |  6 ++-
+ lld/COFF/Writer.cpp                      | 30 ++++++++------
+ lld/test/COFF/string-tail-merge-groups.s | 53 ++++++++++++++++++++++++
+ 7 files changed, 87 insertions(+), 27 deletions(-)
+ create mode 100644 lld/test/COFF/string-tail-merge-groups.s
+
+diff --git a/lld/COFF/COFFLinkerContext.h b/lld/COFF/COFFLinkerContext.h
+index 0f8f2062b9f2..ffbbefeac97d 100644
+--- a/lld/COFF/COFFLinkerContext.h
++++ b/lld/COFF/COFFLinkerContext.h
+@@ -64,7 +64,9 @@ public:
+   std::vector<ImportFile *> importFileInstances;
+   std::int64_t consumedInputsSize = 0;
+ 
+-  MergeChunk *mergeChunkInstances[Log2MaxSectionAlignment + 1] = {};
++  // Chunks of tail merged strings, by the name of their sections (.rdata, or a
++  // group of it such as .rdata$hot) and the log2 of their alignment.
++  std::map<std::pair<StringRef, uint8_t>, MergeChunk *> mergeChunkInstances;
+ 
+   /// All sources of type information in the program.
+   std::vector<TpiSource *> tpiSourceList;
+diff --git a/lld/COFF/Chunks.cpp b/lld/COFF/Chunks.cpp
+index efc9ff113e62..6b7cc1465c20 100644
+--- a/lld/COFF/Chunks.cpp
++++ b/lld/COFF/Chunks.cpp
+@@ -1044,18 +1044,17 @@ uint8_t Baserel::getDefaultType(llvm::COFF::MachineTypes machine) {
+   return is64Bit(machine) ? IMAGE_REL_BASED_DIR64 : IMAGE_REL_BASED_HIGHLOW;
+ }
+ 
+-MergeChunk::MergeChunk(uint32_t alignment)
+-    : builder(StringTableBuilder::RAW, llvm::Align(alignment)) {
++MergeChunk::MergeChunk(StringRef name, uint32_t alignment)
++    : name(name), builder(StringTableBuilder::RAW, llvm::Align(alignment)) {
+   setAlignment(alignment);
+ }
+ 
+ void MergeChunk::addSection(COFFLinkerContext &ctx, SectionChunk *c) {
+   assert(isPowerOf2_32(c->getAlignment()));
+   uint8_t p2Align = llvm::Log2_32(c->getAlignment());
+-  assert(p2Align < std::size(ctx.mergeChunkInstances));
+-  auto *&mc = ctx.mergeChunkInstances[p2Align];
++  auto *&mc = ctx.mergeChunkInstances[{c->getSectionName(), p2Align}];
+   if (!mc)
+-    mc = make<MergeChunk>(c->getAlignment());
++    mc = make<MergeChunk>(c->getSectionName(), c->getAlignment());
+   mc->sections.push_back(c);
+ }
+ 
+diff --git a/lld/COFF/Chunks.h b/lld/COFF/Chunks.h
+index a0628654b94e..a93a34d7c73b 100644
+--- a/lld/COFF/Chunks.h
++++ b/lld/COFF/Chunks.h
+@@ -498,19 +498,20 @@ inline std::optional<chpe_range_type> Chunk::getArm64ECRangeType() const {
+ // on the offsets assigned by the StringTableBuilder.
+ class MergeChunk : public NonSectionChunk {
+ public:
+-  MergeChunk(uint32_t alignment);
++  MergeChunk(StringRef name, uint32_t alignment);
+   static void addSection(COFFLinkerContext &ctx, SectionChunk *c);
+   void finalizeContents();
+   void assignSubsectionRVAs();
+ 
+   uint32_t getOutputCharacteristics() const override;
+-  StringRef getSectionName() const override { return ".rdata"; }
++  StringRef getSectionName() const override { return name; }
+   size_t getSize() const override;
+   void writeTo(uint8_t *buf) const override;
+ 
+   std::vector<SectionChunk *> sections;
+ 
+ private:
++  StringRef name;
+   llvm::StringTableBuilder builder;
+   bool finalized = false;
+ };
+diff --git a/lld/COFF/ICF.cpp b/lld/COFF/ICF.cpp
+index 69d339e3fc7c..14bbc44c2589 100644
+--- a/lld/COFF/ICF.cpp
++++ b/lld/COFF/ICF.cpp
+@@ -271,10 +271,9 @@ void ICF::run() {
+ 
+   // Make sure that ICF doesn't merge sections that are being handled by string
+   // tail merging.
+-  for (MergeChunk *mc : ctx.mergeChunkInstances)
+-    if (mc)
+-      for (SectionChunk *sc : mc->sections)
+-        sc->eqClass[0] = nextId++;
++  for (auto &[key, mc] : ctx.mergeChunkInstances)
++    for (SectionChunk *sc : mc->sections)
++      sc->eqClass[0] = nextId++;
+ 
+   // Initially, we use hash values to partition sections.
+   parallelForEach(chunks, [&](SectionChunk *sc) {
+diff --git a/lld/COFF/InputFiles.cpp b/lld/COFF/InputFiles.cpp
+index fd4858581ed5..29fc65eae05b 100644
+--- a/lld/COFF/InputFiles.cpp
++++ b/lld/COFF/InputFiles.cpp
+@@ -460,10 +460,12 @@ SectionChunk *ObjFile::readSection(uint32_t sectionNumber,
+   else if (isArm64EC(getMachineType()) && name == ".hybmp$x")
+     hybmpChunks.push_back(c);
+   else if (symtab.ctx.config.tailMerge && sec->NumberOfRelocations == 0 &&
+-           name == ".rdata" && leaderName.starts_with("??_C@"))
++           (name == ".rdata" || name.starts_with(".rdata$")) &&
++           leaderName.starts_with("??_C@"))
+     // COFF sections that look like string literal sections (i.e. no
+     // relocations, in .rdata, leader symbol name matches the MSVC name mangling
+-    // for string literals) are subject to string tail merging.
++    // for string literals) are subject to string tail merging. Groups such as
++    // .rdata$hot are kept apart.
+     MergeChunk::addSection(symtab.ctx, c);
+   else if (name == ".rsrc" || name.starts_with(".rsrc$"))
+     resourceChunks.push_back(c);
+diff --git a/lld/COFF/Writer.cpp b/lld/COFF/Writer.cpp
+index 3cab426df55c..2c12a953cc6b 100644
+--- a/lld/COFF/Writer.cpp
++++ b/lld/COFF/Writer.cpp
+@@ -1133,6 +1133,13 @@ void Writer::createSections() {
+     pSec->chunks.push_back(c);
+   }
+ 
++  // Merged strings of groups such as .rdata$hot stay with the rest of the
++  // group. Those of .rdata are added to its end by createMiscChunks().
++  for (auto &[key, mc] : ctx.mergeChunkInstances)
++    if (key.first != ".rdata")
++      createPartialSection(key.first, mc->getOutputCharacteristics())
++          ->chunks.push_back(mc);
++
+   fixPartialSectionChars(".rsrc", data | r);
+   fixPartialSectionChars(".edata", data | r);
+   // Even in non MinGW cases, we might need to link against GNU import
+@@ -1221,11 +1228,10 @@ void Writer::createMiscChunks() {
+   llvm::TimeTraceScope timeScope("Misc chunks");
+   Configuration *config = &ctx.config;
+ 
+-  for (MergeChunk *p : ctx.mergeChunkInstances) {
+-    if (p) {
+-      p->finalizeContents();
+-      rdataSec->addChunk(p);
+-    }
++  for (auto &[key, mc] : ctx.mergeChunkInstances) {
++    mc->finalizeContents();
++    if (key.first == ".rdata")
++      rdataSec->addChunk(mc);
+   }
+ 
+   // Create thunks for locally-dllimported symbols.
+@@ -1503,11 +1509,10 @@ void Writer::assignOutputSectionIndices() {
+ 
+   // Merge chunks are containers of chunks, so assign those an output section
+   // too.
+-  for (MergeChunk *mc : ctx.mergeChunkInstances)
+-    if (mc)
+-      for (SectionChunk *sc : mc->sections)
+-        if (sc && sc->live)
+-          sc->setOutputSectionIdx(mc->getOutputSectionIdx());
++  for (auto &[key, mc] : ctx.mergeChunkInstances)
++    for (SectionChunk *sc : mc->sections)
++      if (sc && sc->live)
++        sc->setOutputSectionIdx(mc->getOutputSectionIdx());
+ }
+ 
+ std::optional<coff_symbol16> Writer::createSymbol(Defined *def) {
+@@ -1826,9 +1831,8 @@ void Writer::assignAddresses() {
+   sizeOfImage = alignTo(rva, config->align);
+ 
+   // Assign addresses to sections in MergeChunks.
+-  for (MergeChunk *mc : ctx.mergeChunkInstances)
+-    if (mc)
+-      mc->assignSubsectionRVAs();
++  for (auto &[key, mc] : ctx.mergeChunkInstances)
++    mc->assignSubsectionRVAs();
+ }
+ 
+ template <typename PEHeaderTy> void Writer::writeHeader() {
+diff --git a/lld/test/COFF/string-tail-merge-groups.s b/lld/test/COFF/string-tail-merge-groups.s
+new file mode 100644
+index 000000000000..d0ab4edb902b
+--- /dev/null
++++ b/lld/test/COFF/string-tail-merge-groups.s
+@@ -0,0 +1,53 @@
++# REQUIRES: x86
++## Strings are tail merged within the groups of .rdata that they are in, and stay
++## with the other data of their group.
++# RUN: llvm-mc -triple=x86_64-windows-msvc -filetype=obj -o %t.obj %s
++# RUN: lld-link %t.obj /out:%t.exe /entry:main /subsystem:console /opt:noref /opt:lldtailmerge
++# RUN: llvm-objdump -s %t.exe | FileCheck %s
++# RUN: lld-link %t.obj /out:%t.exe /entry:main /subsystem:console /opt:noref /opt:nolldtailmerge
++# RUN: llvm-objdump -s %t.exe | FileCheck --check-prefix=NOSTM %s
++
++# CHECK:      Contents of section .rdata:
++# CHECK-NEXT:  {{[0-9a-f]+}} 706c6169 6e00686f 74006865 6c6c6f20  plain.hot.hello{{ }}
++# CHECK-NEXT:  {{[0-9a-f]+}} 776f726c 6400636f 6c64006f 726c6400  world.cold.orld.
++# CHECK-NEXT:  {{[0-9a-f]+}} 68656c6c 6f00                        hello.
++
++# NOSTM:      Contents of section .rdata:
++# NOSTM-NEXT:  {{[0-9a-f]+}} 706c6169 6e006865 6c6c6f00 686f7400  plain.hello.hot.
++# NOSTM-NEXT:  {{[0-9a-f]+}} 68656c6c 6f20776f 726c6400 776f726c  hello world.worl
++# NOSTM-NEXT:  {{[0-9a-f]+}} 6400636f 6c64006f 726c6400           d.cold.orld.
++
++.globl main
++main:
++  ret
++
++.section .rdata,"dr"
++.asciz "plain"
++
++.section .rdata$hot,"dr"
++.asciz "hot"
++
++.section .rdata$unlikely,"dr"
++.asciz "cold"
++
++.section .rdata$hot,"dr",discard,"??_C@_0M@hello_world"
++.globl "??_C@_0M@hello_world"
++"??_C@_0M@hello_world":
++.asciz "hello world"
++
++## Merged with the end of the string above.
++.section .rdata$hot,"dr",discard,"??_C@_05world"
++.globl "??_C@_05world"
++"??_C@_05world":
++.asciz "world"
++
++## The same end, but in another group.
++.section .rdata$unlikely,"dr",discard,"??_C@_04orld"
++.globl "??_C@_04orld"
++"??_C@_04orld":
++.asciz "orld"
++
++.section .rdata,"dr",discard,"??_C@_05hello"
++.globl "??_C@_05hello"
++"??_C@_05hello":
++.asciz "hello"
