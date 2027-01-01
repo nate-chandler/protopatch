@@ -1,0 +1,6 @@
+upstream: https://github.com/swiftlang/swift-installer-scripts.git
+base: 7938c69732f1d921e1e6cfe2a80c7a0acb39e5d0
+branch: static-syntax/20261231/1
+head: 36e3c08735ae0f6d1d11933992e72e73e5c52bca
+commits: 1
+exported: 2027-01-01T13:12:01Z

@@ -1,0 +1,52 @@
+From 36e3c08735ae0f6d1d11933992e72e73e5c52bca Mon Sep 17 00:00:00 2001
+From: Nate Chandler <nate.chandler@thebrowser.company>
+Date: Thu, 31 Dec 2026 07:38:45 -0800
+Subject: [PATCH] [WiX] Stop packaging the compiler's `_CompilerSwift*.dll`
+
+The compiler, SourceKit, the dependency scanning library and LLDB now have
+swift-syntax linked into them statically on Windows, too, as on the other
+platforms. The toolchain no longer contains these libraries.
+
+The `SwiftSyntax*.dll` libraries for macros are a different set and stay.
+---
+ platforms/Windows/bld/bld.wxi | 18 ------------------
+ 1 file changed, 18 deletions(-)
+
+diff --git a/platforms/Windows/bld/bld.wxi b/platforms/Windows/bld/bld.wxi
+index 4b3d4e6..e8f2ae0 100644
+--- a/platforms/Windows/bld/bld.wxi
++++ b/platforms/Windows/bld/bld.wxi
+@@ -249,23 +249,6 @@
+       <File Source="$(ToolchainRoot)\usr\bin\SwiftDriverExecution.dll" />
+     </ComponentGroup>
+ 
+-   <ComponentGroup Id="compiler_swift_syntax" Directory="toolchain_$(VariantName)_usr_bin">
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftBasicFormat.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftCompilerPluginMessageHandling.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftDiagnostics.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftIDEUtils.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftIfConfig.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftLexicalLookup.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftOperators.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftParser.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftParserDiagnostics.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftSyntax.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftSyntaxBuilder.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftSyntaxMacroExpansion.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftSyntaxMacros.dll" />
+-      <File Source="$(ToolchainRoot)\usr\bin\_CompilerSwiftWarningControl.dll" />
+-    </ComponentGroup>
+-
+     <ComponentGroup Id="swift_syntax" Directory="toolchain_$(VariantName)_usr_bin">
+       <File Source="$(ToolchainRoot)\usr\bin\SwiftBasicFormat.dll" />
+       <File Source="$(ToolchainRoot)\usr\bin\SwiftCompilerPluginMessageHandling.dll" />
+@@ -336,7 +319,6 @@
+       <ComponentGroupRef Id="argument_parser" />
+       <ComponentGroupRef Id="tools_support_core" />
+       <ComponentGroupRef Id="swift_driver" />
+-      <ComponentGroupRef Id="compiler_swift_syntax" />
+       <ComponentGroupRef Id="swift_syntax" />
+       <ComponentGroupRef Id="plugin_server" />
+       <ComponentGroupRef Id="SwiftMacros" />
+
+base-commit: 7938c69732f1d921e1e6cfe2a80c7a0acb39e5d0
