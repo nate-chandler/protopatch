@@ -25,7 +25,8 @@ marked ** too; they are against PGO with the SIL name hashed once, and their
 debug figures leave out one very long job whose time depends on what runs beside
 it. Those marked *** are like **, but against the second combined toolchain below;
 their x86-64 debug figures are uncertain by about 1%. Those marked **** are like
-**, but against the third combined toolchain without the row's change.
+**, but against the third combined toolchain without the row's change. Those marked
+***** are like **, but against the third combined toolchain.
 
 | Experiment | ARM64 debug | ARM64 release | x86-64 debug | x86-64 release | Outcome | Patches |
 |---|---|---|---|---|---|---|
@@ -55,6 +56,9 @@ their x86-64 debug figures are uncertain by about 1%. Those marked **** are like
 | Source locations compared without a lookup | -0.1%*** | -0.1%*** | +0.4%*** | +0.3%*** | no use | `source-location-order` |
 | AST context found without a walk | -0.4%** | -0.2%** | -0.6%** | -0.5%** | keep | `ast-context-lookup` |
 | Slow paths split off by the compiler, everywhere | -0.9%**** | -1.1%**** | -0.4%**** | -0.4%**** | keep | `automatic-slow-path-splitting` |
+| Faster start of swift-frontend: one search for Visual Studio, swift-syntax linked statically | -1.3%***** | -0.9%***** | -1.3%***** | -0.8%***** | keep | `windows-compiler-start` |
+| Cold calls made cheap, hot and cold data apart, no thunks for C runtime calls, import hints: all four together | -0.7%***** | -0.6%***** | -0.5%***** | -0.4%***** | small gain | `cheap-cold-calls`, `coff-static-data-groups`, `coff-import-libcalls`, `coff-import-hints` |
+| Stricter threshold for hot code in all of LLVM | +0.4%***** | +0.8%***** | -0.3%***** | +0.2%***** | no use | option `profile-summary-cutoff-hot=999000` |
 
 The compile commands of the release build were not run with these:
 
@@ -71,14 +75,13 @@ The compile commands of the release build were not run with these:
 | Stricter threshold for hot blocks | none | not measured | closed | `block-layout-hot-threshold` |
 | Path cloning, on the block counts | -0.1% | not measured | closed | `path-cloning-block-counts` |
 | Block counts for earlier passes | -0.1% modelled | -0.1% modelled | stopped | `early-block-counts` |
-| Contextual PGO: a profile for each path of calls | not estimated as a whole | not estimated | not built: the profile of one compile takes up to gigabytes; for code generation, where it would fit, at most -0.04% | none |
+| Contextual PGO: a profile for each path of calls | -0.1% modelled for code generation, less on the block counts | not estimated | built for LLVM's code generation, being measured | not yet published |
 | Code prefetched where a profile says so | at most -0.1% modelled | the processor ignores it | written and tested, not measured: see there | `code-prefetch` |
 | Function order for the start of a process, for code that rarely runs | 0.0%/-0.1% (debug/release) | not measured | no gain | `startup-function-order` |
 | Targets of indirect calls that the profile runtime lost | +0.1%/0.0% (debug/release) | -0.2%/0.0% | a fix without a gain shown | `indirect-call-targets` |
 | Import hints, for the start of a process | -0.1%/-0.1% | -0.2%/0.0% | small gain, by the cycles of a start | `coff-import-hints` |
 | Vtable profiles: compare the vtable, not the function | at most -0.06% estimated | at most -0.08% estimated | not built | none |
-| BOLT for Windows images, on the block counts | -0.15 to -0.3% estimated | -0.15 to -0.3% estimated | not built: too much work for that | none |
-| Hot and cold data apart | under 0.1% estimated | under 0.1% estimated | not built | none |
+| BOLT for Windows images, on the block counts | not measured | -0.1 to -0.2% estimated | built for x86-64, being measured | not yet published |
 | Memory in 64 KB pages | at most -0.3% estimated | at most -0.5% estimated | not built | none |
 
 The changes marked "keep", the register cost and the training on rebuilds in
@@ -157,6 +160,18 @@ The compile jobs account for about half of it (processor time -7% in debug and -
 in release builds). The rest is the driver, which reads the dependency graph of
 every imported module for each module it builds, about a second each time. The
 objects are the same.
+
+A third one: the compilers look for Visual Studio at each start, clang once and
+swift-frontend three times. With `VCToolsInstallDir` set to the directory they find, they
+don't. The third combined toolchain with the variable against the same without it:
+
+| Processor time | ARM64 | x86-64 |
+|---|---|---|
+| Debug build | -1.1% | -1.1% |
+| Release build | -0.8% | -0.8% |
+
+For swift-frontend that is in part the same gain as `windows-compiler-start`. The
+value has to follow updates of Visual Studio, as nothing checks it.
 
 A runtime built with a compiler's profile is not meant to be shipped: programs
 use it too. It was measured only.
