@@ -148,6 +148,14 @@ makes, against compilers without PGO:
 | Debug build | -32% | -29% | -30% |
 | Release build | -43% | -39% | -39% |
 
+Its wall times, two builds of each, without BOLT. They are within 1 point of the third
+toolchain's, as the last step is too small to show in two builds:
+
+| Wall time | ARM64 | x86-64 |
+|---|---|---|
+| Clean debug build with tests | -39% | -22% |
+| Clean release build | -50% | -44% |
+
 Compilers with assertions gain as much from a profile recorded with them:
 wall time of a clean debug and release build -24% and -21% on ARM64, -14% and
 -21% on x86-64. A profile recorded without assertions gives them 1 to 3%.
@@ -167,6 +175,10 @@ experiments, three builds of each:
 |---|---|---|
 | Clean debug build with tests | -14% | -8% |
 | Clean release build | -9% | -9% |
+
+Measured again with the fourth combined toolchain and with compilers without PGO, two builds of
+each: -15% and -10% (debug and release) on ARM64 and -8% and -11% on x86-64 with the first, -10%,
+-7%, -8% and -5% with the second. Building again afterwards compiled nothing.
 
 The compile jobs account for about half of it (processor time -7% in debug and -4%
 in release builds). The rest is the driver, which reads the dependency graph of
